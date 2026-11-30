@@ -792,6 +792,123 @@ both_backends!(
     files_are_not_opened_as_directories => opening_non_directories
 );
 
+/// Alters, in the metadata that `stat_at` returns for `wanted`, the device,
+/// as if it were the mount point of another file system.
+fn on_another_device<B: Backend>(backend: B, wanted: &'static str) -> Faulty<B> {
+    Faulty::new(backend).meta(move |op, name, mut meta| {
+        if op == Op::StatAt && name == wanted {
+            meta.device = Some(u64::MAX);
+        }
+        meta
+    })
+}
+
+/// A junk directory is removed whole, whatever its entries are called, even
+/// without recursion, and its subdirectories go with it.
+fn junk_directories<B: Backend>(backend: B) {
+    let (_guard, root) = tree(&[
+        "@eaDir/",
+        "@eaDir/photo.jpg/",
+        "@eaDir/photo.jpg/SYNOPHOTO_THUMB_M.jpg",
+        "@eaDir/notes.txt",
+        ".AppleDouble/",
+        ".AppleDouble/report.pdf",
+        ".DS_Store",
+    ]);
+    // Directories: the root, @eaDir, @eaDir/photo.jpg and .AppleDouble.
+    assert_eq!(
+        counts(run(&backend, &root, false, false).expect("checked")),
+        (4, 4)
+    );
+    assert_eq!(
+        counts(run(&backend, &root, false, true).expect("removed")),
+        (4, 4)
+    );
+    assert!(!root.exists());
+}
+both_backends!(
+    /// Junk directories are removed whole.
+    junk_directories_are_removed_whole => junk_directories
+);
+
+/// A junk directory never crosses into another file system, at its own
+/// level or deeper.
+fn junk_directories_and_mount_points<B: Backend + Copy>(backend: B) {
+    for wanted in ["@eaDir", "inner"] {
+        let (_guard, root) = tree(&["@eaDir/", "@eaDir/inner/", "@eaDir/inner/x"]);
+        let result = run(&on_another_device(backend, wanted), &root, true, true);
+        assert!(
+            matches!(
+                result,
+                Err(JetsamError::ContainsNonJunk {
+                    reason: NonJunkReason::MountPoint,
+                    ..
+                })
+            ),
+            "{wanted}: {result:?}"
+        );
+        assert!(root.join("@eaDir/inner/x").exists());
+    }
+}
+both_backends!(
+    /// Junk directories stop at mount points.
+    junk_directories_stop_at_mount_points => junk_directories_and_mount_points
+);
+
+/// Something with an arbitrary name that appears inside a junk directory
+/// while it is being removed is junk too, and is removed after a relisting.
+fn junk_directory_newcomers<B: Backend>(backend: B) {
+    let (_guard, root) = tree(&["@eaDir/", "@eaDir/a.jpg"]);
+    let newcomer = root.join("@eaDir").join("SYNOINDEX_MEDIA_INFO");
+    let mut staged = false;
+    let racing = Faulty::new(backend).on(move |op, name| {
+        if op == Op::Rmdir && name == "@eaDir" && !staged {
+            staged = true;
+            fs::write(&newcomer, b"").expect("stage a newcomer");
+        }
+        None
+    });
+    assert_eq!(
+        counts(run(&racing, &root, false, true).expect("removed")),
+        (2, 2)
+    );
+}
+both_backends!(
+    /// Newcomers inside junk directories are removed.
+    junk_directory_newcomers_are_removed => junk_directory_newcomers
+);
+
+/// The target itself: an unsafe directory is refused without being
+/// entered, and a junk directory is judged by its contents like any other.
+fn special_targets<B: Backend>(backend: B) {
+    let (_guard, root) = tree(&[".Trashes/", ".Trashes/doc.pdf"]);
+    let trashes = root.join(".Trashes");
+    match run(&backend, &trashes, true, true) {
+        Err(JetsamError::ContainsNonJunk {
+            path,
+            reason: NonJunkReason::Unsafe(rule),
+        }) => {
+            assert_eq!(path, trashes);
+            assert_eq!(rule.key, ".Trashes");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    let (_guard, root) = tree(&[".AppleDouble/", ".AppleDouble/photo.jpg"]);
+    let apple_double = root.join(".AppleDouble");
+    assert!(matches!(
+        run(&backend, &apple_double, false, true),
+        Err(JetsamError::ContainsNonJunk {
+            reason: NonJunkReason::Unlisted,
+            ..
+        })
+    ));
+    assert!(apple_double.join("photo.jpg").exists());
+}
+both_backends!(
+    /// Unsafe and junk directories as targets.
+    special_directories_as_targets => special_targets
+);
+
 #[cfg(unix)]
 mod unix {
     //! Scenarios that need real Unix links, special files and permissions.
@@ -824,6 +941,31 @@ mod unix {
     both_backends!(
         /// Links block removals and are not targets.
         links_are_never_followed => links
+    );
+
+    /// A symbolic link is never junk, not even inside a junk directory.
+    fn links_in_junk_directories<B: Backend>(backend: B) {
+        let (_guard, root) = tree(&["real/", "@eaDir/", "@eaDir/link -> ../real"]);
+        assert!(matches!(
+            run(&backend, &root, true, true),
+            Err(JetsamError::ContainsNonJunk {
+                reason: NonJunkReason::NotRegular(FileKind::Symlink),
+                ..
+            })
+        ));
+        // A link named like a junk directory is a link, not the directory.
+        let (_guard, root) = tree(&["real/", "@eaDir -> real"]);
+        assert!(matches!(
+            run(&backend, &root, true, true),
+            Err(JetsamError::ContainsNonJunk {
+                reason: NonJunkReason::NotRegular(FileKind::Symlink),
+                ..
+            })
+        ));
+    }
+    both_backends!(
+        /// Links inside or named like junk directories are refused.
+        links_and_junk_directories => links_in_junk_directories
     );
 
     /// A named pipe or a socket blocks the removal.

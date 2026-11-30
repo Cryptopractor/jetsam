@@ -2,8 +2,8 @@
  * jetsam — detect junk and temporary files by name, and remove directory
  * trees that contain nothing else
  *
- * Classification of file names, and of files on disk: is_junk_file and the
- * functions that explain its verdict.
+ * Classification of file and directory names, and of files on disk:
+ * is_junk_file and the functions that explain its verdict.
  *
  * Authors: Chris Morrison
  *
@@ -23,9 +23,9 @@
  * along with this program.  If not, see https://www.gnu.org/licenses/.
  * ************************************************************************* */
 
-//! Classification of file names, and of files on disk.
+//! Classification of names, and of files on disk.
 //!
-//! # How a name is decided
+//! # How a file name is decided
 //!
 //! A name is compared, as the bytes the operating system stores (so a name
 //! that is not valid UTF-8 is still classified), with the rules of
@@ -39,15 +39,23 @@
 //!    has no dot, when its only dot is its first character (`.profile`), or
 //!    when it ends with a dot (`name.`).
 //!
-//! The rule found decides: a safe rule makes the name junk, an unsafe rule
-//! makes it listed but not junk, and no rule leaves it unlisted.
+//! A safe rule makes the name junk, an unsafe rule makes it listed but not
+//! junk, and no rule leaves it unlisted. A safe *companion* pattern (the
+//! `AppleDouble` `._NAME` of macOS) makes the name a
+//! [`Companion`](NameVerdict::Companion): junk only when the file it
+//! accompanies is gone or is junk itself, which the name alone cannot tell.
+//!
+//! # How a directory name is decided
+//!
+//! By the exact **directory-name** rules alone.
 //!
 //! # Files on disk
 //!
 //! Only a **regular file** is ever junk. Symbolic links are never followed:
-//! a link is not junk, whatever its name or its target.
+//! a link is not junk, whatever its name or its target. [`classify`]
+//! resolves a companion by looking beside it for the file it accompanies.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -56,26 +64,35 @@ use std::path::Path;
 use crate::data::{self, Rule};
 use crate::error::{JetsamError, Result};
 
-/// The verdict on a file name.
+/// The verdict on a name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NameVerdict {
-    /// The name matches a rule marked safe: a regular file with this name
-    /// is junk.
+    /// The name matches a rule marked safe: a regular file (or, for a
+    /// directory rule, a directory) with this name is junk.
     Junk(&'static Rule),
-    /// The name matches a rule marked not safe: the name is known, but a
-    /// file with it is not junk.
+    /// The name matches a rule marked not safe: the name is known, but what
+    /// carries it is not junk.
     Unsafe(&'static Rule),
+    /// The name is that of a companion file, such as the `AppleDouble` file
+    /// `._NAME` that accompanies `NAME`. It is junk only when the file it
+    /// accompanies is gone or is junk itself: from
+    /// [`classify_name`], which sees the name alone, this means "it
+    /// depends"; from [`classify`], which has looked, it means the file it
+    /// accompanies is still there and is not junk.
+    Companion(&'static Rule),
     /// The name matches no rule.
     Unlisted,
 }
 
 impl NameVerdict {
-    /// The verdict that a rule gives.
+    /// The verdict that a rule gives on its own.
     const fn of_rule(rule: &'static Rule) -> Self {
-        if rule.safe {
-            Self::Junk(rule)
-        } else {
+        if !rule.safe {
             Self::Unsafe(rule)
+        } else if rule.companion {
+            Self::Companion(rule)
+        } else {
+            Self::Junk(rule)
         }
     }
 
@@ -89,7 +106,7 @@ impl NameVerdict {
     #[must_use]
     pub const fn rule(self) -> Option<&'static Rule> {
         match self {
-            Self::Junk(rule) | Self::Unsafe(rule) => Some(rule),
+            Self::Junk(rule) | Self::Unsafe(rule) | Self::Companion(rule) => Some(rule),
             Self::Unlisted => None,
         }
     }
@@ -127,9 +144,14 @@ impl FileKind {
     #[must_use]
     pub fn of(metadata: &fs::Metadata) -> Self {
         let file_type = metadata.file_type();
+        // A link is a link before it is anything else: its target is never
+        // looked at.
         if file_type.is_symlink() {
             return Self::Symlink;
         }
+        // On Windows, junctions and cloud placeholders are reparse points
+        // that the standard library may report as directories or files;
+        // they are never entered and never junk.
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;
@@ -145,6 +167,7 @@ impl FileKind {
         if file_type.is_file() {
             return Self::RegularFile;
         }
+        // The special files of Unix.
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileTypeExt;
@@ -161,6 +184,8 @@ impl FileKind {
                 return Self::BlockDevice;
             }
         }
+        // Only exotic objects (union-mount whiteouts) get here; no ordinary
+        // user can create one, so no test reaches this line.
         Self::Other
     }
 
@@ -191,6 +216,8 @@ impl fmt::Display for FileKind {
 /// has no dot, its only dot is its first byte, or it ends with a dot.
 pub(crate) fn extension(name: &[u8]) -> Option<&[u8]> {
     let dot = name.iter().rposition(|&byte| byte == b'.')?;
+    // A dot at the start makes a hidden name, not an extension (".profile");
+    // a dot at the end leaves an empty extension, which nothing lists.
     if dot == 0 || dot + 1 == name.len() {
         None
     } else {
@@ -218,6 +245,8 @@ pub(crate) fn glob_matches(glob: &[u8], name: &[u8]) -> bool {
         .unwrap_or(first_star);
     let prefix = &glob[..first_star];
     let suffix = &glob[last_star + 1..];
+    // The prefix and the suffix must both fit without sharing bytes: "ab*ba"
+    // does not match "aba".
     if name.len() < prefix.len() + suffix.len()
         || !name.starts_with(prefix)
         || !name.ends_with(suffix)
@@ -229,6 +258,9 @@ pub(crate) fn glob_matches(glob: &[u8], name: &[u8]) -> bool {
     } else {
         &[][..]
     };
+    // Each literal piece between stars is found at its leftmost position in
+    // what remains; leaving as much room as possible for the next piece is
+    // what makes the greedy search correct.
     let mut rest = &name[prefix.len()..name.len() - suffix.len()];
     for piece in middle
         .split(|&byte| byte == b'*')
@@ -242,26 +274,53 @@ pub(crate) fn glob_matches(glob: &[u8], name: &[u8]) -> bool {
     true
 }
 
-/// Classifies a name given as the bytes the operating system stores.
+/// The name of the file that a companion named `name` accompanies, under
+/// the companion rule `rule` (of the form `PREFIX*`): what follows the
+/// prefix, unless that is empty, `.` or `..` (which name no file).
+pub(crate) fn companion_target<'name>(rule: &Rule, name: &'name [u8]) -> Option<&'name [u8]> {
+    // The schema guarantees the form PREFIX* for companion patterns, so the
+    // prefix is the key without its final byte.
+    let prefix = &rule.key.as_bytes()[..rule.key.len().saturating_sub(1)];
+    let target = name.strip_prefix(prefix)?;
+    (!matches!(target, b"" | b"." | b"..")).then_some(target)
+}
+
+/// Classifies a file name given as the bytes the operating system stores.
 pub(crate) fn classify_bytes(name: &[u8]) -> NameVerdict {
+    // 1. An exact file name is the most specific rule there is.
     if let Some(rule) = data::find_filename_bytes(name) {
         return NameVerdict::of_rule(rule);
     }
+    // 2. Patterns: any unsafe match decides at once (fail closed); otherwise
+    //    the first safe match in the data's order decides.
     let mut first_safe = None;
     for rule in data::patterns() {
-        if glob_matches(rule.key.as_bytes(), name) {
-            if !rule.safe {
-                return NameVerdict::Unsafe(rule);
-            }
-            first_safe.get_or_insert(rule);
+        if !glob_matches(rule.key.as_bytes(), name) {
+            continue;
         }
+        // A companion pattern matches only a name that names another file
+        // after its prefix: "._" alone accompanies nothing.
+        if rule.companion && companion_target(rule, name).is_none() {
+            continue;
+        }
+        if !rule.safe {
+            return NameVerdict::Unsafe(rule);
+        }
+        first_safe.get_or_insert(rule);
     }
     if let Some(rule) = first_safe {
-        return NameVerdict::Junk(rule);
+        return NameVerdict::of_rule(rule);
     }
+    // 3. The extension, if the name has one and it is listed.
     extension(name)
         .and_then(data::find_extension_bytes)
         .map_or(NameVerdict::Unlisted, NameVerdict::of_rule)
+}
+
+/// Classifies a directory name given as the bytes the operating system
+/// stores: by the exact directory-name rules alone.
+pub(crate) fn classify_directory_bytes(name: &[u8]) -> NameVerdict {
+    data::find_directory_bytes(name).map_or(NameVerdict::Unlisted, NameVerdict::of_rule)
 }
 
 /// Classifies a file name (the last component of a path, not a path) by
@@ -280,14 +339,17 @@ pub(crate) fn classify_bytes(name: &[u8]) -> NameVerdict {
 ///    (`.profile`), or when it ends with a dot (`name.`).
 ///
 /// A safe rule makes the name [`Junk`](NameVerdict::Junk), an unsafe rule
-/// [`Unsafe`](NameVerdict::Unsafe), and no rule
-/// [`Unlisted`](NameVerdict::Unlisted).
+/// [`Unsafe`](NameVerdict::Unsafe), a safe companion pattern
+/// [`Companion`](NameVerdict::Companion) (junk only if the file it
+/// accompanies is gone or is junk, which needs [`classify`] to tell), and
+/// no rule [`Unlisted`](NameVerdict::Unlisted).
 ///
 /// ```
 /// use jetsam::{classify_name, NameVerdict};
 ///
 /// assert!(classify_name("report.TMP").is_junk());
 /// assert!(matches!(classify_name("Cargo.lock"), NameVerdict::Unsafe(_)));
+/// assert!(matches!(classify_name("._photo.jpg"), NameVerdict::Companion(_)));
 /// assert_eq!(classify_name("main.rs"), NameVerdict::Unlisted);
 /// ```
 #[must_use]
@@ -295,7 +357,24 @@ pub fn classify_name(name: impl AsRef<OsStr>) -> NameVerdict {
     classify_bytes(name.as_ref().as_encoded_bytes())
 }
 
-/// Whether a file with this name would be junk, by the rules alone.
+/// Classifies a directory name (the last component of a path) by the
+/// directory-name rules alone. A junk directory is removed whole by
+/// [`remove_empty_dir`](crate::remove_empty_dir); an unsafe one stops it.
+///
+/// ```
+/// use jetsam::{classify_directory_name, NameVerdict};
+///
+/// assert!(classify_directory_name("@eaDir").is_junk());
+/// assert!(matches!(classify_directory_name(".Trashes"), NameVerdict::Unsafe(_)));
+/// assert_eq!(classify_directory_name("Photos"), NameVerdict::Unlisted);
+/// ```
+#[must_use]
+pub fn classify_directory_name(name: impl AsRef<OsStr>) -> NameVerdict {
+    classify_directory_bytes(name.as_ref().as_encoded_bytes())
+}
+
+/// Whether a file with this name would be junk, by the rules alone. A
+/// companion name is not junk by name alone.
 #[must_use]
 pub fn is_junk_name(name: impl AsRef<OsStr>) -> bool {
     classify_name(name).is_junk()
@@ -316,7 +395,70 @@ pub(crate) fn lstat_error(path: &Path, cause: io::Error) -> JetsamError {
     }
 }
 
-/// Classifies the file at `path`, without following symbolic links.
+/// Rebuilds a name from bytes taken out of an encoded name.
+///
+/// On Unix the bytes are the name. Elsewhere only valid UTF-8 can be turned
+/// back into a name without unsafe code; anything else yields an empty name,
+/// which names no sibling, so a companion of it is kept (the safe outcome).
+fn name_from_bytes(bytes: &[u8]) -> OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        OsStr::from_bytes(bytes).to_owned()
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes)
+            .map(OsString::from)
+            .unwrap_or_default()
+    }
+}
+
+/// Resolves a companion verdict for the file at `path` by looking beside
+/// it: the companion is junk if the file it accompanies is gone, or is a
+/// junk regular file, or is a junk directory. Any other verdict is returned
+/// as it is.
+fn resolve_companion(path: &Path, verdict: NameVerdict) -> NameVerdict {
+    let NameVerdict::Companion(rule) = verdict else {
+        return verdict;
+    };
+    // classify_bytes only returns Companion for a name with a valid target,
+    // so the target is always found; the default is never used but keeps
+    // the outcome safe if it ever were.
+    let name = path.file_name().unwrap_or_default().as_encoded_bytes();
+    let own_name = name_from_bytes(companion_target(rule, name).unwrap_or_default());
+    let own = path.with_file_name(&own_name);
+    match fs::symlink_metadata(&own) {
+        // Gone: the companion describes nothing any more.
+        Err(cause)
+            if matches!(
+                cause.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            NameVerdict::Junk(rule)
+        }
+        // Present but unreadable: the companion is kept, as nothing can be
+        // known about the file it describes.
+        Err(_) => verdict,
+        Ok(metadata) => match FileKind::of(&metadata) {
+            // A regular file that is junk itself (its own companion chain
+            // resolved in turn) makes its companion junk too.
+            FileKind::RegularFile if classify(&own).is_ok_and(NameVerdict::is_junk) => {
+                NameVerdict::Junk(rule)
+            }
+            FileKind::Directory if classify_directory_name(&own_name).is_junk() => {
+                NameVerdict::Junk(rule)
+            }
+            // Anything else that is there, and is not junk, keeps its
+            // companion: deleting it would lose that thing's metadata.
+            _ => verdict,
+        },
+    }
+}
+
+/// Classifies the file at `path`, without following symbolic links, and
+/// resolves a companion by looking beside it for the file it accompanies.
 ///
 /// # Errors
 ///
@@ -327,9 +469,15 @@ pub(crate) fn lstat_error(path: &Path, cause: io::Error) -> JetsamError {
 ///   lack of permission.
 pub fn classify(path: impl AsRef<Path>) -> Result<NameVerdict> {
     let path = path.as_ref();
+    // symlink_metadata is lstat: the link itself, never its target.
     let metadata = fs::symlink_metadata(path).map_err(|cause| lstat_error(path, cause))?;
     match FileKind::of(&metadata) {
-        FileKind::RegularFile => Ok(classify_name(path.file_name().unwrap_or_default())),
+        FileKind::RegularFile => {
+            // A regular file always has a last component; the default only
+            // keeps the code free of a panic path.
+            let verdict = classify_name(path.file_name().unwrap_or_default());
+            Ok(resolve_companion(path, verdict))
+        }
         kind => Err(JetsamError::NotAFile {
             path: path.to_path_buf(),
             kind,
@@ -342,9 +490,10 @@ pub fn classify(path: impl AsRef<Path>) -> Result<NameVerdict> {
 ///
 /// A file is junk if it is a regular file (not a symbolic link, directory
 /// or special file) and its name is junk by the rules of [`data`] (see
-/// [`classify_name`] for how a name is decided). A path that does not
-/// exist, cannot be examined, or names anything but a regular file is not
-/// junk; [`classify`] tells these cases apart.
+/// [`classify_name`] for how a name is decided); a companion file is junk
+/// if the file it accompanies is gone or is junk itself. A path that does
+/// not exist, cannot be examined, or names anything but a regular file is
+/// not junk; [`classify`] tells these cases apart.
 #[must_use]
 pub fn is_junk_file(path: impl AsRef<Path>) -> bool {
     classify(path).is_ok_and(NameVerdict::is_junk)
@@ -352,8 +501,8 @@ pub fn is_junk_file(path: impl AsRef<Path>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    //! Unit tests of extension extraction, pattern matching and the order
-    //! in which rules decide.
+    //! Unit tests of extension extraction, pattern matching, companions and
+    //! the order in which rules decide.
 
     use super::*;
 
@@ -424,22 +573,52 @@ mod tests {
     /// pattern outranks safe ones; extensions decide last.
     #[test]
     fn the_most_specific_rule_decides() {
-        // ".DS_Store" is an exact name.
         assert_eq!(
             classify_name(".DS_Store").rule().map(|rule| rule.kind),
             Some(data::RuleKind::Filename)
         );
-        // "~$x.tmp" matches the unsafe Office owner pattern, which outranks
-        // the safe extension "tmp".
         let verdict = classify_name("~$x.tmp");
         assert!(
             matches!(verdict, NameVerdict::Unsafe(rule) if rule.key == "~$*"),
             "{verdict:?}"
         );
-        // A plain temporary file is decided by its extension.
         assert!(matches!(classify_name("x.tmp"), NameVerdict::Junk(rule) if rule.key == "tmp"));
         assert_eq!(classify_name("x.py"), NameVerdict::Unlisted);
         assert_eq!(classify_name(""), NameVerdict::Unlisted);
+    }
+
+    /// Companion names: the `AppleDouble` pattern outranks the extension,
+    /// yields to an unsafe pattern, and needs a real name after its prefix.
+    #[test]
+    fn companion_names() {
+        let verdict = classify_name("._Cargo.lock");
+        assert!(
+            matches!(verdict, NameVerdict::Companion(rule) if rule.key == "._*"),
+            "{verdict:?}"
+        );
+        assert!(!verdict.is_junk());
+        assert!(matches!(
+            classify_name("._notes.swp"),
+            NameVerdict::Unsafe(_)
+        ));
+        for name in ["._", "._.", "._.."] {
+            assert_eq!(classify_name(name), NameVerdict::Unlisted, "{name:?}");
+        }
+        let rule = verdict.rule().expect("a rule");
+        assert_eq!(companion_target(rule, b"._a.b"), Some(&b"a.b"[..]));
+        assert_eq!(companion_target(rule, b"x._a"), None);
+    }
+
+    /// Directory names are decided by the directory rules alone.
+    #[test]
+    fn directory_names() {
+        assert!(classify_directory_name(".AppleDouble").is_junk());
+        assert!(matches!(
+            classify_directory_name(".fseventsd"),
+            NameVerdict::Unsafe(_)
+        ));
+        assert_eq!(classify_directory_name(".DS_Store"), NameVerdict::Unlisted);
+        assert_eq!(classify_name("@eaDir"), NameVerdict::Unlisted);
     }
 
     /// Verdicts report their rule and whether they are junk.
@@ -455,6 +634,14 @@ mod tests {
         assert_eq!(NameVerdict::Unlisted.rule(), None);
         assert!(is_junk_name("x.TMP"));
         assert!(!is_junk_name("x.lock"));
+        assert!(!is_junk_name("._x"));
+    }
+
+    /// Bytes of a name come back as the same name.
+    #[test]
+    fn names_round_trip_through_bytes() {
+        assert_eq!(name_from_bytes(b"photo.jpg"), OsString::from("photo.jpg"));
+        assert_eq!(name_from_bytes(b""), OsString::new());
     }
 
     /// Every kind names itself in words.

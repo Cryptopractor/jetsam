@@ -2,8 +2,8 @@
 # jetsam — detect junk and temporary files by name, and remove directory trees
 # that contain nothing else
 #
-# Canonical data: exact file names and name patterns of junk files, shared by
-# the Rust crate jetsam and the Python package junk-cleaner.
+# Canonical data: exact names of junk files and folders, and name patterns,
+# shared by the Rust crate jetsam and the Python package junk-cleaner.
 #
 # Authors: Chris Morrison
 #
@@ -23,40 +23,59 @@
 # along with this program.  If not, see https://www.gnu.org/licenses/.
 # ***************************************************************************
 #
-# SCHEMA (version 1)
+# SCHEMA (version 2)
 #
-#   [meta]       schema = 1, kind = "filenames"
-#   [[entry]]    an exact file name, compared case-sensitively:
-#                  name      the whole file name
-#                  category  temp | backup | cache | lock | crash |
-#                            os-metadata | download | build-artifact
-#                  safe      true or false; required, there is no default
-#                  note      one line; required when safe = false
-#   [[pattern]]  a name pattern, compared case-sensitively with the whole
-#                file name; "*" stands for any run of characters, including
-#                none. "?", "[" and "]" are reserved. The other keys are as
-#                for [[entry]].
+#   [meta]         schema = 2, kind = "filenames"
+#   [[entry]]      the exact name of a REGULAR FILE, compared case-sensitively:
+#                    name       the whole file name
+#                    category   temp | backup | cache | lock | crash |
+#                               os-metadata | download | build-artifact
+#                    safe       true or false; required, there is no default
+#                    note       one line; required when safe = false
+#   [[directory]]  the exact name of a DIRECTORY, compared case-sensitively,
+#                  with the same keys as [[entry]]. A safe directory is junk
+#                  as a whole: a removal deletes it with everything in it,
+#                  because the system writes all of it. An unsafe directory
+#                  stops any removal that meets it.
+#   [[pattern]]    a pattern for the names of regular files, compared
+#                  case-sensitively with the whole name; "*" stands for any
+#                  run of characters, including none. "?", "[" and "]" are
+#                  reserved. The keys are those of [[entry]], with glob in
+#                  place of name, and:
+#                    companion  true or false; required. A companion pattern
+#                               has the form PREFIX*: what "*" matches is the
+#                               name of the file that the companion
+#                               accompanies, and the companion is junk only
+#                               when that file is gone or is junk itself.
 #
 # HOW A NAME IS DECIDED
 #
-#   The most specific rule decides: an exact name first, then a pattern,
-#   then the extension (data/extensions.toml). When several patterns match,
-#   any pattern marked unsafe wins; otherwise the first in this file wins.
-#   Only regular files are ever junk: a symbolic link, a directory or any
-#   special file never is, whatever its name. Entries below that name
-#   folders are kept to document them and are marked unsafe.
+#   A regular file: the exact file name first, then the patterns (when
+#   several match, any pattern marked unsafe wins; otherwise the first in
+#   this file wins), then the extension (data/extensions.toml). A directory:
+#   the exact directory name only. A name is never matched against a rule of
+#   another form: a file called @eaDir is not the junk folder @eaDir, and a
+#   symbolic link is never junk, whatever its name.
 #
 # WHAT "safe" MEANS
 #
-#   safe = true only if deleting a file of this kind, at a time when the
-#   program that created it is not running, can neither destroy data that
-#   exists nowhere else nor stop any program from working, and no widely
-#   used program gives the same name to files that would fail that test.
-#   Temporary and scratch files, caches, thumbnails, automatically rebuilt
-#   indexes and view-state metadata qualify. Backups, logs, crash dumps,
-#   lock and owner files, swap and recovery files, and anything that can be
-#   a person's own content do not; they stay listed, with the reason in the
-#   note, so that a classification can explain itself.
+#   safe = true only if deleting a match, at a time when the program that
+#   created it is not running, can neither destroy data that exists nowhere
+#   else nor stop any program from working, and no widely used program gives
+#   the same name to things that would fail that test. Temporary and scratch
+#   files, caches, thumbnails, automatically rebuilt indexes and view-state
+#   metadata qualify. Backups, logs, crash dumps, lock and owner files, swap
+#   and recovery files, and anything that can be a person's own content do
+#   not; they stay listed, with the reason in the note, so that a
+#   classification can explain itself.
+#
+# SOURCES
+#
+#   The names of the original brief, and the table of what the system writes
+#   into a folder by itself in the Script Authoring Standards of Xanagobe
+#   Development Operations, version 3.0, page 7: .DS_Store, .directory,
+#   Thumbs.db, ehthumbs.db, ehthumbs_vista.db, ._<name>, .AppleDouble and
+#   @eaDir.
 #
 # CONTRIBUTING
 #
@@ -65,10 +84,10 @@
 #   the Rust crate fails on any schema error, naming the entry.
 
 [meta]
-schema = 1
+schema = 2
 kind = "filenames"
 
-# --- macOS ------------------------------------------------------------------
+# --- macOS: files ---------------------------------------------------------
 
 [[entry]]
 name = ".DS_Store"
@@ -83,34 +102,39 @@ safe = true
 note = "Empty macOS marker that makes Finder show a folder's name in the user's language; deleting it only changes the name shown."
 
 [[entry]]
+name = ".VolumeIcon.icns"
+category = "os-metadata"
+safe = false
+note = "Custom icon of a volume, an image that a person chose and may hold nowhere else."
+
+# --- macOS: folders at the root of a volume -------------------------------
+#
+# These are folders, so they are directory rules. None is safe: a removal
+# that meets one stops, naming it.
+
+[[directory]]
 name = ".fseventsd"
 category = "os-metadata"
 safe = false
 note = "macOS file-system event log, a folder at the root of a volume; deleting it forces Spotlight, Time Machine and backup tools to rescan everything."
 
-[[entry]]
+[[directory]]
 name = ".Spotlight-V100"
 category = "os-metadata"
 safe = false
 note = "Spotlight index of a volume, a folder at its root managed by the system; it is removed with mdutil, not by deleting files."
 
-[[entry]]
+[[directory]]
 name = ".Trashes"
 category = "os-metadata"
 safe = false
 note = "Per-volume Trash folder of macOS; it holds files that people have moved to the Trash and may still restore."
 
-[[entry]]
+[[directory]]
 name = ".vol"
 category = "os-metadata"
 safe = false
 note = "Mount point of the macOS volfs pseudo file system at the root of the start-up volume; it is a system path, not junk."
-
-[[entry]]
-name = ".VolumeIcon.icns"
-category = "os-metadata"
-safe = false
-note = "Custom icon of a volume, an image that a person chose and may hold nowhere else."
 
 # --- Windows ----------------------------------------------------------------
 
@@ -144,7 +168,33 @@ category = "os-metadata"
 safe = true
 note = "Windows Explorer folder customisation (icon, localised name, view); deleting it only resets how Explorer shows the folder."
 
-# --- Applications -------------------------------------------------------------
+# --- Linux --------------------------------------------------------------------
+
+[[entry]]
+name = ".directory"
+category = "os-metadata"
+safe = true
+note = "View settings of a folder written by Dolphin, the file manager of KDE, which recreates it; it can also hold a custom folder icon chosen in Dolphin."
+
+# --- File servers and network storage ----------------------------------------
+#
+# Folders that a server writes beside the files it shares. Each is junk as
+# a whole, and is only ever removed with the folder that holds it, which by
+# then holds no file that it describes.
+
+[[directory]]
+name = ".AppleDouble"
+category = "os-metadata"
+safe = true
+note = "Folder written by Netatalk, a file server for Macs, holding the resource forks and metadata of the files beside it; removed only with its folder."
+
+[[directory]]
+name = "@eaDir"
+category = "cache"
+safe = true
+note = "Folder written by Synology DiskStation holding the thumbnails and indexes of the files beside it; DSM rebuilds it."
+
+# --- Applications ---------------------------------------------------------------
 #
 # The extension list holds "bridgecache" and "bridgecachet", but Adobe Bridge
 # writes these files under exact names that have no such extension.
@@ -207,66 +257,84 @@ note = "Ninth Vim swap file of an unnamed buffer; it holds unsaved edits for cra
 
 # --- Patterns ---------------------------------------------------------------
 #
-# The first two make the extension entries "thumbdata", "thumbdata3",
-# "thumbdata4", "thumbdata5" and "imgcache" effective: Android names these
-# files .thumbdata3--1967290299 and imgcache.0, which have no such extension.
+# The AppleDouble companion comes first. The next two make the extension
+# entries "thumbdata", "thumbdata3", "thumbdata4", "thumbdata5" and
+# "imgcache" effective: Android names these files .thumbdata3--1967290299
+# and imgcache.0, which have no such extension.
+
+[[pattern]]
+glob = "._*"
+category = "os-metadata"
+safe = true
+companion = true
+note = "AppleDouble file that macOS writes on volumes without extended attributes: ._NAME holds the extended attributes and resource fork of NAME, so it is junk only once NAME is gone or is junk itself."
 
 [[pattern]]
 glob = ".thumbdata*"
 category = "cache"
 safe = true
+companion = false
 note = "Android Gallery and media-provider thumbnail cache in DCIM/.thumbnails (.thumbdata3--<hash> and the like); Android rebuilds it."
 
 [[pattern]]
 glob = "imgcache.*"
 category = "cache"
 safe = true
+companion = false
 note = "Android Gallery (BlobCache) image cache files imgcache.0, imgcache.1 and imgcache.idx; the Gallery regenerates them."
 
 [[pattern]]
 glob = ".nfs*"
 category = "temp"
 safe = false
+companion = false
 note = "NFS client stand-in for a file deleted while still open; deleting it can break the program that has it open."
 
 [[pattern]]
 glob = ".fuse_hidden*"
 category = "temp"
 safe = false
+companion = false
 note = "FUSE stand-in for a file deleted while still open (for example on NTFS-3G); deleting it can break the program that has it open."
 
 [[pattern]]
 glob = "~$*"
 category = "lock"
 safe = false
+companion = false
 note = "Microsoft Office owner file marking a document as open; deleting it while the document is open lets another person overwrite it."
 
 [[pattern]]
 glob = ".~lock.*"
 category = "lock"
 safe = false
+companion = false
 note = "LibreOffice lock file (.~lock.NAME#) marking a document as open; deleting it while the document is open lets another person overwrite it."
 
 [[pattern]]
 glob = ".#*"
 category = "lock"
 safe = false
+companion = false
 note = "Emacs lock (usually a symbolic link) marking a file as being edited; removing it lets two sessions overwrite each other's changes."
 
 [[pattern]]
 glob = ".*.swp"
 category = "temp"
 safe = false
+companion = false
 note = "Vim swap file of a named buffer (.NAME.swp); it holds unsaved edits for crash recovery, so deleting it can lose work."
 
 [[pattern]]
 glob = "*.swp"
 category = "temp"
 safe = false
+companion = false
 note = "Vim swap file; it holds unsaved edits for crash recovery, so deleting it can lose work."
 
 [[pattern]]
 glob = "*.swo"
 category = "temp"
 safe = false
+companion = false
 note = "Second Vim swap file of a buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."

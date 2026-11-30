@@ -26,25 +26,46 @@
 
 """Removal of directory trees that hold nothing but junk.
 
-The algorithm, written once for both backends, has two phases:
+The algorithm mirrors the Rust crate ``jetsam`` step for step, and is
+written once for both backends. It has two phases:
 
-1. **Check.** The whole tree is walked and nothing is changed. Every regular
-   file must be junk by name; every directory is entered (or, without
-   recursion, refused); anything else is refused. The refusals that can be
-   predicted are predicted here: directories this process may not modify,
-   macOS flags, sticky directories and mount points. If anything is refused,
-   the error names the first offending entry and nothing has been removed.
+1. **Check.** The whole tree is walked and nothing is changed. Every entry
+   must be junk:
+
+   - a regular file whose name is junk, or a companion (``._NAME``), which is
+     junk during a removal whatever happens to ``NAME`` (see below);
+   - a directory whose name is a junk directory (``.AppleDouble``,
+     ``@eaDir``), which is entered and removed whole, whatever it holds;
+   - with ``recursive``, any other directory, entered and judged entry by
+     entry; without it, such a directory is refused;
+
+   and anything else is refused: a file that is not junk, a directory listed
+   as unsafe (``.Trashes``), a symbolic link, a special file, a mount point.
+   The refusals that can be predicted are predicted here too: directories
+   this process may not modify, macOS flags and sticky directories. If
+   anything is refused, the error names the first offending entry and
+   nothing has been removed.
 2. **Remove.** The tree is walked again and every entry is checked again at
-   the moment it is removed: only a regular file that is junk by name is
-   unlinked, and directories are removed with ``rmdir``, which refuses a
-   directory that is not empty. Junk that appears meanwhile is removed after
-   a bounded relisting; anything else stops the removal.
+   the moment it is removed: only junk is unlinked, and directories are
+   removed with ``rmdir``, which refuses a directory that is not empty. Junk
+   that appears meanwhile is removed after a bounded relisting; anything
+   else stops the removal.
 
 Nothing that is not junk is ever removed. If the tree changes, or the system
 refuses what could not be predicted, after removal has begun, the error is
 :class:`~junk_cleaner.exceptions.IncompleteRemovalError`. Entries are taken
 depth first in the bytewise order of their names, so the first offending
 entry reported is the one the Rust crate reports.
+
+Companions during a removal: a companion ``._NAME`` in a directory being
+removed is always junk, because either ``NAME`` is gone, or ``NAME`` is in the
+same directory, where it must itself pass the check or the whole removal is
+refused.
+
+Junk directories are removed whole only when met *inside* the tree. Named as
+the target itself, a junk directory is judged entry by entry like any other
+(``.AppleDouble`` describes the files beside it, which may still exist). A
+directory listed as unsafe is refused even as the target.
 
 On POSIX systems every operation works relative to an open directory
 descriptor (``dir_fd``) and never follows a symbolic link, so a directory
@@ -63,7 +84,14 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any, Final, Generic, Protocol, TypeVar
 
-from ._is_junk import FileKind, PathArg, Verdict, _classify_bytes, _kind_of
+from ._is_junk import (
+    FileKind,
+    PathArg,
+    Verdict,
+    _classify_bytes,
+    _classify_directory_bytes,
+    _kind_of,
+)
 from .exceptions import (
     ContainsNonJunkError,
     IncompleteRemovalError,
@@ -388,6 +416,8 @@ class _Frame(Generic[D]):
     entries: list[str]
     next: int = 0
     relists: int = 0
+    junk: bool = False
+    """Whether it is (or lies inside) a junk directory, whose files are junk by default."""
 
 
 def _is_not_empty(error: OSError) -> bool:
@@ -440,11 +470,14 @@ class _Walk(Generic[D]):
         self, frame: _Frame[D], name: str, meta: Meta, shown: str, phase: _Phase, counts: _Counts
     ) -> None:
         """Count or remove a regular file that is junk; refuse one that is not."""
-        verdict = _classify_bytes(os.fsencode(name))
-        if verdict.verdict is Verdict.UNSAFE:
-            raise ContainsNonJunkError(shown, NonJunkReason.UNSAFE, rule=verdict.rule)
-        if verdict.verdict is Verdict.UNLISTED:
-            raise ContainsNonJunkError(shown, NonJunkReason.UNLISTED)
+        # Inside a junk directory every file is junk; elsewhere the name
+        # decides, and a companion counts as junk (see the module docstring).
+        if not frame.junk:
+            verdict = _classify_bytes(os.fsencode(name))
+            if verdict.verdict is Verdict.UNSAFE:
+                raise ContainsNonJunkError(shown, NonJunkReason.UNSAFE, rule=verdict.rule)
+            if verdict.verdict is Verdict.UNLISTED:
+                raise ContainsNonJunkError(shown, NonJunkReason.UNLISTED)
         if phase is _Phase.CHECK:
             reason = _removal_blocker(frame.meta, meta, self.euid)
             if reason is not None:
@@ -462,10 +495,20 @@ class _Walk(Generic[D]):
     def _visit_directory(
         self, frame: _Frame[D], name: str, meta: Meta, relative: str, phase: _Phase
     ) -> _Frame[D] | None:
-        """Refuse or open a subdirectory, returning its frame."""
+        """Refuse or open a subdirectory, returning its frame (marked junk if it is)."""
         shown = self._shown(relative)
-        if not self.recursive:
-            raise ContainsNonJunkError(shown, NonJunkReason.SUBDIRECTORY)
+        # Inside a junk directory every subdirectory is junk too. Elsewhere
+        # the directory rules decide; an unlisted directory is entered only by
+        # a recursive removal.
+        junk = frame.junk
+        if not junk:
+            verdict = _classify_directory_bytes(os.fsencode(name))
+            if verdict.verdict is Verdict.UNSAFE:
+                raise ContainsNonJunkError(shown, NonJunkReason.UNSAFE, rule=verdict.rule)
+            junk = verdict.is_junk
+            if not junk and not self.recursive:
+                raise ContainsNonJunkError(shown, NonJunkReason.SUBDIRECTORY)
+        # Another file system is never entered, junk directory or not.
         if None not in (frame.meta.device, meta.device) and frame.meta.device != meta.device:
             raise ContainsNonJunkError(shown, NonJunkReason.MOUNT_POINT)
         if phase is _Phase.CHECK:
@@ -485,7 +528,7 @@ class _Walk(Generic[D]):
         except OSError as error:
             self.backend.close(child)
             raise _io_error(shown, error) from error
-        return _Frame(child, meta, name, relative, entries)
+        return _Frame(child, meta, name, relative, entries, junk=junk)
 
     def _finish(self, container: D, frame: _Frame[D], counts: _Counts) -> bool:
         """Remove a finished directory from ``container``.
@@ -580,6 +623,11 @@ def _run(backend: Backend[D], path: PathArg, recursive: bool, remove: bool) -> R
             raise _not_found_or_io(shown, error) from error
         if root_meta.kind is not FileKind.DIRECTORY:
             raise NotADirectory(shown, root_meta.kind)
+        # A directory listed as unsafe (a volume's .Trashes) is never removed,
+        # even when it is the target itself.
+        target_verdict = _classify_directory_bytes(os.fsencode(name))
+        if target_verdict.verdict is Verdict.UNSAFE:
+            raise ContainsNonJunkError(shown, NonJunkReason.UNSAFE, rule=target_verdict.rule)
         if None not in (parent_meta.device, root_meta.device) and (
             parent_meta.device != root_meta.device
         ):
@@ -623,12 +671,14 @@ def _open_root(backend: Backend[D], shown: str, parent: D, name: str) -> D:
 def remove_empty_dir(path: PathArg, recursive: bool = False) -> RemoveOutcome:  # noqa: FBT001, FBT002
     """Remove the directory at ``path`` if it holds nothing but junk files.
 
-    Without ``recursive``, the directory may hold only junk files; any
+    Without ``recursive``, the directory may hold only junk files and junk
+    directories (``.AppleDouble``, ``@eaDir``, removed whole); any other
     subdirectory, even an empty one, makes it not removable. With
-    ``recursive``, every directory of the tree may hold only junk files and
-    directories that satisfy the same rule. Symbolic links, special files and
-    mount points are never junk, and ``path`` itself must be a directory, not
-    a link.
+    ``recursive``, every directory of the tree may hold only junk and
+    directories that satisfy the same rule. A companion (``._NAME``) counts as
+    junk. Symbolic links, special files, mount points and directories listed
+    as unsafe (``.Trashes``) are never junk, and ``path`` itself must be a
+    directory, not a link.
 
     Nothing that is not junk is ever removed. A tree that does not change is
     removed all or nothing; see the module documentation for the guarantees.

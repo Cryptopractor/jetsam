@@ -78,7 +78,7 @@ then
 fi
 
 script_name='sync-data'
-script_version='1.0.0'
+script_version='1.1.0'
 
 # The temporary file of a copy in progress, removed if the run stops.
 temporary=''
@@ -326,7 +326,7 @@ else
 import sys
 sys.path.insert(0, sys.argv[1])
 import junk_cleaner
-print(len(junk_cleaner.extensions()), "extensions,", len(junk_cleaner.filenames()), "file names,", len(junk_cleaner.patterns()), "patterns")
+print(len(junk_cleaner.extensions()), "extensions,", len(junk_cleaner.filenames()), "file names,", len(junk_cleaner.directories()), "directory names,", len(junk_cleaner.patterns()), "patterns")
 ' "${root}/python/src")" || fail "the Python package rejected the data (see its message above)"
     log "the Python package accepts the data: ${tables}"
 fi

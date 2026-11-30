@@ -24,15 +24,26 @@
 # along with this program.  If not, see https://www.gnu.org/licenses/.
 # ***************************************************************************
 #
-# [[name]]  the classification of a file name by the rules alone:
-#             name     the file name
-#             verdict  junk | unsafe | unlisted
-#             rule     extension | filename | pattern (absent when unlisted)
-#             key      the extension, name or pattern that decided (absent
-#                      when unlisted)
+# Schema version 2. Four kinds of case:
+#
+# [[name]]     the classification of a FILE name by the rules alone:
+#                name     the file name
+#                verdict  junk | unsafe | companion | unlisted
+#                rule     extension | filename | pattern (absent when unlisted)
+#                key      the extension, name or pattern that decided (absent
+#                         when unlisted)
+# [[dirname]]  the classification of a DIRECTORY name by the rules alone,
+#              with the same keys (rule is "directory" when present)
+# [[file]]     the classification of a file on disk, for companions, whose
+#              verdict depends on the files beside them:
+#                description  what the case shows
+#                entries      the folder holding the file ("/" marks a folder)
+#                file         the file to classify
+#                verdict      junk | unsafe | companion | unlisted
+# [[tree]]     the removal of a directory tree (see below)
 
 [meta]
-schema = 1
+schema = 2
 kind = "conformance"
 
 # --- Extensions: matched case-insensitively after the last dot -------------
@@ -200,17 +211,15 @@ verdict = "unsafe"
 rule = "filename"
 key = ".BridgeCache"
 
+# .fseventsd is a folder rule, so a FILE of that name matches nothing.
 [[name]]
 name = ".fseventsd"
-verdict = "unsafe"
-rule = "filename"
-key = ".fseventsd"
+verdict = "unlisted"
 
+# .Trashes is a folder rule, so a FILE of that name matches nothing.
 [[name]]
 name = ".Trashes"
-verdict = "unsafe"
-rule = "filename"
-key = ".Trashes"
+verdict = "unlisted"
 
 [[name]]
 name = ".ds_store"
@@ -305,6 +314,178 @@ key = "~$*"
 [[name]]
 name = "~notes.txt"
 verdict = "unlisted"
+
+# --- Added in schema 2: the names of the Script Authoring Standards ---------
+
+[[name]]
+name = ".directory"
+verdict = "junk"
+rule = "filename"
+key = ".directory"
+
+# An AppleDouble companion: junk only if report.docx is gone or junk.
+[[name]]
+name = "._report.docx"
+verdict = "companion"
+rule = "pattern"
+key = "._*"
+
+[[name]]
+name = "._.DS_Store"
+verdict = "companion"
+rule = "pattern"
+key = "._*"
+
+# The companion pattern outranks the unsafe extension "lock".
+[[name]]
+name = "._Cargo.lock"
+verdict = "companion"
+rule = "pattern"
+key = "._*"
+
+# An unsafe pattern that also matches outranks the companion.
+[[name]]
+name = "._notes.swp"
+verdict = "unsafe"
+rule = "pattern"
+key = ".*.swp"
+
+# A companion prefix with no name after it accompanies nothing.
+[[name]]
+name = "._"
+verdict = "unlisted"
+
+[[name]]
+name = "._."
+verdict = "unlisted"
+
+# Folder rules never match a file of the same name.
+[[name]]
+name = ".AppleDouble"
+verdict = "unlisted"
+
+[[name]]
+name = "@eaDir"
+verdict = "unlisted"
+
+
+# --- Directory names ----------------------------------------------------------
+
+[[dirname]]
+name = ".AppleDouble"
+verdict = "junk"
+rule = "directory"
+key = ".AppleDouble"
+
+[[dirname]]
+name = "@eaDir"
+verdict = "junk"
+rule = "directory"
+key = "@eaDir"
+
+[[dirname]]
+name = ".Trashes"
+verdict = "unsafe"
+rule = "directory"
+key = ".Trashes"
+
+[[dirname]]
+name = ".Spotlight-V100"
+verdict = "unsafe"
+rule = "directory"
+key = ".Spotlight-V100"
+
+[[dirname]]
+name = ".fseventsd"
+verdict = "unsafe"
+rule = "directory"
+key = ".fseventsd"
+
+[[dirname]]
+name = ".vol"
+verdict = "unsafe"
+rule = "directory"
+key = ".vol"
+
+# File rules never match a folder of the same name.
+[[dirname]]
+name = ".DS_Store"
+verdict = "unlisted"
+
+[[dirname]]
+name = "Photos"
+verdict = "unlisted"
+
+[[dirname]]
+name = ".appledouble"
+verdict = "unlisted"
+
+[[dirname]]
+name = "@eadir"
+verdict = "unlisted"
+
+
+# --- Files on disk: companions resolved against the files beside them ---------
+
+[[file]]
+description = "A companion whose file is gone is junk."
+entries = ["._a.txt"]
+file = "._a.txt"
+verdict = "junk"
+
+[[file]]
+description = "A companion whose file is there and is not junk is kept."
+entries = ["._a.txt", "a.txt"]
+file = "._a.txt"
+verdict = "companion"
+
+[[file]]
+description = "A companion of a junk file is junk."
+entries = ["._a.tmp", "a.tmp"]
+file = "._a.tmp"
+verdict = "junk"
+
+[[file]]
+description = "A companion of an ordinary folder is kept."
+entries = ["._sub", "sub/"]
+file = "._sub"
+verdict = "companion"
+
+[[file]]
+description = "A companion of a junk folder is junk."
+entries = ["._@eaDir", "@eaDir/"]
+file = "._@eaDir"
+verdict = "junk"
+
+[[file]]
+description = "A companion of an orphaned companion is junk."
+entries = ["._._a.txt", "._a.txt"]
+file = "._._a.txt"
+verdict = "junk"
+
+[[file]]
+description = "A companion of a kept companion is kept."
+entries = ["._._a.txt", "._a.txt", "a.txt"]
+file = "._._a.txt"
+verdict = "companion"
+
+[[file]]
+description = "An orphaned companion of a lock file is junk."
+entries = ["._Cargo.lock"]
+file = "._Cargo.lock"
+verdict = "junk"
+
+[[file]]
+description = "The companion of a lock file that is still there is kept."
+entries = ["._Cargo.lock", "Cargo.lock"]
+file = "._Cargo.lock"
+verdict = "companion"
+
+[[file]]
+description = "A plain junk file is unaffected."
+entries = ["a.tmp"]
+file = "a.tmp"
+verdict = "junk"
 
 # [[tree]]  the removal of a directory tree built from "entries" (a name
 #           ending in "/" is a directory, any other an empty file):
@@ -413,4 +594,102 @@ entries = ["DCIM/", "DCIM/.thumbnails/", "DCIM/.thumbnails/.thumbdata3--19672902
 recursive = true
 expect = "removed"
 directories = 3
+files = 1
+
+# --- Added in schema 2: folders, companions and unsafe folders --------------
+
+[[tree]]
+description = "A junk folder is removed whole, even without recursion."
+entries = [".AppleDouble/", ".AppleDouble/photo.jpg", ".AppleDouble/.Parent", ".DS_Store"]
+recursive = false
+expect = "removed"
+directories = 2
+files = 3
+
+[[tree]]
+description = "A junk folder with folders inside is removed whole."
+entries = ["@eaDir/", "@eaDir/photo.jpg/", "@eaDir/photo.jpg/SYNOPHOTO_THUMB_M.jpg", "Thumbs.db"]
+recursive = false
+expect = "removed"
+directories = 3
+files = 2
+
+[[tree]]
+description = "A junk folder deeper in the tree is removed with recursion."
+entries = ["sub/", "sub/@eaDir/", "sub/@eaDir/x.jpg"]
+recursive = true
+expect = "removed"
+directories = 3
+files = 1
+
+[[tree]]
+description = "Without recursion, an ordinary subdirectory still blocks, junk inside or not."
+entries = ["sub/", "sub/@eaDir/", "sub/@eaDir/x.jpg"]
+recursive = false
+expect = "contains-non-junk"
+entry = "sub"
+reason = "subdirectory"
+
+[[tree]]
+description = "A junk folder does not excuse a file that is not junk beside it."
+entries = ["@eaDir/", "@eaDir/x.jpg/", "@eaDir/x.jpg/.DS_Store", "keep.txt"]
+recursive = false
+expect = "contains-non-junk"
+entry = "keep.txt"
+reason = "unlisted"
+
+[[tree]]
+description = "A file named like a junk folder is not junk."
+entries = [".AppleDouble"]
+recursive = false
+expect = "contains-non-junk"
+entry = ".AppleDouble"
+reason = "unlisted"
+
+[[tree]]
+description = "An unsafe folder stops the removal without being entered."
+entries = [".Trashes/", ".Trashes/501/", ".Trashes/501/doc.pdf"]
+recursive = true
+expect = "contains-non-junk"
+entry = ".Trashes"
+reason = "unsafe"
+
+[[tree]]
+description = "KDE's .directory is junk."
+entries = [".directory", "Thumbs.db"]
+recursive = false
+expect = "removed"
+directories = 1
+files = 2
+
+[[tree]]
+description = "An orphaned companion is removed."
+entries = ["._gone.jpg", ".DS_Store"]
+recursive = false
+expect = "removed"
+directories = 1
+files = 2
+
+[[tree]]
+description = "A companion is removed with the junk file it accompanies."
+entries = ["._report.tmp", "report.tmp"]
+recursive = false
+expect = "removed"
+directories = 1
+files = 2
+
+[[tree]]
+description = "A companion does not excuse the file it accompanies."
+entries = ["._photo.jpg", "photo.jpg"]
+recursive = false
+expect = "contains-non-junk"
+entry = "photo.jpg"
+reason = "unlisted"
+
+[[tree]]
+description = "A __MACOSX folder of companions is removed: no rule lists __MACOSX (a deliberate choice, recorded in the README)."
+entries = ["__MACOSX/", "__MACOSX/._photo.jpg"]
+recursive = true
+expect = "removed"
+directories = 2
 files = 1

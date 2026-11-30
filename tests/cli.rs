@@ -133,6 +133,31 @@ fn explain_names_the_rule() {
     }
 }
 
+/// --explain on a companion says whether the file it accompanies keeps it.
+#[test]
+fn explain_resolves_companions() {
+    let (_guard, root) = fresh();
+    let companion = root.join("._photo.jpg");
+    fs::write(&companion, b"").expect("create a file");
+    program("is-junk-file")
+        .arg("--explain")
+        .arg(&companion)
+        .assert()
+        .code(0)
+        .stdout(predicate::str::starts_with(
+            "true\npattern \"._*\", os-metadata, safe to delete: ",
+        ));
+    fs::write(root.join("photo.jpg"), b"").expect("create a file");
+    program("is-junk-file")
+        .arg("--explain")
+        .arg(&companion)
+        .assert()
+        .code(1)
+        .stdout(predicate::str::starts_with(
+            "false\npattern \"._*\", os-metadata, kept while the file it accompanies is there and is not junk: ",
+        ));
+}
+
 /// -v and --version print the version, the licence and the disclaimer.
 #[test]
 fn version_prints_the_licence() {

@@ -36,7 +36,8 @@
 #   3. Applies OVERRIDES: decisions taken in review where the research
 #      departed from the project's safety policy or where a note must point
 #      to the rule that really matches the files.
-#   4. Renders data/extensions.toml and writes it atomically (a temporary
+#   4. Renders data/extensions.toml (schema version 2; version 1.1.0 of this
+#      script moved from schema 1, which jetsam 0.1.0 read) and writes it atomically (a temporary
 #      file in the same folder, then a rename). If the file already holds
 #      exactly this content, nothing is changed; if it holds something else,
 #      the old file is first moved to .trash/extensions.toml.<timestamp>.
@@ -56,7 +57,7 @@ import tempfile
 import tomllib
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 LICENCE = """\
 Copyright (C) 2026 Xanagobe Development Operations
@@ -206,9 +207,9 @@ HEADER = """\
 # along with this program.  If not, see https://www.gnu.org/licenses/.
 # ***************************************************************************
 #
-# SCHEMA (version 1)
+# SCHEMA (version 2)
 #
-#   [meta]     schema = 1, kind = "extensions"
+#   [meta]     schema = 2, kind = "extensions"
 #   [[entry]]  ext       the extension without its dot: 1 to 32 characters
 #                        from a-z, 0-9, "-" and "_", starting with a letter
 #                        or digit; matched case-insensitively (ASCII) with
@@ -248,7 +249,7 @@ HEADER = """\
 #   of the Rust crate fails on any schema error, naming the entry.
 
 [meta]
-schema = 1
+schema = 2
 kind = "extensions"
 """
 

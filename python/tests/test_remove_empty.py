@@ -824,3 +824,102 @@ def test_exceptions_carry_their_details(tmp_path: Path) -> None:
     not_directory = NotADirectoryError(str(tmp_path), FileKind.SYMLINK)
     assert not_directory.errno == errno.ENOTDIR
     assert isinstance(not_directory, OSError)
+
+
+# --- Junk directories, unsafe directories and companions ----------------------
+
+
+def test_junk_directories_are_removed_whole(backend: Any, tmp_path: Path) -> None:
+    """A junk directory goes whole, whatever its entries are called, recursion or not."""
+    root = tree(
+        tmp_path,
+        [
+            "@eaDir/",
+            "@eaDir/photo.jpg/",
+            "@eaDir/photo.jpg/SYNOPHOTO_THUMB_M.jpg",
+            "@eaDir/notes.txt",
+            ".AppleDouble/",
+            ".AppleDouble/report.pdf",
+            ".DS_Store",
+        ],
+    )
+    assert counts(_run(backend, root, False, remove=False)) == (4, 4)
+    assert counts(_run(backend, root, False, remove=True)) == (4, 4)
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("wanted", ["@eaDir", "inner"])
+def test_junk_directories_stop_at_mount_points(backend: Any, tmp_path: Path, wanted: str) -> None:
+    """A junk directory never crosses into another file system, at any depth."""
+    root = tree(tmp_path, ["@eaDir/", "@eaDir/inner/", "@eaDir/inner/x"])
+    staged = alter(backend, "stat_at", wanted, lambda meta: dataclasses.replace(meta, device=-1))
+    with pytest.raises(ContainsNonJunkError) as caught:
+        _run(staged, root, True, remove=True)
+    assert caught.value.reason is NonJunkReason.MOUNT_POINT
+    assert (root / "@eaDir" / "inner" / "x").exists()
+
+
+def test_junk_directory_newcomers_are_removed(backend: Any, tmp_path: Path) -> None:
+    """Something arriving inside a junk directory mid-removal is junk too."""
+    root = tree(tmp_path, ["@eaDir/", "@eaDir/a.jpg"])
+    staged: list[bool] = []
+
+    def hook(op: str, name: str) -> OSError | None:
+        if op == "rmdir" and name == "@eaDir" and not staged:
+            staged.append(True)
+            (root / "@eaDir" / "SYNOINDEX_MEDIA_INFO").write_bytes(b"")
+        return None
+
+    assert counts(_run(Faulty(backend, hook), root, False, remove=True)) == (2, 2)
+
+
+def test_special_directories_as_targets(backend: Any, tmp_path: Path) -> None:
+    """An unsafe target is refused unentered; a junk target is judged by its contents."""
+    root = tree(tmp_path, [".Trashes/", ".Trashes/doc.pdf"])
+    trashes = root / ".Trashes"
+    with pytest.raises(ContainsNonJunkError) as caught:
+        _run(backend, trashes, True, remove=True)
+    assert caught.value.path == str(trashes)
+    assert caught.value.reason is NonJunkReason.UNSAFE
+    assert caught.value.rule is not None
+    assert caught.value.rule.key == ".Trashes"
+    (tmp_path / "a").mkdir()
+    apple = tree(tmp_path / "a", [".AppleDouble/", ".AppleDouble/photo.jpg"]) / ".AppleDouble"
+    with pytest.raises(ContainsNonJunkError) as judged:
+        _run(backend, apple, False, remove=True)
+    assert judged.value.reason is NonJunkReason.UNLISTED
+    assert (apple / "photo.jpg").exists()
+
+
+def test_unsafe_directories_stop_the_removal(backend: Any, tmp_path: Path) -> None:
+    """An unsafe directory inside the tree is refused without being entered."""
+    root = tree(tmp_path, [".Trashes/", ".Trashes/501/", ".Trashes/501/doc.pdf"])
+    with pytest.raises(ContainsNonJunkError) as caught:
+        _run(backend, root, True, remove=True)
+    assert caught.value.entry_name == ".Trashes"
+    assert caught.value.reason is NonJunkReason.UNSAFE
+
+
+def test_companions_are_removed_with_the_tree(backend: Any, tmp_path: Path) -> None:
+    """Companions are junk during a removal, but never excuse their own files."""
+    root = tree(tmp_path, ["._report.tmp", "report.tmp", "._gone.jpg"])
+    assert counts(_run(backend, root, False, remove=True)) == (1, 3)
+    (tmp_path / "k").mkdir()
+    kept = tree(tmp_path / "k", ["._photo.jpg", "photo.jpg"])
+    with pytest.raises(ContainsNonJunkError) as caught:
+        _run(backend, kept, False, remove=True)
+    assert caught.value.entry_name == "photo.jpg"
+
+
+@pytest.mark.skipif(not POSIX, reason="needs POSIX links")
+def test_links_and_junk_directories(backend: Any, tmp_path: Path) -> None:
+    """A link inside a junk directory, or named like one, is never junk."""
+    root = tree(tmp_path, ["real/", "@eaDir/", "@eaDir/link -> ../real"])
+    with pytest.raises(ContainsNonJunkError) as inside:
+        _run(backend, root, True, remove=True)
+    assert inside.value.kind is FileKind.SYMLINK
+    (tmp_path / "n").mkdir()
+    named = tree(tmp_path / "n", ["real/", "@eaDir -> real"])
+    with pytest.raises(ContainsNonJunkError) as link:
+        _run(backend, named, True, remove=True)
+    assert link.value.kind is FileKind.SYMLINK

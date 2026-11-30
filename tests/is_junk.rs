@@ -154,6 +154,22 @@ fn path_through_a_file_does_not_exist() {
     ));
 }
 
+/// Directory names are classified by the directory rules, and a companion
+/// on disk is resolved against the file beside it.
+#[test]
+fn directories_and_companions() {
+    assert!(jetsam::classify_directory_name("@eaDir").is_junk());
+    assert!(!jetsam::classify_directory_name(".DS_Store").is_junk());
+    let dir = scratch();
+    let companion = touch(dir.path(), "._photo.jpg");
+    assert!(is_junk_file(&companion), "an orphaned companion is junk");
+    touch(dir.path(), "photo.jpg");
+    assert!(
+        !is_junk_file(&companion),
+        "a companion of a kept file is kept"
+    );
+}
+
 #[cfg(unix)]
 mod unix {
     //! Edge cases that need Unix file types and permissions.
@@ -200,6 +216,27 @@ mod unix {
                 ..
             })
         ));
+    }
+
+    /// A companion is kept when the thing it accompanies is a link or a
+    /// pipe: only a missing file, a junk file or a junk folder releases it.
+    #[test]
+    fn companions_of_special_files_are_kept() {
+        let dir = scratch();
+        touch(dir.path(), "target.txt");
+        symlink(dir.path().join("target.txt"), dir.path().join("link")).expect("create a link");
+        let companion = touch(dir.path(), "._link");
+        assert!(matches!(
+            classify(&companion),
+            Ok(NameVerdict::Companion(_))
+        ));
+        let status = Command::new("mkfifo")
+            .arg(dir.path().join("pipe"))
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success());
+        let companion = touch(dir.path(), "._pipe");
+        assert!(!is_junk_file(&companion));
     }
 
     /// A named pipe and a socket are never junk, whatever their names.

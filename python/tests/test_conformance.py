@@ -24,23 +24,56 @@
 # along with this program.  If not, see https://www.gnu.org/licenses/.
 # ***************************************************************************
 
-"""Conformance tests shared with the Rust crate."""
+"""Conformance tests shared with the Rust crate.
+
+Every case of the shared file becomes one test, named after the case, so a
+failure says exactly which specification the package breaks.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from junk_cleaner import ContainsNonJunkError, classify_name, remove_empty_dir
+from junk_cleaner import (
+    ContainsNonJunkError,
+    NameVerdict,
+    classify,
+    classify_directory_name,
+    classify_name,
+    remove_empty_dir,
+)
 
 HERE = Path(__file__).resolve().parent
 #: The canonical file, when the tests run from a repository checkout.
 CANONICAL = HERE.parents[1] / "data" / "conformance.toml"
+#: The cases, read once.
 CONFORMANCE: dict[str, Any] = tomllib.loads((HERE / "conformance.toml").read_text("utf-8"))
+
+
+def build(root: Path, entries: list[str]) -> None:
+    """Create ``entries`` inside ``root``: names ending in "/" are folders."""
+    for entry in entries:
+        path = root / entry.rstrip("/")
+        if entry.endswith("/"):
+            path.mkdir(parents=True, exist_ok=True)
+        else:
+            path.write_bytes(b"")
+
+
+def described(verdict: NameVerdict) -> tuple[str, str | None, str | None]:
+    """Describe a verdict as (verdict, rule kind, rule key), as the file does."""
+    rule = verdict.rule
+    return (
+        verdict.verdict.value,
+        None if rule is None else rule.kind.value,
+        None if rule is None else rule.key,
+    )
 
 
 @pytest.mark.skipif(not CANONICAL.is_file(), reason="not running from a repository checkout")
@@ -52,22 +85,37 @@ def test_copy_is_identical_to_the_repository() -> None:
 
 
 def test_meta() -> None:
-    """The file is a conformance file of schema 1, with enough cases."""
-    assert CONFORMANCE["meta"] == {"schema": 1, "kind": "conformance"}
-    assert len(CONFORMANCE["name"]) >= 40
+    """The file is a conformance file of schema 2, with enough cases of each kind."""
+    assert CONFORMANCE["meta"] == {"schema": 2, "kind": "conformance"}
+    assert len(CONFORMANCE["name"]) >= 50
+    assert len(CONFORMANCE["dirname"]) >= 10
+    assert len(CONFORMANCE["file"]) >= 10
+    assert len(CONFORMANCE["tree"]) >= 24
+
+
+def check_name(case: dict[str, str], classify_with: Callable[[str], NameVerdict]) -> None:
+    """Assert that a name case classifies as specified."""
+    actual = described(classify_with(case["name"]))
+    assert actual == (case["verdict"], case.get("rule"), case.get("key"))
 
 
 @pytest.mark.parametrize("case", CONFORMANCE["name"], ids=lambda case: repr(case["name"]))
 def test_names_classify_as_specified(case: dict[str, str]) -> None:
-    """Every name case classifies as the file says."""
-    verdict = classify_name(case["name"])
-    rule = verdict.rule
-    actual = (
-        verdict.verdict.value,
-        None if rule is None else rule.kind.value,
-        None if rule is None else rule.key,
-    )
-    assert actual == (case["verdict"], case.get("rule"), case.get("key"))
+    """Every file-name case classifies as the file says."""
+    check_name(case, classify_name)
+
+
+@pytest.mark.parametrize("case", CONFORMANCE["dirname"], ids=lambda case: repr(case["name"]))
+def test_directory_names_classify_as_specified(case: dict[str, str]) -> None:
+    """Every directory-name case classifies as the file says."""
+    check_name(case, classify_directory_name)
+
+
+@pytest.mark.parametrize("case", CONFORMANCE["file"], ids=lambda case: case["description"])
+def test_files_classify_as_specified(case: dict[str, Any], tmp_path: Path) -> None:
+    """Every file on disk classifies as the file says, its neighbours included."""
+    build(tmp_path, case["entries"])
+    assert classify(tmp_path / case["file"]).verdict.value == case["verdict"]
 
 
 @pytest.mark.parametrize("case", CONFORMANCE["tree"], ids=lambda case: case["description"])
@@ -75,12 +123,7 @@ def test_trees_remove_as_specified(case: dict[str, Any], tmp_path: Path) -> None
     """Every tree is removed, or refused untouched, exactly as the file says."""
     root = tmp_path / "t"
     root.mkdir()
-    for entry in case["entries"]:
-        path = root / entry.rstrip("/")
-        if entry.endswith("/"):
-            path.mkdir(parents=True, exist_ok=True)
-        else:
-            path.write_bytes(b"")
+    build(root, case["entries"])
     if case["expect"] == "removed":
         outcome = remove_empty_dir(root, recursive=case["recursive"])
         assert (outcome.directories_removed, outcome.files_removed) == (
@@ -91,6 +134,7 @@ def test_trees_remove_as_specified(case: dict[str, Any], tmp_path: Path) -> None
         return
     with pytest.raises(ContainsNonJunkError) as caught:
         remove_empty_dir(root, recursive=case["recursive"])
+    # The entry is compared with "/" between components, whatever the platform.
     entry = Path(caught.value.path).relative_to(root).as_posix()
     assert (entry, caught.value.reason.value) == (case["entry"], case["reason"])
     for listed in case["entries"]:

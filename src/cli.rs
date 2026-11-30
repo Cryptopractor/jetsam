@@ -239,19 +239,20 @@ pub fn render_error(error: &JetsamError, grouping: Grouping) -> String {
 /// whether it is safe, and its note.
 #[must_use]
 pub fn explain(verdict: NameVerdict) -> String {
-    match verdict.rule() {
-        None => "no rule matches this name".to_owned(),
-        Some(rule) => {
-            let safety = if rule.safe {
-                "safe to delete"
-            } else {
-                "not safe to delete"
-            };
-            match rule.note {
-                Some(note) => format!("{rule}, {}, {safety}: {note}", rule.category),
-                None => format!("{rule}, {}, {safety}", rule.category),
-            }
-        }
+    // The verdict, not the rule alone, decides the wording: a companion's
+    // rule is safe, yet a companion whose file is still there is kept.
+    let (rule, safety) = match verdict {
+        NameVerdict::Unlisted => return "no rule matches this name".to_owned(),
+        NameVerdict::Junk(rule) => (rule, "safe to delete"),
+        NameVerdict::Unsafe(rule) => (rule, "not safe to delete"),
+        NameVerdict::Companion(rule) => (
+            rule,
+            "kept while the file it accompanies is there and is not junk",
+        ),
+    };
+    match rule.note {
+        Some(note) => format!("{rule}, {}, {safety}: {note}", rule.category),
+        None => format!("{rule}, {}, {safety}", rule.category),
     }
 }
 

@@ -31,22 +31,36 @@
 //! The build script validates it and turns it into static tables, so the
 //! crate parses nothing at run time and allocates nothing to look a rule up.
 //!
-//! There are three kinds of [`Rule`]:
+//! There are four kinds of [`Rule`]:
 //!
 //! - **extension** rules, matched case-insensitively (ASCII only) against
-//!   the text after the last dot of a name;
+//!   the text after the last dot of a file's name;
 //! - **file-name** rules, matched exactly and case-sensitively against the
-//!   whole name;
-//! - **pattern** rules, matched case-sensitively against the whole name, in
-//!   which `*` stands for any run of characters, including none.
+//!   whole name of a regular file;
+//! - **directory** rules, matched exactly and case-sensitively against the
+//!   whole name of a directory: a safe directory rule makes the directory
+//!   junk *as a whole* (it is removed with everything in it, because the
+//!   system writes all of it), and an unsafe one stops any removal that
+//!   meets the directory;
+//! - **pattern** rules, matched case-sensitively against the whole name of
+//!   a regular file, in which `*` stands for any run of characters,
+//!   including none. A *companion* pattern (such as `._*`, the `AppleDouble`
+//!   files of macOS) describes files that accompany another file, named by
+//!   what the `*` matches: a companion is junk only when the file it
+//!   accompanies is gone or is junk itself.
 //!
-//! Every rule says whether a matching file is [`safe`](Rule::safe) to delete
-//! automatically. A rule is safe only if deleting such a file, while the
+//! A name is never matched against a rule of another form: a regular file
+//! called `@eaDir` is not the junk directory `@eaDir`, and a directory
+//! called `.DS_Store` is not the junk file `.DS_Store`. A symbolic link is
+//! never junk, whatever its name.
+//!
+//! Every rule says whether a match is [`safe`](Rule::safe) to delete
+//! automatically. A rule is safe only if deleting a match, while the
 //! program that made it is not running, can neither destroy data that
 //! exists nowhere else nor stop a program from working, and no widely used
-//! program gives the same name to files that would fail that test. Rules
+//! program gives the same name to things that would fail that test. Rules
 //! that are not safe are kept in the data, with the reason in their
-//! [`note`](Rule::note), so that the classification can explain itself.
+//! [`note`](Rule::note), so that every classification can explain itself.
 
 use std::fmt;
 use std::str::FromStr;
@@ -133,6 +147,7 @@ impl FromStr for Category {
 
     /// Parses the name of a category as written in the data files.
     fn from_str(name: &str) -> Result<Self, Self::Err> {
+        // Eight candidates: a linear search is as fast as anything cleverer.
         Self::ALL
             .into_iter()
             .find(|category| category.as_str() == name)
@@ -140,27 +155,32 @@ impl FromStr for Category {
     }
 }
 
-/// Which part of a name a rule matches.
+/// Which part of a name a rule matches, and what it may match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum RuleKind {
-    /// The text after the last dot, compared case-insensitively.
+    /// The text after the last dot of a regular file's name, compared
+    /// case-insensitively.
     Extension,
-    /// The whole name, compared exactly.
+    /// The whole name of a regular file, compared exactly.
     Filename,
-    /// The whole name, compared with a pattern in which `*` stands for any
-    /// run of characters.
+    /// The whole name of a directory, compared exactly.
+    Directory,
+    /// The whole name of a regular file, compared with a pattern in which
+    /// `*` stands for any run of characters.
     Pattern,
 }
 
 impl RuleKind {
     /// The name of the kind, as used in the conformance tests and in
-    /// explanations: `"extension"`, `"filename"` or `"pattern"`.
+    /// explanations: `"extension"`, `"filename"`, `"directory"` or
+    /// `"pattern"`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Extension => "extension",
             Self::Filename => "filename",
+            Self::Directory => "directory",
             Self::Pattern => "pattern",
         }
     }
@@ -178,24 +198,29 @@ impl fmt::Display for RuleKind {
 pub struct Rule {
     /// Which part of a name the rule matches.
     pub kind: RuleKind,
-    /// The extension (lower case, without its dot), the exact file name, or
-    /// the pattern.
+    /// The extension (lower case, without its dot), the exact file or
+    /// directory name, or the pattern.
     pub key: &'static str,
     /// What kind of junk the rule describes.
     pub category: Category,
-    /// Whether a file matching the rule may be deleted automatically.
+    /// Whether a match may be deleted automatically.
     pub safe: bool,
+    /// Whether the rule is a companion pattern: its `*` matches the name of
+    /// the file that a matching file accompanies (always `false` for rules
+    /// that are not patterns).
+    pub companion: bool,
     /// Why the rule exists and, for a rule that is not safe, why not.
     pub note: Option<&'static str>,
 }
 
 impl fmt::Display for Rule {
-    /// Describes the rule briefly, such as `extension "tmp"` or
-    /// `file name ".DS_Store"`.
+    /// Describes the rule briefly, such as `extension "tmp"`,
+    /// `file name ".DS_Store"` or `directory name "@eaDir"`.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self.kind {
             RuleKind::Extension => "extension",
             RuleKind::Filename => "file name",
+            RuleKind::Directory => "directory name",
             RuleKind::Pattern => "pattern",
         };
         write!(formatter, "{kind} {:?}", self.key)
@@ -219,6 +244,12 @@ pub fn extensions() -> &'static [Rule] {
 #[must_use]
 pub fn filenames() -> &'static [Rule] {
     &generated::FILENAMES
+}
+
+/// Every exact directory-name rule, sorted bytewise by name.
+#[must_use]
+pub fn directories() -> &'static [Rule] {
+    &generated::DIRECTORIES
 }
 
 /// Every pattern rule, in the order of the data file. When two patterns
@@ -247,16 +278,19 @@ pub fn find_extension(ext: &str) -> Option<&'static Rule> {
 /// [`find_extension`] does, without allocating.
 pub(crate) fn find_extension_bytes(ext: &[u8]) -> Option<&'static Rule> {
     // No listed extension is empty or longer than the longest in the table,
-    // and the bound lets the lower-case copy live in a fixed buffer.
+    // and that bound lets the lower-case copy live in a fixed stack buffer.
     if ext.is_empty() || ext.len() > generated::LONGEST_EXTENSION {
         return None;
     }
     let mut buffer = [0_u8; generated::LONGEST_EXTENSION];
     let lowered = &mut buffer[..ext.len()];
+    // ASCII folding only: a byte outside A-Z is copied unchanged, so a
+    // non-ASCII look-alike (the Kelvin sign for "k") can never match.
     for (target, source) in lowered.iter_mut().zip(ext) {
         *target = source.to_ascii_lowercase();
     }
     let lowered: &[u8] = lowered;
+    // The table is sorted bytewise by build.rs, which binary search needs.
     generated::EXTENSIONS
         .binary_search_by(|rule| rule.key.as_bytes().cmp(lowered))
         .ok()
@@ -276,10 +310,32 @@ pub fn find_filename(name: &str) -> Option<&'static Rule> {
 
 /// Looks up the rule for an exact file name given as bytes.
 pub(crate) fn find_filename_bytes(name: &[u8]) -> Option<&'static Rule> {
-    generated::FILENAMES
+    find_exact(&generated::FILENAMES, name)
+}
+
+/// Looks up the rule for an exact, case-sensitive directory name.
+///
+/// ```
+/// let rule = jetsam::data::find_directory("@eaDir").expect("listed");
+/// assert!(rule.safe);
+/// assert!(jetsam::data::find_directory("@eadir").is_none());
+/// ```
+#[must_use]
+pub fn find_directory(name: &str) -> Option<&'static Rule> {
+    find_directory_bytes(name.as_bytes())
+}
+
+/// Looks up the rule for an exact directory name given as bytes.
+pub(crate) fn find_directory_bytes(name: &[u8]) -> Option<&'static Rule> {
+    find_exact(&generated::DIRECTORIES, name)
+}
+
+/// Binary search of a table of exact names (sorted bytewise by build.rs).
+fn find_exact(table: &'static [Rule], name: &[u8]) -> Option<&'static Rule> {
+    table
         .binary_search_by(|rule| rule.key.as_bytes().cmp(name))
         .ok()
-        .map(|index| &generated::FILENAMES[index])
+        .map(|index| &table[index])
 }
 
 #[cfg(test)]
@@ -327,9 +383,16 @@ mod tests {
     /// Rule kinds print as the conformance tests name them.
     #[test]
     fn rule_kinds_have_names() {
-        assert_eq!(RuleKind::Extension.to_string(), "extension");
-        assert_eq!(RuleKind::Filename.to_string(), "filename");
-        assert_eq!(RuleKind::Pattern.to_string(), "pattern");
+        let names: Vec<_> = [
+            RuleKind::Extension,
+            RuleKind::Filename,
+            RuleKind::Directory,
+            RuleKind::Pattern,
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        assert_eq!(names, ["extension", "filename", "directory", "pattern"]);
     }
 
     /// Rules describe themselves by kind and key.
@@ -339,17 +402,20 @@ mod tests {
         assert_eq!(rule.to_string(), "extension \"tmp\"");
         let rule = find_filename(".DS_Store").expect(".DS_Store is listed");
         assert_eq!(rule.to_string(), "file name \".DS_Store\"");
+        let rule = find_directory("@eaDir").expect("@eaDir is listed");
+        assert_eq!(rule.to_string(), "directory name \"@eaDir\"");
         let rule = patterns().first().expect("there are patterns");
         assert_eq!(rule.to_string(), format!("pattern {:?}", rule.key));
     }
 
     /// The tables are sorted (binary search depends on it), unique, and each
-    /// holds only its own kind of rule.
+    /// holds only its own kind of rule; only patterns may be companions.
     #[test]
     fn tables_are_sorted_and_consistent() {
         for (table, kind) in [
             (extensions(), RuleKind::Extension),
             (filenames(), RuleKind::Filename),
+            (directories(), RuleKind::Directory),
         ] {
             assert_ne!(table.len(), 0, "the {kind} table is empty");
             assert!(
@@ -358,11 +424,20 @@ mod tests {
                     .all(|pair| pair[0].key.as_bytes() < pair[1].key.as_bytes()),
                 "{kind} table is not strictly sorted"
             );
-            assert!(table.iter().all(|rule| rule.kind == kind));
+            assert!(
+                table
+                    .iter()
+                    .all(|rule| rule.kind == kind && !rule.companion)
+            );
         }
         assert!(patterns().iter().all(|rule| rule.kind == RuleKind::Pattern));
         // Every rule that is not safe says why.
-        for rule in extensions().iter().chain(filenames()).chain(patterns()) {
+        for rule in extensions()
+            .iter()
+            .chain(filenames())
+            .chain(directories())
+            .chain(patterns())
+        {
             assert!(
                 rule.safe || rule.note.is_some(),
                 "{rule} is unsafe without a note"
@@ -395,15 +470,22 @@ mod tests {
         assert_eq!(find_extension("loc\u{212A}"), None);
     }
 
-    /// File-name lookup is exact and case-sensitive.
+    /// File-name and directory-name lookups are exact and case-sensitive,
+    /// and never cross from one form to the other.
     #[test]
-    fn filename_lookup_is_exact() {
+    fn exact_lookups_are_exact() {
         for rule in filenames() {
             assert_eq!(find_filename(rule.key), Some(rule));
+        }
+        for rule in directories() {
+            assert_eq!(find_directory(rule.key), Some(rule));
         }
         assert_eq!(find_filename(".DS_STORE"), None);
         assert_eq!(find_filename("x.DS_Store"), None);
         assert_eq!(find_filename(""), None);
+        assert_eq!(find_filename("@eaDir"), None);
+        assert_eq!(find_directory(".DS_Store"), None);
+        assert_eq!(find_directory(".appledouble"), None);
     }
 
     /// The canonical decisions that the whole design rests on hold.
@@ -414,6 +496,15 @@ mod tests {
         assert!(!find_extension("db-wal").expect("listed").safe);
         assert!(find_filename(".DS_Store").expect("listed").safe);
         assert!(find_filename("Thumbs.db").expect("listed").safe);
-        assert!(!find_filename(".fseventsd").expect("listed").safe);
+        assert!(find_filename(".directory").expect("listed").safe);
+        assert!(find_directory(".AppleDouble").expect("listed").safe);
+        assert!(find_directory("@eaDir").expect("listed").safe);
+        assert!(!find_directory(".fseventsd").expect("listed").safe);
+        assert!(!find_directory(".Trashes").expect("listed").safe);
+        let companion = patterns()
+            .iter()
+            .find(|rule| rule.key == "._*")
+            .expect("the AppleDouble pattern is listed");
+        assert!(companion.safe && companion.companion);
     }
 }

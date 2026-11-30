@@ -34,6 +34,7 @@ import socket
 import stat
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -49,6 +50,7 @@ from junk_cleaner import (
     Verdict,
     _is_junk,
     classify,
+    classify_directory_name,
     classify_name,
     is_junk_file,
     is_junk_name,
@@ -386,3 +388,59 @@ def test_kinds_have_names() -> None:
         "reparse point",
         "special file",
     ]
+
+
+# --- Companions and directory names ------------------------------------------
+
+
+def test_companions_resolve_against_their_files(tmp_path: Path) -> None:
+    """A companion is junk once its file is gone, and kept while it is there."""
+    companion = touch(tmp_path, "._photo.jpg")
+    assert classify_name("._photo.jpg").verdict is Verdict.COMPANION
+    assert not is_junk_name("._photo.jpg")
+    assert is_junk_file(companion)
+    touch(tmp_path, "photo.jpg")
+    assert classify(companion).verdict is Verdict.COMPANION
+    assert not is_junk_file(companion)
+
+
+def test_unreadable_neighbours_keep_companions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the file beside a companion cannot be examined, the companion is kept.
+
+    A real file system cannot refuse the neighbour while allowing the
+    companion (they share a folder), so the refusal is staged.
+    """
+    companion = touch(tmp_path, "._photo.jpg")
+    neighbour = os.fsencode(tmp_path / "photo.jpg")
+    real_lstat = os.lstat
+
+    def lstat(path: Any) -> os.stat_result:
+        if os.fsencode(path) == neighbour:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real_lstat(path)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    assert classify(companion).verdict is Verdict.COMPANION
+
+
+@pytest.mark.skipif(not POSIX, reason="needs POSIX links and pipes")
+def test_companions_of_special_files_are_kept(tmp_path: Path) -> None:
+    """Only a missing file, a junk file or a junk folder releases a companion."""
+    touch(tmp_path, "target.txt")
+    (tmp_path / "link").symlink_to(tmp_path / "target.txt")
+    os.mkfifo(tmp_path / "pipe")
+    (tmp_path / "@eaDir").mkdir()
+    (tmp_path / "Photos").mkdir()
+    for name, junk in [("link", False), ("pipe", False), ("@eaDir", True), ("Photos", False)]:
+        assert is_junk_file(touch(tmp_path, f"._{name}")) is junk, name
+
+
+def test_directory_names_are_classified() -> None:
+    """Directory names follow the directory rules only."""
+    assert classify_directory_name("@eaDir").is_junk
+    assert classify_directory_name(b".AppleDouble").is_junk
+    assert classify_directory_name(".Trashes").verdict is Verdict.UNSAFE
+    assert classify_directory_name(".DS_Store").verdict is Verdict.UNLISTED
+    assert classify_name("@eaDir").verdict is Verdict.UNLISTED

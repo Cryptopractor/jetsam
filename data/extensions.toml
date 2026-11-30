@@ -23,9 +23,9 @@
 # along with this program.  If not, see https://www.gnu.org/licenses/.
 # ***************************************************************************
 #
-# SCHEMA (version 1)
+# SCHEMA (version 2)
 #
-#   [meta]     schema = 1, kind = "extensions"
+#   [meta]     schema = 2, kind = "extensions"
 #   [[entry]]  ext       the extension without its dot: 1 to 32 characters
 #                        from a-z, 0-9, "-" and "_", starting with a letter
 #                        or digit; matched case-insensitively (ASCII) with
@@ -65,7 +65,7 @@
 #   of the Rust crate fails on any schema error, naming the entry.
 
 [meta]
-schema = 1
+schema = 2
 kind = "extensions"
 
 [[entry]]

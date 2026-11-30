@@ -42,18 +42,31 @@ REPOSITORY_DATA = Path(__file__).resolve().parents[2] / "data"
 
 
 def extensions_file(entries: str = "") -> str:
-    """A minimal, valid extensions file with the given entries appended."""
-    return f'[meta]\nschema = 1\nkind = "extensions"\n{entries}'
+    """Return a minimal, valid extensions file with the given entries appended."""
+    return f'[meta]\nschema = 2\nkind = "extensions"\n{entries}'
 
 
 def filenames_file(tables: str = "") -> str:
-    """A minimal, valid filenames file with the given tables appended."""
-    return f'[meta]\nschema = 1\nkind = "filenames"\n{tables}'
+    """Return a minimal, valid filenames file with the given tables appended."""
+    return f'[meta]\nschema = 2\nkind = "filenames"\n{tables}'
 
 
 def entry(ext: str = "tmp", category: str = "temp", safe: str = "true", extra: str = "") -> str:
-    """One [[entry]] table of an extensions file."""
+    """Return one [[entry]] table of an extensions file."""
     return f'[[entry]]\next = "{ext}"\ncategory = "{category}"\nsafe = {safe}\n{extra}'
+
+
+def name_table(table: str, name: str, extra: str = "") -> str:
+    """Return one [[entry]] or [[directory]] table of a filenames file."""
+    return f'[[{table}]]\nname = "{name}"\ncategory = "cache"\nsafe = true\n{extra}'
+
+
+def pattern(glob: str, companion: str = "false", extra: str = "") -> str:
+    """Return one [[pattern]] table of a filenames file."""
+    return (
+        f'[[pattern]]\nglob = "{glob}"\ncategory = "os-metadata"\nsafe = true\n'
+        f"companion = {companion}\n{extra}"
+    )
 
 
 def rejected(text: str, *, filenames: bool = False) -> str:
@@ -84,14 +97,16 @@ def test_tables_are_sorted_and_consistent() -> None:
     for table, kind in [
         (_data.extensions(), RuleKind.EXTENSION),
         (_data.filenames(), RuleKind.FILENAME),
+        (_data.directories(), RuleKind.DIRECTORY),
     ]:
         keys = [rule.key.encode("utf-8") for rule in table]
         assert keys, f"the {kind} table is empty"
         assert keys == sorted(keys)
         assert len(set(keys)) == len(keys)
-        assert all(rule.kind is kind for rule in table)
+        assert all(rule.kind is kind and not rule.companion for rule in table)
     assert all(rule.kind is RuleKind.PATTERN for rule in _data.patterns())
-    for rule in (*_data.extensions(), *_data.filenames(), *_data.patterns()):
+    every = (*_data.extensions(), *_data.filenames(), *_data.directories(), *_data.patterns())
+    for rule in every:
         assert rule.safe or rule.note, f"{rule} is unsafe without a note"
 
 
@@ -111,33 +126,44 @@ def test_extension_lookup_rejects_non_matches(ext: str) -> None:
     assert _data.find_extension(ext) is None
 
 
-def test_filename_lookup_is_exact() -> None:
-    """Exact names are found only with their exact case."""
+def test_exact_lookups_are_exact() -> None:
+    """Exact names are found only with their exact case, and never across forms."""
     for rule in _data.filenames():
         assert _data.find_filename(rule.key) is rule
-    for name in [".DS_STORE", "x.DS_Store", ""]:
+    for rule in _data.directories():
+        assert _data.find_directory(rule.key) is rule
+    for name in [".DS_STORE", "x.DS_Store", "", "@eaDir"]:
         assert _data.find_filename(name) is None
+    for name in [".DS_Store", ".appledouble"]:
+        assert _data.find_directory(name) is None
 
 
 def test_canonical_decisions_hold() -> None:
-    """The decisions the design rests on hold."""
-    decisions = {"tmp": True, "lock": False, "db-wal": False}
-    for ext, safe in decisions.items():
+    """The decisions the design rests on hold, page 7 of the standards included."""
+    for ext, safe in {"tmp": True, "lock": False, "db-wal": False}.items():
         rule = _data.find_extension(ext)
         assert rule is not None
         assert rule.safe is safe
-    for name, safe in {".DS_Store": True, "Thumbs.db": True, ".fseventsd": False}.items():
+    for name in [".DS_Store", ".directory", "Thumbs.db", "ehthumbs.db", "ehthumbs_vista.db"]:
         rule = _data.find_filename(name)
         assert rule is not None
+        assert rule.safe, name
+    for name, safe in {".AppleDouble": True, "@eaDir": True, ".fseventsd": False}.items():
+        rule = _data.find_directory(name)
+        assert rule is not None
         assert rule.safe is safe
+    companion = next(rule for rule in _data.patterns() if rule.key == "._*")
+    assert companion.safe
+    assert companion.companion
 
 
 def test_rules_describe_themselves() -> None:
     """Rules print as the Rust crate prints them."""
     assert str(Rule(RuleKind.EXTENSION, "tmp", Category.TEMP, True, None)) == 'extension "tmp"'
-    assert (
-        str(Rule(RuleKind.FILENAME, 'a"b\\c', Category.TEMP, True, None))
-        == 'file name "a\\"b\\\\c"'
+    escaped = Rule(RuleKind.FILENAME, 'a"b\\c', Category.TEMP, True, None)
+    assert str(escaped) == 'file name "a\\"b\\\\c"'
+    assert str(Rule(RuleKind.DIRECTORY, "@eaDir", Category.CACHE, True, None)) == (
+        'directory name "@eaDir"'
     )
     assert str(Rule(RuleKind.PATTERN, "~$*", Category.LOCK, False, "x")) == 'pattern "~$*"'
 
@@ -154,13 +180,18 @@ def test_enumerations_use_the_data_vocabulary() -> None:
         "download",
         "build-artifact",
     ]
-    assert [member.value for member in RuleKind] == ["extension", "filename", "pattern"]
+    assert [member.value for member in RuleKind] == [
+        "extension",
+        "filename",
+        "directory",
+        "pattern",
+    ]
 
 
 def test_public_interface() -> None:
     """The package exports the data interface and its version."""
-    assert junk_cleaner.__version__ == "0.1.0"
-    assert junk_cleaner.find_extension is _data.find_extension
+    assert junk_cleaner.__version__ == "0.2.0"
+    assert junk_cleaner.find_directory is _data.find_directory
     assert set(junk_cleaner.__all__) <= set(dir(junk_cleaner))
 
 
@@ -176,12 +207,13 @@ def test_valid_extensions_are_sorted() -> None:
     assert [rule.key for rule in rules] == ["bak", "tmp"]
     assert rules[0].note == "A backup."
     assert rules[0].safe is False
+    assert rules[0].companion is False
 
 
 def test_empty_tables_are_valid() -> None:
     """Files without entries are valid and empty."""
     assert _data.parse_extensions("x.toml", extensions_file()) == ()
-    assert _data.parse_filenames("f.toml", filenames_file()) == ((), ())
+    assert _data.parse_filenames("f.toml", filenames_file()) == ((), (), ())
 
 
 def test_malformed_toml_is_rejected() -> None:
@@ -192,37 +224,43 @@ def test_malformed_toml_is_rejected() -> None:
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
-        ('[meta]\nschema = 2\nkind = "extensions"\n', "schema = 2 is not supported"),
+        ('[meta]\nschema = 1\nkind = "extensions"\n', "schema = 1 is not supported"),
+        ('[meta]\nschema = 3\nkind = "extensions"\n', "schema = 3 is not supported"),
         ('[meta]\nschema = true\nkind = "extensions"\n', "schema = True is not supported"),
-        ('[meta]\nschema = 1\nkind = "filenames"\n', "must hold kind = 'extensions'"),
-        ("[meta]\nschema = 1\n", "must hold exactly schema and kind"),
+        ('[meta]\nschema = 2\nkind = "filenames"\n', "must hold kind = 'extensions'"),
+        ("[meta]\nschema = 2\n", "must hold exactly schema and kind"),
         (entry(), "missing field `meta`"),
         ("meta = 1\n", "missing field `meta`"),
     ],
 )
 def test_meta_is_enforced(text: str, expected: str) -> None:
-    """The schema version and kind are enforced."""
+    """The schema version (2 only) and the kind are enforced."""
     assert expected in rejected(text)
 
 
-def test_safe_is_required_and_boolean() -> None:
-    """Safe has no default and must be a boolean."""
-    assert "missing field(s) ['safe']" in rejected(
-        extensions_file('[[entry]]\next = "tmp"\ncategory = "temp"\n')
-    )
+def test_safe_and_companion_are_required_and_boolean() -> None:
+    """Safe and companion have no default and must be booleans."""
+    no_safe = extensions_file('[[entry]]\next = "tmp"\ncategory = "temp"\n')
+    assert "missing field(s) ['safe']" in rejected(no_safe)
     assert "safe must be true or false" in rejected(extensions_file(entry(safe="1")))
+    no_companion = filenames_file('[[pattern]]\nglob = "ab*"\ncategory = "temp"\nsafe = true\n')
+    assert "missing field(s) ['companion']" in rejected(no_companion, filenames=True)
+    bad = filenames_file(pattern("ab*", companion='"yes"'))
+    assert "companion must be true or false" in rejected(bad, filenames=True)
 
 
 def test_unknown_keys_and_tables_are_rejected() -> None:
-    """Misspelt keys and unknown tables are errors."""
+    """Misspelt keys, misplaced keys and unknown tables are errors."""
     assert "unknown field(s) ['saef']" in rejected(extensions_file(entry(extra="saef = false\n")))
     assert "unknown table(s) ['extra']" in rejected(extensions_file("[extra]\nkey = 1\n"))
+    # A companion flag belongs to patterns only.
+    misplaced = filenames_file(name_table("entry", "a", "companion = true\n"))
+    assert "unknown field(s) ['companion']" in rejected(misplaced, filenames=True)
     # A top-level key must come before the first [table] header of TOML.
     assert "must be an array of tables" in rejected("entry = 1\n" + extensions_file())
     assert "is not a table" in rejected("entry = [1]\n" + extensions_file())
-    assert "ext must be a string" in rejected(
-        extensions_file('[[entry]]\next = 1\ncategory = "temp"\nsafe = true\n')
-    )
+    not_string = extensions_file('[[entry]]\next = 1\ncategory = "temp"\nsafe = true\n')
+    assert "ext must be a string" in rejected(not_string)
 
 
 @pytest.mark.parametrize(
@@ -248,6 +286,7 @@ def test_good_extensions_are_accepted(ext: str) -> None:
     assert _data._check_extension(ext) is None
 
 
+@pytest.mark.parametrize("table", ["entry", "directory"])
 @pytest.mark.parametrize(
     ("name", "expected"),
     [
@@ -260,18 +299,18 @@ def test_good_extensions_are_accepted(ext: str) -> None:
         ("..", "directory link"),
     ],
 )
-def test_bad_filenames_are_rejected(name: str, expected: str) -> None:
-    """File names may not hold separators or control characters, nor be links."""
-    text = filenames_file(f'[[entry]]\nname = "{name}"\ncategory = "cache"\nsafe = true\n')
-    assert expected in rejected(text, filenames=True)
+def test_bad_exact_names_are_rejected(table: str, name: str, expected: str) -> None:
+    """Names may not hold separators or control characters, nor be links."""
+    assert expected in rejected(filenames_file(name_table(table, name)), filenames=True)
 
 
-def test_filename_alphabet_matches_rust() -> None:
+def test_name_alphabet_matches_rust() -> None:
     """Only Unicode category Cc counts as a control character, as in Rust."""
     assert _data._check_filename("a\u00a0b") is None  # A no-break space is allowed.
     assert _data._check_filename("a\u200bb") is None  # So is a format character.
     assert _data._check_filename("a\u0085b") is not None  # NEL is in Cc.
     assert _data._check_filename("x" * 255) is None
+    assert (_data._check_directory("..") or "").startswith("directory name")
 
 
 @pytest.mark.parametrize(
@@ -289,14 +328,30 @@ def test_filename_alphabet_matches_rust() -> None:
 )
 def test_bad_patterns_are_rejected(glob: str, expected: str) -> None:
     """Patterns need a '*', no reserved characters, no '**', and two literals."""
-    text = filenames_file(f'[[pattern]]\nglob = "{glob}"\ncategory = "lock"\nsafe = true\n')
-    assert expected in rejected(text, filenames=True)
+    assert expected in rejected(filenames_file(pattern(glob)), filenames=True)
 
 
-@pytest.mark.parametrize("glob", ["~$*", ".#*", "*.swp", ".*.swp", ".~lock.*", ".nfs*"])
+@pytest.mark.parametrize("glob", ["~$*", ".#*", "*.swp", ".*.swp", ".~lock.*", ".nfs*", "._*"])
 def test_good_patterns_are_accepted(glob: str) -> None:
     """The canonical patterns are well formed."""
     assert _data._check_pattern(glob) is None
+
+
+@pytest.mark.parametrize("glob", ["*.x", "._*x", "._*.*", "a*b"])
+def test_companion_patterns_need_a_final_star(glob: str) -> None:
+    """A companion pattern must be a prefix followed by a single final '*'."""
+    assert "single '*' at its end" in (_data._check_companion(glob) or "")
+    message = rejected(filenames_file(pattern(glob, companion="true")), filenames=True)
+    assert "companion pattern" in message
+
+
+def test_companion_flags_are_kept() -> None:
+    """The flag is read; a plain pattern of any form is accepted."""
+    tables = _data.parse_filenames(
+        "f.toml", filenames_file(pattern("*.x") + pattern("._*", companion="true"))
+    )
+    assert [rule.companion for rule in tables.patterns] == [False, True]
+    assert _data._check_companion("._*") is None
 
 
 @pytest.mark.parametrize(
@@ -333,35 +388,36 @@ def test_errors_locate_the_entry() -> None:
     """An error names the table, the position and the key."""
     message = rejected(extensions_file(entry("tmp") + entry("BAK", "backup")))
     assert message.startswith('x.toml: [[entry]] number 2 ("BAK"): ')
-    message = rejected(
-        filenames_file('[[pattern]]\nglob = "x"\ncategory = "lock"\nsafe = true\n'), filenames=True
-    )
+    message = rejected(filenames_file(pattern("x")), filenames=True)
     assert message.startswith('f.toml: [[pattern]] number 1 ("x"): ')
+    message = rejected(filenames_file(name_table("directory", "a/b")), filenames=True)
+    assert message.startswith('f.toml: [[directory]] number 1 ("a/b"): ')
 
 
 def test_duplicates_are_rejected() -> None:
     """A key occurring twice is rejected in every table."""
     assert "occurs more than once" in rejected(extensions_file(entry() + entry()))
-    name = '[[entry]]\nname = "a"\ncategory = "temp"\nsafe = true\n'
-    assert '[[entry]] "a" occurs more than once' in rejected(
-        filenames_file(name + name), filenames=True
-    )
-    pattern = '[[pattern]]\nglob = "ab*"\ncategory = "temp"\nsafe = true\n'
-    assert '[[pattern]] "ab*" occurs more than once' in rejected(
-        filenames_file(pattern + pattern), filenames=True
-    )
+    for table in ["entry", "directory"]:
+        twice = filenames_file(name_table(table, "a") + name_table(table, "a"))
+        assert f'[[{table}]] "a" occurs more than once' in rejected(twice, filenames=True)
+    twice = filenames_file(pattern("ab*") + pattern("ab*"))
+    assert '[[pattern]] "ab*" occurs more than once' in rejected(twice, filenames=True)
 
 
 def test_filenames_parse_in_order() -> None:
-    """Names are sorted bytewise; patterns keep their file order."""
-    names, patterns = _data.parse_filenames(
+    """Names and directories sort bytewise; patterns keep their order; forms are separate."""
+    tables = _data.parse_filenames(
         "f.toml",
         filenames_file(
-            '[[entry]]\nname = "b"\ncategory = "cache"\nsafe = true\n'
-            '[[entry]]\nname = "B"\ncategory = "cache"\nsafe = true\n'
-            '[[pattern]]\nglob = "zz*"\ncategory = "lock"\nsafe = false\nnote = "Z."\n'
-            '[[pattern]]\nglob = "aa*"\ncategory = "lock"\nsafe = true\n'
+            name_table("entry", "b")
+            + name_table("entry", "B")
+            + name_table("directory", "b")
+            + name_table("directory", "@eaDir")
+            + pattern("zz*")
+            + pattern("aa*")
         ),
     )
-    assert [rule.key for rule in names] == ["B", "b"]
-    assert [rule.key for rule in patterns] == ["zz*", "aa*"]
+    assert [rule.key for rule in tables.names] == ["B", "b"]
+    assert [rule.key for rule in tables.directories] == ["@eaDir", "b"]
+    assert [rule.kind for rule in tables.directories] == [RuleKind.DIRECTORY] * 2
+    assert [rule.key for rule in tables.patterns] == ["zz*", "aa*"]

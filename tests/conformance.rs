@@ -27,31 +27,35 @@
 //!
 //! Each case of `data/conformance.toml` states an expected behaviour; the
 //! Python test suite reads a byte-identical copy of the same file, so the
-//! two implementations are held to one specification.
+//! two implementations are held to one specification. Every failure is
+//! collected before the test fails, so one run shows them all.
 
 use std::fs;
 use std::path::Path;
 
-use jetsam::{JetsamError, NameVerdict, NonJunkReason, classify_name, remove_empty_dir};
+use jetsam::{
+    JetsamError, NameVerdict, NonJunkReason, classify, classify_directory_name, classify_name,
+    remove_empty_dir,
+};
 use serde::Deserialize;
 
 /// The `[meta]` table of the conformance file.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Meta {
-    /// The schema version; must be 1.
+    /// The schema version; must be 2.
     schema: i64,
     /// The kind of the file; must be "conformance".
     kind: String,
 }
 
-/// One `[[name]]` case: the classification of a file name.
+/// A `[[name]]` or `[[dirname]]` case: the classification of a name.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NameCase {
-    /// The file name to classify.
+    /// The name to classify.
     name: String,
-    /// The expected verdict: "junk", "unsafe" or "unlisted".
+    /// The expected verdict: "junk", "unsafe", "companion" or "unlisted".
     verdict: String,
     /// The expected kind of the deciding rule, absent when unlisted.
     rule: Option<String>,
@@ -59,7 +63,21 @@ struct NameCase {
     key: Option<String>,
 }
 
-/// One `[[tree]]` case: the removal of a directory tree.
+/// A `[[file]]` case: the classification of a file on disk, beside others.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileCase {
+    /// What the case shows.
+    description: String,
+    /// The folder's contents: names ending in "/" are folders.
+    entries: Vec<String>,
+    /// The file to classify.
+    file: String,
+    /// The expected verdict.
+    verdict: String,
+}
+
+/// A `[[tree]]` case: the removal of a directory tree.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TreeCase {
@@ -87,8 +105,12 @@ struct TreeCase {
 struct Conformance {
     /// The `[meta]` table.
     meta: Meta,
-    /// The name cases.
+    /// The file-name cases.
     name: Vec<NameCase>,
+    /// The directory-name cases.
+    dirname: Vec<NameCase>,
+    /// The cases of files on disk.
+    file: Vec<FileCase>,
     /// The tree cases.
     tree: Vec<TreeCase>,
 }
@@ -97,45 +119,115 @@ struct Conformance {
 fn load() -> Conformance {
     let conformance: Conformance = toml::from_str(include_str!("../data/conformance.toml"))
         .expect("the conformance file parses");
-    assert_eq!(conformance.meta.schema, 1);
+    assert_eq!(conformance.meta.schema, 2);
     assert_eq!(conformance.meta.kind, "conformance");
     conformance
 }
 
-/// Describes a verdict in the vocabulary of the conformance file.
-fn describe(verdict: NameVerdict) -> (&'static str, Option<String>, Option<String>) {
-    let label = match verdict {
+/// The name of a verdict in the vocabulary of the conformance file.
+fn verdict_name(verdict: NameVerdict) -> &'static str {
+    match verdict {
         NameVerdict::Junk(_) => "junk",
         NameVerdict::Unsafe(_) => "unsafe",
+        NameVerdict::Companion(_) => "companion",
         NameVerdict::Unlisted => "unlisted",
-    };
+    }
+}
+
+/// Describes a verdict as (verdict, rule kind, rule key).
+fn describe(verdict: NameVerdict) -> (&'static str, Option<String>, Option<String>) {
     let rule = verdict.rule();
     (
-        label,
+        verdict_name(verdict),
         rule.map(|rule| rule.kind.as_str().to_owned()),
         rule.map(|rule| rule.key.to_owned()),
     )
 }
 
-/// Every name case classifies as the file says.
+/// Runs name cases with a classifier, returning the mismatches.
+fn check_names(cases: &[NameCase], classify: fn(&str) -> NameVerdict) -> Vec<String> {
+    cases
+        .iter()
+        .filter_map(|case| {
+            let actual = describe(classify(&case.name));
+            let expected = (case.verdict.as_str(), case.rule.clone(), case.key.clone());
+            (actual != expected)
+                .then(|| format!("{:?}: expected {expected:?}, got {actual:?}", case.name))
+        })
+        .collect()
+}
+
+/// Builds `entries` (names ending in "/" are folders) inside `root`.
+fn build(root: &Path, entries: &[String]) {
+    for entry in entries {
+        let path = root.join(Path::new(entry.trim_end_matches('/')));
+        if entry.ends_with('/') {
+            fs::create_dir_all(&path).expect("create a directory");
+        } else {
+            fs::write(&path, b"").expect("create a file");
+        }
+    }
+}
+
+/// Every file-name case classifies as the file says.
 #[test]
 fn names_classify_as_specified() {
     let conformance = load();
     assert!(
-        conformance.name.len() >= 40,
+        conformance.name.len() >= 50,
         "the name cases are unexpectedly few"
     );
-    let mut failures = Vec::new();
-    for case in &conformance.name {
-        let actual = describe(classify_name(&case.name));
-        let expected = (case.verdict.as_str(), case.rule.clone(), case.key.clone());
-        if actual != expected {
-            failures.push(format!(
-                "{:?}: expected {expected:?}, got {actual:?}",
-                case.name
-            ));
-        }
-    }
+    let failures = check_names(&conformance.name, |name| classify_name(name));
+    assert!(
+        failures.is_empty(),
+        "conformance failures:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// Every directory-name case classifies as the file says.
+#[test]
+fn directory_names_classify_as_specified() {
+    let conformance = load();
+    assert!(
+        conformance.dirname.len() >= 10,
+        "the dirname cases are unexpectedly few"
+    );
+    let failures = check_names(&conformance.dirname, |name| classify_directory_name(name));
+    assert!(
+        failures.is_empty(),
+        "conformance failures:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// Every file on disk classifies as the file says, its neighbours included.
+#[test]
+fn files_classify_as_specified() {
+    let conformance = load();
+    assert!(
+        conformance.file.len() >= 10,
+        "the file cases are unexpectedly few"
+    );
+    let failures: Vec<_> = conformance
+        .file
+        .iter()
+        .filter_map(|case| {
+            // A fresh folder per case, so that cases cannot see each other.
+            let guard = tempfile::tempdir().expect("a temporary directory");
+            build(guard.path(), &case.entries);
+            let actual = classify(guard.path().join(&case.file)).map_or_else(
+                |error| format!("error {error}"),
+                |verdict| verdict_name(verdict).to_owned(),
+            );
+            (actual != case.verdict).then(|| {
+                format!(
+                    "{}: expected {:?}, got {actual:?}",
+                    case.description, case.verdict
+                )
+            })
+        })
+        .collect();
     assert!(
         failures.is_empty(),
         "conformance failures:\n{}",
@@ -151,6 +243,8 @@ fn reason_name(reason: NonJunkReason) -> &'static str {
         NonJunkReason::NotRegular(_) => "not-regular",
         NonJunkReason::Subdirectory => "subdirectory",
         NonJunkReason::MountPoint => "mount-point",
+        // NonJunkReason is non-exhaustive; a new reason must be added to the
+        // conformance vocabulary before a case can expect it.
         _ => "unknown",
     }
 }
@@ -160,14 +254,7 @@ fn run_tree_case(case: &TreeCase) -> Option<String> {
     let guard = tempfile::tempdir().expect("a temporary directory");
     let root = guard.path().join("t");
     fs::create_dir(&root).expect("create the tree root");
-    for entry in &case.entries {
-        let path = root.join(Path::new(entry.trim_end_matches('/')));
-        if entry.ends_with('/') {
-            fs::create_dir_all(&path).expect("create a directory");
-        } else {
-            fs::write(&path, b"").expect("create a file");
-        }
-    }
+    build(&root, &case.entries);
     let result = remove_empty_dir(&root, case.recursive);
     let actual = match &result {
         Ok(outcome) => format!(
@@ -175,10 +262,12 @@ fn run_tree_case(case: &TreeCase) -> Option<String> {
             outcome.directories_removed, outcome.files_removed
         ),
         Err(JetsamError::ContainsNonJunk { path, reason }) => {
+            // The entry is reported relative to the tree, with "/" between
+            // components whatever the platform's separator.
             let relative = path.strip_prefix(&root).expect("inside the tree");
             let entry: Vec<_> = relative
                 .components()
-                .map(|c| c.as_os_str().to_string_lossy())
+                .map(|component| component.as_os_str().to_string_lossy())
                 .collect();
             format!(
                 "contains-non-junk {} {}",
@@ -229,7 +318,7 @@ fn run_tree_case(case: &TreeCase) -> Option<String> {
 fn trees_remove_as_specified() {
     let conformance = load();
     assert!(
-        conformance.tree.len() >= 12,
+        conformance.tree.len() >= 24,
         "the tree cases are unexpectedly few"
     );
     let failures: Vec<_> = conformance.tree.iter().filter_map(run_tree_case).collect();

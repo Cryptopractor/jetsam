@@ -105,5 +105,8 @@ check-data:
 	scripts/sync-data --check
 
 ## publish-check   Package and verify the crate as crates.io would (nothing is uploaded).
+# The verification build gets its own target directory: sharing the main one
+# lets Cargo record the packaged copy's sources as the build script's inputs,
+# after which the development build no longer sees changes to src/schema.rs.
 publish-check:
-	$(CARGO) publish --dry-run
+	$(CARGO) publish --dry-run --target-dir target/publish-check

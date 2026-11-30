@@ -35,8 +35,10 @@ from ._data import (
     Category,
     Rule,
     RuleKind,
+    directories,
     extensions,
     filenames,
+    find_directory,
     find_extension,
     find_filename,
     patterns,
@@ -46,6 +48,7 @@ from ._is_junk import (
     NameVerdict,
     Verdict,
     classify,
+    classify_directory_name,
     classify_name,
     is_junk_file,
     is_junk_name,
@@ -63,7 +66,7 @@ from .exceptions import (
     PathNotFoundError,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "Category",
@@ -85,9 +88,12 @@ __all__ = [
     "__version__",
     "check_removable",
     "classify",
+    "classify_directory_name",
     "classify_name",
+    "directories",
     "extensions",
     "filenames",
+    "find_directory",
     "find_extension",
     "find_filename",
     "is_junk_file",
