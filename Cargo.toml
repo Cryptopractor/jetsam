@@ -81,6 +81,15 @@ thiserror = "2.0.21"
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 
+# The same guarantee on Windows, in safe Rust: cap-std opens a name relative
+# to an open directory handle (NtCreateFile with a RootDirectory, which the
+# standard library cannot do), honouring the Windows open flags that the
+# removal needs; cap-fs-ext adds the volume serial number and file index of
+# an open object. jetsam itself keeps unsafe_code forbidden.
+[target.'cfg(windows)'.dependencies]
+cap-std = "4.0.3"
+cap-fs-ext = "4.0.3"
+
 # The data files are parsed and validated at build time only; the library
 # itself carries static tables and depends on neither crate.
 [build-dependencies]

@@ -25,7 +25,9 @@
 
 //! Tests of the removal algorithm.
 //!
-//! Every scenario runs against both backends. [`Faulty`] wraps a backend
+//! Every scenario runs against every backend of the platform: the
+//! path-based one everywhere, and the handle-based one of Unix or of
+//! Windows (see `both_backends!`). [`Faulty`] wraps a backend
 //! and calls a hook before each operation; the hook can act on the file
 //! system as another process would (to stage a race) or return an error to
 //! inject. A second hook can alter the metadata an operation returns, to
@@ -48,6 +50,8 @@ use super::backend::{Backend, Meta};
 use super::fd::FdBackend;
 use super::portable::PortableBackend;
 use super::walk::{MAX_RELISTS, run};
+#[cfg(windows)]
+use super::windows::WindowsBackend;
 use crate::error::{JetsamError, NonJunkReason};
 use crate::is_junk::FileKind;
 
@@ -212,7 +216,9 @@ fn error(kind: io::ErrorKind) -> io::Error {
     io::Error::from(kind)
 }
 
-/// Defines a test that runs a scenario against each backend in turn.
+/// Defines a test that runs a scenario against each backend of the
+/// platform in turn: the path-based backend, and the handle-based backend
+/// of Unix (`FdBackend`) or of Windows (`WindowsBackend`).
 macro_rules! both_backends {
     ($(#[$attribute:meta])* $test:ident => $scenario:ident) => {
         $(#[$attribute])*
@@ -221,6 +227,8 @@ macro_rules! both_backends {
             $scenario(PortableBackend);
             #[cfg(unix)]
             $scenario(FdBackend);
+            #[cfg(windows)]
+            $scenario(WindowsBackend);
         }
     };
 }
@@ -1138,6 +1146,17 @@ both_backends!(
     describers_go_last => describer_gate
 );
 
+/// Whether `backend` reports an identity (an inode or a file identifier)
+/// for the directories it opens, which is what lets the walk notice a
+/// directory replaced between its examination and its opening.
+fn reports_inodes<B: Backend>(backend: &B) -> bool {
+    let (_guard, root) = tree(&[]);
+    backend
+        .open_dir(&root)
+        .and_then(|dir| backend.stat_dir(&dir))
+        .is_ok_and(|meta| meta.inode.is_some())
+}
+
 /// A file system mounted on a subdirectory between its status and its
 /// opening, or on the target between the phases, is refused before
 /// anything on it is touched; so is a directory replaced between its
@@ -1170,9 +1189,10 @@ fn late_mounts<B: Backend + Copy>(backend: B) {
     }
 
     // A subdirectory, and the target, whose status shows another inode
-    // than what is then opened: replaced in between. Platforms without
-    // inodes (Windows paths) cannot tell, and are not asked to.
-    if cfg!(unix) {
+    // than what is then opened: replaced in between. A backend without
+    // inodes (the path-based one on Windows) cannot tell, and is not asked
+    // to; the handle-based backends of Unix and Windows both can.
+    if reports_inodes(&backend) {
         for (wanted, spec) in [("sub", &["sub/", "sub/a.temp"][..]), ("t", &["a.temp"][..])] {
             let (_guard, root) = tree(spec);
             let swapped = Faulty::new(backend).meta(move |op, name, mut meta| {
@@ -1505,5 +1525,804 @@ mod unix {
             }
             assert!(root.join("a.temp").exists(), "{entry}: nothing removed");
         }
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    //! Scenarios that need real Windows junctions, symbolic links, file
+    //! attributes, access control lists and names, and the attack of
+    //! finding C2 of the hostile review of 30th November 2026, staged against
+    //! the handle-based backend.
+    //!
+    //! Junctions need no privilege (`mklink /J`), so every test that uses
+    //! one runs everywhere and fails loudly if one cannot be made. Symbolic
+    //! links need developer mode or administrator rights; the tests that use
+    //! them say so and stop cleanly where they cannot be made.
+
+    use std::os::windows::ffi::OsStringExt;
+    use std::process::Command;
+
+    use super::*;
+
+    /// Creates a junction at `link` to the directory `target`, and checks
+    /// that the standard library sees it as the walk must (a symbolic link).
+    /// Panics if it cannot: every caller depends on it.
+    fn junction(link: &Path, target: &Path) {
+        let output = Command::new("cmd")
+            .arg("/c")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("run cmd");
+        assert!(
+            output.status.success(),
+            "mklink /J {}: {}{}",
+            link.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            fs::symlink_metadata(link)
+                .expect("the junction")
+                .file_type()
+                .is_symlink(),
+            "{} is a junction",
+            link.display()
+        );
+    }
+
+    /// Creates a symbolic link at `link` to the directory or file `target`.
+    /// Returns false, and says so, where this process may not create one
+    /// (without developer mode or administrator rights).
+    fn symbolic_link(link: &Path, target: &Path, directory: bool) -> bool {
+        let made = if directory {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        };
+        match made {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("skipped: symbolic links cannot be created here ({error})");
+                false
+            }
+        }
+    }
+
+    /// Sets or clears the read-only attribute of the file or folder `path`.
+    #[allow(
+        clippy::permissions_set_readonly_false,
+        reason = "on Windows this clears the read-only attribute and nothing else"
+    )]
+    fn set_read_only(path: &Path, read_only: bool) {
+        let mut permissions = fs::metadata(path).expect("metadata").permissions();
+        permissions.set_readonly(read_only);
+        fs::set_permissions(path, permissions).expect("set the read-only attribute");
+    }
+
+    /// Runs `icacls` on `path` with `arguments`, and panics if it fails.
+    fn icacls(path: &Path, arguments: &[&str]) {
+        let output = Command::new("icacls")
+            .arg(path)
+            .args(arguments)
+            .output()
+            .expect("run icacls");
+        assert!(
+            output.status.success(),
+            "icacls {} {arguments:?}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    /// The name made of the UTF-16 units `units` followed by `rest`.
+    fn wide_name(units: &[u16], rest: &str) -> OsString {
+        let mut all = units.to_vec();
+        all.extend(rest.encode_utf16());
+        OsString::from_wide(&all)
+    }
+
+    /// The files of the folder outside the tree that the attack aims at,
+    /// with their contents: the same names as the junk inside the tree.
+    const VICTIM: [(&str, &str); 3] = [
+        ("a.jpg", "victim a"),
+        ("thesis.docx", "victim thesis"),
+        ("bait/x.jpg", "victim x"),
+    ];
+
+    /// Builds the tree of the attack: `t/@eaDir` holding `a.jpg`,
+    /// `thesis.docx` and `bait/x.jpg` (junk whatever their names, being
+    /// inside a junk folder), and beside the tree a folder `victim` holding
+    /// files of the same names, which are no part of the tree. Returns the
+    /// guard, the tree and the victim folder.
+    fn attack_tree() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let (guard, root) = tree(&[
+            "@eaDir/",
+            "@eaDir/a.jpg",
+            "@eaDir/thesis.docx",
+            "@eaDir/bait/",
+            "@eaDir/bait/x.jpg",
+        ]);
+        let victim = guard.path().join("victim");
+        fs::create_dir_all(victim.join("bait")).expect("create the victim folder");
+        for (name, content) in VICTIM {
+            fs::write(victim.join(name), content).expect("a file of the victim");
+        }
+        (guard, root, victim)
+    }
+
+    /// Whether every file of the victim folder is still there, unchanged.
+    fn victim_intact(victim: &Path) -> bool {
+        VICTIM.iter().all(|(name, content)| {
+            fs::read_to_string(victim.join(name)).is_ok_and(|read| read == *content)
+        })
+    }
+
+    /// A hook that, just before the `nth` call (counting from 1) of `op` on
+    /// `name`, swaps the junk folder `t/@eaDir` for a junction to `victim`,
+    /// as an attacker who may write to the tree can: the folder is renamed
+    /// out of the tree, and a junction takes its name. The hook then checks
+    /// that the path the tree had now leads outside it, so that the attack is
+    /// known to be staged, not merely attempted.
+    fn swap_at(
+        op: Op,
+        name: &'static str,
+        nth: usize,
+        root: &Path,
+        victim: &Path,
+    ) -> impl FnMut(Op, &OsStr) -> Option<io::Error> + 'static {
+        let junk = root.join("@eaDir");
+        let away = root.parent().expect("a parent").join("away");
+        let victim = victim.to_path_buf();
+        let mut seen = 0;
+        move |current, current_name| {
+            if current == op && current_name == name {
+                seen += 1;
+                if seen == nth {
+                    fs::rename(&junk, &away).expect("move the junk folder out of the tree");
+                    junction(&junk, &victim);
+                    assert_eq!(
+                        fs::read_to_string(junk.join("thesis.docx")).expect("through the junction"),
+                        "victim thesis"
+                    );
+                }
+            }
+            None
+        }
+    }
+
+    /// The moments at which the attack is staged: the operation, the name it
+    /// concerns, and which call of it (phase 1 makes the first call of each,
+    /// phase 2 the second).
+    const MOMENTS: [(Op, &str, usize); 8] = [
+        // Between the phases: phase 2 reopens the target.
+        (Op::OpenDirAt, "t", 2),
+        // Phase 2, before the junk folder is examined again...
+        (Op::StatAt, "@eaDir", 2),
+        // ...between its examination and its opening...
+        (Op::OpenDirAt, "@eaDir", 2),
+        // ...and between its opening and its listing. Phase 1 lists t,
+        // @eaDir and bait; phase 2 lists t, lists it again before its first
+        // describer (@eaDir is one), then lists @eaDir: the sixth listing.
+        (Op::List, "", 6),
+        // Inside it, after it was opened and listed: before the first file is
+        // deleted...
+        (Op::Unlink, "a.jpg", 1),
+        // ...before a subfolder of the listing is examined...
+        (Op::StatAt, "bait", 2),
+        // ...before a file of the listing is examined...
+        (Op::StatAt, "thesis.docx", 2),
+        // ...and once it has been emptied, before it is removed.
+        (Op::Rmdir, "@eaDir", 1),
+    ];
+
+    /// Finding C2: a junk folder swapped for a junction to a folder outside
+    /// the tree, between the phases or between any two operations of phase
+    /// 2, never sends the removal outside the tree. Every handle opened before
+    /// the swap still names the original folder, every open after it opens
+    /// the junction itself and refuses it, and so the files outside survive,
+    /// unchanged, at every moment; the junction is not removed either, and
+    /// the removal fails.
+    #[test]
+    fn junctions_swapped_in_never_redirect_the_removal() {
+        for (op, name, nth) in MOMENTS {
+            let (_guard, root, victim) = attack_tree();
+            let attacked = Faulty::new(WindowsBackend).on(swap_at(op, name, nth, &root, &victim));
+            let result = run(&attacked, &root, false, true);
+            assert!(
+                victim_intact(&victim),
+                "{op:?} {name:?} #{nth}: files outside the tree were deleted ({result:?})"
+            );
+            assert!(
+                result.is_err(),
+                "{op:?} {name:?} #{nth}: the removal went through the junction"
+            );
+            assert!(
+                fs::symlink_metadata(root.join("@eaDir"))
+                    .expect("the junction stays")
+                    .file_type()
+                    .is_symlink(),
+                "{op:?} {name:?} #{nth}"
+            );
+        }
+    }
+
+    /// The control of the test above: the same attack, staged in the same
+    /// way, against the path-based backend, does reach the folder outside
+    /// the tree and deletes its files. So the test above proves the
+    /// handle-based backend, not a staging that fails to stage anything.
+    #[test]
+    fn the_attack_reaches_outside_through_paths() {
+        let (_guard, root, victim) = attack_tree();
+        let attacked =
+            Faulty::new(PortableBackend).on(swap_at(Op::Unlink, "a.jpg", 1, &root, &victim));
+        let _ = run(&attacked, &root, false, true);
+        assert!(
+            !victim.join("thesis.docx").exists(),
+            "the staging did not reach outside the tree"
+        );
+    }
+
+    /// Junctions are never followed, whether inside the tree, named like a
+    /// junk folder (whose files would all be junk), or named as the target;
+    /// a junk file outside, which each junction leads to, survives, and so
+    /// does every junction.
+    fn junctions<B: Backend>(backend: B) {
+        for name in ["link", "@eaDir"] {
+            let (guard, root) = tree(&[]);
+            let outside = guard.path().join("outside");
+            fs::create_dir(&outside).expect("create the outside folder");
+            fs::write(outside.join("keep.temp"), b"precious").expect("a junk name outside");
+            junction(&root.join(name), &outside);
+            let result = run(&backend, &root, true, true);
+            assert!(
+                matches!(
+                    &result,
+                    Err(JetsamError::ContainsNonJunk {
+                        path,
+                        reason: NonJunkReason::NotRegular(FileKind::Symlink),
+                    }) if path == &root.join(name)
+                ),
+                "{name}: {result:?}"
+            );
+            assert!(outside.join("keep.temp").exists(), "{name}");
+            assert!(fs::symlink_metadata(root.join(name)).is_ok(), "{name}");
+        }
+        let guard = tempfile::tempdir().expect("a temporary directory");
+        let outside = guard.path().join("outside");
+        fs::create_dir(&outside).expect("create the outside folder");
+        fs::write(outside.join("keep.temp"), b"precious").expect("a junk name outside");
+        let alias = guard.path().join("alias");
+        junction(&alias, &outside);
+        assert!(matches!(
+            run(&backend, &alias, true, true),
+            Err(JetsamError::NotADirectory {
+                kind: FileKind::Symlink,
+                ..
+            })
+        ));
+        assert!(outside.join("keep.temp").exists());
+    }
+    both_backends!(
+        /// Junctions block removals and are not targets.
+        junctions_are_never_followed => junctions
+    );
+
+    /// Symbolic links to a folder or to a file are never followed either,
+    /// where this process may create them.
+    fn symbolic_links<B: Backend>(backend: B) {
+        let guard = tempfile::tempdir().expect("a temporary directory");
+        let outside = guard.path().join("outside");
+        fs::create_dir(&outside).expect("create the outside folder");
+        let keep = outside.join("keep.temp");
+        fs::write(&keep, b"precious").expect("a junk name outside");
+        for (name, target, directory) in [("dlink", &outside, true), ("f.temp", &keep, false)] {
+            let root = guard.path().join(format!("t-{name}"));
+            fs::create_dir(&root).expect("create a tree");
+            if !symbolic_link(&root.join(name), target, directory) {
+                return;
+            }
+            let result = run(&backend, &root, true, true);
+            assert!(
+                matches!(
+                    &result,
+                    Err(JetsamError::ContainsNonJunk {
+                        path,
+                        reason: NonJunkReason::NotRegular(FileKind::Symlink),
+                    }) if path == &root.join(name)
+                ),
+                "{name}: {result:?}"
+            );
+            assert!(keep.exists(), "{name}");
+            assert!(fs::symlink_metadata(root.join(name)).is_ok(), "{name}");
+            if directory {
+                assert!(matches!(
+                    run(&backend, &root.join(name), true, true),
+                    Err(JetsamError::NotADirectory {
+                        kind: FileKind::Symlink,
+                        ..
+                    })
+                ));
+            }
+        }
+    }
+    both_backends!(
+        /// Symbolic links block removals and are not targets.
+        symbolic_links_are_never_followed => symbolic_links
+    );
+
+    /// Through the operations of the handle-based backend itself, a junction
+    /// (and a symbolic link, where one can be made) is reported as a link,
+    /// is never entered, and is never deleted, nor is anything through it.
+    #[test]
+    fn links_are_never_entered_or_deleted() {
+        let (guard, root) = tree(&[]);
+        let outside = guard.path().join("outside");
+        fs::create_dir(&outside).expect("create the outside folder");
+        let keep = outside.join("keep.temp");
+        fs::write(&keep, b"precious").expect("a junk name outside");
+        junction(&root.join("junction"), &outside);
+        let mut links = vec![("junction", true)];
+        if symbolic_link(&root.join("dlink"), &outside, true)
+            && symbolic_link(&root.join("flink.temp"), &keep, false)
+        {
+            links.extend([("dlink", true), ("flink.temp", false)]);
+        }
+        let backend = WindowsBackend;
+        let dir = backend.open_dir(&root).expect("open the tree");
+        for (name, directory) in links {
+            let link = OsStr::new(name);
+            assert_eq!(
+                backend.stat_at(&dir, link).expect(name).kind,
+                FileKind::Symlink
+            );
+            assert!(backend.open_dir_at(&dir, link).is_err(), "{name} entered");
+            assert!(backend.unlink_at(&dir, link).is_err(), "{name} unlinked");
+            assert!(backend.rmdir_at(&dir, link).is_err(), "{name} removed");
+            assert!(fs::symlink_metadata(root.join(name)).is_ok(), "{name} gone");
+            if directory {
+                assert_eq!(
+                    backend
+                        .open_dir_at(&dir, link)
+                        .expect_err("not entered")
+                        .kind(),
+                    io::ErrorKind::NotADirectory,
+                    "{name}"
+                );
+            }
+        }
+        assert_eq!(fs::read(&keep).expect("still there"), b"precious");
+    }
+
+    /// The kinds that the handle-based backend reads agree with those that
+    /// `FileKind::of` reads through the standard library, and identities
+    /// are stable: the same directory examined by name and opened has one
+    /// identity, and another directory has another.
+    #[test]
+    fn metadata_agrees_with_the_standard_library() {
+        let (guard, root) = tree(&["file.temp", "sub/", "other/"]);
+        let outside = guard.path().join("outside");
+        fs::create_dir(&outside).expect("create the outside folder");
+        junction(&root.join("link"), &outside);
+        let backend = WindowsBackend;
+        let dir = backend.open_dir(&root).expect("open the tree");
+        for name in ["file.temp", "sub", "link"] {
+            let meta = backend.stat_at(&dir, OsStr::new(name)).expect(name);
+            let std = fs::symlink_metadata(root.join(name)).expect(name);
+            assert_eq!(meta.kind, FileKind::of(&std), "{name}");
+            assert!(meta.device.is_some() && meta.inode.is_some(), "{name}");
+            assert_eq!((meta.mount, meta.owner, meta.sticky), (None, None, false));
+        }
+        let named = backend.stat_at(&dir, OsStr::new("sub")).expect("sub");
+        let child = backend
+            .open_dir_at(&dir, OsStr::new("sub"))
+            .expect("open sub");
+        let opened = backend.stat_dir(&child).expect("sub");
+        assert_eq!((named.device, named.inode), (opened.device, opened.inode));
+        let other = backend.stat_at(&dir, OsStr::new("other")).expect("other");
+        assert_eq!(other.device, named.device);
+        assert_ne!(other.inode, named.inode);
+        let parent = backend.open_dir(guard.path()).expect("open the parent");
+        let tree_by_name = backend.stat_at(&parent, OsStr::new("t")).expect("t");
+        let tree_opened = backend.stat_dir(&dir).expect("t");
+        assert_eq!(
+            (tree_by_name.device, tree_by_name.inode),
+            (tree_opened.device, tree_opened.inode)
+        );
+        assert_eq!(
+            backend.stat_dir(&parent).expect("parent").device,
+            tree_by_name.device
+        );
+    }
+
+    /// A read-only file is predicted to refuse its deletion, and nothing is
+    /// removed (by both backends); the handle-based deletion itself refuses
+    /// it, since the read-only attribute is never ignored.
+    fn read_only_files<B: Backend>(backend: B) {
+        let (_guard, root) = tree(&["a.temp", "b.temp"]);
+        let locked = root.join("b.temp");
+        set_read_only(&locked, true);
+        let result = run(&backend, &root, false, true);
+        let dir = WindowsBackend.open_dir(&root).expect("open the tree");
+        let unlink = WindowsBackend.unlink_at(&dir, OsStr::new("b.temp"));
+        drop(dir);
+        // The attribute is cleared before any assertion can fail, so that
+        // the tree can be cleaned up.
+        set_read_only(&locked, false);
+        assert!(
+            matches!(&result, Err(JetsamError::Io { path, source })
+                if path == &locked && source.kind() == io::ErrorKind::PermissionDenied),
+            "{result:?}"
+        );
+        assert!(root.join("a.temp").exists(), "nothing removed");
+        assert_eq!(
+            unlink.expect_err("refused").kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(locked.exists());
+    }
+    both_backends!(
+        /// Read-only files are predicted, and never deleted.
+        read_only_files_are_predicted => read_only_files
+    );
+
+    /// A read-only folder, inside the tree or as the target, is predicted to
+    /// refuse its removal, and nothing is removed.
+    fn read_only_folders<B: Backend>(backend: B) {
+        for (folder, spec) in [
+            ("sub", &["a.temp", "sub/", "sub/c.temp"][..]),
+            ("", &["a.temp"][..]),
+        ] {
+            let (_guard, root) = tree(spec);
+            let locked = if folder.is_empty() {
+                root.clone()
+            } else {
+                root.join(folder)
+            };
+            set_read_only(&locked, true);
+            let result = run(&backend, &root, true, true);
+            set_read_only(&locked, false);
+            assert!(
+                matches!(&result, Err(JetsamError::Io { path, source })
+                    if path == &locked && source.kind() == io::ErrorKind::PermissionDenied),
+                "{folder:?}: {result:?}"
+            );
+            assert!(root.join("a.temp").exists(), "{folder:?}: nothing removed");
+        }
+    }
+    both_backends!(
+        /// Read-only folders are predicted.
+        read_only_folders_are_predicted => read_only_folders
+    );
+
+    /// The premise of that prediction: the handle-based deletion refuses a
+    /// read-only folder, as it refuses a read-only file.
+    #[test]
+    fn read_only_folders_cannot_be_deleted() {
+        let (_guard, root) = tree(&["locked/"]);
+        let locked = root.join("locked");
+        set_read_only(&locked, true);
+        let dir = WindowsBackend.open_dir(&root).expect("open the tree");
+        let refused = WindowsBackend.rmdir_at(&dir, OsStr::new("locked"));
+        drop(dir);
+        set_read_only(&locked, false);
+        assert_eq!(
+            refused.expect_err("refused").kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(locked.exists());
+    }
+
+    /// A folder inside a read-only folder (as Explorer marks Documents,
+    /// Pictures and every customised folder) is removed by the handle-based
+    /// backend: Windows does not honour the attribute for a folder's
+    /// contents, and it stops only the read-only folder's own removal.
+    #[test]
+    fn read_only_parents_do_not_block() {
+        let (_guard, root) = tree(&["inner/", "inner/a.temp"]);
+        set_read_only(&root, true);
+        let result = run(&WindowsBackend, &root.join("inner"), false, true);
+        set_read_only(&root, false);
+        assert_eq!(counts(result.expect("removed")), (1, 1));
+        assert!(!root.join("inner").exists());
+    }
+
+    /// An access control list that denies the deletion of a file (`DELETE`
+    /// on the file, and `FILE_DELETE_CHILD` on its folder, which would grant
+    /// it otherwise) is predicted, and nothing is removed.
+    #[test]
+    fn access_control_lists_are_predicted() {
+        let (_guard, root) = tree(&["a.temp", "b.temp"]);
+        let locked = root.join("b.temp");
+        // Everyone (S-1-1-0) is denied the deletion of b.temp, and the
+        // deletion of the entries of t; neither entry is inherited by a.temp.
+        icacls(&locked, &["/deny", "*S-1-1-0:(D)"]);
+        icacls(&root, &["/deny", "*S-1-1-0:(DC)"]);
+        let dir = WindowsBackend.open_dir(&root).expect("open the tree");
+        let predicted = WindowsBackend.check_deletable(&dir, OsStr::new("b.temp"));
+        let allowed = WindowsBackend.check_deletable(&dir, OsStr::new("a.temp"));
+        drop(dir);
+        let result = run(&WindowsBackend, &root, false, true);
+        // The denials are lifted before any assertion can fail, so that the
+        // tree can be cleaned up.
+        icacls(&root, &["/remove:d", "*S-1-1-0"]);
+        icacls(&locked, &["/remove:d", "*S-1-1-0"]);
+        assert_eq!(
+            predicted.expect_err("denied").kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(allowed.is_ok(), "{allowed:?}");
+        assert!(
+            matches!(&result, Err(JetsamError::Io { path, source })
+                if path == &locked && source.kind() == io::ErrorKind::PermissionDenied),
+            "{result:?}"
+        );
+        assert!(root.join("a.temp").exists(), "nothing removed");
+    }
+
+    /// Names that are not valid UTF-16 (unpaired surrogates, which Windows
+    /// allows) are judged and removed exactly: a junk one goes, and one that
+    /// is not junk is refused under its own name.
+    fn unpaired_surrogates<B: Backend>(backend: B) {
+        let junk = wide_name(&[u16::from(b'x'), 0xD800], ".temp");
+        let (_guard, root) = tree(&[]);
+        fs::write(root.join(&junk), b"").expect("a name with an unpaired surrogate");
+        assert_eq!(
+            counts(run(&backend, &root, false, true).expect("removed")),
+            (1, 1)
+        );
+        let kept = wide_name(&[0xDC00], ".py");
+        let (_guard, root) = tree(&["a.temp"]);
+        fs::write(root.join(&kept), b"").expect("a name with an unpaired surrogate");
+        match run(&backend, &root, false, true) {
+            Err(JetsamError::ContainsNonJunk {
+                path,
+                reason: NonJunkReason::Unlisted,
+            }) => assert_eq!(path, root.join(&kept)),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(root.join("a.temp").exists() && root.join(&kept).exists());
+    }
+    both_backends!(
+        /// Names that are not valid UTF-16 are handled exactly.
+        names_that_are_not_valid_utf16_are_handled => unpaired_surrogates
+    );
+
+    /// The handle-based listing returns names exactly as they are stored,
+    /// from the first entry on every call, across many batches.
+    #[test]
+    fn listings_are_exact_and_complete() {
+        let (_guard, root) = tree(&[]);
+        let mut expected = vec![
+            wide_name(&[u16::from(b'x'), 0xD800], ".temp"),
+            wide_name(&[0xDC00], ".py"),
+        ];
+        // A thousand names of 65 characters fill some fifteen batches.
+        expected.extend((0..1000).map(|index| OsString::from(format!("{index:0>60}.temp"))));
+        for name in &expected {
+            fs::write(root.join(name), b"").expect("create a file");
+        }
+        expected.sort();
+        let dir = WindowsBackend.open_dir(&root).expect("open the tree");
+        for _ in 0..2 {
+            let mut listed = WindowsBackend.list(&dir).expect("listed");
+            listed.sort();
+            assert_eq!(listed, expected);
+        }
+        for name in expected.drain(..500) {
+            fs::remove_file(root.join(name)).expect("remove a file");
+        }
+        let mut listed = WindowsBackend.list(&dir).expect("listed again");
+        listed.sort();
+        assert_eq!(listed, expected);
+    }
+
+    /// Names that Win32 would rewrite (a trailing dot or space, which a path
+    /// through `CreateFileW` loses) are opened exactly: `b.temp.` is never
+    /// taken for `b.temp`, and a junk folder holding such names is removed
+    /// whole.
+    #[test]
+    fn trailing_dots_and_spaces_are_exact() {
+        let (_guard, root) = tree(&["b.temp", "@eaDir/"]);
+        // A verbatim path (\\?\) reaches the names that Win32 would rewrite.
+        let verbatim = fs::canonicalize(&root).expect("a verbatim path");
+        fs::write(verbatim.join("b.temp."), b"dot").expect("a name with a trailing dot");
+        for name in ["x.jpg.", "y.jpg "] {
+            fs::write(verbatim.join("@eaDir").join(name), b"").expect("a rewritten name");
+        }
+        let backend = WindowsBackend;
+        let dir = backend.open_dir(&root).expect("open the tree");
+        let plain = backend.stat_at(&dir, OsStr::new("b.temp")).expect("b.temp");
+        let dotted = backend
+            .stat_at(&dir, OsStr::new("b.temp."))
+            .expect("b.temp.");
+        assert_ne!(plain.inode, dotted.inode);
+        backend
+            .unlink_at(&dir, OsStr::new("b.temp."))
+            .expect("unlink b.temp.");
+        assert!(!verbatim.join("b.temp.").exists());
+        assert!(root.join("b.temp").exists(), "the other file stays");
+        drop(dir);
+        assert_eq!(
+            counts(run(&backend, &root, false, true).expect("removed")),
+            (2, 3)
+        );
+        assert!(!root.exists());
+    }
+
+    /// Paths longer than `MAX_PATH` (260 characters): a target reached by
+    /// one, and a tree whose depth exceeds it, which every relative open
+    /// reaches by a single name.
+    fn long_paths<B: Backend>(backend: B) {
+        let (_guard, root) = tree(&[]);
+        let mut path = root.clone();
+        for letter in ['a', 'b', 'c', 'd', 'e'] {
+            path.push(letter.to_string().repeat(60));
+            fs::create_dir(&path).expect("a level with a long name");
+            fs::write(path.join("x.temp"), b"").expect("a junk file");
+        }
+        assert!(path.as_os_str().len() > 260, "{}", path.display());
+        assert_eq!(
+            counts(run(&backend, &path, false, true).expect("removed")),
+            (1, 1)
+        );
+        assert_eq!(
+            counts(run(&backend, &root, true, true).expect("removed")),
+            (5, 4)
+        );
+        assert!(!root.exists());
+    }
+    both_backends!(
+        /// Long paths are handled.
+        long_paths_are_handled => long_paths
+    );
+
+    /// The removal of a directory that is not empty is refused, with the
+    /// error the walk relists on; an empty one goes even while a handle to
+    /// it is open (as the walk holds one to every directory it removes); and
+    /// each operation reports the kinds and absences it meets as the walk
+    /// expects.
+    #[test]
+    fn handle_operations_report_what_they_meet() {
+        let (_guard, root) = tree(&["full/", "full/x.temp", "empty/", "file.temp"]);
+        let backend = WindowsBackend;
+        let dir = backend.open_dir(&root).expect("open the tree");
+        let name = OsStr::new;
+        let refused = backend.rmdir_at(&dir, name("full")).expect_err("not empty");
+        assert_eq!(refused.kind(), io::ErrorKind::DirectoryNotEmpty);
+        assert!(root.join("full").join("x.temp").exists());
+        let held = backend
+            .open_dir_at(&dir, name("empty"))
+            .expect("open empty");
+        backend.rmdir_at(&dir, name("empty")).expect("remove empty");
+        drop(held);
+        assert!(!root.join("empty").exists());
+        let kind = |result: io::Result<()>| result.expect_err("refused").kind();
+        assert_eq!(
+            kind(backend.rmdir_at(&dir, name("file.temp"))),
+            io::ErrorKind::NotADirectory
+        );
+        assert_eq!(
+            kind(backend.unlink_at(&dir, name("full"))),
+            io::ErrorKind::IsADirectory
+        );
+        assert_eq!(
+            backend
+                .open_dir_at(&dir, name("file.temp"))
+                .expect_err("a file")
+                .kind(),
+            io::ErrorKind::NotADirectory
+        );
+        assert_eq!(
+            backend
+                .open_dir(&root.join("file.temp"))
+                .expect_err("a file")
+                .kind(),
+            io::ErrorKind::NotADirectory
+        );
+        for missing in ["missing", "missing.temp"] {
+            let missing = name(missing);
+            assert_eq!(
+                kind(backend.unlink_at(&dir, missing)),
+                io::ErrorKind::NotFound
+            );
+            assert_eq!(
+                kind(backend.rmdir_at(&dir, missing)),
+                io::ErrorKind::NotFound
+            );
+            assert_eq!(
+                backend.stat_at(&dir, missing).expect_err("missing").kind(),
+                io::ErrorKind::NotFound
+            );
+            assert_eq!(
+                backend
+                    .open_dir_at(&dir, missing)
+                    .expect_err("missing")
+                    .kind(),
+                io::ErrorKind::NotFound
+            );
+            assert!(backend.check_deletable(&dir, missing).is_ok());
+        }
+        assert_eq!(
+            backend
+                .open_dir(&root.join("missing"))
+                .expect_err("missing")
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        backend.unlink_at(&dir, name("file.temp")).expect("unlink");
+        assert!(!root.join("file.temp").exists());
+    }
+
+    /// A name that begins with a device name of DOS (`aux.temp`), which
+    /// cap-std examines and lists but will not open, is refused in the check,
+    /// before anything is removed, rather than taken for an entry that has
+    /// vanished.
+    #[test]
+    fn device_names_are_refused_before_anything_is_removed() {
+        let (_guard, root) = tree(&["a.temp"]);
+        // A verbatim path (\\?\) creates the name as it is, not the device.
+        let verbatim = fs::canonicalize(&root).expect("a verbatim path");
+        fs::write(verbatim.join("aux.temp"), b"").expect("a name like a device");
+        let dir = WindowsBackend.open_dir(&root).expect("open the tree");
+        let examined = WindowsBackend
+            .stat_at(&dir, OsStr::new("aux.temp"))
+            .expect("examined");
+        assert_eq!(examined.kind, FileKind::RegularFile);
+        let predicted = WindowsBackend.check_deletable(&dir, OsStr::new("aux.temp"));
+        drop(dir);
+        assert_eq!(
+            predicted.expect_err("refused").kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let result = run(&WindowsBackend, &root, false, true);
+        assert!(
+            matches!(&result, Err(JetsamError::Io { path, source })
+                if path == &root.join("aux.temp") && source.kind() == io::ErrorKind::PermissionDenied),
+            "{result:?}"
+        );
+        assert!(verbatim.join("a.temp").exists(), "nothing removed");
+        assert!(verbatim.join("aux.temp").exists(), "nothing removed");
+    }
+
+    /// cap-fs-ext's own `open_dir_nofollow` refuses a junction, as it refuses
+    /// a symbolic link; and so does this backend's `open_dir_at`. This backend
+    /// does not use the former, because cap-std opens every directory without
+    /// sharing its deletion: a directory held open that way cannot be
+    /// deleted, and the walk holds each directory open while it removes it.
+    #[test]
+    fn cap_std_directory_handles_and_junctions() {
+        use cap_fs_ext::DirExt as _;
+        let (guard, root) = tree(&["sub/"]);
+        let outside = guard.path().join("outside");
+        fs::create_dir(&outside).expect("create the outside folder");
+        junction(&root.join("link"), &outside);
+        let backend = WindowsBackend;
+        let dir = backend.open_dir(&root).expect("open the tree");
+        assert!(
+            dir.open_dir_nofollow("link").is_err(),
+            "cap-fs-ext entered it"
+        );
+        assert!(backend.open_dir_at(&dir, OsStr::new("link")).is_err());
+        let held = dir
+            .open_dir_nofollow("sub")
+            .expect("open sub as cap-std does");
+        assert!(
+            backend.rmdir_at(&dir, OsStr::new("sub")).is_err(),
+            "a cap-std directory handle does not block the deletion of its directory"
+        );
+        assert!(root.join("sub").is_dir());
+        drop(held);
+        let ours = backend
+            .open_dir_at(&dir, OsStr::new("sub"))
+            .expect("open sub as this backend does");
+        backend
+            .rmdir_at(&dir, OsStr::new("sub"))
+            .expect("removed while this backend's handle is open");
+        drop(ours);
+        assert!(!root.join("sub").exists());
     }
 }

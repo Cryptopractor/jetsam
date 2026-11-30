@@ -36,17 +36,27 @@ use crate::error::Result;
 mod backend;
 #[cfg(unix)]
 mod fd;
-#[cfg(any(not(unix), test))]
+// The path-based backend serves the platforms that have no handle-based
+// backend; on Unix and Windows it is compiled for the tests alone, which run
+// every scenario against it as well.
+#[cfg(any(not(any(unix, windows)), test))]
 mod portable;
 #[cfg(test)]
 mod tests;
 mod walk;
+#[cfg(windows)]
+mod windows;
 
-/// The backend used on this platform.
+/// The backend used on this platform: directory handles and the `*at`
+/// system calls.
 #[cfg(unix)]
 type DefaultBackend = fd::FdBackend;
-/// The backend used on this platform.
-#[cfg(not(unix))]
+/// The backend used on this platform: directory handles and opens relative
+/// to them.
+#[cfg(windows)]
+type DefaultBackend = windows::WindowsBackend;
+/// The backend used on this platform: paths.
+#[cfg(not(any(unix, windows)))]
 type DefaultBackend = portable::PortableBackend;
 
 /// What a removal removed (or, from [`check_removable`], would remove).
@@ -105,7 +115,9 @@ impl fmt::Display for RemoveOutcome {
 /// The whole tree is checked before anything is removed, and then every
 /// entry is checked again at the moment it is removed. **Nothing that is
 /// not junk is ever removed**, even if the tree changes meanwhile, and on
-/// Unix the removal can never be redirected outside the tree. If the tree
+/// Unix and Windows, where every entry is opened relative to its open
+/// directory and no link or junction is ever followed, the removal can never
+/// be redirected outside the tree. If the tree
 /// does not change, the operation is all or nothing: either the whole tree
 /// is removed, or nothing is and the error names the first offending entry
 /// (entries are taken in bytewise order, depth first). If the tree changes

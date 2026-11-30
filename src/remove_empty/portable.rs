@@ -3,8 +3,9 @@
  * trees that contain nothing else
  *
  * The portable backend of the removal, built on the path-based functions
- * of the standard library: the backend for Windows and any platform
- * without the Unix *at system calls.
+ * of the standard library: the backend for any platform with neither the
+ * Unix *at system calls nor the Windows handle-based backend, and on Unix
+ * and Windows a second backend that the tests run every scenario against.
  *
  * Authors: Chris Morrison
  *
@@ -36,10 +37,14 @@
 //! junk whatever its name, that would delete files outside the tree. The
 //! invariant therefore holds here only for a tree that nobody else changes
 //! during the removal, and this backend is never the one a platform with a
-//! handle-based backend uses.
+//! handle-based backend uses: Unix has the directory handles and `*at`
+//! system calls of `fd.rs`, and Windows, where a junction needs no privilege
+//! at all, the handles and relative opens of `windows.rs` (finding C2 of the
+//! hostile review of 30th November 2026 staged exactly this attack against
+//! this backend on Windows).
 //!
-//! On Unix this backend is compiled for the tests, which run the same
-//! cases against it as against the Unix backend.
+//! On Unix and Windows this backend is compiled for the tests alone, which
+//! run the same cases against it as against the platform's own backend.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
