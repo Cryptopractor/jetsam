@@ -1,0 +1,164 @@
+# ***************************************************************************
+# jetsam — detect junk and temporary files by name, and remove directory trees
+# that contain nothing else
+#
+# Test pipeline: every test of the Rust crate and of the Python package, on
+# Linux, macOS and Windows, with the oldest supported and the current Rust,
+# and every supported Python; and the quality gates of `make check`.
+#
+# Authors: Chris Morrison
+#
+# Copyright (C) 2026 Xanagobe Development Operations
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see https://www.gnu.org/licenses/.
+# ***************************************************************************
+#
+# Every action is pinned to a full commit hash, with its version in a comment
+# beside it: a tag can be moved to other code after the fact, a commit cannot.
+# Dependabot (.github/dependabot.yml) moves the hash and the comment together.
+
+name: Tests
+
+on:
+  push:
+  pull_request:
+  # Started by hand from the Actions tab.
+  workflow_dispatch:
+  # Once a week, so that a new Rust or Python release, or a new Clippy lint,
+  # that breaks the build is found even when nothing is committed.
+  schedule:
+    - cron: "17 5 * * 1"
+
+# The jobs only read the repository.
+permissions:
+  contents: read
+
+# A newer push to the same branch makes the runs of an older one pointless.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Python reads and writes UTF-8 everywhere, Windows included.
+  PYTHONUTF8: "1"
+
+jobs:
+  rust:
+    name: Rust ${{ matrix.rust }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # One failing platform must not hide the results of the others.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        # 1.89 is the minimum supported version (rust-version in Cargo.toml).
+        rust: ["1.89", stable]
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust ${{ matrix.rust }}
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ matrix.rust }}
+          components: ${{ matrix.rust == 'stable' && 'clippy' || '' }}
+      - name: Cache the build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.rust }}
+      - name: Test, with the command-line programs
+        run: cargo test --locked
+      - name: Test the library alone
+        run: cargo test --locked --no-default-features --lib --tests
+      # Clippy's lints change with each release; the minimum version builds
+      # and tests the crate, the current one lints it on every platform.
+      - name: Clippy, warnings as errors
+        if: matrix.rust == 'stable'
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --no-default-features -- -D warnings
+
+  python:
+    name: Python ${{ matrix.python }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Python ${{ matrix.python }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the package and its test tools
+        run: python -m pip install --upgrade pip && python -m pip install -e "python[dev]"
+      - name: Test
+        working-directory: python
+        run: python -m pytest
+      - name: Type-check (strict)
+        working-directory: python
+        run: python -m mypy
+
+  quality:
+    # make check: data in step, formatting, Clippy pedantic for every feature
+    # set, ruff and mypy, every test, coverage (100% for Python), rustdoc with
+    # warnings as errors, and cargo publish --dry-run. Coverage is measured on
+    # macOS, where the code of every platform-specific branch it must reach
+    # is either run or marked as belonging to another platform.
+    name: make check (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          components: clippy, rustfmt, llvm-tools-preview
+          targets: x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc
+      # make msrv builds and tests the crate on its minimum supported Rust,
+      # the rust-version of Cargo.toml, through rustup.
+      - name: Install Rust 1.89 for make msrv
+        run: rustup toolchain install 1.89 --profile minimal
+      - name: Cache the build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-llvm-cov
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install the package and its tools
+        run: python -m pip install --upgrade pip && python -m pip install -e "python[dev]"
+      - name: make check
+        run: make check PYTHON=python
+      # Clippy for the other platforms' code, which the native jobs lint too;
+      # here it runs against the exact sources make check has just passed.
+      - name: Clippy for Linux and Windows
+        run: |
+          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            cargo clippy --locked --target "${target}" --all-targets -- -D warnings
+            cargo clippy --locked --target "${target}" --all-targets --no-default-features -- -D warnings
+          done

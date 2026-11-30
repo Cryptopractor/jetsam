@@ -1,0 +1,76 @@
+# ***************************************************************************
+# jetsam — detect junk and temporary files by name, and remove directory trees
+# that contain nothing else
+#
+# Dependabot configuration: keeps the GitHub Actions of the workflows in
+# .github/workflows/ and the Rust dependencies of the crate up to date. Every
+# action is pinned to a full commit hash with its version in a comment beside
+# it; Dependabot moves both together, so a pin is never left on an old
+# release. Every update arrives as a pull request, which the test pipeline
+# checks (the minimum supported Rust version included) before it is merged.
+#
+# Authors: Chris Morrison
+#
+# Copyright (C) 2026 Xanagobe Development Operations
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see https://www.gnu.org/licenses/.
+# ***************************************************************************
+
+version: 2
+
+updates:
+  # The actions used by every workflow ("/" covers .github/workflows/).
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      # Once a week, early on Monday morning in the owner's time zone, so
+      # that the week starts with any updates waiting for review.
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Europe/London"
+    # All the action updates of a week in one pull request, which the test
+    # pipeline then checks as a whole.
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+    # Commit messages in the style of the repository's history.
+    commit-message:
+      prefix: "CI"
+    open-pull-requests-limit: 5
+
+  # The crate's dependencies: Cargo.toml and the committed Cargo.lock, the
+  # build dependencies (toml and serde, which read the data at build time)
+  # and the development dependencies included.
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Europe/London"
+    # Minor and patch releases of the week together in one pull request;
+    # a major release, which may break the API or raise the minimum Rust
+    # version, in a pull request of its own so it can be judged alone.
+    groups:
+      cargo-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+    commit-message:
+      prefix: "Dependencies"
+    open-pull-requests-limit: 5

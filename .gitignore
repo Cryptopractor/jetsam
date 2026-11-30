@@ -68,3 +68,8 @@ lcov.info
 
 # The copy of the global CLAUDE.md holds personal details; never commit it.
 /CLAUDE.md
+
+# The working folders of Claude Code: worktrees of its agents, and local
+# settings that may hold personal details. Never committed.
+/.claude/worktrees/
+/.claude/settings.local.json
