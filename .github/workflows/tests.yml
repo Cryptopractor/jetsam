@@ -74,7 +74,7 @@ jobs:
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ matrix.rust }}
-          components: ${{ matrix.rust == 'stable' && 'clippy' || '' }}
+          components: ${{ matrix.rust == 'stable' && 'clippy, llvm-tools-preview' || '' }}
       - name: Cache the build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -90,6 +90,18 @@ jobs:
         run: |
           cargo clippy --locked --all-targets -- -D warnings
           cargo clippy --locked --all-targets --no-default-features -- -D warnings
+      # Coverage on the platform itself: code that only Linux or only
+      # Windows compiles (the mount IDs of Linux, the Windows backend) can
+      # only be measured there. Every line must be run by a test, as make
+      # check demands on macOS (the quality job measures macOS).
+      - name: Install cargo-llvm-cov
+        if: matrix.rust == 'stable' && matrix.os != 'macos-latest'
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-llvm-cov
+      - name: Coverage, every line run by a test
+        if: matrix.rust == 'stable' && matrix.os != 'macos-latest'
+        run: cargo llvm-cov --locked --all-features --show-missing-lines --fail-uncovered-lines 0
 
   python:
     name: Python ${{ matrix.python }} on ${{ matrix.os }}
@@ -110,9 +122,12 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Install the package and its test tools
         run: python -m pip install --upgrade pip && python -m pip install -e "python[dev]"
-      - name: Test
+      # Every test, with coverage: 100% of statements and branches on each
+      # platform, each measuring the lines it can run (the markers of
+      # python/tests/coverage_platforms.py say which lines run where).
+      - name: Test, with complete coverage
         working-directory: python
-        run: python -m pytest
+        run: python -m pytest --cov
       - name: Type-check (strict)
         working-directory: python
         run: python -m mypy
