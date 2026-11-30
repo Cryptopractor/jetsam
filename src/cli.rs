@@ -1357,10 +1357,17 @@ mod tests {
     #[test]
     fn invalid_values_still_decide() {
         use std::os::unix::ffi::OsStringExt;
-        let grouping = Grouping::from_variables(|name| match name {
-            "LC_ALL" => Some(OsString::from_vec(vec![0xFF])),
-            "LANG" => Some("de_DE.UTF-8".into()),
-            _ => None,
+        // LANG alone would choose German grouping; LC_ALL, set but not
+        // valid UTF-8, decides first.
+        let variables = [
+            ("LC_ALL", OsString::from_vec(vec![0xFF])),
+            ("LANG", OsString::from("de_DE.UTF-8")),
+        ];
+        let grouping = Grouping::from_variables(|name| {
+            variables
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.clone())
         });
         assert_eq!(grouping, Grouping::COMMA.in_ascii());
     }

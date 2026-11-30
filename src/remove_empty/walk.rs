@@ -235,13 +235,9 @@ pub(crate) fn resolve(path: &Path) -> Result<Target> {
     // that differently from one platform to another (macOS drops the ".."
     // against a file by text), so asking first makes every platform say
     // "not found", as the Python package does.
-    let metadata = fs::metadata(path).map_err(|cause| lstat_error(path, cause))?;
-    if !metadata.is_dir() {
-        return Err(JetsamError::NotADirectory {
-            path: path.to_path_buf(),
-            kind: FileKind::of(&metadata),
-        });
-    }
+    // A path that leads to something other than a directory is refused by
+    // open_target, which examines the target itself.
+    fs::metadata(path).map_err(|cause| lstat_error(path, cause))?;
     let canonical = fs::canonicalize(path).map_err(|cause| lstat_error(path, cause))?;
     split(&canonical).ok_or_else(|| JetsamError::Io {
         path: path.to_path_buf(),

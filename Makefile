@@ -65,12 +65,14 @@ GATES_RUST := 1.100
 # The Rust coverage gate: the number of source lines that no test runs may
 # not grow beyond this. llvm-cov counts them as it lists them under
 # --show-missing-lines (each line once), not as the "Missed Lines" column of
-# its table, which counts a line once per compiled instance. It is the count
-# measured when the gate was last verified (on macOS, with GATES_RUST: 25 of
-# 2,512 lines); lower it whenever tests cover more, and never raise it
+# its table, which counts a line once per compiled instance. The project's
+# standard is complete coverage, and the gate holds it: no line goes
+# untested (measured on macOS with GATES_RUST on 30th November 2026, when the
+# lines left by the hostile review were covered or removed). Code that only
+# another platform compiles is measured where it is compiled. Never raise it
 # without a reason recorded here. The Python gate is 100% of statements and
 # branches (fail_under in python/pyproject.toml).
-RUST_UNCOVERED_LINES_MAX ?= 25
+RUST_UNCOVERED_LINES_MAX ?= 0
 
 .PHONY: all check toolchain test test-rust test-python coverage coverage-rust coverage-python \
 	lint lint-rust lint-python fmt fmt-check doc msrv data check-data publish-check help

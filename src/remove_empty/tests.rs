@@ -1032,6 +1032,43 @@ both_backends!(
     companions_are_checked_again => companion_races
 );
 
+/// A failure to look again (at a companion's file, or at a directory before
+/// its describers go) stops the removal with an I/O error naming the entry,
+/// after whatever was removed before it.
+fn second_looks_fail<B: Backend + Copy>(backend: B) {
+    // The companion's file cannot be examined: nothing has been removed.
+    let (_guard, root) = tree(&["._photo.jpg"]);
+    let failing = Faulty::new(backend).on(|op, name| {
+        (op == Op::StatAt && name == "photo.jpg").then(|| error(io::ErrorKind::PermissionDenied))
+    });
+    let result = run(&failing, &root, false, true);
+    assert!(
+        matches!(&result, Err(JetsamError::Io { path, .. }) if path.ends_with("._photo.jpg")),
+        "{result:?}"
+    );
+    assert!(root.join("._photo.jpg").exists());
+
+    // The directory cannot be listed again before its describer goes: the
+    // third listing (phase 1, phase 2, then the look before the describer).
+    let (_guard, root) = tree(&[".DS_Store", "a.temp"]);
+    let mut lists = 0;
+    let failing = Faulty::new(backend).on(move |op, _| {
+        lists += usize::from(op == Op::List);
+        (op == Op::List && lists == 3).then(|| error(io::ErrorKind::PermissionDenied))
+    });
+    let result = run(&failing, &root, false, true);
+    assert!(
+        matches!(&result, Err(JetsamError::Incomplete { removed, source })
+            if counts(*removed) == (0, 1) && matches!(**source, JetsamError::Io { .. })),
+        "{result:?}"
+    );
+    assert!(root.join(".DS_Store").exists());
+}
+both_backends!(
+    /// Failures of the second looks are reported.
+    second_looks_are_reported_when_they_fail => second_looks_fail
+);
+
 /// Describers go last, after the directory has been listed again: whatever
 /// arrived meanwhile is dealt with first, and a describer never goes while
 /// something it could describe is there.

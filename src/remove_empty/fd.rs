@@ -257,3 +257,24 @@ impl Backend for FdBackend {
         Some(rustix::process::geteuid().as_raw())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! Tests of the conversion of statuses that no ordinary file can give.
+
+    use super::*;
+
+    /// A type that is none of the known ones (the whiteout of a union
+    /// mount, which no ordinary user can create) is reported as Other.
+    #[test]
+    fn unknown_types_are_other() {
+        let dir =
+            rustix::fs::open(".", directory_flags(), Mode::empty()).expect("open a directory");
+        let mut stat = rustix::fs::fstat(&dir).expect("fstat");
+        // The type bits of S_IFWHT, the whiteout of the BSDs and macOS.
+        let type_mask: rustix::fs::RawMode = 0o170_000;
+        let whiteout: rustix::fs::RawMode = 0o160_000;
+        stat.st_mode = (stat.st_mode & !type_mask) | whiteout;
+        assert_eq!(meta_of(&stat).kind, FileKind::Other);
+    }
+}

@@ -233,6 +233,10 @@ mod tests {
             NonJunkReason::Unsafe(leaked).to_string(),
             "file name \".DS_Store\" lists it as os-metadata, but not as safe to delete"
         );
+        assert_eq!(
+            NonJunkReason::InsideUnsafe(leaked).to_string(),
+            "it lies inside a directory listed as not safe to delete (file name \".DS_Store\")"
+        );
     }
 
     /// Errors name their path and, for I/O errors, keep the cause as the

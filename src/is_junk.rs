@@ -195,26 +195,27 @@ impl FileKind {
         if file_type.is_file() {
             return Self::RegularFile;
         }
-        // The special files of Unix.
+        // The special files of Unix, in a table: the first test that holds
+        // names the kind. Only exotic objects (union-mount whiteouts), which
+        // no ordinary user can create, pass none of them, and are Other.
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileTypeExt;
-            if file_type.is_fifo() {
-                return Self::Fifo;
-            }
-            if file_type.is_socket() {
-                return Self::Socket;
-            }
-            if file_type.is_char_device() {
-                return Self::CharDevice;
-            }
-            if file_type.is_block_device() {
-                return Self::BlockDevice;
-            }
+            let special = [
+                (file_type.is_fifo(), Self::Fifo),
+                (file_type.is_socket(), Self::Socket),
+                (file_type.is_char_device(), Self::CharDevice),
+                (file_type.is_block_device(), Self::BlockDevice),
+            ];
+            special
+                .iter()
+                .find(|(holds, _)| *holds)
+                .map_or(Self::Other, |&(_, kind)| kind)
         }
-        // Only exotic objects (union-mount whiteouts) get here; no ordinary
-        // user can create one, so no test reaches this line.
-        Self::Other
+        #[cfg(not(unix))]
+        {
+            Self::Other
+        }
     }
 
     /// The name of the kind in words, such as `"symbolic link"`.
@@ -420,19 +421,31 @@ fn folder_of(path: &Path) -> &Path {
 /// or any entry still in it, cannot be read: callers then keep whatever
 /// they were settling, which is the safe outcome.
 fn listing(dir: &Path) -> Option<Vec<(Vec<u8>, FileKind)>> {
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(dir).ok()? {
-        let entry = entry.ok()?;
-        // DirEntry::metadata never follows a symbolic link.
-        let kind = match entry.metadata() {
+    // DirEntry::metadata never follows a symbolic link.
+    let entries = fs::read_dir(dir)
+        .ok()?
+        .map(|entry| entry.map(|entry| (entry.file_name(), entry.metadata())));
+    collect_listing(entries)
+}
+
+/// Gathers the stored names and kinds of the entries of a listing, each
+/// given as its name and the result of reading its metadata: `None` if the
+/// listing, or the metadata of an entry still there, cannot be read; an
+/// entry gone since the folder was read no longer counts.
+fn collect_listing(
+    entries: impl Iterator<Item = io::Result<(OsString, io::Result<fs::Metadata>)>>,
+) -> Option<Vec<(Vec<u8>, FileKind)>> {
+    let mut listed = Vec::new();
+    for entry in entries {
+        let (name, metadata) = entry.ok()?;
+        let kind = match metadata {
             Ok(metadata) => FileKind::of(&metadata),
-            // Gone since the folder was read: it no longer counts.
             Err(cause) if cause.kind() == io::ErrorKind::NotFound => continue,
             Err(_) => return None,
         };
-        entries.push((entry.file_name().as_encoded_bytes().to_vec(), kind));
+        listed.push((name.as_encoded_bytes().to_vec(), kind));
     }
-    Some(entries)
+    Some(listed)
 }
 
 /// Whether the folder `dir` stores an entry named exactly `name`.
@@ -450,6 +463,18 @@ fn stored_exactly(dir: &Path, name: &[u8]) -> bool {
 /// is there keeps the companion, which would otherwise lose that thing's
 /// metadata.
 fn resolve_companion(path: &Path, rule: &'static Rule) -> NameVerdict {
+    resolve_companion_with(path, rule, |own| fs::symlink_metadata(own))
+}
+
+/// [`resolve_companion`], reading the status of the accompanied file with
+/// `lstat` (the tests pass a failing one: a file that is there but cannot
+/// be examined is impossible to stage on a real file system while its
+/// companion, in the same folder, can be).
+fn resolve_companion_with(
+    path: &Path,
+    rule: &'static Rule,
+    lstat: impl Fn(&Path) -> io::Result<fs::Metadata>,
+) -> NameVerdict {
     let kept = NameVerdict::Companion(rule);
     // classify_bytes only returns Companion for a name with a valid target,
     // so the target is always found; the default is never used but keeps
@@ -458,7 +483,7 @@ fn resolve_companion(path: &Path, rule: &'static Rule) -> NameVerdict {
     let target = companion_target(rule, name).unwrap_or_default();
     let own_name = name_from_bytes(target);
     let own = path.with_file_name(&own_name);
-    let disposable = match fs::symlink_metadata(&own) {
+    let disposable = match lstat(&own) {
         // Gone: the companion describes nothing any more.
         Err(cause)
             if matches!(
@@ -532,29 +557,22 @@ fn resolve_describer(path: &Path, rule: &'static Rule) -> NameVerdict {
     }
 }
 
-/// The name by which the file at `path` is to be judged: the name the file
-/// system stores for it.
+/// The name by which the file at `path` is to be judged on Windows: the
+/// name the file system stores for it.
 ///
-/// On Windows the path given may reach a file under another name: Win32
-/// strips trailing dots and spaces from the last component, and resolves
-/// 8.3 short names (`INDEX~1.TMP` for `index.tmpl`). The stored name is
-/// read back from the final path of the open file; if it cannot be, `None`
-/// keeps the file (the safe outcome). Elsewhere the name given is the name
-/// stored, as far as the rules are concerned.
+/// The path given may reach a file under another name: Win32 strips
+/// trailing dots and spaces from the last component, and resolves 8.3
+/// short names (`INDEX~1.TMP` for `index.tmpl`). The stored name is read
+/// back from the final path of the open file (canonicalize asks for it with
+/// `GetFinalPathNameByHandleW`); if it cannot be, `None` keeps the file (the
+/// safe outcome). Elsewhere the name given is the name stored, as far as
+/// the rules are concerned.
+#[cfg(windows)]
 fn judged_name(path: &Path) -> Option<OsString> {
-    #[cfg(windows)]
-    {
-        // canonicalize opens the file and asks for its final path
-        // (GetFinalPathNameByHandleW), which holds the stored long name.
-        fs::canonicalize(path)
-            .ok()?
-            .file_name()
-            .map(ToOwned::to_owned)
-    }
-    #[cfg(not(windows))]
-    {
-        path.file_name().map(ToOwned::to_owned)
-    }
+    fs::canonicalize(path)
+        .ok()?
+        .file_name()
+        .map(ToOwned::to_owned)
 }
 
 /// Classifies the file at `path`, without following symbolic links, and
@@ -574,9 +592,14 @@ pub fn classify(path: impl AsRef<Path>) -> Result<NameVerdict> {
     let metadata = fs::symlink_metadata(path).map_err(|cause| lstat_error(path, cause))?;
     match FileKind::of(&metadata) {
         FileKind::RegularFile => {
+            // On Windows the stored name may be unknowable; the file is then
+            // kept. Elsewhere a regular file always has a last component.
+            #[cfg(windows)]
             let Some(name) = judged_name(path) else {
                 return Ok(NameVerdict::Unlisted);
             };
+            #[cfg(not(windows))]
+            let name = path.file_name().unwrap_or_default().to_owned();
             // Settling looks beside the file under the name it is judged by.
             let path = path.with_file_name(&name);
             Ok(match classify_name(&name) {
@@ -737,6 +760,69 @@ mod tests {
     fn names_round_trip_through_bytes() {
         assert_eq!(name_from_bytes(b"photo.jpg"), OsString::from("photo.jpg"));
         assert_eq!(name_from_bytes(b""), OsString::new());
+    }
+
+    /// A listing gives up on an entry it cannot read, skips one that has
+    /// gone, and fails as a whole if the listing itself fails.
+    #[test]
+    fn listings_fail_closed() {
+        let gone = (
+            OsString::from("gone"),
+            Err(io::Error::from(io::ErrorKind::NotFound)),
+        );
+        assert_eq!(collect_listing([Ok(gone)].into_iter()), Some(Vec::new()));
+        let unreadable = (
+            OsString::from("x"),
+            Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        );
+        assert_eq!(collect_listing([Ok(unreadable)].into_iter()), None);
+        let failed: io::Result<(OsString, io::Result<fs::Metadata>)> =
+            Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert_eq!(collect_listing([failed].into_iter()), None);
+        let here = (OsString::from("here"), fs::symlink_metadata("."));
+        assert_eq!(
+            collect_listing([Ok(here)].into_iter()),
+            Some(vec![(b"here".to_vec(), FileKind::Directory)])
+        );
+    }
+
+    /// A companion whose file is there but cannot be examined is kept.
+    #[test]
+    fn companions_of_unreadable_files_are_kept() {
+        let rule = classify_name("._photo.jpg")
+            .rule()
+            .expect("a companion rule");
+        assert!(rule.companion);
+        let verdict = resolve_companion_with(Path::new("d/._photo.jpg"), rule, |_| {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        });
+        assert_eq!(verdict, NameVerdict::Companion(rule));
+    }
+
+    /// A describer whose folder can be searched but not listed is kept:
+    /// nothing can be known about what it describes.
+    #[cfg(unix)]
+    #[test]
+    fn describers_of_unlistable_folders_are_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        // The superuser lists every folder, and so finds the describer alone
+        // in it: junk. Anyone else cannot list it, and keeps the describer.
+        let kept = !rustix::process::geteuid().is_root();
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let folder = dir.path().join("f");
+        fs::create_dir(&folder).expect("create a folder");
+        let store = folder.join(".DS_Store");
+        fs::write(&store, b"").expect("create a describer");
+        // Search but not read: the describer can be examined, its folder not
+        // listed. The permission is restored before any assertion can fail.
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o111)).expect("chmod 111");
+        let verdict = classify(&store);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        assert_eq!(
+            matches!(verdict, Ok(NameVerdict::Describer(_))),
+            kept,
+            "{verdict:?}"
+        );
     }
 
     /// A bare name lives in the current directory.
