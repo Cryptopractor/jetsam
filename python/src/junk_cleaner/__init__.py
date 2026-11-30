@@ -50,10 +50,15 @@ from ._is_junk import (
     is_junk_file,
     is_junk_name,
 )
+from ._remove_empty import RemoveOutcome, check_removable, remove_empty_dir
 from .exceptions import (
+    ContainsNonJunkError,
     DataError,
+    IncompleteRemovalError,
     JunkCleanerError,
     JunkCleanerIOError,
+    NonJunkReason,
+    NotADirectoryError,  # The brief's name; it also subclasses the built-in.
     NotAFileError,
     PathNotFoundError,
 )
@@ -62,17 +67,23 @@ __version__ = "0.1.0"
 
 __all__ = [
     "Category",
+    "ContainsNonJunkError",
     "DataError",
     "FileKind",
+    "IncompleteRemovalError",
     "JunkCleanerError",
     "JunkCleanerIOError",
     "NameVerdict",
+    "NonJunkReason",
+    "NotADirectoryError",
     "NotAFileError",
     "PathNotFoundError",
+    "RemoveOutcome",
     "Rule",
     "RuleKind",
     "Verdict",
     "__version__",
+    "check_removable",
     "classify",
     "classify_name",
     "extensions",
@@ -82,4 +93,5 @@ __all__ = [
     "is_junk_file",
     "is_junk_name",
     "patterns",
+    "remove_empty_dir",
 ]

@@ -120,7 +120,7 @@ def _kind_of(status: os.stat_result) -> FileKind:
     if stat.S_ISLNK(status.st_mode):
         return FileKind.SYMLINK
     # st_file_attributes exists only on Windows.
-    if getattr(status, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+    if (getattr(status, "st_file_attributes", 0) or 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         return FileKind.REPARSE_POINT
     for test, kind in _KIND_TESTS:
         if test(status.st_mode):

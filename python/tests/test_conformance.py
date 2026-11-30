@@ -35,7 +35,7 @@ from typing import Any
 
 import pytest
 
-from junk_cleaner import classify_name
+from junk_cleaner import ContainsNonJunkError, classify_name, remove_empty_dir
 
 HERE = Path(__file__).resolve().parent
 #: The canonical file, when the tests run from a repository checkout.
@@ -68,3 +68,30 @@ def test_names_classify_as_specified(case: dict[str, str]) -> None:
         None if rule is None else rule.key,
     )
     assert actual == (case["verdict"], case.get("rule"), case.get("key"))
+
+
+@pytest.mark.parametrize("case", CONFORMANCE["tree"], ids=lambda case: case["description"])
+def test_trees_remove_as_specified(case: dict[str, Any], tmp_path: Path) -> None:
+    """Every tree is removed, or refused untouched, exactly as the file says."""
+    root = tmp_path / "t"
+    root.mkdir()
+    for entry in case["entries"]:
+        path = root / entry.rstrip("/")
+        if entry.endswith("/"):
+            path.mkdir(parents=True, exist_ok=True)
+        else:
+            path.write_bytes(b"")
+    if case["expect"] == "removed":
+        outcome = remove_empty_dir(root, recursive=case["recursive"])
+        assert (outcome.directories_removed, outcome.files_removed) == (
+            case["directories"],
+            case["files"],
+        )
+        assert not root.exists()
+        return
+    with pytest.raises(ContainsNonJunkError) as caught:
+        remove_empty_dir(root, recursive=case["recursive"])
+    entry = Path(caught.value.path).relative_to(root).as_posix()
+    assert (entry, caught.value.reason.value) == (case["entry"], case["reason"])
+    for listed in case["entries"]:
+        assert (root / listed.rstrip("/")).exists(), "a refused tree must be untouched"

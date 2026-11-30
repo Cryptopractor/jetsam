@@ -112,8 +112,9 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-# Tests use assert, magic values and private names by design.
-"tests/**" = ["S101", "PLR2004", "SLF001", "D", "ANN", "FBT"]
+# Tests use assert, magic values and private names by design, and take as
+# many fixtures and parameters as a case needs.
+"tests/**" = ["S101", "PLR2004", "SLF001", "D", "ANN", "FBT", "PLR0913", "PLR0917"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
