@@ -230,8 +230,15 @@ name = "THUMBS.DB"
 verdict = "unlisted"
 
 [[name]]
-name = "Desktop.ini"
+name = "DESKTOP.INI"
 verdict = "unlisted"
+
+# Windows writes both spellings, so both are listed.
+[[name]]
+name = "Desktop.ini"
+verdict = "junk"
+rule = "filename"
+key = "Desktop.ini"
 
 # An exact name outranks the pattern "*.swp" that also matches it.
 [[name]]
@@ -939,3 +946,69 @@ recursive = false
 expect = "removed"
 directories = 1
 files = 1
+
+# Candidates of the hostile review: a sample of each kind.
+
+[[name]]
+name = "movie.mkv.!ut"
+verdict = "junk"
+rule = "pattern"
+key = "*.!ut"
+
+[[name]]
+name = ".goutputstream-AB12CD"
+verdict = "unsafe"
+rule = "pattern"
+key = ".goutputstream-*"
+
+[[name]]
+name = "project.tsbuildinfo"
+verdict = "junk"
+rule = "extension"
+key = "tsbuildinfo"
+
+[[name]]
+name = "main.pyc"
+verdict = "unsafe"
+rule = "extension"
+key = "pyc"
+
+[[name]]
+name = "pspbrwse.jbf"
+verdict = "junk"
+rule = "filename"
+key = "pspbrwse.jbf"
+
+[[dirname]]
+name = "__pycache__"
+verdict = "junk"
+rule = "directory"
+key = "__pycache__"
+
+[[dirname]]
+name = "$RECYCLE.BIN"
+verdict = "unsafe"
+rule = "directory"
+key = "$RECYCLE.BIN"
+
+[[dirname]]
+name = ".ipynb_checkpoints"
+verdict = "unsafe"
+rule = "directory"
+key = ".ipynb_checkpoints"
+
+[[tree]]
+description = "A bytecode cache folder is removed whole, whatever it holds."
+entries = ["__pycache__/", "__pycache__/module.cpython-312.pyc"]
+recursive = false
+expect = "removed"
+directories = 2
+files = 1
+
+[[tree]]
+description = "A folder of notebook checkpoints stops the removal: it holds earlier versions of notebooks."
+entries = [".ipynb_checkpoints/", ".ipynb_checkpoints/analysis-checkpoint.ipynb"]
+recursive = true
+expect = "contains-non-junk"
+entry = ".ipynb_checkpoints"
+reason = "unsafe"

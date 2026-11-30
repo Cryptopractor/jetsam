@@ -1418,3 +1418,664 @@ note = "iCloud Drive placeholder .NAME.icloud of a document not downloaded (macO
 # review: added on 30th November 2026 after the hostile review.
 # confidence: high
 # evidence: https://eclecticlight.co/2023/10/25/macos-sonoma-has-changed-icloud-drive-radically/ ; https://mjtsai.com/blog/2015/07/15/how-icloud-drive-deletes-your-files-without-warning
+
+# --- Candidates of the hostile review of 30th November 2026 --------------------
+#
+# Proposed by researchers who searched every common meaning of each name,
+# and verified independently; safe only where every verifier agreed.
+
+[[entry]]
+ext = "opdownload"
+category = "download"
+safe = true
+note = "Opera partial download, renamed to its real name when the download completes; the file can be fetched again, and no other use of the extension is known."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://fileinfo.com/extension/opdownload ; https://www.file-extensions.org/extension/opdownload ; https://filext.com/file-extension/OPDOWNLOAD
+
+[[entry]]
+ext = "fdmdownload"
+category = "download"
+safe = true
+note = "Free Download Manager 5 and later partial download; the extension is removed when the download completes, and the file can be fetched again."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://fileinfo.com/extension/fdmdownload ; https://filext.com/file-extension/FDMDOWNLOAD
+
+[[entry]]
+ext = "aria2"
+category = "download"
+safe = false
+note = "aria2 (and uGet with its aria2 plug-in) control file holding the progress of an unfinished download; deleted on completion, so a leftover only loses the ability to resume."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/aria2 ; https://www.file-extensions.org/extension/aria2 ; https://aria2.github.io/manual/en/html/aria2c.html ; https://raw.githubusercontent.com/aria2/aria2/master/src/RequestGroup.cc
+
+[[entry]]
+ext = "ytdl"
+category = "download"
+safe = true
+note = "youtube-dl and yt-dlp fragment-progress file (NAME.ytdl, JSON) used to resume a fragmented download; deleted on completion, so a leftover only loses the ability to resume."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://fileinfo.com/extension/ytdl ; https://raw.githubusercontent.com/yt-dlp/yt-dlp/master/yt_dlp/downloader/fragment.py ; https://raw.githubusercontent.com/yt-dlp/yt-dlp/master/yt_dlp/downloader/common.py ; https://raw.githubusercontent.com/yt-dlp/yt-dlp/master/yt_dlp/downloader/hls.py
+
+[[entry]]
+ext = "incomplete"
+category = "download"
+safe = true
+note = "Homebrew partial download in its download cache (NAME.incomplete); brew cleanup deletes such files itself, and the download can be fetched again."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://raw.githubusercontent.com/Homebrew/brew/HEAD/Library/Homebrew/cleanup.rb ; https://fileinfo.com/extension/incomplete ; https://raw.githubusercontent.com/Homebrew/brew/HEAD/Library/Homebrew/download_strategy/abstract_file_download_strategy.rb ; https://raw.githubusercontent.com/huggingface/huggingface_hub/main/src/huggingface_hub/file_download.py
+
+[[entry]]
+ext = "conda_trash"
+category = "temp"
+safe = true
+note = "File that conda could not delete because it was in use (usually on Windows) and renamed to NAME.conda_trash; conda deletes these files itself on a later run."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://raw.githubusercontent.com/conda/conda/main/conda/gateways/disk/delete.py ; https://raw.githubusercontent.com/conda/conda/main/conda/cli/main_clean.py
+
+[[entry]]
+ext = "lastupdated"
+category = "cache"
+safe = true
+note = "Maven Resolver marker (NAME.lastUpdated) recording a failed download in the local repository; deleting it only makes Maven try the download again, as mvn -U does."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://howtodoinjava.com/maven/remove-all-corrupt-jars ; https://raw.githubusercontent.com/apache/maven-resolver/maven-resolver-1.9.x/maven-resolver-impl/src/main/java/org/eclipse/aether/internal/impl/DefaultUpdateCheckManager.java ; https://raw.githubusercontent.com/apache/maven-resolver/maven-resolver-1.9.x/maven-resolver-impl/src/main/java/org/eclipse/aether/internal/impl/DefaultTrackingFileManager.java ; https://raw.githubusercontent.com/apache/maven-resolver/master/maven-resolver-impl/src/main/java/org/eclipse/aether/internal/impl/DefaultUpdateCheckManager.java
+
+[[entry]]
+ext = "tsbuildinfo"
+category = "build-artifact"
+safe = true
+note = "TypeScript incremental build information (tsconfig.tsbuildinfo) written by tsc --incremental and tsc --build; deleting it only makes the next build a full one."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://www.typescriptlang.org/tsconfig/tsBuildInfoFile.html ; https://www.typescriptlang.org/docs/handbook/project-references.html ; https://github.com/microsoft/TypeScript/issues/62565
+
+[[entry]]
+ext = "fdb_latexmk"
+category = "build-artifact"
+safe = true
+note = "latexmk database of the source files of a LaTeX document; latexmk -c deletes it as regeneratable and writes it again on the next run."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://mirrors.ctan.org/support/latexmk/latexmk.txt ; https://filext.com/file-extension/FDB_LATEXMK ; https://file.org/extension/fdb_latexmk ; https://ctan.math.illinois.edu/support/latexmk/latexmk.txt
+
+[[entry]]
+ext = "dblite"
+category = "build-artifact"
+safe = true
+note = "SCons build-signature database (.sconsign.dblite) in the custom SCons.dblite format; deleting it only makes the next build rebuild every target."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://scons.org/doc/production/HTML/scons-man.html ; https://filext.com/file-extension/DBLITE ; https://www.scons.org/doc/latest/HTML/scons-api/_modules/SCons/dblite/ ; https://stackoverflow.com/questions/12867783/what-is-the-file-sconsign-dblite-for
+
+[[entry]]
+ext = "xcuserstate"
+category = "os-metadata"
+safe = true
+note = "Xcode per-user interface state (UserInterfaceState.xcuserstate: open files, cursor positions); Xcode regenerates it, losing only that layout."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://fileinfo.com/extension/xcuserstate ; https://www.file-extensions.org/extension/xcuserstate ; https://developer.apple.com/forums/thread/788620
+
+[[entry]]
+ext = "identcache"
+category = "cache"
+safe = true
+note = "RAD Studio (Delphi, C++Builder) identifier cache used for refactoring, written beside a project; regenerated by the IDE and treated as disposable by delphi-clean."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://gabrielmoraru.com/how-to-prevent-delphi-from-generating-bpl-identcache-and-local-files/ ; https://ideasawakened.com/post/delphi-clean-for-rad-studio ; https://docwiki.embarcadero.com/RADStudio/Athens/en/File_Extensions_of_Files_Generated_by_RAD_Studio ; https://www.file-extensions.org/extension/identcache
+
+[[entry]]
+ext = "ipch"
+category = "cache"
+safe = true
+note = "Visual C++ IntelliSense precompiled header in the ipch folder; Visual Studio rebuilds it as needed, and no other use of the extension is known."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://fileinfo.com/extension/ipch ; https://www.file-extensions.org/extension/ipch ; https://learn.microsoft.com/en-us/answers/questions/1034528/visual-studio-spawning-massive-amount-of-ipch-file ; https://www.zabkat.com/blog/cleanup-visual-studio-project.htm
+
+[[entry]]
+ext = "ilk"
+category = "build-artifact"
+safe = true
+note = "Visual C++ incremental link database; when it is missing, LINK performs a full link and creates a new one (Microsoft /INCREMENTAL documentation)."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://learn.microsoft.com/en-us/cpp/build/reference/incremental-link-incrementally ; https://fileinfo.com/extension/ilk ; https://www.file-extensions.org/extension/ilk ; https://learn.microsoft.com/en-us/cpp/build/reference/dot-ilk-files-as-linker-input
+
+[[entry]]
+ext = "iobj"
+category = "build-artifact"
+safe = true
+note = "Visual C++ intermediate object of incremental link-time code generation (/LTCG:INCREMENTAL); a build intermediate that the next link recreates."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://www.file-extensions.org/extension/iobj ; https://learn.microsoft.com/en-us/cpp/build/reference/ltcg-link-time-code-generation ; https://www.file-extensions.org/extension/ipdb ; https://learn.microsoft.com/en-us/cpp/build/reference/ltcgout
+
+[[entry]]
+ext = "lastbuildstate"
+category = "build-artifact"
+safe = true
+note = "MSBuild (Visual C++) record of the toolset and configuration of a project's last build, in its .tlog folder; deleting it only makes the next build rebuild the project."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://www.file-extensions.org/extension/lastbuildstate ; https://learn.microsoft.com/en-us/answers/questions/1195891/vs2013-projects-marked-out-of-date-caused-by-other ; https://learn.microsoft.com/en-us/answers/questions/534339/how-to-prevent-unnecessary-recompilation-of-c-stat ; https://github.com/dotnet/msbuild/issues/741
+
+[[entry]]
+ext = "gch"
+category = "build-artifact"
+safe = true
+note = "GCC precompiled header (NAME.h.gch); GCC uses it only when it is valid and otherwise reads the header itself, so deleting it only slows compilation until it is rebuilt."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://fileinfo.com/extension/gch ; https://gcc.gnu.org/onlinedocs/gcc/Precompiled-Headers.html ; https://www.file-extensions.org/extension/gch ; https://filext.com/file-extension/GCH
+
+[[entry]]
+ext = "xdv"
+category = "build-artifact"
+safe = false
+note = "XeTeX extended DVI intermediate (xelatex -no-pdf), normally turned into PDF by xdvipdfmx and regenerated from the .tex source; no other use is known."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://www.file-extensions.org/extension/xdv ; https://fileinfo.com/extension/xdv ; https://file.org/extension/xdv ; https://github.com/lorf/csr-spi-ftdi
+
+[[entry]]
+ext = "pek"
+category = "cache"
+safe = true
+note = "Adobe peak (waveform display) file in the media cache of Premiere Pro, After Effects and Audition; it holds no audio and is regenerated when needed."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://fileinfo.com/extension/pek ; https://www.file-extensions.org/extension/pek ; https://filext.com/file-extension/PEK ; https://pronom.nationalarchives.gov.uk/fmt/1053
+
+[[entry]]
+ext = "sfap0"
+category = "cache"
+safe = true
+note = "VEGAS Pro and Sound Forge audio proxy (NAME.sfap0) beside the source media or nested project; an intermediate that the program recreates, with no other known use."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://fileinfo.com/extension/sfap0 ; https://www.file-extensions.org/extension/sfap0 ; https://www.manualslib.com/manual/583838/Sony-Pro-10.html?page=319 ; https://www.manualslib.com/manual/583838/Sony-Pro-10.html?page=76
+
+[[entry]]
+ext = "sfvp0"
+category = "cache"
+safe = true
+note = "VEGAS Pro video proxy (NAME.sfvp0) beside the original clip; used only for draft and preview playback, never for rendering, and recreated by Create Video Proxy."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://cdn.borisfx.com/borisfx/Documentation/vegas/2026/en/content/topics/5-preview/creating_intermediate_files.htm ; https://fileinfo.com/extension/sfvp0 ; https://www.dvinfo.net/forum/what-happens-vegas/511768-vegas-pro-12-0-question-about-proxy-files.html ; https://www.file-extensions.org/extension/sfvp0
+
+[[entry]]
+ext = "dxvk-cache"
+category = "cache"
+safe = true
+note = "DXVK 1.x (Wine, Proton) pipeline state cache (GAME.dxvk-cache) beside a game; rebuilt while the game is played, at the cost of some shader stutter."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://raw.githubusercontent.com/doitsujin/dxvk/v1.10.3/README.md ; https://filext.com/file-extension/DXVK-CACHE ; https://raw.githubusercontent.com/doitsujin/dxvk/master/README.md ; https://github.com/doitsujin/dxvk/issues/764
+
+[[entry]]
+ext = "cache-2"
+category = "cache"
+safe = true
+note = "Fontconfig font cache (cache format 2, fontconfig 2.4 to 2.7); regenerated automatically when missing, and fc-cache -r erases all such files itself."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://gitlab.freedesktop.org/fontconfig/fontconfig/-/raw/2.4.2/fontconfig/fontconfig.h ; https://gitlab.freedesktop.org/fontconfig/fontconfig/-/raw/2.7.3/fontconfig/fontconfig.h ; https://manpages.debian.org/bookworm/fontconfig/fc-cache.1.en.html ; https://www.freedesktop.org/software/fontconfig/fontconfig-user.html
+
+[[entry]]
+ext = "cache-4"
+category = "cache"
+safe = true
+note = "Fontconfig font cache (cache format 4, fontconfig 2.11.0 and 2.11.1); regenerated automatically when missing, and fc-cache -r erases all such files itself."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://gitlab.freedesktop.org/fontconfig/fontconfig/-/raw/2.11.1/fontconfig/fontconfig.h ; https://manpages.debian.org/bookworm/fontconfig/fc-cache.1.en.html ; https://gitlab.freedesktop.org/fontconfig/fontconfig/-/raw/2.11.0/fontconfig/fontconfig.h ; https://gitlab.freedesktop.org/fontconfig/fontconfig/-/raw/2.11.1/src/fccache.c
+
+[[entry]]
+ext = "cache-5"
+category = "cache"
+safe = true
+note = "Fontconfig font cache (cache format 5, fontconfig development releases 2.11.91 to 2.11.93); regenerated automatically when missing."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://gitlab.freedesktop.org/fontconfig/fontconfig/-/raw/2.11.92/fontconfig/fontconfig.h ; https://gitlab.freedesktop.org/fontconfig/fontconfig/-/raw/2.11.91/fontconfig/fontconfig.h ; https://gitlab.freedesktop.org/fontconfig/fontconfig/-/raw/2.11.93/fontconfig/fontconfig.h ; https://gitlab.freedesktop.org/fontconfig/fontconfig/-/raw/2.11.0/fontconfig/fontconfig.h
+
+[[entry]]
+ext = "cache-6"
+category = "cache"
+safe = true
+note = "Fontconfig font cache (cache format 6, fontconfig 2.11.94); regenerated automatically when missing, and fc-cache -r erases all such files itself."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://gitlab.freedesktop.org/fontconfig/fontconfig/-/raw/2.11.94/fontconfig/fontconfig.h ; https://gitlab.freedesktop.org/fontconfig/fontconfig/-/raw/2.11.95/fontconfig/fontconfig.h ; https://launchpad.net/ubuntu/xenial/+source/fontconfig ; https://manpages.debian.org/bookworm/fontconfig/fc-cache.1.en.html
+
+[[entry]]
+ext = "cache-7"
+category = "cache"
+safe = true
+note = "Fontconfig font cache (cache format 7, fontconfig 2.11.95 to 2.13.94); regenerated automatically when missing, and fc-cache -r erases all such files itself."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://gitlab.freedesktop.org/fontconfig/fontconfig/-/raw/2.13.1/fontconfig/fontconfig.h ; https://manpages.debian.org/bookworm/fontconfig/fc-cache.1.en.html ; https://gitlab.freedesktop.org/fontconfig/fontconfig/-/raw/2.11.95/fontconfig/fontconfig.h ; https://gitlab.freedesktop.org/fontconfig/fontconfig/-/raw/2.13.94/fontconfig/fontconfig.h
+
+[[entry]]
+ext = "cache-8"
+category = "cache"
+safe = true
+note = "Fontconfig font cache (cache format 8, fontconfig 2.13.95 to 2.14); regenerated automatically when missing, and fc-cache -r erases all such files itself."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://gitlab.freedesktop.org/fontconfig/fontconfig/-/raw/2.14.2/fontconfig/fontconfig.h ; https://www.freedesktop.org/software/fontconfig/fontconfig-user.html ; https://gitlab.freedesktop.org/fontconfig/fontconfig/-/raw/2.13.95/fontconfig/fontconfig.h ; https://manpages.debian.org/bookworm/fontconfig/fc-cache.1.en.html
+
+[[entry]]
+ext = "cache-9"
+category = "cache"
+safe = true
+note = "Fontconfig font cache (cache format 9, fontconfig 2.15 to 2.17); regenerated automatically when missing, and fc-cache -r erases all such files itself."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://gitlab.freedesktop.org/fontconfig/fontconfig/-/raw/2.16.0/fontconfig/fontconfig.h ; https://gitlab.freedesktop.org/fontconfig/fontconfig/-/raw/2.17.1/meson.build ; https://gitlab.freedesktop.org/fontconfig/fontconfig/-/raw/main/meson.build ; https://gitlab.freedesktop.org/fontconfig/fontconfig/-/raw/2.15.0/fontconfig/fontconfig.h
+
+[[entry]]
+ext = "asd"
+category = "temp"
+safe = false
+note = "Word AutoRecover snapshot of an open document, possibly the only copy of unsaved work; Ableton Live .asd analysis files also keep the warp markers and clip settings a user made."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/asd ; https://learn.microsoft.com/en-us/office/troubleshoot/word/recover-lost-unsaved-corrupted-document ; https://www.ableton.com/en/live-manual/12/managing-files-and-sets/
+
+[[entry]]
+ext = "cache"
+category = "cache"
+safe = false
+note = "Generic cache, usually rebuildable; but /etc/ld.so.cache and the gdk-pixbuf loaders.cache are .cache files too, and without them programs cannot find libraries or load images."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/cache ; https://man7.org/linux/man-pages/man8/ld.so.8.html ; https://man7.org/linux/man-pages/man8/ldconfig.8.html ; https://bugs.launchpad.net/bugs/1611505
+
+[[entry]]
+ext = "o"
+category = "build-artifact"
+safe = false
+note = "Compiled object file, usually rebuilt by make; but C toolchains ship crt1.o, crti.o and crtbegin.o, without which the compiler cannot link any program."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://packages.debian.org/bookworm/amd64/libc6-dev/filelist ; https://packages.debian.org/bookworm/amd64/libgcc-12-dev/filelist ; https://learn.microsoft.com/en-us/cpp/build/reference/file-types-created-for-visual-cpp-projects ; https://fileinfo.com/extension/o
+
+[[entry]]
+ext = "obj"
+category = "build-artifact"
+safe = false
+note = "Visual C++ object file, rebuilt by a build; but .obj is chiefly the Wavefront 3D model format of Blender, Maya and 3ds Max, which is user content."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/obj ; https://learn.microsoft.com/en-us/cpp/build/reference/file-types-created-for-visual-cpp-projects ; https://www.loc.gov/preservation/digital/formats/fdd/fdd000507.shtml
+
+[[entry]]
+ext = "pch"
+category = "build-artifact"
+safe = false
+note = "Visual C++ precompiled header, rebuilt by a build; but Xcode prefix headers (NAME-Prefix.pch) are source code, and MSC Nastran writes its punch output as .pch."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/pch ; https://learn.microsoft.com/en-us/cpp/build/reference/file-types-created-for-visual-cpp-projects
+
+[[entry]]
+ext = "idb"
+category = "build-artifact"
+safe = false
+note = "Visual C++ minimal-rebuild state, rebuilt by a build; but .idb is also the IDA Pro database that holds the whole of a reverse engineer's analysis."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/idb ; https://learn.microsoft.com/en-us/cpp/build/reference/file-types-created-for-visual-cpp-projects ; https://docs.hex-rays.com/archive/database-conversion-from-idb-to-i64
+
+[[entry]]
+ext = "sdf"
+category = "cache"
+safe = false
+note = "Visual C++ 2010 IntelliSense database; but .sdf is also SQL Server Compact databases, Autodesk spatial data, chemical structure-data files and game maps."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/sdf ; https://www.zabkat.com/blog/cleanup-visual-studio-project.htm ; https://www.file-extensions.org/extension/sdf ; https://devblogs.microsoft.com/cppblog/intellisensebrowsing-options-in-vc-2010
+
+[[entry]]
+ext = "ncb"
+category = "cache"
+safe = false
+note = "Visual C++ 6 to 2008 IntelliSense browse database, recreated by Visual Studio; but Nick-O-Matic Design Factory projects and Nikon Capture NX colour settings also use .ncb."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://www.file-extensions.org/extension/ncb ; https://fileinfo.com/extension/ncb ; https://learn.microsoft.com/en-us/previous-versions/visualstudio/visual-studio-2008/hx0cxhaw(v=vs.90) ; https://learn.microsoft.com/en-us/previous-versions/ms364071(v=vs.80)
+
+[[entry]]
+ext = "pyc"
+category = "build-artifact"
+safe = false
+note = "Python bytecode, normally rebuilt from its .py source; but Python imports a lone legacy .pyc where the source would be, so source-less distributions stop working without it."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://peps.python.org/pep-3147/ ; https://fileinfo.com/extension/pyc ; https://www.file-extensions.org/extension/pyc ; https://docs.python.org/3/library/compileall.html
+
+[[entry]]
+ext = "ldb"
+category = "lock"
+safe = false
+note = "Access lock file beside an open .mdb; but LevelDB tables (Chrome and Electron profiles, Minecraft Bedrock worlds) and Max Payne levels are .ldb, and deleting them destroys data."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/ldb ; https://www.file-extensions.org/extension/ldb ; https://dev.makerpendium.de/docs/lucifer/ldb-en.htm ; https://docs.libretro.com/library/easyrpg/
+
+[[entry]]
+ext = "db-journal"
+category = "temp"
+safe = false
+note = "SQLite rollback journal; a hot journal left by a crash is needed to roll back the interrupted transaction, and deleting it can corrupt the database."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/db-journal ; https://www.sqlite.org/tempfiles.html ; https://www.sqlite.org/howtocorrupt.html ; https://www.file-extensions.org/extension/db-journal
+
+[[entry]]
+ext = "sqlite-journal"
+category = "temp"
+safe = false
+note = "SQLite rollback journal of a database named NAME.sqlite; a hot journal left by a crash is needed for recovery, and deleting it can corrupt the database."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://www.sqlite.org/tempfiles.html ; https://www.sqlite.org/howtocorrupt.html ; https://www.file-extensions.org/extension/sqlite-journal ; https://forums.zotero.org/discussion/comment/416557/
+
+[[entry]]
+ext = "sqlite-wal"
+category = "temp"
+safe = false
+note = "SQLite write-ahead log of a database named NAME.sqlite; it holds committed transactions not yet checkpointed, so deleting it loses data and can corrupt the database."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://www.sqlite.org/tempfiles.html ; https://www.sqlite.org/howtocorrupt.html ; https://www.file-extensions.org/extension/sqlite-wal ; https://developer.apple.com/library/archive/qa/qa1809/_index.html
+
+[[entry]]
+ext = "sqlite-shm"
+category = "temp"
+safe = false
+note = "SQLite WAL shared-memory index of a database named NAME.sqlite; deleting it under a live connection can corrupt the database."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://www.sqlite.org/tempfiles.html ; https://www.sqlite.org/howtocorrupt.html ; https://www.file-extensions.org/extension/sqlite-shm ; https://sqlite.org/forum/forumpost/f97faf08ca
+
+[[entry]]
+ext = "save"
+category = "temp"
+safe = false
+note = "GNU nano emergency save of an unsaved buffer (NAME.save, nano.save) on SIGHUP or SIGTERM; .save is also The Sims 4 saved games, so both hold data found nowhere else."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/save ; https://www.file-extensions.org/extension/save ; https://git.savannah.gnu.org/cgit/nano.git/plain/src/nano.c ; https://git.savannah.gnu.org/cgit/nano.git/plain/src/files.c
+
+[[entry]]
+ext = "autosave"
+category = "temp"
+safe = false
+note = "Automatic save of unsaved work, such as the unsaved .comp project that Blackmagic Fusion keeps beside the saved one; it may be the only copy of recent changes."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/autosave ; https://www.file-extensions.org/extension/autosave ; https://raw.githubusercontent.com/qt-creator/qt-creator/master/src/plugins/coreplugin/editormanager/editormanager.cpp ; https://raw.githubusercontent.com/github/gitignore/main/Qt.gitignore
+
+[[entry]]
+ext = "asv"
+category = "temp"
+safe = false
+note = "MATLAB autosave of an unsaved M-file, kept for recovery after a crash; Photoshop also saves user Selective Color presets as .asv."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/asv ; https://www.file-extensions.org/extension/asv ; https://www.mathworks.com/help/matlab/matlab_prog/save-and-back-up-code.html ; https://quarktest.freshdesk.com/en/support/solutions/articles/35000011457-bad-file-format-70-
+
+[[entry]]
+ext = "orig"
+category = "backup"
+safe = false
+note = "Original copy kept by patch (-b, or on a mismatch), by merge tools or by hand before a change; it may be the only copy of the previous version."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/orig ; https://man7.org/linux/man-pages/man1/patch.1.html ; https://www.file-extensions.org/extension/orig ; https://git-scm.com/docs/git-mergetool
+
+[[entry]]
+ext = "rej"
+category = "temp"
+safe = false
+note = "Hunks that patch could not apply (NAME.rej); the only record of changes that still have to be applied by hand."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://man7.org/linux/man-pages/man1/patch.1.html ; https://git-scm.com/docs/git-apply ; https://www.file-extensions.org/extension/rej ; https://filext.com/file-extension/REJ
+
+[[entry]]
+ext = "rpmsave"
+category = "backup"
+safe = false
+note = "RPM copy of a configuration file that the user had modified, saved when a package upgrade or removal replaced it; the only copy of those settings."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/rpmsave ; https://raw.githubusercontent.com/rpm-software-management/rpm/master/lib/fsm.cc ; https://www.cl.cam.ac.uk/~jw35/docs/rpm_config.html
+
+[[entry]]
+ext = "pacsave"
+category = "backup"
+safe = false
+note = "pacman copy of a modified configuration file, saved when its package was removed; the only copy of the user's settings."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/pacsave ; https://gitlab.archlinux.org/pacman/pacman/-/raw/master/lib/libalpm/remove.c ; https://gitlab.archlinux.org/pacman/pacman/-/raw/master/lib/libalpm/add.c ; https://www.file-extensions.org/extension/pacsave
+
+[[entry]]
+ext = "dpkg-old"
+category = "backup"
+safe = false
+note = "dpkg copy of a configuration file that the user had modified, kept when the package's new version was installed; the only copy of those settings."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://raw.githubusercontent.com/guillemj/dpkg/main/lib/dpkg/dpkg.h ; https://raw.githubusercontent.com/guillemj/dpkg/main/src/main/configure.c ; https://manpages.debian.org/unstable/dpkg/dpkg.1.en.html ; https://raw.githubusercontent.com/guillemj/dpkg/main/src/dpkg-maintscript-helper.sh
+
+[[entry]]
+ext = "rpmnew"
+category = "temp"
+safe = false
+note = "RPM new default configuration that was not installed because the user had modified the file; it is waiting to be compared and merged."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/rpmnew ; https://www.cl.cam.ac.uk/~jw35/docs/rpm_config.html ; https://www.novell.com/documentation/opensuse103/opensuse103_reference/data/sec_rpm_pakete_verwalten.html ; https://www.mankier.com/8/rpmconf
+
+[[entry]]
+ext = "pacnew"
+category = "temp"
+safe = false
+note = "pacman new default configuration that was not installed because the user had modified the file; it is waiting to be compared and merged."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/pacnew ; https://gitlab.archlinux.org/pacman/pacman/-/raw/master/lib/libalpm/add.c ; https://gitlab.archlinux.org/pacman/pacman/-/raw/master/lib/libalpm/remove.c ; https://man.archlinux.org/man/pacman.8.en
+
+[[entry]]
+ext = "dpkg-dist"
+category = "temp"
+safe = false
+note = "dpkg new default configuration that the user chose not to install; it is kept for comparison and merging."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://raw.githubusercontent.com/guillemj/dpkg/main/lib/dpkg/dpkg.h ; https://raw.githubusercontent.com/guillemj/dpkg/main/src/main/configure.c ; https://manpages.debian.org/unstable/dpkg/dpkg.1.en.html
+
+[[entry]]
+ext = "dpkg-new"
+category = "temp"
+safe = false
+note = "dpkg new configuration file staged by an unpack and installed by dpkg --configure; deleting it after an interrupted install leaves the package unconfigured."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://raw.githubusercontent.com/guillemj/dpkg/main/src/main/configure.c ; https://raw.githubusercontent.com/guillemj/dpkg/main/lib/dpkg/dpkg.h ; https://raw.githubusercontent.com/guillemj/dpkg/main/src/main/archives.c ; https://raw.githubusercontent.com/guillemj/dpkg/main/src/dpkg-maintscript-helper.sh
+
+[[entry]]
+ext = "blend1"
+category = "backup"
+safe = false
+note = "Blender copy of the previous save of a .blend file, kept as a backup; it may be the only copy of the earlier version of a scene."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/blend1 ; https://raw.githubusercontent.com/blender/blender/main/source/blender/blenloader/intern/writefile.cc ; https://raw.githubusercontent.com/blender/blender/main/source/blender/makesdna/DNA_userdef_types.h ; https://raw.githubusercontent.com/blender/blender/main/source/blender/makesrna/intern/rna_userdef.cc
+
+[[entry]]
+ext = "aae"
+category = "os-metadata"
+safe = false
+note = "Apple Photos sidecar (IMG_NNNN.AAE) holding the edits made to a photo on an iPhone or iPad; the only record of those edits outside the device."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/aae ; https://www.file-extensions.org/extension/aae ; https://community.adobe.com/t5/after-effects/what-are-aae-files-and-how-do-i-open-them/m-p/7684794
+
+[[entry]]
+ext = "mdmp"
+category = "crash"
+safe = false
+note = "Windows minidump written after a crash, a diagnostic record found nowhere else; Mindclouds.com also saves user mind maps as .mdmp."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/mdmp ; https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/analyzing-a-user-mode-dump-file ; https://learn.microsoft.com/en-us/archive/blogs/wer/faq ; https://learn.microsoft.com/en-us/archive/blogs/tom/looking-at-crashes-that-watson-has-stored
+
+[[entry]]
+ext = "ips"
+category = "crash"
+safe = false
+note = "Apple diagnostic and crash report (iOS, iPadOS, macOS), a record found nowhere else; .ips is also IPS ROM patches and PlayStation 2 game video."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/ips ; https://developer.apple.com/tutorials/data/documentation/xcode/acquiring-crash-reports-and-diagnostic-logs.md ; https://github.com/Atmosphere-NX/Atmosphere/blob/master/docs/components/modules/loader.md
+
+[[entry]]
+ext = "td"
+category = "download"
+safe = false
+note = "Thunder (Xunlei) partial download that can be fetched again; but LLVM TableGen target-definition source files also use .td."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/td ; https://llvm.org/docs/TableGen/ProgRef.html ; https://filext.com/file-extension/TD
+
+[[entry]]
+ext = "tlog"
+category = "build-artifact"
+safe = false
+note = "MSBuild file-tracking log in an intermediate folder, rebuilt by a build; but ArduPilot ground stations record each flight's telemetry as .tlog."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://filext.com/file-extension/TLOG ; https://ardupilot.org/planner/docs/mission-planner-telemetry-logs.html ; https://learn.microsoft.com/en-us/visualstudio/ide/msbuild-logs ; https://docs.qgroundcontrol.com/master/en/qgc-user-guide/settings_view/general.html
+
+[[entry]]
+ext = "bbl"
+category = "build-artifact"
+safe = false
+note = "BibTeX or biber output, regenerated from the .bib file; but papers are often shared with only .tex and .bbl, and latexmk keeps .bbl files as precious for that reason."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://mirrors.ctan.org/support/latexmk/latexmk.txt ; https://tex.org.uk/support/latexmk/latexmk.txt ; https://info.arxiv.org/help/submit_tex.html ; https://fileinfo.com/extension/bbl
+
+[[entry]]
+ext = "sublime-workspace"
+category = "os-metadata"
+safe = false
+note = "Sublime Text project workspace state; with hot exit it also holds the contents of unsaved buffers, so it may be the only copy of unsaved work."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://forum.sublimetext.com/t/unsaved-file-buffers-wiped-when-project-workspace-file-moved/65806 ; https://fileinfo.com/extension/sublime-workspace ; https://www.sublimetext.com/docs/projects.html ; https://forum.sublimetext.com/t/workspace-is-not-saved-when-exiting-sublime-text-hot-exit-quirk/59074
+
+[[entry]]
+ext = "meta"
+category = "cache"
+safe = false
+note = "Unity asset metadata (NAME.meta) holding the asset's ID and import settings; deleting it breaks every reference to the asset in scenes and prefabs."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://docs.unity.com/en-us/engine/current/manual/assets-and-media/import-assets/asset-metadata ; https://fileinfo.com/extension/meta ; https://www.tensorflow.org/versions/r1.15/api_docs/python/tf/train/import_meta_graph ; https://docs.cloudera.com/runtime/7.2.17/data-protection/topics/hdfs-datanodes.html
+
+[[entry]]
+ext = "peak"
+category = "cache"
+safe = false
+note = "Peak (waveform display) file of Steinberg Cubase and Nuendo, Ardour and Harrison Mixbus, and Adobe Soundbooth; it holds no audio and is rebuilt on demand."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/peak ; https://www.file-extensions.org/extension/peak ; https://manual.ardour.org/working-with-sessions/cleaning_up/ ; https://manual.ardour.org/working-with-sessions/whats-in-a-session
+
+[[entry]]
+ext = "sfap1"
+category = "cache"
+safe = true
+note = "VEGAS Pro and Sound Forge audio proxy for the second audio stream of a media file; recreated as needed, like .sfap0."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://manualsdump.com/en/manuals/sony-6model/273045/375 ; https://www.file-extensions.org/extension/sfap1
+
+[[entry]]
+ext = "sfap2"
+category = "cache"
+safe = true
+note = "VEGAS Pro and Sound Forge audio proxy for the third audio stream of a media file; recreated as needed, like .sfap0."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://manualsdump.com/en/manuals/sony-6model/273045/375
+
+[[entry]]
+ext = "dctmp"
+category = "download"
+safe = true
+note = "DC++ incomplete download (NAME.TTH.dctmp) in the unfinished-downloads folder, moved into place when complete; the file can be fetched again from the hub."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://fileinfo.com/extension/dctmp ; https://dcplusplus.sourceforge.io/webhelp/settings_downloads.html ; https://www.file-extensions.org/extension/dctmp
+
+[[entry]]
+ext = "slxc"
+category = "build-artifact"
+safe = true
+note = "Simulink cache of build artifacts; MathWorks calls it a derived file that Simulink regenerates and that should not be kept under source control."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://ch.mathworks.com/help/simulink/ug/reuse-simulation-builds-for-faster-simulations.html ; https://www.file-extensions.org/extension/slxc ; https://www.mathworks.com/help/rtw/ug/simulink-cache-files-for-incremental-code-generation.html ; https://www.mathworks.com/help/plccoder/ug/simulink-cache-files-for-incremental-code-generation.html
+
+[[entry]]
+ext = "kicad_prl"
+category = "cache"
+safe = false
+note = "KiCad project local settings (layer visibility, selection filter, panel state); KiCad does not need it to load a project and recreates it."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://docs.kicad.org/8.0/en/kicad/kicad.html ; https://gitlab.com/kicad/code/kicad/-/raw/master/common/project/project_local_settings.cpp ; https://gitlab.com/kicad/code/kicad/-/raw/master/include/project/project_local_settings.h ; https://gitlab.com/kicad/code/kicad/-/raw/10.0/common/project/project_local_settings.cpp
+
+[[entry]]
+ext = "schdocpreview"
+category = "cache"
+safe = true
+note = "Altium Designer preview image of a schematic document, kept in the __Previews folder and not needed to open the design."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://blog.mbedded.ninja/electronics/general/altium/altium-version-control ; https://fedevel.com/forum/altium-designer/16476-useless-files-and-folders
+
+[[entry]]
+ext = "pcbdocpreview"
+category = "cache"
+safe = true
+note = "Altium Designer preview image of a PCB document, kept in the __Previews folder and not needed to open the design."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://blog.mbedded.ninja/electronics/general/altium/altium-version-control ; https://fedevel.com/forum/altium-designer/16476-useless-files-and-folders
+
+[[entry]]
+ext = "lrprev"
+category = "cache"
+safe = false
+note = "Adobe Lightroom Classic preview inside the catalog's Previews.lrdata folder; previews are a cache that Lightroom rebuilds from the photographs."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://www.file-extensions.org/extension/lrprev ; https://community.adobe.com/t5/lightroom-classic-discussions/should-i-delete-lr-catalog-previews-lrdata-file-to-free-space-in-harddrive/m-p/10543030/highlight/true ; https://community.adobe.com/t5/lightroom-classic-discussions/good-way-to-clean-up-old-previews/m-p/14845339 ; https://helpx.adobe.com/lightroom-classic/kb/extract-previews-for-lost-images-lightroom.html
+
+[[entry]]
+ext = "vmem"
+category = "temp"
+safe = false
+note = "VMware memory file; with a suspended machine or a snapshot taken with memory it holds the guest's RAM, so deleting it loses that state."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/vmem ; https://knowledge.broadcom.com/external/article/323788 ; https://knowledge.broadcom.com/external/article/303392
+
+[[entry]]
+ext = "vbox-prev"
+category = "backup"
+safe = false
+note = "VirtualBox backup of the previous settings of a virtual machine (.vbox), kept to roll back a failed change; it may be the only good copy."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/vbox-prev ; https://raw.githubusercontent.com/VirtualBox/virtualbox/main/src/VBox/Runtime/r3/xml.cpp ; https://raw.githubusercontent.com/VirtualBox/virtualbox/main/src/VBox/Main/xml/Settings.cpp ; https://www.dbi-services.com/blog/vbox-issue-e_fail-0x80004005/
+
+[[entry]]
+ext = "gpk"
+category = "cache"
+safe = false
+note = "WaveLab peak file, but ArcGIS geoprocessing packages, Bentley GEOPAK coordinate-geometry databases and Unreal Engine 3 game packages also use .gpk."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/gpk ; https://filext.com/file-extension/GPK ; https://www.steinberg.help/r/wavelab-audio-peak-files-.gpk ; https://www.kvraudio.com/forum/viewtopic.php?p=8650932
+
+[[entry]]
+ext = "gdoc"
+category = "cache"
+safe = false
+note = "Google Drive shortcut to a Google Docs document; it holds no content, but deleting it from a synchronised Drive folder can delete the document online."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/gdoc ; https://community.obsidian.md/plugins/gdocs ; https://knowledge.workspace.google.com/admin/drive/drive-sync-faq-for-admins ; https://support.google.com/drive/answer/2375102
+
+[[entry]]
+ext = "gsheet"
+category = "cache"
+safe = false
+note = "Google Drive shortcut to a Google Sheets spreadsheet; deleting it from a synchronised Drive folder can delete the spreadsheet online."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://community.obsidian.md/plugins/gdocs ; https://fileinfo.com/extension/gsheet ; https://knowledge.workspace.google.com/admin/drive/drive-sync-faq-for-admins ; https://support.google.com/drive/answer/2375102
+
+[[entry]]
+ext = "gslides"
+category = "cache"
+safe = false
+note = "Google Drive shortcut to a Google Slides presentation; deleting it from a synchronised Drive folder can delete the presentation online."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/gdoc ; https://community.obsidian.md/plugins/gdocs ; https://fileinfo.com/extension/gslides ; https://knowledge.workspace.google.com/admin/drive/drive-sync-faq-for-admins
+
+[[entry]]
+ext = "dwl"
+category = "lock"
+safe = false
+note = "AutoCAD and TurboCAD drawing lock file naming who has the drawing open; deleting it while the drawing is open lets a second user overwrite it."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/dwl ; https://fileinfo.com/extension/dwl2 ; https://help.autodesk.com/cloudhelp/2019/ENU/AutoCAD-Core/files/GUID-7E20A4D7-EB74-4354-8ADE-7EF172F0E16D.htm ; https://docs.mulesoft.com/dataweave/latest/dataweave-create-module
+
+[[entry]]
+ext = "dwl2"
+category = "lock"
+safe = false
+note = "AutoCAD drawing lock file (with .dwl) naming who has the drawing open; deleting it while the drawing is open lets a second user overwrite it."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://fileinfo.com/extension/dwl2 ; https://help.autodesk.com/cloudhelp/2019/ENU/AutoCAD-Core/files/GUID-7E20A4D7-EB74-4354-8ADE-7EF172F0E16D.htm ; https://3dswym.3dexperience.3ds.com/wiki/draftsight-user-community/why-do-i-see-read-only-error-when-i-try-to-open-dwg-file-in-draftsight_20qJE63XQhCQqmvsYUXPZg
+
+[[entry]]
+ext = "foz"
+category = "cache"
+safe = false
+note = "Fossilize pipeline database: Steam and Mesa shader caches, but also captures that developers take on purpose to reproduce driver crashes."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://raw.githubusercontent.com/ValveSoftware/Fossilize/master/README.md ; https://gitlab.freedesktop.org/mesa/mesa/-/raw/main/docs/envvars.rst ; https://gitlab.freedesktop.org/mesa/mesa/-/raw/main/src/util/fossilize_db.c ; https://lists.freedesktop.org/archives/mesa-commit/2020-June/105257.html
