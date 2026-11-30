@@ -1185,6 +1185,67 @@ both_backends!(
     unsafe_targets_are_refused => unsafe_targets
 );
 
+/// A target that is, by identity, the directory an unsafe rule names is
+/// refused, whatever spelling reached it: staged here by giving `t` the
+/// identity of a real `.Trashes` beside it, as a case-insensitive volume
+/// (`.Traſhes`) or a Windows 8.3 name would.
+fn unsafe_by_identity_scenario<B: Backend + Copy>(backend: B) {
+    let (_guard, root) = tree(&["a.temp"]);
+    let parent = root.parent().expect("a parent").to_path_buf();
+    fs::create_dir(parent.join(".Trashes")).expect("create .Trashes");
+    let dir = backend.open_dir(&parent).expect("open the parent");
+    let trash = backend
+        .stat_at(&dir, OsStr::new(".Trashes"))
+        .expect("stat .Trashes");
+    // Platforms without identities (Windows paths) cannot tell.
+    if trash.inode.is_none() {
+        return;
+    }
+    let staged = Faulty::new(backend).meta(move |op, name, mut meta| {
+        if op == Op::StatAt && name == "t" {
+            meta.device = trash.device;
+            meta.inode = trash.inode;
+        }
+        meta
+    });
+    let result = run(&staged, &root, false, true);
+    assert!(
+        matches!(&result, Err(JetsamError::ContainsNonJunk { reason: NonJunkReason::Unsafe(rule), .. }) if rule.key == ".Trashes"),
+        "{result:?}"
+    );
+    assert!(root.join("a.temp").exists());
+}
+both_backends!(
+    /// Unsafe directories are recognised by identity under any spelling.
+    unsafe_directories_are_recognised_by_identity => unsafe_by_identity_scenario
+);
+
+/// On a volume that folds case, `.Traſhes` (a long s) opens `.Trashes`,
+/// and is refused; where the volume does not fold, it is another directory.
+#[test]
+fn folded_spellings_of_unsafe_directories() {
+    let guard = tempfile::tempdir().expect("a temporary directory");
+    let trash = guard.path().join(".Trashes");
+    fs::create_dir(&trash).expect("create .Trashes");
+    fs::write(trash.join("a.temp"), b"").expect("create a junk file");
+    let folded = guard.path().join(".Tra\u{17f}hes");
+    if !folded.exists() {
+        return; // A volume that does not fold Unicode case.
+    }
+    let result = crate::remove_empty_dir(&folded, false);
+    assert!(
+        matches!(
+            &result,
+            Err(JetsamError::ContainsNonJunk {
+                reason: NonJunkReason::Unsafe(_),
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert!(trash.join("a.temp").exists());
+}
+
 #[cfg(unix)]
 mod unix {
     //! Scenarios that need real Unix links, special files and permissions.

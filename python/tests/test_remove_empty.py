@@ -1079,6 +1079,46 @@ def test_unsafe_targets_are_refused(backend: Any, tmp_path: Path, target: str) -
     assert (root / "a.temp").exists()
 
 
+@pytest.mark.skipif(not POSIX, reason="platforms without inodes cannot tell, and are not asked")
+def test_unsafe_directories_are_recognised_by_identity(backend: Any, tmp_path: Path) -> None:
+    """A target that is, by identity, the directory an unsafe rule names is refused.
+
+    Staged by giving ``t`` the identity of a real ``.Trashes`` beside it, as
+    a case-insensitive volume (a long s in place of the s) or a Windows 8.3
+    name would. A ``$RECYCLE.BIN`` beside it, another directory, is passed over.
+    """
+    root = tree(tmp_path, ["a.temp"])
+    (tmp_path / ".Trashes").mkdir()
+    (tmp_path / "$RECYCLE.BIN").mkdir()
+    trash = os.stat(tmp_path / ".Trashes")
+    staged = alter(
+        backend,
+        "stat_at",
+        "t",
+        lambda meta: dataclasses.replace(meta, device=trash.st_dev, inode=trash.st_ino),
+    )
+    with pytest.raises(ContainsNonJunkError) as caught:
+        _run(staged, root, False, remove=True)
+    assert caught.value.reason is NonJunkReason.UNSAFE
+    assert caught.value.rule is not None
+    assert caught.value.rule.key == ".Trashes"
+    assert (root / "a.temp").exists()
+
+
+def test_folded_spellings_of_unsafe_directories(tmp_path: Path) -> None:
+    """On a volume that folds case, a long s (U+017F) in ``.Trashes`` still opens it: refused."""
+    trash = tmp_path / ".Trashes"
+    trash.mkdir()
+    (trash / "a.temp").write_bytes(b"")
+    folded = tmp_path / ".Tra\u017fhes"
+    if not folded.exists():
+        pytest.skip("the volume does not fold Unicode case")
+    with pytest.raises(ContainsNonJunkError) as caught:
+        remove_empty_dir(str(folded))
+    assert caught.value.reason is NonJunkReason.UNSAFE
+    assert (trash / "a.temp").exists()
+
+
 def test_unsafe_targets_reached_through_dot_dot(tmp_path: Path) -> None:
     """A path ending in .. that resolves to an unsafe directory is refused, whatever its case.
 

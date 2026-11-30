@@ -137,6 +137,39 @@ fn group(name: &[u8]) -> Group {
     }
 }
 
+/// Whether two values are both known and equal.
+fn same(first: Option<u64>, second: Option<u64>) -> bool {
+    matches!((first, second), (Some(first), Some(second)) if first == second)
+}
+
+/// The unsafe directory rule whose exact name, looked up in `parent`, finds
+/// the very directory that `target` describes.
+///
+/// A volume may reach one directory under many spellings: a case-insensitive
+/// one folds Unicode case (`.Traſhes`, with a long s, opens `.Trashes`), and
+/// Windows resolves 8.3 short names (`TRASHE~1`). No comparison of names can
+/// foresee them all, so the directory each unsafe rule names exactly is
+/// compared with the target by identity (device and inode), where the
+/// platform gives one.
+fn unsafe_by_identity<B: Backend>(
+    backend: &B,
+    parent: &B::Dir,
+    target: &Meta,
+) -> Option<&'static Rule> {
+    data::directories()
+        .iter()
+        .filter(|rule| !rule.safe)
+        .find(|rule| {
+            backend
+                .stat_at(parent, OsStr::new(rule.key))
+                .is_ok_and(|meta| {
+                    meta.kind == FileKind::Directory
+                        && same(meta.device, target.device)
+                        && same(meta.inode, target.inode)
+                })
+        })
+}
+
 /// The unsafe directory rule whose name equals `name` without regard to
 /// ASCII case. The rules compare names exactly, but a case-insensitive
 /// volume opens `.Trashes` when asked for `.trashes`, so the refusal of an
@@ -196,7 +229,19 @@ pub(crate) fn resolve(path: &Path) -> Result<Target> {
     if let Some(target) = split(path) {
         return Ok(target);
     }
-    // "x/..", "." and the like: ask the system what they name.
+    // "x/..", "." and the like name a directory only through another one.
+    // The system is asked first, following links, whether the path names a
+    // directory at all: "file/.." does not, and canonicalize alone answers
+    // that differently from one platform to another (macOS drops the ".."
+    // against a file by text), so asking first makes every platform say
+    // "not found", as the Python package does.
+    let metadata = fs::metadata(path).map_err(|cause| lstat_error(path, cause))?;
+    if !metadata.is_dir() {
+        return Err(JetsamError::NotADirectory {
+            path: path.to_path_buf(),
+            kind: FileKind::of(&metadata),
+        });
+    }
     let canonical = fs::canonicalize(path).map_err(|cause| lstat_error(path, cause))?;
     split(&canonical).ok_or_else(|| JetsamError::Io {
         path: path.to_path_buf(),
@@ -733,7 +778,9 @@ fn open_target<B: Backend>(
     }
     // A directory listed as unsafe (a volume's .Trashes) is never removed,
     // even when it is the target itself, however its name is spelled.
-    if let Some(rule) = unsafe_directory_named(target.name.as_encoded_bytes()) {
+    if let Some(rule) = unsafe_directory_named(target.name.as_encoded_bytes())
+        .or_else(|| unsafe_by_identity(backend, &parent, &root_meta))
+    {
         return Err(JetsamError::ContainsNonJunk {
             path: path.to_path_buf(),
             reason: NonJunkReason::Unsafe(rule),
@@ -919,6 +966,23 @@ mod tests {
             resolve(&dir.path().join("missing").join("..")),
             Err(JetsamError::NotFound(_))
         ));
+    }
+
+    /// A path through a file is not found, whatever ".." follows it, and a
+    /// file named with "/." is not a directory.
+    #[test]
+    fn paths_through_files_are_not_found() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let inner = dir.path().join("inner");
+        fs::create_dir(&inner).expect("create a directory");
+        fs::write(inner.join("a.temp"), b"").expect("create a file");
+        assert!(matches!(
+            resolve(&inner.join("a.temp").join("..")),
+            Err(JetsamError::NotFound(_))
+        ));
+        assert!(same(Some(1), Some(1)));
+        assert!(!same(Some(1), Some(2)));
+        assert!(!same(None, None));
     }
 
     /// Both spellings of "not empty" are recognised, and nothing else is.

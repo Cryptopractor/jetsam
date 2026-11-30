@@ -276,6 +276,40 @@ def _differ(first: int | None, second: int | None) -> bool:
     return first is not None and second is not None and first != second
 
 
+def _same(first: int | None, second: int | None) -> bool:
+    """Whether two values are both known and equal."""
+    return first is not None and second is not None and first == second
+
+
+def _unsafe_by_identity(backend: Backend[D], parent: D, target: Meta) -> Rule | None:
+    """Return the unsafe directory rule whose exact name, in ``parent``, finds ``target``.
+
+    A volume may reach one directory under many spellings: a case-insensitive
+    one folds Unicode case (``.Trashes`` spelled with a long s, U+017F, in
+    place of its s opens ``.Trashes``),
+    and Windows resolves 8.3 short names. No comparison of names can foresee
+    them all, so the directory each unsafe rule names exactly is compared
+    with the target by identity (device and inode), where the platform gives
+    one, as the Rust crate does.
+    """
+    for rule in directories():
+        if rule.safe:
+            continue
+        try:
+            meta = backend.stat_at(parent, rule.key)
+        except (OSError, ValueError):
+            # No such directory beside the target, or none that can be read:
+            # it cannot be the target.
+            continue
+        if (
+            meta.kind is FileKind.DIRECTORY
+            and _same(meta.device, target.device)
+            and _same(meta.inode, target.inode)
+        ):
+            return rule
+    return None
+
+
 def _crosses(parent: Meta, child: Meta) -> bool:
     """Whether ``child`` lies on another file system than ``parent``.
 
@@ -1184,7 +1218,9 @@ def _open_target(
         raise NotADirectory(shown, root_meta.kind)
     # A directory listed as unsafe (a volume's .Trashes) is never removed,
     # even when it is the target itself, however its name is spelled.
-    rule = _unsafe_directory_named(os.fsencode(name))
+    rule = _unsafe_directory_named(os.fsencode(name)) or _unsafe_by_identity(
+        backend, parent, root_meta
+    )
     if rule is not None:
         raise ContainsNonJunkError(shown, NonJunkReason.UNSAFE, rule=rule, entry_name=name)
     # Nor is anything inside one: the folders of a volume's Trash hold files
