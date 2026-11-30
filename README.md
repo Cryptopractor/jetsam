@@ -3,6 +3,7 @@
 **Detect junk and temporary files by name, and remove directory trees that
 contain nothing else — without ever deleting anything that is not junk.**
 
+[![Tests](https://github.com/Cryptopractor/jetsam/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Cryptopractor/jetsam/actions/workflows/tests.yml)
 [![crates.io](https://img.shields.io/crates/v/jetsam.svg)](https://crates.io/crates/jetsam)
 [![docs.rs](https://img.shields.io/docsrs/jetsam)](https://docs.rs/jetsam)
 [![PyPI](https://img.shields.io/pypi/v/junk-cleaner.svg)](https://pypi.org/project/junk-cleaner/)
@@ -22,7 +23,8 @@ tests, so they give the same answer, down to which offending entry a refused
 removal names first.
 
 > The crates.io, docs.rs and PyPI badges show "not found" until the first
-> release is published. Both names were free on 30th November 2026.
+> release is published. The Tests badge shows the pipeline of the `main`
+> branch on GitHub.
 
 ---
 
@@ -35,15 +37,17 @@ removal names first.
 5. [How a name is decided](#how-a-name-is-decided)
 6. [What "safe" means](#what-safe-means)
 7. [How a removal works, and what it guarantees](#how-a-removal-works-and-what-it-guarantees)
-8. [The Script Authoring Standards](#the-script-authoring-standards)
-9. [Architecture](#architecture)
-10. [The data, and how to contribute to it](#the-data-and-how-to-contribute-to-it)
-11. [Platforms](#platforms)
-12. [Development](#development)
-13. [Changes](#changes)
-14. [Departures from the original brief](#departures-from-the-original-brief)
-15. [Known limitations](#known-limitations)
-16. [Licence](#licence)
+8. [The hostile review of 30th November 2026](#the-hostile-review-of-30th-november-2026)
+9. [The Script Authoring Standards](#the-script-authoring-standards)
+10. [Architecture](#architecture)
+11. [The data, and how to contribute to it](#the-data-and-how-to-contribute-to-it)
+12. [Platforms](#platforms)
+13. [Development](#development)
+14. [Continuous integration](#continuous-integration)
+15. [Changes](#changes)
+16. [Departures from the original brief](#departures-from-the-original-brief)
+17. [Known limitations](#known-limitations)
+18. [Licence](#licence)
 
 ---
 
@@ -51,19 +55,22 @@ removal names first.
 
 Folders that look empty often are not. Finder leaves a `.DS_Store`, Windows
 Explorer a `Thumbs.db`, KDE's Dolphin a `.directory`, a Synology NAS an
-`@eaDir` folder of thumbnails, and macOS sprinkles `._NAME` files over every
-USB stick. `remove-empty-dir` removes such a folder — or a whole tree of them
-— when everything in it is junk, and refuses, naming the culprit, when
-anything is not.
+`@eaDir` folder, Python a `__pycache__`, and macOS sprinkles `._NAME` files
+over every USB stick. `remove-empty-dir` removes such a folder — or a whole
+tree of them — when everything in it is junk, and refuses, naming the
+culprit, when anything is not.
 
 The hard part is deciding what junk is. A name is all there is to go on,
 and names are ambiguous: `.lock` is a stale lock file *and* `Cargo.lock`;
 `.log` is a log *and* LevelDB's write-ahead log inside every Chrome profile;
-`.sav` is a game save *and* an SPSS data set; `.hex` is a hex dump *and*
-firmware. Each of the 150 extensions was researched for **every** common
-meaning, with the evidence recorded, and a rule is marked safe only when no
-common meaning holds data that exists nowhere else (see
-[What "safe" means](#what-safe-means)).
+`.tmp` is a scratch file *and*, after a crash, the only copy of a Word
+document; `.glh` is an installer's working file *and* a video that the
+Android app Gallery Lock has hidden. Every rule was researched for **every**
+common meaning of its name, with the evidence recorded, and a rule is marked
+safe only when no common meaning holds data that exists nowhere else (see
+[What "safe" means](#what-safe-means)). A hostile review then tried to
+prove every safe rule wrong, and the rules it proved wrong are no longer
+safe (see [The hostile review](#the-hostile-review-of-30th-november-2026)).
 
 ## Quick start
 
@@ -72,9 +79,9 @@ common meaning holds data that exists nowhere else (see
 ```toml
 # Cargo.toml
 [dependencies]
-jetsam = "0.2"
+jetsam = "0.3"
 # Or, for the library alone, without the command-line programs and clap:
-# jetsam = { version = "0.2", default-features = false }
+# jetsam = { version = "0.3", default-features = false }
 ```
 
 ```rust
@@ -117,12 +124,21 @@ except ContainsNonJunkError as error:
 
 ## The command-line programs
 
-Both programs answer `-h`/`--help` (usage, version and licence) and
-`-v`/`--version` (version, licence and warranty disclaimer). Counts are
-printed with the singular or plural each needs and with the thousand
-separator of the locale (`LC_ALL`, `LC_NUMERIC`, `LANG`): `1,234 files` in
-British English, `1.234 files` in German, and with a narrow no-break space
-between the groups in French.
+Both programs answer `-h` (a summary) and `--help` (in full: what counts as
+junk, what stops a removal, and the exit statuses), both with the version
+and licence, and `-v`/`--version` (version, licence and warranty
+disclaimer).
+
+Counts are printed with the singular or plural each needs, grouped as the
+Unicode CLDR 48 says for the numeric locale (`LC_ALL`, `LC_NUMERIC`,
+`LANG`): `1,234 files` in British English, `1.234 files` in German, a narrow
+no-break space between the groups in French, `1,23,456` in Indian English,
+and `1234 files` but `12.345 files` in Spanish, which leaves four-digit
+numbers ungrouped. The separator is written as it is only when the
+character-type locale (`LC_ALL`, `LC_CTYPE`, `LANG`) is UTF-8; otherwise an
+ASCII character stands in for it (a plain space for a no-break space). A
+locale name without a codeset (`fr_FR`) counts as UTF-8 only on macOS,
+Android and musl.
 
 ### `is-junk-file [--explain] PATH`
 
@@ -130,19 +146,26 @@ Prints `true` and exits with 0 if the file is junk, prints `false` and exits
 with 1 if it is not, and reports an error and exits with 2 if `PATH` does
 not exist, is not a regular file (a directory, a symbolic link, a device…)
 or cannot be examined. `--explain` adds the rule that decided, its category,
-whether it is safe and why.
+what the verdict means (safe to delete, not safe to delete, or kept until a
+condition is met) and why.
 
 ```console
-$ is-junk-file report.tmp
+$ is-junk-file report.temp
 true
+$ is-junk-file --explain report.tmp
+false
+extension "tmp", temp, not safe to delete: Temporary file of many programs, and after a crash or power cut often the only copy of the work: Word (~wrd####.tmp), PowerPoint (PPT####.tmp), Acrobat autosave, KeePass (Database.kdbx.tmp) and Subversion (svn-commit.tmp) leave data in .tmp files.
 $ is-junk-file --explain Cargo.lock
 false
 extension "lock", lock, not safe to delete: Lock or marker file (Firefox parent.lock, Minecraft session.lock); also Cargo.lock, yarn.lock, Gemfile.lock, composer.lock and poetry.lock, which are source files.
 $ is-junk-file --explain USB/._holiday.jpg        # while USB/holiday.jpg exists
 false
-pattern "._*", os-metadata, kept while the file it accompanies is there and is not junk: AppleDouble file that macOS writes on volumes without extended attributes: ._NAME holds the extended attributes and resource fork of NAME, so it is junk only once NAME is gone or is junk itself.
+pattern "._*", os-metadata, kept until the file it accompanies is gone or is junk: AppleDouble file that macOS writes on volumes without extended attributes: ._NAME holds the extended attributes and resource fork of NAME, so it is junk only once NAME is gone or is junk itself.
 $ is-junk-file USB/._holiday.jpg                  # after holiday.jpg is deleted
 true
+$ is-junk-file --explain Desktop/.DS_Store        # beside notes.txt
+false
+file name ".DS_Store", os-metadata, kept until everything else in its folder is gone or is junk: macOS Finder metadata about the entries of its folder: icon positions, view settings and Finder comments, which may exist nowhere else; junk once nothing it describes is left beside it.
 $ is-junk-file Holiday
 is-junk-file: error: not a regular file: 'Holiday' is a directory
 ```
@@ -152,8 +175,8 @@ is-junk-file: error: not a regular file: 'Holiday' is a directory
 Removes the directory `PATH` if it holds nothing but junk. With
 `-r`/`--recursive` it removes the whole tree if every directory in it holds
 only junk; without it, any ordinary subdirectory (even an empty one) blocks
-the removal. Junk folders such as `@eaDir` are removed whole either way.
-`-n`/`--dry-run` checks and reports, and removes nothing.
+the removal. Junk folders such as `@eaDir` and `__pycache__` are removed
+whole either way. `-n`/`--dry-run` checks and reports, and removes nothing.
 
 ```console
 $ remove-empty-dir Holiday
@@ -168,41 +191,57 @@ $ remove-empty-dir -r old-project
 remove-empty-dir: not removed: found non-junk entry 'old-project/build.log': extension "log" lists it as temp, but not as safe to delete: Plain-text log written by operating systems, servers, installers and applications; a diagnostic and audit record that exists nowhere else.
 $ remove-empty-dir -r Volume
 remove-empty-dir: not removed: found non-junk entry 'Volume/.Trashes': directory name ".Trashes" lists it as os-metadata, but not as safe to delete: Per-volume Trash folder of macOS; it holds files that people have moved to the Trash and may still restore.
+$ remove-empty-dir Volume/.Trashes/501
+remove-empty-dir: not removed: found non-junk entry 'Volume/.Trashes/501': it lies inside a directory listed as not safe to delete (directory name ".Trashes"): Per-volume Trash folder of macOS; it holds files that people have moved to the Trash and may still restore.
 ```
 
 | Exit status | `is-junk-file`                                         | `remove-empty-dir`                                                     |
 |-------------|--------------------------------------------------------|------------------------------------------------------------------------|
 | 0           | the file is junk                                       | removed (with `--dry-run`: would be removed)                           |
 | 1           | the file is not junk                                   | refused: the tree holds something that is not junk; nothing removed    |
-| 2           | not found, not a regular file, I/O error, usage error  | not found, not a directory, I/O or permission error, usage error; nothing removed |
+| 2           | not found, not a regular file, I/O error, usage error  | not found, not a directory, I/O or permission error (a refusal the check predicts included), usage error; nothing removed |
 | 3           | —                                                      | the removal began and stopped part-way; only junk was removed          |
+
+The status is always that of what the program did. If the answer cannot be
+written to standard output (a pipe whose reader has gone, a full disk), the
+program says so on standard error and repeats the answer there
+(`remove-empty-dir: it would have printed: removed 2 directories, 3 files`);
+the status does not change, and neither program ever exits with Rust's
+panic status, 101.
 
 ## The libraries
 
 | Rust (`jetsam`)                                              | Python (`junk_cleaner`)                                     | Purpose |
 |--------------------------------------------------------------|-------------------------------------------------------------|---------|
 | `is_junk_file(path) -> bool`                                 | `is_junk_file(path) -> bool`                                | The brief's question; any failure answers `false`. |
-| `classify(path) -> Result<NameVerdict>`                      | `classify(path) -> NameVerdict`                             | The same, telling "not found", "not a regular file" and I/O errors apart, with the deciding rule; companions resolved against the file beside them. |
+| `classify(path) -> Result<NameVerdict>`                      | `classify(path) -> NameVerdict`                             | The same, telling "not found", "not a regular file" and I/O errors apart, with the deciding rule; companions and describers settled by looking beside them. |
 | `classify_name(name)`, `is_junk_name(name)`                  | `classify_name(name)`, `is_junk_name(name)`                 | Decide a file name alone, without touching the file system. |
-| `classify_directory_name(name)`                              | `classify_directory_name(name)`                             | Decide a folder name alone (junk, unsafe or unlisted). |
+| `classify_directory_name(name)`                              | `classify_directory_name(name)`                             | Decide a folder name alone (junk, describer, unsafe or unlisted). |
 | `remove_empty_dir(path, recursive) -> Result<RemoveOutcome>` | `remove_empty_dir(path, recursive=False) -> RemoveOutcome`  | Remove a tree of junk. |
 | `check_removable(path, recursive)`                           | `check_removable(path, recursive=False)`                    | What `remove_empty_dir` would remove; changes nothing. |
-| `data::{extensions, filenames, directories, patterns}`, `data::{find_extension, find_filename, find_directory}` | the same functions at the top level | The rules themselves (`Rule`: kind, key, category, safe, companion, note). |
+| `data::{extensions, filenames, directories, patterns}`, `data::{find_extension, find_filename, find_directory}` | the same functions at the top level | The rules themselves (`Rule`: kind, key, category, safe, companion, describer, note). |
 
-A verdict is `Junk`, `Unsafe`, `Companion` or `Unlisted` (Rust: the
-`NameVerdict` enum, each with its rule; Python: `NameVerdict.verdict` and
-`NameVerdict.rule`). `Companion` from a name alone means "it depends on the
-file it accompanies"; from `classify`, which has looked, it means that file
-is still there and is not junk.
+A verdict is `Junk`, `Unsafe`, `Companion`, `Describer` or `Unlisted` (Rust:
+the `NameVerdict` enum, each with its rule; Python: `NameVerdict.verdict`
+and `NameVerdict.rule`). `Companion` and `Describer` from a name alone mean
+"it depends on what lies beside it"; from `classify`, which has looked,
+they mean that something they describe is still there.
 
 Errors: Rust's `JetsamError` has the variants `NotFound`, `NotADirectory`,
 `NotAFile`, `ContainsNonJunk { path, reason }`, `Io { path, source }` and
-`Incomplete { removed, source }`. Python raises `PathNotFoundError` (also a
-`FileNotFoundError`), `NotADirectoryError` (also the built-in of that name),
-`NotAFileError`, `ContainsNonJunkError` (with `path`, `entry_name`,
-`reason`, `rule`, `kind`), `JunkCleanerIOError` (also an `OSError`),
-`IncompleteRemovalError` (with `removed`, and the cause as `__cause__`) and
-`DataError`, all subclasses of `JunkCleanerError`.
+`Incomplete { removed, source }`; a `NonJunkReason` is `Unlisted`,
+`Unsafe(rule)`, `NotRegular(kind)`, `Subdirectory`, `MountPoint`,
+`Accompanies(rule)` (a companion whose file arrived during the removal) or
+`InsideUnsafe(rule)` (a target inside a folder such as `.Trashes`). Python
+raises `PathNotFoundError` (also a `FileNotFoundError`),
+`junk_cleaner.exceptions.NotADirectoryError` (also the built-in of that
+name, and no longer exported by `from junk_cleaner import *`, so that it
+cannot replace the built-in there), `NotAFileError`, `ContainsNonJunkError`
+(with `path`, `entry_name`, `reason`, `rule`, `kind`), `JunkCleanerIOError`
+(also an `OSError`), `IncompleteRemovalError` (with `removed`, and the cause
+as `__cause__`) and `DataError`, all subclasses of `JunkCleanerError`, and
+all of them survive pickling, so that a refusal in a worker process reaches
+its pool intact.
 
 The full Rust documentation is built with `make doc`; the Python package's
 docstrings carry the same, with examples that run as tests.
@@ -214,20 +253,26 @@ rules of its own form:
 
 | Kind        | Matches                                     | Comparison                                   | Examples |
 |-------------|---------------------------------------------|----------------------------------------------|----------|
-| file name   | the whole name of a **regular file**        | exact, case-sensitive                        | `.DS_Store`, `Thumbs.db`, `.directory` |
-| pattern     | the whole name of a **regular file**        | `*` stands for any run of characters         | `~$*`, `.thumbdata*`, `._*` (companion) |
-| extension   | the text after the last dot of a **regular file**'s name | case-insensitive, ASCII letters only | `tmp`, `crdownload`, `lock` |
-| directory   | the whole name of a **directory**           | exact, case-sensitive                        | `@eaDir`, `.AppleDouble`, `.Trashes` |
+| file name   | the whole name of a **regular file**        | exact, case-sensitive                        | `.DS_Store`, `Thumbs.db`, `Desktop.ini` |
+| pattern     | the whole name of a **regular file**        | `*` stands for any run of characters         | `~$*`, `*.!ut`, `._*` (companion) |
+| extension   | the text after the last dot of a **regular file**'s name | case-insensitive, ASCII letters only | `temp`, `crdownload`, `lock` |
+| directory   | the whole name of a **directory**           | exact, case-sensitive                        | `@eaDir`, `__pycache__`, `.Trashes` |
 
-**A regular file** is compared — as the bytes the operating system stores,
-so names that are not valid UTF-8 are classified too — most specific first:
+**A regular file** is compared as the bytes the operating system stores, so
+names that are not valid UTF-8 are classified too:
 
-1. the exact **file names**;
-2. the **patterns**: if any matching pattern is not safe it decides,
-   otherwise the first matching pattern in the data decides;
-3. the **extension**, the text after the last dot (so `REPORT.TMP` is junk,
-   while no non-ASCII look-alike of a letter ever matches). A name has no
-   extension when it has no dot, when its only dot is its first character
+1. an exact **file name** decides alone. It is the most specific rule there
+   is, and the build refuses data in which a safe exact name is also
+   matched by an unsafe rule;
+2. otherwise, any **unsafe** rule that matches decides, whether it is a
+   pattern or the extension: a name is junk only if nothing that matches it
+   says otherwise. This is what keeps the broad pattern `._*` from making
+   junk of `._notes.md.swn`, a Vim swap file holding unsaved work;
+3. otherwise the first matching safe **pattern** in the data decides;
+4. otherwise a safe **extension** decides: the text after the last dot,
+   compared without regard to ASCII case (so `REPORT.TEMP` is junk, while no
+   non-ASCII look-alike of a letter ever matches). A name has no extension
+   when it has no dot, when its only dot is its first character
    (`.profile`), or when it ends with a dot.
 
 **A directory** is compared with the exact directory names only.
@@ -237,9 +282,22 @@ followed by the name of another file: the AppleDouble file `._holiday.jpg`
 that macOS writes beside `holiday.jpg` on volumes without extended
 attributes (FAT, exFAT, SMB, NFS), holding that file's extended attributes
 and resource fork. A companion is junk only once the file it accompanies is
-**gone**, or is **junk itself** (a junk file, or a junk folder); while that
-file is there and is not junk, the companion is kept, because deleting it
-would lose the file's metadata.
+**gone**, or is **junk itself**; while that file is there and is not junk,
+the companion is kept, because deleting it would lose the file's metadata.
+The file is judged by the name the volume stores, never by the spelling the
+companion implies: on a case-insensitive volume `._desktop.ini` may find
+`Desktop.ini`.
+
+**A describer** holds metadata about the *other* entries of its folder: the
+`.DS_Store` of the Finder (icon positions, view settings and Finder
+comments, which the Finder keeps nowhere else), the `.AppleDouble` folder of
+Netatalk (the resource forks of the files beside it, for classic Mac files
+their whole content) and the `@eaDir` folder of a Synology NAS (thumbnails,
+but also the extended attributes and resource forks of the files beside
+it). A describer is junk only once **every other entry of its folder** is
+gone or junk; while anything it may describe is there — a file that is not
+junk, a subfolder, a companion of something that stays — it is kept.
+`is_junk_file` on a `.DS_Store` therefore lists its folder.
 
 **Forms never cross**: a regular file called `@eaDir` is not the junk folder
 `@eaDir`, a folder called `.DS_Store` is not the junk file, and a symbolic
@@ -254,84 +312,124 @@ link is never junk whatever its name — nor are pipes, sockets or devices.
 
 Temporary and scratch files, caches, thumbnails, automatically rebuilt
 indexes, view-state metadata, compiler intermediates and incomplete
-downloads qualify. Backups, logs, crash dumps, lock and owner files, swap
-and auto-recovery files, write-ahead logs, registry and system databases,
-and anything with a common user-content meaning do not; they stay in the
-data, marked unsafe, with the reason in their note, so that every refusal
-can explain itself.
+downloads that can be fetched again qualify. Backups, logs, crash dumps,
+lock and owner files, swap and auto-recovery files, write-ahead logs,
+registry and system databases, and anything with a common user-content
+meaning do not; they stay in the data, marked unsafe, with the reason in
+their note, so that every refusal can explain itself.
 
 | Rules            | Total | Safe | Not safe |
 |------------------|------:|-----:|---------:|
-| Extensions       | 150   | 34   | 116      |
-| File names       | 18    | 9    | 9        |
-| Directory names  | 6     | 2    | 4        |
-| Patterns         | 11    | 3    | 8        |
+| Extensions       | 247   | 63   | 184      |
+| File names       | 36    | 19   | 17       |
+| Directory names  | 67    | 20   | 47       |
+| Patterns         | 30    | 12   | 18       |
 
 The safe ones:
 
-- **extensions**: `tmp`, `temp`; the incomplete downloads `crdownload`,
-  `download`, `partial`, `adadownload`, `dtapart`, `mxdl`; audio peak and
-  waveform caches `reapeaks`, `pkf`, `sfk`, `ewc2`, `wov`; thumbnail and
-  index caches `thumbdata`, `thumbdata3`, `thumbdata4`, `thumbdata5`,
-  `imgcache`, `indexarrays`, `indexpositions`, `bridgecachet`, `cache-3`,
-  `little`, `objectcache`, `prmdc`, `exd`, `heu`, `ytf`, `nov`, `gid`; and a
-  few installer and build intermediates, `steamstart`, `glh`, `id3tag`,
-  `lai`;
-- **file names**: `.DS_Store`, `.localized`, `.directory`, `Thumbs.db`,
-  `thumbs.db`, `ehthumbs.db`, `ehthumbs_vista.db`, `desktop.ini` and
-  `.BridgeCacheT`;
-- **directory names**: `.AppleDouble` and `@eaDir`;
-- **patterns**: `._*` (companion), `.thumbdata*` and `imgcache.*`.
+- **extensions** (63): `temp`; the incomplete downloads `crdownload`,
+  `partial`, `adadownload`, `dtapart`, `mxdl`, `opdownload`, `fdmdownload`,
+  `ytdl`, `incomplete` and `dctmp`; the audio peak, waveform and proxy files
+  `reapeaks`, `pkf`, `sfk`, `ewc2`, `wov`, `pek`, `sfap0`, `sfap1`, `sfap2`
+  and `sfvp0`; the thumbnail, index and other caches `thumbdata`,
+  `thumbdata3`, `thumbdata4`, `thumbdata5`, `imgcache`, `indexarrays`,
+  `indexpositions`, `bridgecachet`, `little`, `objectcache`, `prmdc`, `exd`,
+  `heu`, `ytf`, `nov`, `gid`, `dxvk-cache`, `xcuserstate`, `identcache`,
+  `schdocpreview`, `pcbdocpreview`, and the fontconfig caches `cache-2` to
+  `cache-9`; the build intermediates `tsbuildinfo`, `gch`, `ilk`, `iobj`,
+  `ipch`, `lastbuildstate`, `dblite`, `fdb_latexmk` and `slxc`; and
+  `steamstart`, `id3tag`, `lastupdated` and `conda_trash`;
+- **file names** (19): `.DS_Store` (a describer), `.localized`,
+  `.directory`, `Thumbs.db`, `thumbs.db`, `ehthumbs.db`,
+  `ehthumbs_vista.db`, `desktop.ini`, `Desktop.ini`, `.BridgeCacheT`,
+  `IconCache.db`, `AlbumArtSmall.jpg`, `pspbrwse.jbf`,
+  `thumbnails-digikam.db`, `ZbThumbnail.info`, `fp-info-cache`, and the
+  Android gallery caches `imgcache.0`, `imgcache.1` and `imgcache.idx`;
+- **directory names** (20): the describers `.AppleDouble` and `@eaDir`;
+  the thumbnail folders `.thumbnails`, `.sh_thumbnails`, `.xvpics`,
+  `.@__thumb` and `.wdmc`; and the caches of language tools, removed whole:
+  `__pycache__`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `.tox`,
+  `.nox`, `.parcel-cache`, `.svelte-kit`, `.zig-cache`, `zig-cache`,
+  `.ccls-cache`, `ipch` and `dist-newstyle`;
+- **patterns** (12): `._*` (companion), `.thumbdata*`, the partial
+  downloads of torrent and sync clients `*.!ut`, `*.!bt`, `*.bc!`,
+  `*.!sync`, `*.part-Frag*` and `*.conda_trash*`, the Explorer caches
+  `thumbcache_*.db` and `iconcache_*.db`, and the Windows Media Player
+  covers `AlbumArt_{*}_Large.jpg` and `AlbumArt_{*}_Small.jpg`.
 
-Some unsafe ones, and why: the extensions `lock` (`Cargo.lock`,
-`yarn.lock`), `db-wal` and `db-shm` (SQLite: deleting them loses committed
-data), `log` (LevelDB keeps its write-ahead log in `.log` files), `bak`,
-`old` and `wbk` (the only copy of a previous version), `sav` (game saves,
-SPSS data), `hex` (firmware), `lic` (licences), `edb` (Exchange mailboxes),
-`dia` (Dia diagrams), `swo` and `swn` (Vim swap files holding unsaved
-edits), `dmp` (crash dumps, and Oracle Data Pump exports); the folders
-`.Trashes` (the trashed files of a volume), `.Spotlight-V100`, `.fseventsd`
-and `.vol`; the patterns `~$*` and `.~lock.*` (Office and LibreOffice lock
-files) and the Vim swap patterns.
+Some unsafe ones, and why: the extensions `tmp` (after a crash, the only
+copy of a Word or PowerPoint document, a KeePass vault or a Subversion
+commit message), `download` (scripts of a page saved by Chrome), `glh` (a
+video hidden by Gallery Lock), `lai` (libtool: `make install` fails without
+it), `lock` (`Cargo.lock`, `yarn.lock`), `db-wal` and `db-shm` (SQLite:
+deleting them loses committed data), `log` (LevelDB keeps its write-ahead
+log in `.log` files), `bak`, `old` and `wbk` (the only copy of a previous
+version), `sav` (game saves, SPSS data), `pyc` (programs shipped without
+their source), `obj` (also 3D models), `meta` (Unity), the Vim swap
+extensions `swo` to `swa` and `kate-swp`, and `icloud` (deleting a
+placeholder deletes the document from iCloud); the folders `.Trashes`,
+`$RECYCLE.BIN`, `.Trash`, `lost+found`, `.DocumentRevisions-V100`,
+`.snapshot`, `Windows.old` and `.ipynb_checkpoints`; and the patterns
+`~$*` and `.~lock.*` (office lock files), `#*#` and `*.*~` (editor
+backups), `.goutputstream-*` (an interrupted save of GLib), `._sync_*.db*`
+(the sync journal of ownCloud and Nextcloud) and `.__afs*`.
 
 ## How a removal works, and what it guarantees
 
 1. **Check.** The whole tree is walked and nothing is changed. Every entry
    must be junk:
-   - a regular file whose name is junk, or a companion, which is junk
-     during a removal whatever happens to the file it accompanies (that file
-     is either gone, or is in the same folder, where it must itself pass the
-     check or the whole removal is refused);
-   - a junk folder (`@eaDir`, `.AppleDouble`), which is entered and removed
-     whole, whatever its entries are called, with or without `--recursive`;
+   - a regular file whose name is junk; a companion; or a describer. A
+     companion and a describer count as junk here, because whatever they
+     describe is in the same folder, where it must itself pass the check
+     or the whole removal is refused;
+   - a junk or describer folder (`@eaDir`, `__pycache__`), which is entered
+     and removed whole, whatever its entries are called, with or without
+     `--recursive`;
    - with `--recursive`, any other folder, which is entered and judged entry
      by entry; without it, such a folder is refused.
 
    Anything else is refused: a file that is not junk, a folder listed as
-   unsafe (`.Trashes`), a symbolic link, a special file, a mount point. The
-   refusals that can be predicted are predicted here too — a directory this
-   process may not modify, the macOS immutable and append-only flags, a
-   sticky directory owned by someone else — so that if anything is refused,
-   **nothing has been removed**, and the error names the first offending
-   entry (entries are taken depth first, in bytewise order).
+   unsafe (`.Trashes`), a symbolic link or junction, a special file, a
+   mount point (another device, or on Linux another mount of the same
+   device, a bind mount). The refusals that can be predicted are predicted
+   here too — a directory this process may not modify, the macOS immutable
+   and append-only flags, a sticky directory owned by someone else, a macOS
+   access control list that denies deletion (macOS puts one on
+   `~/Desktop`), a read-only file or folder on Windows — so that if anything
+   is refused, **nothing has been removed**, and the error names the first
+   offending entry (entries are taken depth first, in bytewise order).
 2. **Remove.** The tree is walked again and every entry is checked again at
-   the moment it is removed: only junk is unlinked, and directories are
-   removed with `rmdir`, which refuses a directory that is not empty. Junk
-   that appears meanwhile (Finder writing a `.DS_Store` while the removal
-   runs) is removed after a bounded relisting; anything else stops the
-   removal.
+   the moment it is removed. Within each folder, ordinary entries go first,
+   then companions — each looked for once more just before it is unlinked:
+   if the file it accompanies has arrived meanwhile, the companion stays and
+   the removal stops — then describers, after the folder has been listed
+   again, so that a describer goes only when nothing it could describe is
+   left. Directories are removed with `rmdir`, which refuses a directory
+   that is not empty. Junk that appears meanwhile (Finder writing a
+   `.DS_Store` while the removal runs) is removed after a bounded relisting;
+   anything else stops the removal.
 
-Two rules apply to the target itself. A junk folder named as the target is
-judged entry by entry like any other: `.AppleDouble` describes the files
-beside it, which may still exist. A folder listed as unsafe is refused even
-as the target.
+The target itself is refused if it is a folder listed as unsafe in **any
+spelling** — case-insensitive volumes open `.Trashes` for `.trashes`, and
+for `.Trashes` written with a long s; Windows resolves 8.3 short names — by
+comparing its name without regard to case and its identity with the
+directory each unsafe rule names, or if it lies **inside** such a folder. A
+junk or describer folder named as the target is judged entry by entry, like
+any other: `.AppleDouble` describes the files beside it, which may still
+exist.
 
 The invariant is that **nothing that is not junk is ever removed** — even if
 the tree changes during the removal. On Unix every operation is made
 relative to an open directory handle and never follows a symbolic link
 (`openat`, `fstatat`, `unlinkat` with `O_NOFOLLOW`, the technique the Rust
-standard library adopted after CVE-2022-21658), so replacing a directory
-with a link in mid-removal cannot redirect the removal outside the tree.
+standard library adopted after CVE-2022-21658). On Windows the Rust crate
+does the same through `cap-std`: every entry is opened relative to its
+folder's handle without following a reparse point, checked, and deleted
+through that very handle. So replacing a directory with a link or a junction
+in mid-removal cannot redirect the removal outside the tree. Each directory
+opened is also compared with the status read before opening it, so one
+replaced in between is refused. What no program can close on a live file
+system is the instant between the last look at an entry and its removal.
 
 A tree that does not change is removed all or nothing. What no program can
 promise on a live file system is all-or-nothing in the face of *changes*:
@@ -339,6 +437,36 @@ if the tree changes, or the system refuses something that could not be
 predicted, after removal has begun, some junk may already be gone. That is
 reported as `Incomplete` (Rust), `IncompleteRemovalError` (Python) or exit
 status 3, with the count of what was removed.
+
+## The hostile review of 30th November 2026
+
+After version 0.2.0, a swarm of 103 hostile agents was set on the project:
+five hunted bugs in the code, two tried to prove each safe rule wrong, four
+searched for names the data lacked, and every finding, attack and candidate
+was then checked by another agent that tried to refute it, reproducing it
+where it could. The owner's standard for removing or downgrading a rule was
+proof that deleting a match loses user data or damages a system.
+
+- **Code:** 40 findings; 36 confirmed, 2 plausible, 2 refuted. All the
+  confirmed and plausible ones are fixed: among them a companion removed
+  while its file arrived (the removal now looks again), a Windows junction
+  swapped in mid-removal that let the path-based backend delete files
+  outside the tree (Windows now works through handles), unsafe folders
+  reached under another spelling, mounts that appear between two looks,
+  macOS access control lists, a panic on a closed pipe, digit grouping that
+  did not follow CLDR, and tooling that could silently lose changes made to
+  the data by hand.
+- **Safe rules:** 20 attacks; 15 judged proved. `tmp`, `download`, `glh` and
+  `lai` became unsafe; the open pattern `imgcache.*`, which matched source
+  files such as `imgcache.js`, gave way to the three exact names Android
+  writes; `._sync_*.db*` and `.__afs*` became unsafe guards. The proofs
+  against `.DS_Store`, `.AppleDouble` and `@eaDir` — they can hold the only
+  copy of metadata about the files beside them — led to describers rather
+  than to unsafe rules, which would have made almost any folder a Mac has
+  opened impossible to remove.
+- **New names:** 225 candidates, 180 after merging duplicates, of which 176
+  were added (82 extensions, 15 file names, 61 directory names and 18
+  patterns); a candidate is safe only where every verifier agreed it was.
 
 ## The Script Authoring Standards
 
@@ -349,14 +477,14 @@ in the data:
 
 | Name of the table   | Kind   | In jetsam                                                   |
 |---------------------|--------|-------------------------------------------------------------|
-| `.DS_Store`         | File   | file name, safe                                             |
+| `.DS_Store`         | File   | file name, safe, a describer                                |
 | `.directory`        | File   | file name, safe                                             |
 | `Thumbs.db`         | File   | file name, safe                                             |
 | `ehthumbs.db`       | File   | file name, safe                                             |
 | `ehthumbs_vista.db` | File   | file name, safe                                             |
 | `._<name>`          | File   | companion pattern `._*`, safe once `<name>` is gone or junk |
-| `.AppleDouble`      | Folder | directory name, safe: removed whole                         |
-| `@eaDir`            | Folder | directory name, safe: removed whole                         |
+| `.AppleDouble`      | Folder | directory name, safe, a describer: removed whole            |
+| `@eaDir`            | Folder | directory name, safe, a describer: removed whole            |
 
 As the standards require, nothing of those names counts in any other form —
 a link, or a file named like a folder — and a companion counts only once
@@ -367,21 +495,20 @@ Page 6 of the standards also names files that must **not** count:
 `<name>~`, `.<name>.swp`, logs such as `npm-debug.log`, `Icon` followed by a
 carriage return, `desktop.ini` and `.LSOverride`, `.Trashes` and
 `.Spotlight-V100`, and the folder `__MACOSX`. jetsam agrees on all of them
-but two, **by decision of the project owner** (only the page 7 names were to
-be added):
+but two, **by decision of the project owner**:
 
 - **`desktop.ini` is safe in jetsam**, as in the original brief, where the
   standards would keep it as a setting a person chose for a folder;
 - **`__MACOSX` has no rule.** Its files are companions of the files that an
   archive unpacked into the folder *above* it, so judged against their
-  neighbours inside `__MACOSX` they look orphaned: a `__MACOSX` folder whose
-  companions accompany nothing beside them is removed. Removing a tree that
-  also holds the unpacked files is refused anyway (those files are not
-  junk), but `remove-empty-dir -r unpacked/__MACOSX` on its own removes it.
-  A conformance case records this behaviour; adding `__MACOSX` as an unsafe
-  folder rule would change it.
-
-The others are unlisted (and so never junk) or listed as unsafe already.
+  neighbours inside `__MACOSX` they look orphaned, and a `__MACOSX` folder
+  holding only them is removed. The hostile review showed what that can
+  cost: a classic Mac font suitcase, whose data fork is empty, exists only
+  in its `._` file once the archive is deleted, and removing
+  `unpacked/__MACOSX` on its own removed the only copy of the font.
+  Removing a tree that also holds the unpacked files is refused anyway
+  (those files are not junk). Adding `__MACOSX` as an unsafe folder rule
+  would change this.
 
 ## Architecture
 
@@ -395,16 +522,19 @@ jetsam/
 │   ├── lib.rs                crate root and public interface
 │   ├── schema.rs             the data schema: parser, validator, code generator
 │   │                         (compiled into build.rs and into the unit tests)
+│   ├── matching.rs           extensions and patterns (shared with build.rs)
 │   ├── data.rs               the rule types and the generated tables
-│   ├── is_junk.rs            classification of names and files; companions
+│   ├── is_junk.rs            classification of names and files; companions,
+│   │                         describers
 │   ├── error.rs              JetsamError and NonJunkReason
 │   ├── remove_empty.rs       remove_empty_dir, check_removable, RemoveOutcome
 │   ├── remove_empty/
 │   │   ├── walk.rs           the two-phase algorithm, written once
 │   │   ├── backend.rs        the Backend trait and the prediction of refusals
 │   │   ├── fd.rs             Unix backend: directory handles (rustix)
-│   │   ├── portable.rs       portable backend: paths (std)
-│   │   └── tests.rs          fault-injection tests against both backends
+│   │   ├── windows.rs        Windows backend: directory handles (cap-std)
+│   │   ├── portable.rs       path backend: the tests, and other platforms
+│   │   └── tests.rs          fault-injection tests against every backend
 │   ├── cli.rs                shared support of the two programs (hidden)
 │   └── bin/                  is-junk-file.rs, remove-empty-dir.rs
 ├── tests/                    Rust integration, CLI and conformance tests
@@ -418,6 +548,7 @@ jetsam/
 │   └── tests/                pytest suite (with conformance.toml, a copy)
 ├── scripts/sync-data         copies data/ into the package and validates both
 ├── Makefile                  the quality gates
+├── .github/                  the test pipeline and Dependabot
 └── .agent/                   research notes and helper scripts of the agents
 ```
 
@@ -443,96 +574,164 @@ jetsam/
 The data is validated twice, by two independent implementations of one
 schema, and both must accept it: the Rust build fails on any defect, naming
 the entry, and the Python package refuses to import. The conformance file
-then holds both implementations to the same observable behaviour: 56 file
-names, 10 folder names, 10 files beside their neighbours and 24 whole trees.
+then holds both implementations to the same observable behaviour: 82 file
+names, 14 folder names, 19 files beside their neighbours and 33 whole trees.
 
 ## The data, and how to contribute to it
 
-The data files use **schema version 2**, which fails closed: every key is
+The data files use **schema version 3**, which fails closed: every key is
 required except `note`, unknown keys are errors, `safe` has no default, and
 an entry marked `safe = false` must say why in its `note`.
 
 - `data/extensions.toml` — `[[entry]]` tables with `ext`, `category`,
   `safe` and `note`;
-- `data/filenames.toml` — exact file names (`[[entry]]`, keyed by `name`),
-  exact folder names (`[[directory]]`, keyed by `name`) and patterns
-  (`[[pattern]]`, keyed by `glob`, with the required `companion`).
+- `data/filenames.toml` — exact file names (`[[entry]]`, keyed by `name`)
+  and exact folder names (`[[directory]]`, keyed by `name`), each with the
+  required `describer`; and patterns (`[[pattern]]`, keyed by `glob`, with
+  the required `companion`).
 
 Categories are `temp`, `backup`, `cache`, `lock`, `crash`, `os-metadata`,
 `download` and `build-artifact`. Extensions are lower-case ASCII (`a-z`,
 `0-9`, `-`, `_`); patterns use only `*`, need at least two other characters,
 and reserve `?`, `[` and `]`; a companion pattern is a prefix followed by a
-single final `*`.
+single final `*`. Across the tables, the build refuses a companion or a
+describer that is not safe, and a safe exact file name that an unsafe
+pattern or extension also matches.
 
 To add or change a rule:
 
 1. Research **every** common meaning of the name, not only the junk one, and
    decide `safe` by the policy above; when in doubt, `safe = false`.
-2. Add the entry with a one-line note naming the program behind it and, if
-   it is unsafe, the reason. Add a conformance case if it changes how names
-   are decided.
+2. For an extension, record the change in `.agent/notes/extension-research`
+   — a `[[decision]]` in `decisions.toml`, or an entry in a research file
+   for a new extension — and run `.agent/scripts/assemble-extensions.py`,
+   which rebuilds `data/extensions.toml` from the notes and refuses to
+   overwrite a change made by hand that the notes do not hold (`--check`
+   reports whether the data is exactly what the notes produce). For a file
+   name, folder name or pattern, edit `data/filenames.toml`. Give each entry
+   a one-line note naming the program behind it and, if it is unsafe, the
+   reason; add a conformance case if it changes how names are decided.
 3. Run `scripts/sync-data`, which validates the data with the Rust build
-   script before copying anything into the Python package, and validates it
-   again there.
+   script before copying anything into the Python package, validates it
+   again there, never rewrites `Cargo.lock`, and keeps every copy it
+   replaces in `.trash`.
 4. Run `make check`.
 
-The research behind the 150 extensions — the meanings found, the evidence
-and the confidence of each — is kept in `.agent/notes/extension-research`,
-with the script that assembles `extensions.toml` from it and the decisions
-taken in review.
+The research behind the 247 extensions — the meanings found, the evidence
+and the confidence of each, from the 150 of the brief to the 97 added after
+the hostile review — is kept in `.agent/notes/extension-research`, with the
+decisions taken in review (`decisions.toml`) and the head of the file
+(`header.toml`).
 
 ## Platforms
 
 | Platform | Rust crate | Python package |
 |----------|------------|----------------|
-| macOS    | tested (Apple silicon) | tested on Python 3.11, 3.12, 3.13 and 3.14 |
-| Linux    | compiles and passes Clippy for `x86_64-unknown-linux-gnu`; not run here | the same code paths as macOS; not run here |
-| Windows  | compiles and passes Clippy for `x86_64-pc-windows-msvc` (path-based backend); not run here | path-based backend; not run here |
+| macOS    | tested (Apple silicon): every test, every gate | tested (Apple silicon): every test, 100% coverage |
+| Linux    | tested by the pipeline (Ubuntu): every test | tested by the pipeline on Python 3.11 to 3.14 |
+| Windows  | tested by the pipeline (x86-64); handle-based backend | tested by the pipeline; path-based, with the gap described under Known limitations |
 
-Linux, Windows and Android (GrapheneOS) use the same code as the tested
-platform except for the backend details noted under
-[Known limitations](#known-limitations); they should be tested on real
-systems before they are relied on.
+The pipeline runs every Rust test on Linux, macOS and Windows with Rust 1.89
+and the current stable Rust, and every Python test on the three systems
+with Python 3.11, 3.12, 3.13 and 3.14 (see
+[Continuous integration](#continuous-integration)).
 
 ## Development
 
-Requirements: Rust 1.89 or later, Python 3.11 or later, and for coverage
-`cargo-llvm-cov`. Install the Python package with its tools:
-`python3 -m pip install -e 'python[dev]'`.
+Requirements: the current stable Rust (1.100 or later; `make toolchain`
+checks it), because rustfmt, Clippy and rustdoc change between releases and
+the gates are verified with one; the Rust 1.89 toolchain
+(`rustup toolchain install 1.89 --profile minimal`) for `make msrv`, which
+verifies that the crate builds and passes its tests on its minimum supported
+Rust; Python 3.11 or later; and `cargo-llvm-cov` for coverage. Install the
+Python package with its tools: `python3 -m pip install -e 'python[dev]'`.
 
 | Target                     | What it does |
 |----------------------------|--------------|
-| `make check`               | every gate below, in order; what a release must pass |
-| `make test`                | both test suites (Rust: 139 tests; Python: 370) |
-| `make coverage`            | coverage of both (Rust: 99.2% of lines; Python: 100% of statements and branches) |
+| `make check`               | every gate below, in this order: `toolchain`, `check-data`, `fmt-check`, `lint`, `test`, `coverage`, `doc`, `msrv`, `publish-check`; what a release must pass |
+| `make toolchain`           | fails unless cargo is Rust 1.100 (current stable) or later |
+| `make test`                | both test suites (Rust: 183 tests on macOS; Python: 545, and 2 that run only on Linux) |
+| `make coverage`            | coverage of both, each with a floor: Rust fails if any line is run by no test; Python fails below 100% of statements and branches |
 | `make lint`                | Clippy (pedantic, warnings as errors, with and without the `cli` feature), ruff, mypy (strict) |
 | `make fmt` / `fmt-check`   | rustfmt and ruff format |
 | `make doc`                 | the Rust documentation, private items included, warnings as errors |
+| `make msrv`                | builds the library without `cli` and runs every test with Rust 1.89, through rustup |
 | `make data` / `check-data` | `scripts/sync-data`, or its `--check` |
 | `make publish-check`       | `cargo publish --dry-run`, in its own target directory |
 
-Pass `PYTHON=/path/to/python3` to use a particular interpreter.
+Pass `PYTHON=/path/to/python3` to use a particular interpreter and
+`CARGO='cargo +toolchain'` a particular cargo; both reach `scripts/sync-data`
+too. The cargo commands of the gates run with `--locked`, so no gate
+rewrites `Cargo.lock` and a stale one fails the gate (pass `LOCKED=` to let
+cargo update it).
 
 Documentation is complete by construction: Rust's `missing_docs` and
 Clippy's `missing_docs_in_private_items` reject any undocumented item, and
 `python/tests/test_documentation.py` rejects any Python module, class,
 function or method without a docstring, private and nested ones included.
+Coverage is complete too: every Rust line is run by a test, as
+`cargo llvm-cov --show-missing-lines` counts them (each source line once;
+code that only another platform compiles is measured there), and Python's
+statements and branches are covered in full. The crate forbids `unsafe`
+code: its Windows backend calls the system through `cap-std`.
 
-The four Rust lines that coverage reports as missed are two fallbacks for
-file kinds that no ordinary user can create (union-mount whiteouts); the
-branch for a companion whose neighbouring file cannot be examined, which a
-real file system cannot produce while the companion itself can be read (the
-Python suite stages that case by substituting `os.lstat`); and the closing
-brace of an `if` whose body ends in `return`, which llvm-cov counts as a
-line of its own although no code runs there.
+The digit grouping of the programs comes from a table derived from CLDR 48
+through ICU; `.agent/scripts/cldr-grouping` holds the programs that derive
+it and check it against ICU for 353,586 locale names, so that a later CLDR
+release can be applied by running them again.
 
-`make publish-check` verifies the package in `target/publish-check`. With
-the shared `target/`, Cargo 1.100 recorded the packaged copy's sources as
-the inputs of the build script (the two compilations have the same unit),
-after which the development build no longer noticed changes to
-`src/schema.rs`.
+## Continuous integration
+
+`.github/workflows/tests.yml` runs on every push and pull request, by hand,
+and once a week (so that a new Rust or Python release, or a new Clippy lint,
+that breaks the build is found even when nothing is committed):
+
+- **Rust** on Ubuntu, macOS and Windows, each with Rust 1.89 and the current
+  stable Rust: every test, with and without the command-line programs, and
+  Clippy with warnings as errors on the stable runs;
+- **Python** on the same three systems with Python 3.11, 3.12, 3.13 and
+  3.14: every test, and mypy in strict mode;
+- **`make check`** on macOS, every gate in order, then Clippy for the Linux
+  and Windows targets.
+
+The jobs only read the repository. Every action is pinned to a full commit
+hash, with its version in a comment beside it: a tag can be moved to other
+code after the fact, a commit cannot. Dependabot (`.github/dependabot.yml`)
+proposes updates every Monday morning, London time — the actions in one
+weekly pull request, the Rust dependencies' minor and patch releases in
+another, and each major release on its own — and the pipeline tests each
+one, the minimum supported Rust included.
 
 ## Changes
+
+### 0.3.0 (unreleased)
+
+The changes of the hostile review of 30th November 2026:
+
+- Data schema 3: the required `describer` key; `.DS_Store`, `.AppleDouble`
+  and `@eaDir` are describers. New API: `NameVerdict::Describer`,
+  `Rule::describer`, `NonJunkReason::Accompanies` and
+  `NonJunkReason::InsideUnsafe`.
+- An unsafe pattern or extension now outranks a safe pattern.
+- `tmp`, `download`, `glh` and `lai` are no longer safe; `imgcache.*` gave
+  way to exact names; 176 names were added, and guards for Vim, Kate,
+  iCloud, ownCloud and AFS files.
+- Removal: companions looked at again before they go; describers last,
+  after a fresh listing; unsafe targets refused in any spelling and from
+  inside; late mounts, bind mounts and replaced directories refused; macOS
+  access control lists and Windows read-only folders predicted.
+- Windows: a backend that works through directory handles (`cap-std`), so a
+  junction swapped in cannot redirect a removal.
+- Command-line programs: no panic on a closed pipe; digit grouping after
+  CLDR 48; ASCII separators outside UTF-8 locales; a complete `--help`.
+- Python: every finding of the review for the package (exceptions that
+  pickle, Windows long paths, read-only file systems, data errors, names
+  given as bytes) and parity with the crate throughout.
+- Tooling: `make check` adds coverage (complete in both languages), the
+  toolchain check and the minimum supported Rust; `sync-data` 2.0.0 never
+  rewrites `Cargo.lock` and keeps what it replaces; the extension assembler
+  2.0.0 refuses to lose changes made by hand.
+- The test pipeline, its badge, and Dependabot.
 
 ### 0.2.0 (30th November 2026)
 
@@ -540,16 +739,9 @@ after which the development build no longer noticed changes to
   `.directory` (file), `.AppleDouble` and `@eaDir` (folders, removed whole),
   `._<name>` (companion pattern).
 - Directory rules: junk folders are removed whole; unsafe folders stop a
-  removal, even as its target. `.fseventsd`, `.Spotlight-V100`, `.Trashes`
-  and `.vol` became folder rules.
+  removal, even as its target.
 - Companion patterns, resolved against the file they accompany.
-- Data schema version 2 (version 1 is refused). New API:
-  `classify_directory_name`, `directories`, `find_directory`,
-  `NameVerdict::Companion`, `RuleKind::Directory`.
-- Comments and documentation throughout; Python docstrings enforced by a
-  test.
-- `sync-data` 1.1.0 reports folder rules; `make publish-check` verifies in
-  its own target directory.
+- Data schema version 2.
 
 ### 0.1.0 (30th November 2026)
 
@@ -569,10 +761,10 @@ at its own acceptance criteria. Each departure, and why:
 | Data parsed at run time into a `LazyLock` | Validated and compiled into static tables by `build.rs` | Invalid data becomes a build error; nothing is parsed at run time; `toml` and `serde` are build dependencies only. |
 | `_data.py` reads `../../../../data` | The package ships byte-identical copies, kept by `scripts/sync-data` and checked by SHA-512 | An installed wheel has no such folder. |
 | Python 3.9 or later, `tomli` fallback | Python 3.11 or later, no dependencies | 3.9 and 3.10 are past their end of life; 3.11 brings `tomllib`. |
-| `safe` defaults to true; samples mark `bak` and `log` safe | `safe` is required; conservative policy | A default of "safe" fails open; `.log` and `.bak` hold data that exists nowhere else. |
-| Exact-name sets only | Exact file names, folder names, and `*` patterns with companions | The brief's own list holds patterns (`~$*`, `.nfs*`, `.#*`) and folders (`.Trashes`). |
+| `safe` defaults to true; samples mark `bak` and `log` safe | `safe` is required; conservative policy (and, since the hostile review, `tmp` unsafe) | A default of "safe" fails open; `.log`, `.bak` and `.tmp` can hold data that exists nowhere else. |
+| Exact-name sets only | Exact file names, folder names, and `*` patterns with companions and describers | The brief's own list holds patterns (`~$*`, `.nfs*`, `.#*`) and folders (`.Trashes`). |
 | Sample code follows symbolic links | Links are never followed | The brief's edge-case table requires it. |
-| Validate, then delete the tree | Validate, then remove re-checking every entry; directory handles on Unix | Deleting the tree after validating would delete files that appeared in between. |
+| Validate, then delete the tree | Validate, then remove re-checking every entry, through directory handles on Unix and Windows | Deleting the tree after validating would delete files that appeared in between. |
 | "All or nothing" | Nothing but junk is ever removed; all or nothing for a tree that does not change; `Incomplete` otherwise | Strict all-or-nothing is impossible on a live file system; the error says what happened. |
 | `scripts/sync-data.sh` (bash) validating only | `scripts/sync-data` (POSIX sh) that validates, then copies | The project's script standards; a script named "sync" should sync. |
 | Three exit statuses for `remove-empty-dir` | Four (3: stopped part-way) | Callers must be able to tell a partial removal from a refusal. |
@@ -581,26 +773,36 @@ at its own acceptance criteria. Each departure, and why:
 ## Known limitations
 
 - **Races.** The invariant (nothing but junk is removed) holds under
-  concurrent changes; all-or-nothing does not (see above).
+  concurrent changes, up to the instant between the last look at an entry
+  and its removal, which no program can close; all-or-nothing does not
+  hold under concurrent changes (see above).
 - **Predictions are best effort.** The Linux immutable attribute
   (`chattr +i`) is invisible to `stat`, so a removal meeting it stops with
-  `Incomplete` rather than being refused up front. Windows read-only
-  directories, and other refusals that cannot be seen beforehand, behave
-  the same way.
-- **The portable backend** (Windows, and any platform without the Unix
-  `*at` calls) works by path: it checks every entry before removing it, but
-  cannot rule out a directory *above* an entry being swapped for a link
-  between the check and the removal.
+  `Incomplete` rather than being refused up front; so does any other
+  refusal that cannot be seen beforehand.
+- **The Python package on Windows** works through paths: before every
+  listing and every deletion it checks that each directory from the target
+  down is still the one it opened (not a link or junction, with the same
+  identity), which narrows, but does not close, the window in which a
+  directory swapped for a junction could redirect it. Until the package
+  works through handles there too, do not use it on Windows in folders that
+  people you do not trust can write to; the Rust crate is not affected.
+- **Windows deletion is classic, not POSIX.** A file that another program
+  (an antivirus, the indexer) holds open lingers, marked for deletion, and
+  the removal stops with `Incomplete`. Names that Windows reserves for
+  devices (`aux.temp`, `CON`) cannot be opened, so a tree holding one is
+  refused. Over SMB, the server resolves the relative names by path.
 - **Names only.** File contents are never examined, by design; an unusual
-  file that happens to carry a safe name (`notes.tmp`) is treated as junk,
-  and everything inside a junk folder is treated as junk.
+  file that happens to carry a safe name (`notes.temp`) is treated as junk,
+  and everything inside a junk folder is treated as junk. Checking the
+  first bytes of `._` files for the AppleDouble signature was considered
+  and set aside, to keep this rule; unsafe guards protect the known
+  conventions that produce `._` names instead.
 - **`__MACOSX`** — see [The Script Authoring Standards](#the-script-authoring-standards).
 - **Depth.** Each level of a tree being removed holds one open directory
   handle; a tree deeper than the process's limit on open files fails in the
   check, before anything is removed.
-- **No continuous integration yet**: no CI badge is shown until the
-  repository has a host; `make check` is the gate to run in whichever CI is
-  chosen.
+- **Number formatting** follows a snapshot of CLDR 48 (30th November 2026).
 
 ## Licence
 

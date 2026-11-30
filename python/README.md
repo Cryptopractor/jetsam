@@ -80,8 +80,8 @@ else:
   a folder named `.DS_Store` is not the junk file, and a file named `@eaDir`
   is not the junk folder.
 
-The data holds 165 extensions (30 safe), 21 file names (12 safe), 6 folder
-names (2 safe) and 12 patterns (2 safe). A rule is safe only if deleting a
+The data holds 247 extensions (63 safe), 36 file names (19 safe), 67 folder
+names (20 safe) and 30 patterns (12 safe). A rule is safe only if deleting a
 match can neither destroy data that exists nowhere else nor stop a program
 from working, under **every** common meaning of the name: `Cargo.lock`,
 SQLite `-wal` files, logs, backups, game saves and `.tmp` files (which Word,
