@@ -71,8 +71,9 @@ where = ["src"]
 junk_cleaner = ["py.typed", "data/*.toml"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
-addopts = ["-ra", "--strict-markers", "--strict-config"]
+# The examples in the docstrings of the package are run as tests too.
+testpaths = ["src", "tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config", "--doctest-modules"]
 xfail_strict = true
 
 [tool.coverage.run]
@@ -104,6 +105,10 @@ ignore = [
     # FBT003 forbids passing a literal bool positionally, which is exactly
     # what the documented signature remove_empty_dir(path, recursive) does.
     "FBT003",
+    # TRY003 asks for fixed messages inside exception classes; the messages
+    # here name the file, the entry and the defect, so they are built where
+    # the defect is found.
+    "TRY003",
 ]
 
 [tool.ruff.lint.per-file-ignores]

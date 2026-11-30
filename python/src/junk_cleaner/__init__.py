@@ -25,10 +25,36 @@
 
 """junk-cleaner: detect junk files by name and remove directories holding nothing else.
 
-The package is being assembled step by step; its public interface appears in
-the commits that follow the scaffold.
+The decision rests on one canonical, reviewed data source of junk
+extensions, exact file names and name patterns, shared with the Rust crate
+``jetsam``. Every rule says whether a match is *safe* to delete; a name
+that matches an unsafe rule is never junk.
 """
+
+from ._data import (
+    Category,
+    Rule,
+    RuleKind,
+    extensions,
+    filenames,
+    find_extension,
+    find_filename,
+    patterns,
+)
+from .exceptions import DataError, JunkCleanerError
 
 __version__ = "0.1.0"
 
-__all__ = ["__version__"]
+__all__ = [
+    "Category",
+    "DataError",
+    "JunkCleanerError",
+    "Rule",
+    "RuleKind",
+    "__version__",
+    "extensions",
+    "filenames",
+    "find_extension",
+    "find_filename",
+    "patterns",
+]
