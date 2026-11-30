@@ -3,7 +3,8 @@
  * trees that contain nothing else
  *
  * Integration tests of the command-line programs is-junk-file and
- * remove-empty-dir: output, exit statuses, options and formatting.
+ * remove-empty-dir: output, exit statuses, options, help, formatting, and
+ * what happens when the output cannot be written.
  *
  * Authors: Chris Morrison
  *
@@ -33,11 +34,17 @@
 #![cfg(feature = "cli")]
 
 use std::fs;
+use std::io::PipeWriter;
 use std::path::PathBuf;
+use std::process::{self, Output};
 
 use assert_cmd::Command;
 use predicates::prelude::*;
 use tempfile::TempDir;
+
+/// The locale variables, all of which a test that sets its own locale
+/// removes first, so that nothing inherited from the machine decides.
+const LOCALE_VARIABLES: [&str; 4] = ["LC_ALL", "LC_NUMERIC", "LC_CTYPE", "LANG"];
 
 /// The program `name`, run in the British English locale unless a test
 /// sets another.
@@ -47,6 +54,29 @@ fn program(name: &str) -> Command {
     // ("1,234 files") do not depend on the machine the tests run on.
     command.env("LC_ALL", "en_GB.UTF-8");
     command
+}
+
+/// The program `name` as a plain [`process::Command`], in the British
+/// English locale, for the tests that choose its standard streams
+/// themselves: `assert_cmd` always connects them to pipes of its own.
+fn plain(name: &str) -> process::Command {
+    let mut command = process::Command::new(assert_cmd::cargo::cargo_bin(name));
+    command.env("LC_ALL", "en_GB.UTF-8");
+    command
+}
+
+/// The writing end of a pipe whose reading end is already closed: writing
+/// to it fails with a broken pipe (`EPIPE`), as writing to a pipeline does
+/// once its reader (`head`, a logger) has exited.
+fn broken_pipe() -> PipeWriter {
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    drop(reader);
+    writer
+}
+
+/// Standard error of a finished program, as text.
+fn errors_of(output: &Output) -> String {
+    String::from_utf8(output.stderr.clone()).expect("UTF-8 on standard error")
 }
 
 /// A temporary directory with an empty directory `t` inside.
@@ -88,6 +118,23 @@ fn other_file_is_false() {
         .stdout("false\n");
 }
 
+/// A .tmp file is not junk: after a crash it can be the only copy of a
+/// document, so the extension is listed as not safe.
+#[test]
+fn tmp_files_are_not_junk() {
+    let (_guard, root) = fresh();
+    let file = root.join("~WRD0001.tmp");
+    fs::write(&file, b"").expect("create a file");
+    program("is-junk-file")
+        .arg("--explain")
+        .arg(&file)
+        .assert()
+        .code(1)
+        .stdout(predicate::str::starts_with(
+            "false\nextension \"tmp\", temp, not safe to delete: ",
+        ));
+}
+
 /// Brief: a missing path is an error with status 2.
 #[test]
 fn missing_file_is_an_error() {
@@ -114,13 +161,14 @@ fn directory_is_an_error() {
     );
 }
 
-/// --explain names the rule, its category, its safety and its note.
+/// --explain names the rule, its category, what the verdict means and the
+/// rule's note.
 #[test]
 fn explain_names_the_rule() {
     let (_guard, root) = fresh();
-    // One file of each verdict: safe by extension, unsafe by extension, safe
-    // by exact name, and unlisted. Each prints the verdict, then one line of
-    // explanation.
+    // One file of each verdict: safe by extension, unsafe by extension, a
+    // describer that is kept, and unlisted. Each prints the verdict, then
+    // one line of explanation.
     for (name, status, second_line) in [
         ("a.temp", 0, "extension \"temp\", temp, safe to delete: "),
         (
@@ -133,7 +181,7 @@ fn explain_names_the_rule() {
         (
             ".DS_Store",
             1,
-            "file name \".DS_Store\", os-metadata, kept while its folder holds something it describes that is not junk: ",
+            "file name \".DS_Store\", os-metadata, kept until everything else in its folder is gone or is junk: ",
         ),
         ("notes.txt", 1, "no rule matches this name"),
     ] {
@@ -150,6 +198,24 @@ fn explain_names_the_rule() {
         assert_eq!(lines.len(), 2, "{name}: {text}");
         assert!(lines[1].starts_with(second_line), "{name}: {}", lines[1]);
     }
+}
+
+/// A describer alone in its folder describes nothing any more: it is junk.
+#[test]
+fn explain_resolves_describers() {
+    let (_guard, root) = fresh();
+    let describer = root.join(".DS_Store");
+    fs::write(&describer, b"").expect("create a file");
+    // A junk neighbour does not keep it either.
+    fs::write(root.join("Thumbs.db"), b"").expect("create a file");
+    program("is-junk-file")
+        .arg("--explain")
+        .arg(&describer)
+        .assert()
+        .code(0)
+        .stdout(predicate::str::starts_with(
+            "true\nfile name \".DS_Store\", os-metadata, safe to delete: ",
+        ));
 }
 
 /// --explain on a companion says whether the file it accompanies keeps it.
@@ -176,7 +242,7 @@ fn explain_resolves_companions() {
         .assert()
         .code(1)
         .stdout(predicate::str::starts_with(
-            "false\npattern \"._*\", os-metadata, kept while the file it accompanies is there and is not junk: ",
+            "false\npattern \"._*\", os-metadata, kept until the file it accompanies is gone or is junk: ",
         ));
 }
 
@@ -208,6 +274,85 @@ fn help_prints_usage_and_licence() {
                     .and(predicate::str::contains("-v, --version"))
                     .and(predicate::str::contains("Licence GPLv3+")),
             );
+        }
+    }
+}
+
+/// --help says in full what remove-empty-dir removes: junk folders whole,
+/// companions and describers with their folder, and that a .tmp file is
+/// not junk; -h stays short and points to it.
+#[test]
+fn help_of_remove_empty_dir_says_what_is_removed() {
+    program("remove-empty-dir")
+        .arg("--help")
+        .assert()
+        .code(0)
+        .stdout(
+            predicate::str::contains("A junk folder, .AppleDouble or @eaDir, met inside the tree")
+                .and(predicate::str::contains(
+                    "removed whole, with everything in it",
+                ))
+                .and(predicate::str::contains("A companion, ._NAME"))
+                .and(predicate::str::contains("a describer, .DS_Store"))
+                .and(predicate::str::contains("*.tmp"))
+                .and(predicate::str::contains("Named as PATH itself"))
+                .and(predicate::str::contains(".Trashes"))
+                .and(predicate::str::contains("Exit status:"))
+                .and(predicate::str::contains(
+                    "3  the removal began and stopped part-way",
+                ))
+                .and(predicate::str::contains("a closed pipe, a full disk")),
+        );
+    program("remove-empty-dir")
+        .arg("-h")
+        .assert()
+        .code(0)
+        .stdout(
+            predicate::str::contains("--help says what counts as junk")
+                .and(predicate::str::contains("Exit status:").not()),
+        );
+}
+
+/// --help says in full what is-junk-file calls junk: the order in which
+/// rules decide, companions, describers, and that a .tmp file is not junk.
+#[test]
+fn help_of_is_junk_file_says_what_is_junk() {
+    program("is-junk-file")
+        .arg("--help")
+        .assert()
+        .code(0)
+        .stdout(
+            predicate::str::contains("A name listed exactly decides alone")
+                .and(predicate::str::contains("listed as not safe"))
+                .and(predicate::str::contains("*.tmp"))
+                .and(predicate::str::contains("A companion, ._NAME"))
+                .and(predicate::str::contains("A describer, .DS_Store"))
+                .and(predicate::str::contains("never followed"))
+                .and(predicate::str::contains("Exit status:")),
+        );
+    program("is-junk-file")
+        .arg("-h")
+        .assert()
+        .code(0)
+        .stdout(predicate::str::contains(
+            "--help says exactly what counts as junk",
+        ));
+}
+
+/// No line of any help is wider than 80 columns, but the standard licence
+/// line, which is GNU's.
+#[test]
+fn help_fits_in_eighty_columns() {
+    for name in ["is-junk-file", "remove-empty-dir"] {
+        for flag in ["-h", "--help"] {
+            let output = program(name).arg(flag).output().expect("run");
+            let text = String::from_utf8(output.stdout).expect("UTF-8 output");
+            for line in text.lines() {
+                assert!(
+                    line.chars().count() <= 80 || line.starts_with("Licence GPLv3+"),
+                    "{name} {flag}: {line}"
+                );
+            }
         }
     }
 }
@@ -257,6 +402,47 @@ fn non_junk_is_refused() {
         );
     // Nothing was removed, not even the junk.
     assert!(root.join("a.temp").exists());
+}
+
+/// A junk folder met inside the tree goes whole, whatever its files are
+/// called, without --recursive, as the help says.
+#[test]
+fn junk_folders_go_whole() {
+    let (_guard, root) = fresh();
+    let thumbnails = root.join("@eaDir").join("deep");
+    fs::create_dir_all(&thumbnails).expect("create the folders");
+    fs::write(thumbnails.join("holiday.jpg"), b"").expect("create a file");
+    program("remove-empty-dir")
+        .arg(&root)
+        .assert()
+        .code(0)
+        .stdout("removed 3 directories, 1 file\n");
+    assert!(!root.exists());
+}
+
+/// A folder listed as not safe is refused as the target, and so is a
+/// folder inside one; nothing is removed, and the reason is given.
+#[test]
+fn unsafe_folders_are_refused_around_the_target() {
+    let (_guard, root) = fresh();
+    let trashes = root.join(".Trashes");
+    let inside = trashes.join("501");
+    fs::create_dir_all(&inside).expect("create the folders");
+    program("remove-empty-dir")
+        .arg(&trashes)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "directory name \".Trashes\" lists it as os-metadata, but not as safe to delete: ",
+        ));
+    program("remove-empty-dir")
+        .arg(&inside)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "it lies inside a directory that directory name \".Trashes\" lists as not safe to delete: ",
+        ));
+    assert!(inside.exists());
 }
 
 /// A missing directory and a file are errors with status 2.
@@ -316,24 +502,265 @@ fn dry_run_removes_nothing() {
     assert!(root.join("a.temp").exists());
 }
 
-/// Counts use the thousand separator of the locale.
+/// Counts are grouped as CLDR says for the locale, and the separator is
+/// written in ASCII where the character-type locale is not UTF-8.
 #[test]
 fn counts_follow_the_locale() {
-    for (locale, expected) in [
-        ("en_GB.UTF-8", "would remove 1 directory, 1,234 files\n"),
-        ("de_DE.UTF-8", "would remove 1 directory, 1.234 files\n"),
-    ] {
-        let (_guard, root) = fresh();
-        // 1,234 empty junk files: the smallest count that shows a separator.
-        for index in 0..1_234 {
-            fs::write(root.join(format!("{index}.temp")), b"").expect("create a file");
+    let (_guard, root) = fresh();
+    // 1,234 empty junk files: the smallest count that shows a separator,
+    // and one that Spanish and Italian leave ungrouped. The tree is only
+    // ever checked (-n), so it serves every locale.
+    for index in 0..1_234 {
+        fs::write(root.join(format!("{index}.temp")), b"").expect("create a file");
+    }
+    let cases: [(&[(&str, &str)], &str); 17] = [
+        (&[("LC_ALL", "en_GB.UTF-8")], "1,234"),
+        (&[("LC_ALL", "de_DE.UTF-8")], "1.234"),
+        (&[("LC_ALL", "es_ES.UTF-8")], "1234"),
+        (&[("LC_ALL", "it_IT.UTF-8")], "1234"),
+        (&[("LC_ALL", "es_PE.UTF-8")], "1,234"),
+        (&[("LC_ALL", "es_AR.UTF-8")], "1.234"),
+        (&[("LC_ALL", "de_AT.UTF-8")], "1\u{A0}234"),
+        (&[("LC_ALL", "de_CH.UTF-8")], "1'234"),
+        (&[("LC_ALL", "fr_FR.UTF-8")], "1\u{202F}234"),
+        (&[("LC_ALL", "fr_CA.UTF-8")], "1\u{A0}234"),
+        (&[("LC_ALL", "fr_FR.ISO8859-1")], "1 234"),
+        (&[("LC_ALL", "ru_RU.KOI8-R")], "1 234"),
+        (&[("LANG", "fr_FR.UTF-8"), ("LC_CTYPE", "C")], "1 234"),
+        (
+            &[("LANG", "en_GB.UTF-8"), ("LC_NUMERIC", "de_DE.UTF-8")],
+            "1.234",
+        ),
+        (
+            &[("LC_ALL", "xx_YY.UTF-8"), ("LANG", "de_DE.UTF-8")],
+            "1,234",
+        ),
+        (&[("LC_ALL", "C")], "1,234"),
+        (&[], "1,234"),
+    ];
+    for (variables, count) in cases {
+        let mut command = program("remove-empty-dir");
+        for variable in LOCALE_VARIABLES {
+            command.env_remove(variable);
         }
-        program("remove-empty-dir")
-            .env("LC_ALL", locale)
+        for (name, value) in variables {
+            command.env(name, value);
+        }
+        command
             .arg("-n")
             .arg(&root)
             .assert()
             .code(0)
-            .stdout(expected);
+            .stdout(format!("would remove 1 directory, {count} files\n"));
+    }
+}
+
+/// An `LC_ALL` that is not valid UTF-8 is still set, and still decides: it
+/// names no known locale, so the count is grouped with commas, and `LANG`
+/// is not consulted.
+#[cfg(unix)]
+#[test]
+fn invalid_locale_values_still_decide() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let (_guard, root) = fresh();
+    for index in 0..1_234 {
+        fs::write(root.join(format!("{index}.temp")), b"").expect("create a file");
+    }
+    let mut command = program("remove-empty-dir");
+    for variable in LOCALE_VARIABLES {
+        command.env_remove(variable);
+    }
+    command
+        .env("LC_ALL", OsStr::from_bytes(b"\xFF"))
+        .env("LANG", "de_DE.UTF-8")
+        .arg("-n")
+        .arg(&root)
+        .assert()
+        .code(0)
+        .stdout("would remove 1 directory, 1,234 files\n");
+}
+
+/// A removal that has happened keeps its status when its result cannot be
+/// written: no panic (status 101 before), status 0, and the result is
+/// given on standard error instead, so that it is not lost.
+#[test]
+fn broken_output_keeps_the_status_of_a_removal() {
+    let (_guard, root) = fresh();
+    fs::write(root.join("a.temp"), b"").expect("create a file");
+    let output = plain("remove-empty-dir")
+        .arg(&root)
+        .stdout(broken_pipe())
+        .output()
+        .expect("run");
+    let errors = errors_of(&output);
+    assert_eq!(output.status.code(), Some(0), "{errors}");
+    assert!(!root.exists(), "the removal happened");
+    assert!(
+        errors.starts_with("remove-empty-dir: cannot write to standard output: "),
+        "{errors}"
+    );
+    assert!(
+        errors
+            .ends_with("\nremove-empty-dir: it would have printed: removed 1 directory, 1 file\n"),
+        "{errors}"
+    );
+    assert!(!errors.contains("panicked"), "{errors}");
+}
+
+/// The answer of is-junk-file is its status: a broken pipe changes neither
+/// "true" (0) nor "false" (1), and the answer, explanation included, is
+/// given on standard error.
+#[test]
+fn broken_output_keeps_the_answer_of_is_junk_file() {
+    let (_guard, root) = fresh();
+    let junk = root.join("a.temp");
+    let kept = root.join("main.py");
+    fs::write(&junk, b"").expect("create a file");
+    fs::write(&kept, b"").expect("create a file");
+    for (arguments, status, printed) in [
+        (vec![junk.clone()], 0, vec!["true"]),
+        (vec![kept], 1, vec!["false"]),
+        (
+            vec![PathBuf::from("--explain"), junk],
+            0,
+            vec!["true", "extension \"temp\", temp, safe to delete: "],
+        ),
+    ] {
+        let output = plain("is-junk-file")
+            .args(&arguments)
+            .stdout(broken_pipe())
+            .output()
+            .expect("run");
+        let errors = errors_of(&output);
+        assert_eq!(output.status.code(), Some(status), "{errors}");
+        let lines: Vec<_> = errors.lines().collect();
+        assert_eq!(lines.len(), 1 + printed.len(), "{errors}");
+        assert!(
+            lines[0].starts_with("is-junk-file: cannot write to standard output: "),
+            "{errors}"
+        );
+        for (line, expected) in lines[1..].iter().zip(&printed) {
+            assert!(
+                line.starts_with(&format!("is-junk-file: it would have printed: {expected}")),
+                "{errors}"
+            );
+        }
+    }
+}
+
+/// Messages on a broken standard error are lost, but never the status: a
+/// refusal is still 1 (nothing removed), an error still 2, and a removal
+/// with both streams broken is still 0.
+#[test]
+fn broken_error_output_keeps_the_status() {
+    let (_guard, root) = fresh();
+    fs::write(root.join("keep.txt"), b"").expect("create a file");
+    let refused = plain("remove-empty-dir")
+        .arg(&root)
+        .stderr(broken_pipe())
+        .output()
+        .expect("run");
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(root.join("keep.txt").exists(), "nothing removed");
+    let missing = plain("is-junk-file")
+        .arg(root.join("absent"))
+        .stderr(broken_pipe())
+        .output()
+        .expect("run");
+    assert_eq!(missing.status.code(), Some(2));
+    fs::remove_file(root.join("keep.txt")).expect("remove the file");
+    let removed = plain("remove-empty-dir")
+        .arg(&root)
+        .stdout(broken_pipe())
+        .stderr(broken_pipe())
+        .status()
+        .expect("run");
+    assert_eq!(removed.code(), Some(0));
+    assert!(!root.exists(), "the removal happened");
+}
+
+/// A full disk (Linux's /dev/full refuses every write with ENOSPC) is
+/// handled as a broken pipe is: the status of the removal stands.
+#[cfg(target_os = "linux")]
+#[test]
+fn full_disk_keeps_the_status_of_a_removal() {
+    let (_guard, root) = fresh();
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full");
+    let output = plain("remove-empty-dir")
+        .arg(&root)
+        .stdout(full)
+        .output()
+        .expect("run");
+    let errors = errors_of(&output);
+    assert_eq!(output.status.code(), Some(0), "{errors}");
+    assert!(!root.exists(), "the removal happened");
+    assert!(errors.contains("No space left on device"), "{errors}");
+    assert!(
+        errors.ends_with("remove-empty-dir: it would have printed: removed 1 directory, 0 files\n"),
+        "{errors}"
+    );
+}
+
+/// An access control list that denies deletion, on an entry, on the folder
+/// of an entry or on the target itself (macOS puts one on ~/Desktop), is
+/// foreseen by the check: the dry run and the removal both refuse with
+/// status 2, name the entry, and remove nothing.
+#[cfg(target_os = "macos")]
+#[test]
+fn access_control_lists_are_refused_before_anything_is_removed() {
+    for (denied, rule) in [
+        ("b.temp", "everyone deny delete"),
+        ("", "everyone deny delete_child"),
+        (".", "group:everyone deny delete"),
+    ] {
+        let (_guard, root) = fresh();
+        fs::write(root.join("a.temp"), b"").expect("create a file");
+        fs::write(root.join("b.temp"), b"").expect("create a file");
+        // The entry whose deletion the list denies: b.temp itself; for a
+        // folder that denies deleting its entries, the first of them; for
+        // the target, the target.
+        let (target, named) = match denied {
+            "" => (root.clone(), root.join("a.temp")),
+            "." => (root.clone(), root.clone()),
+            file => (root.join(file), root.join(file)),
+        };
+        let acl = |action: &str| {
+            process::Command::new("chmod")
+                .arg(action)
+                .arg(rule)
+                .arg(&target)
+                .status()
+                .expect("run chmod")
+                .success()
+        };
+        // Both runs happen before any assertion, and the list is removed
+        // again first, so that a failure cannot leave a tree that the
+        // temporary directory cannot clean up.
+        assert!(acl("+a"), "{rule}");
+        let dry = program("remove-empty-dir")
+            .arg("-n")
+            .arg(&root)
+            .output()
+            .expect("run");
+        let real = program("remove-empty-dir")
+            .arg(&root)
+            .output()
+            .expect("run");
+        assert!(acl("-a"), "{rule}");
+        let expected = format!(
+            "remove-empty-dir: error: I/O error on '{}': the system denies its deletion",
+            named.display()
+        );
+        for output in [&dry, &real] {
+            let errors = errors_of(output);
+            assert_eq!(output.status.code(), Some(2), "{rule}: {errors}");
+            assert!(errors.starts_with(&expected), "{rule}: {errors}");
+        }
+        assert!(root.join("a.temp").exists(), "{rule}: nothing removed");
+        assert!(root.join("b.temp").exists(), "{rule}: nothing removed");
     }
 }

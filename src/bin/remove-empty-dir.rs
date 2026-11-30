@@ -28,6 +28,11 @@
 //! `--dry-run`, would be), 1 when it holds something that is not junk
 //! (nothing is removed), 2 on any other error (nothing is removed), and 3
 //! when a removal began and stopped part-way (only junk was removed).
+//!
+//! The exit status is that of the removal: if the result cannot be written
+//! to standard output (a closed pipe, a full disk), that is reported on
+//! standard error, with the result, and the status does not change, since
+//! the removal has already happened.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -35,42 +40,136 @@ use std::process::ExitCode;
 use clap::{ArgAction, Parser};
 use jetsam::cli::{self, Grouping, exit};
 
-/// Remove a directory if it holds nothing but junk files.
-///
-/// Junk files are regular files whose names match a rule of the canonical
-/// data that is marked safe. Nothing that is not junk is ever removed: the
-/// whole tree is checked first, and every entry is checked again as it is
-/// removed. Symbolic links are never followed.
+/// The name of the program, which every message on standard error begins
+/// with.
+const PROGRAM: &str = "remove-empty-dir";
+
+/// What `-h` prints above the usage.
+const ABOUT: &str = "\
+Remove a directory, or with -r a whole tree, if it holds nothing but junk.
+Nothing that is not junk is ever removed; --help says what counts as junk.";
+
+/// What `--help` prints above the usage: what is removed, in full, since
+/// this program deletes files.
+const LONG_ABOUT: &str = "\
+Remove the directory PATH if it holds nothing but junk or, with --recursive,
+the whole tree below it if every directory in it holds nothing but junk.
+Nothing that is not junk is ever removed.
+
+Junk is decided by name alone, from the canonical data of jetsam; the
+contents of files are never read. These are junk:
+
+  - A regular file whose exact name is listed as safe to delete (Thumbs.db,
+    desktop.ini), or whose name matches a safe pattern or a safe extension
+    (*.temp, *.crdownload) and nothing that is listed as not safe. Many
+    names are listed as not safe and are never junk, *.tmp, *.bak, *.log
+    and *.lock among them, since they can hold the only copy of something.
+  - A companion, ._NAME, which macOS writes beside NAME to hold its extended
+    attributes and resource fork, and a describer, .DS_Store, which holds
+    metadata about the other entries of its folder. Both are removed with
+    their folder, which goes only if everything else in it goes too.
+  - A junk folder, .AppleDouble or @eaDir, met inside the tree. It is
+    removed whole, with everything in it whatever the names, with or
+    without --recursive: only a symbolic link, a special file or a mount
+    point inside it stops the removal. Named as PATH itself, such a folder
+    is judged entry by entry like any other.
+
+Anything else stops the removal, and then nothing is removed: a file that is
+not junk; without --recursive, any other subdirectory, even an empty one; a
+folder listed as not safe (.Trashes, .Spotlight-V100), whether it lies in
+the tree, is PATH itself or holds PATH; a symbolic link, which is never
+followed; a special file; the mount point of another file system.
+
+The whole tree is checked before anything is removed, and each entry is
+checked again as it is removed, so a tree that does not change is removed
+all or nothing. Refusals that can be foreseen (permissions, flags, sticky
+directories and, on macOS, access control lists) are found by the check.
+Junk that appears during the removal is removed too; anything else that
+appears stops it, perhaps part-way, and still only junk has been removed.";
+
+/// What `--help` prints after the options, before the version and licence.
+const EXIT_STATUS: &str = "\
+Exit status:
+  0  removed; with --dry-run, it would be removed
+  1  not removed: the tree holds something that is not junk; nothing was
+     removed
+  2  PATH does not exist or is not a directory, a permission or I/O error,
+     or a usage error; nothing was removed
+  3  the removal began and stopped part-way; only junk was removed
+
+The result goes to standard output, refusals and errors to standard error.
+If the result cannot be written (a closed pipe, a full disk), that is said
+on standard error, with the result, and the exit status is still that of
+the removal.";
+
+// The help of the options. clap is built without its wrap_help feature, so
+// it prints these as they are: the short ones fit beside the option names
+// in 80 columns, and the lines of the long ones fit in 80 columns after
+// clap's indentation of ten spaces.
+
+/// What `-h` says of `--recursive`.
+const RECURSIVE_HELP: &str = "Remove the whole tree if all its directories hold only junk";
+
+/// What `--help` says of `--recursive`.
+const RECURSIVE_LONG_HELP: &str = "\
+Descend into subdirectories: remove the whole tree if every
+directory in it holds nothing but junk.
+
+Without it, any subdirectory other than a junk folder (.AppleDouble,
+@eaDir) stops the removal, even an empty one; junk folders are
+removed whole either way.";
+
+/// What `-h` says of `--dry-run`.
+const DRY_RUN_HELP: &str = "Check only: report what would be removed, and remove nothing";
+
+/// What `--help` says of `--dry-run`.
+const DRY_RUN_LONG_HELP: &str = "\
+Check only: report what would be removed, and remove nothing.
+
+The check is the first phase of the removal itself, so it gives the
+answer and the exit status that the removal would give, unless the
+tree changes in between or the system refuses something that could
+not be foreseen.";
+
+/// The arguments of `remove-empty-dir`. The help texts are the constants
+/// [`ABOUT`], [`LONG_ABOUT`] and [`EXIT_STATUS`] rather than this comment,
+/// so that they can be laid out exactly.
 #[derive(Debug, Parser)]
 #[command(
-    name = "remove-empty-dir",
+    name = PROGRAM,
     version = cli::VERSION,
     disable_version_flag = true,
-    after_help = cli::AFTER_HELP
+    about = ABOUT,
+    long_about = LONG_ABOUT,
+    after_help = cli::AFTER_HELP,
+    after_long_help = cli::with_licence(EXIT_STATUS)
 )]
 struct Arguments {
     /// The directory to remove.
     path: PathBuf,
 
-    /// Descend into subdirectories: remove the whole tree if every
-    /// directory in it holds only junk.
-    #[arg(short, long)]
+    /// Descend into subdirectories (see [`RECURSIVE_HELP`] and
+    /// [`RECURSIVE_LONG_HELP`]: without it, any subdirectory other than a
+    /// junk folder such as `.AppleDouble` stops the removal).
+    #[arg(short, long, help = RECURSIVE_HELP, long_help = RECURSIVE_LONG_HELP)]
     recursive: bool,
 
-    /// Check only: report what would be removed, and remove nothing.
-    #[arg(short = 'n', long)]
+    /// Check only, and remove nothing (see [`DRY_RUN_HELP`] and
+    /// [`DRY_RUN_LONG_HELP`]).
+    #[arg(short = 'n', long, help = DRY_RUN_HELP, long_help = DRY_RUN_LONG_HELP)]
     dry_run: bool,
 
-    /// Print the version, the licence and the warranty disclaimer, and
-    /// exit.
+    /// Print the version, licence and warranty disclaimer, and exit.
     #[arg(short = 'v', long = "version", action = ArgAction::Version)]
     version: Option<bool>,
 }
 
+/// Removes (or checks) the directory given, reports the outcome, and exits
+/// with the status of the removal.
 fn main() -> ExitCode {
     // clap handles -h, -v and usage errors (status 2) itself.
     let arguments = Arguments::parse();
-    // Counts are printed with the thousand separator of the locale.
+    // Counts are printed with the grouping of the locale, in its codeset.
     let grouping = Grouping::from_environment();
     // A dry run is exactly the removal's first phase, which changes nothing.
     let result = if arguments.dry_run {
@@ -85,7 +184,12 @@ fn main() -> ExitCode {
             } else {
                 "removed"
             };
-            println!("{verb} {}", cli::outcome(removed, grouping));
+            // The removal has happened: if the result cannot be printed, it
+            // is reported on standard error instead, and the status stays 0.
+            cli::print_answer(
+                PROGRAM,
+                &format!("{verb} {}", cli::outcome(removed, grouping)),
+            );
             ExitCode::from(exit::POSITIVE)
         }
         Err(error) => {
@@ -97,9 +201,9 @@ fn main() -> ExitCode {
             } else {
                 "error"
             };
-            eprintln!(
-                "remove-empty-dir: {label}: {}",
-                cli::render_error(&error, grouping)
+            cli::print_message(
+                PROGRAM,
+                &format!("{label}: {}", cli::render_error(&error, grouping)),
             );
             ExitCode::from(status)
         }

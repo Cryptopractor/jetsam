@@ -22,10 +22,15 @@
  * along with this program.  If not, see https://www.gnu.org/licenses/.
  * ************************************************************************* */
 
-//! `is-junk-file PATH`: prints `true` and exits with 0 if the file is junk,
-//! prints `false` and exits with 1 if it is not, and reports an error and
-//! exits with 2 if the path does not exist, is not a regular file, or
-//! cannot be examined.
+//! `is-junk-file [--explain] PATH`: prints `true` and exits with 0 if the
+//! file is junk, prints `false` and exits with 1 if it is not, and reports
+//! an error and exits with 2 if the path does not exist, is not a regular
+//! file, or cannot be examined.
+//!
+//! The exit status is the answer: if the answer cannot be written to
+//! standard output (a closed pipe, a full disk), that is reported on
+//! standard error, with the answer, and the status stays that of the
+//! answer.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -33,32 +38,106 @@ use std::process::ExitCode;
 use clap::{ArgAction, Parser};
 use jetsam::cli::{self, Grouping, exit};
 
-/// Check whether a file is a junk file that can safely be deleted.
-///
-/// A file is junk if it is a regular file (never a symbolic link) whose
-/// name matches a rule of the canonical data that is marked safe.
+/// The name of the program, which every message on standard error begins
+/// with.
+const PROGRAM: &str = "is-junk-file";
+
+/// What `-h` prints above the usage.
+const ABOUT: &str = "\
+Say whether a file is junk that can safely be deleted: print true (status 0)
+or false (status 1). --help says exactly what counts as junk.";
+
+/// What `--help` prints above the usage: what the answer means and how a
+/// name is decided, in full, since a person may delete what this program
+/// calls junk.
+const LONG_ABOUT: &str = "\
+Say whether the file PATH is junk that can safely be deleted: print true and
+exit with 0 if it is, print false and exit with 1 if it is not.
+
+Only a regular file can be junk. A symbolic link is never followed, and is
+never junk whatever its name; a directory, a link or a device is an error
+(status 2), as is a path that does not exist or cannot be examined.
+
+Junk is decided by name alone, from the canonical data of jetsam; the
+contents of the file are never read:
+
+  1. A name listed exactly decides alone: Thumbs.db and desktop.ini are
+     junk, .VolumeIcon.icns is not.
+  2. Otherwise any pattern or extension listed as not safe that matches the
+     name decides: the file is not junk. Many are listed so, *.tmp, *.bak,
+     *.log and *.lock among them; after a crash, a .tmp file can be the only
+     copy of a document.
+  3. Otherwise a pattern or extension listed as safe makes it junk: *.temp
+     and *.crdownload, for example.
+  4. A name that matches no rule is not junk.
+
+Two kinds of junk depend on what lies beside the file:
+
+  - A companion, ._NAME, which macOS writes beside NAME to hold its extended
+    attributes and resource fork, is junk only once NAME is gone or is junk
+    itself.
+  - A describer, .DS_Store, which holds metadata about the other entries of
+    its folder (Finder comments, for example), is junk only once everything
+    else in its folder is gone or is junk.
+
+When what lies beside such a file cannot be examined, it is not junk.";
+
+/// What `--help` prints after the options, before the version and licence.
+const EXIT_STATUS: &str = "\
+Exit status:
+  0  the file is junk (true)
+  1  the file is not junk (false)
+  2  PATH does not exist, is not a regular file or cannot be examined, or a
+     usage error
+
+The answer goes to standard output, errors to standard error. If the answer
+cannot be written (a closed pipe, a full disk), that is said on standard
+error, with the answer, and the exit status is still that of the answer.";
+
+// The help of --explain. clap is built without its wrap_help feature, so it
+// prints these as they are: the short one fits beside the option names in
+// 80 columns, and the lines of the long one fit in 80 columns after clap's
+// indentation of ten spaces.
+
+/// What `-h` says of `--explain`.
+const EXPLAIN_HELP: &str = "Also print the rule that decided, and why";
+
+/// What `--help` says of `--explain`.
+const EXPLAIN_LONG_HELP: &str = "\
+Explain the verdict: print, on a second line, the rule that decided
+it, its category, what the verdict means (safe to delete, not safe
+to delete, or kept until a condition is met) and the note of the
+rule, which says why.";
+
+/// The arguments of `is-junk-file`. The help texts are the constants
+/// [`ABOUT`], [`LONG_ABOUT`] and [`EXIT_STATUS`] rather than this comment,
+/// so that they can be laid out exactly.
 #[derive(Debug, Parser)]
 #[command(
-    name = "is-junk-file",
+    name = PROGRAM,
     version = cli::VERSION,
     disable_version_flag = true,
-    after_help = cli::AFTER_HELP
+    about = ABOUT,
+    long_about = LONG_ABOUT,
+    after_help = cli::AFTER_HELP,
+    after_long_help = cli::with_licence(EXIT_STATUS)
 )]
 struct Arguments {
     /// The file to check.
     path: PathBuf,
 
-    /// Explain the verdict: print the rule that decided it on a second
-    /// line.
-    #[arg(short, long)]
+    /// Explain the verdict on a second line (see [`EXPLAIN_HELP`] and
+    /// [`EXPLAIN_LONG_HELP`]).
+    #[arg(short, long, help = EXPLAIN_HELP, long_help = EXPLAIN_LONG_HELP)]
     explain: bool,
 
-    /// Print the version, the licence and the warranty disclaimer, and
-    /// exit.
+    /// Print the version, licence and warranty disclaimer, and exit.
     #[arg(short = 'v', long = "version", action = ArgAction::Version)]
     version: Option<bool>,
 }
 
+/// Answers the question for the path given, and exits with the status that
+/// carries the answer.
 fn main() -> ExitCode {
     // clap prints help or version and exits 0, or reports a usage error and
     // exits 2, before this line is reached.
@@ -67,11 +146,16 @@ fn main() -> ExitCode {
     // "cannot say", which need different exit statuses.
     match jetsam::classify(&arguments.path) {
         Ok(verdict) => {
-            // The answer on standard output, for scripts: "true" or "false".
-            println!("{}", verdict.is_junk());
+            // The answer on standard output, for scripts: "true" or "false",
+            // and with --explain the rule on a second line. It is written in
+            // one piece, so that a failure to write it is reported once.
+            let mut answer = verdict.is_junk().to_string();
             if arguments.explain {
-                println!("{}", cli::explain(verdict));
+                answer.push('\n');
+                answer.push_str(&cli::explain(verdict));
             }
+            cli::print_answer(PROGRAM, &answer);
+            // The status is the answer whether or not it could be printed.
             ExitCode::from(if verdict.is_junk() {
                 exit::POSITIVE
             } else {
@@ -81,9 +165,12 @@ fn main() -> ExitCode {
         Err(error) => {
             // Not found, not a regular file, or not examinable: an error on
             // standard error, named after the program, and status 2.
-            eprintln!(
-                "is-junk-file: error: {}",
-                cli::render_error(&error, Grouping::from_environment())
+            cli::print_message(
+                PROGRAM,
+                &format!(
+                    "error: {}",
+                    cli::render_error(&error, Grouping::from_environment())
+                ),
             );
             ExitCode::from(exit::ERROR)
         }
