@@ -1,0 +1,272 @@
+# ***************************************************************************
+# jetsam — detect junk and temporary files by name, and remove directory trees
+# that contain nothing else
+#
+# Canonical data: exact file names and name patterns of junk files, shared by
+# the Rust crate jetsam and the Python package junk-cleaner.
+#
+# Authors: Chris Morrison
+#
+# Copyright (C) 2026 Xanagobe Development Operations
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see https://www.gnu.org/licenses/.
+# ***************************************************************************
+#
+# SCHEMA (version 1)
+#
+#   [meta]       schema = 1, kind = "filenames"
+#   [[entry]]    an exact file name, compared case-sensitively:
+#                  name      the whole file name
+#                  category  temp | backup | cache | lock | crash |
+#                            os-metadata | download | build-artifact
+#                  safe      true or false; required, there is no default
+#                  note      one line; required when safe = false
+#   [[pattern]]  a name pattern, compared case-sensitively with the whole
+#                file name; "*" stands for any run of characters, including
+#                none. "?", "[" and "]" are reserved. The other keys are as
+#                for [[entry]].
+#
+# HOW A NAME IS DECIDED
+#
+#   The most specific rule decides: an exact name first, then a pattern,
+#   then the extension (data/extensions.toml). When several patterns match,
+#   any pattern marked unsafe wins; otherwise the first in this file wins.
+#   Only regular files are ever junk: a symbolic link, a directory or any
+#   special file never is, whatever its name. Entries below that name
+#   folders are kept to document them and are marked unsafe.
+#
+# WHAT "safe" MEANS
+#
+#   safe = true only if deleting a file of this kind, at a time when the
+#   program that created it is not running, can neither destroy data that
+#   exists nowhere else nor stop any program from working, and no widely
+#   used program gives the same name to files that would fail that test.
+#   Temporary and scratch files, caches, thumbnails, automatically rebuilt
+#   indexes and view-state metadata qualify. Backups, logs, crash dumps,
+#   lock and owner files, swap and recovery files, and anything that can be
+#   a person's own content do not; they stay listed, with the reason in the
+#   note, so that a classification can explain itself.
+#
+# CONTRIBUTING
+#
+#   Add an entry, then run scripts/sync-data to copy the data into the
+#   Python package and validate it with both implementations. The build of
+#   the Rust crate fails on any schema error, naming the entry.
+
+[meta]
+schema = 1
+kind = "filenames"
+
+# --- macOS ------------------------------------------------------------------
+
+[[entry]]
+name = ".DS_Store"
+category = "os-metadata"
+safe = true
+note = "macOS Finder view settings for a folder (icon positions, view mode); Finder recreates it, and only the custom layout is lost."
+
+[[entry]]
+name = ".localized"
+category = "os-metadata"
+safe = true
+note = "Empty macOS marker that makes Finder show a folder's name in the user's language; deleting it only changes the name shown."
+
+[[entry]]
+name = ".fseventsd"
+category = "os-metadata"
+safe = false
+note = "macOS file-system event log, a folder at the root of a volume; deleting it forces Spotlight, Time Machine and backup tools to rescan everything."
+
+[[entry]]
+name = ".Spotlight-V100"
+category = "os-metadata"
+safe = false
+note = "Spotlight index of a volume, a folder at its root managed by the system; it is removed with mdutil, not by deleting files."
+
+[[entry]]
+name = ".Trashes"
+category = "os-metadata"
+safe = false
+note = "Per-volume Trash folder of macOS; it holds files that people have moved to the Trash and may still restore."
+
+[[entry]]
+name = ".vol"
+category = "os-metadata"
+safe = false
+note = "Mount point of the macOS volfs pseudo file system at the root of the start-up volume; it is a system path, not junk."
+
+[[entry]]
+name = ".VolumeIcon.icns"
+category = "os-metadata"
+safe = false
+note = "Custom icon of a volume, an image that a person chose and may hold nowhere else."
+
+# --- Windows ----------------------------------------------------------------
+
+[[entry]]
+name = "Thumbs.db"
+category = "os-metadata"
+safe = true
+note = "Windows Explorer thumbnail cache of a folder; Explorer rebuilds it when the folder is next viewed."
+
+[[entry]]
+name = "thumbs.db"
+category = "os-metadata"
+safe = true
+note = "Windows Explorer thumbnail cache, with its name lower-cased by a copy to or from a case-sensitive file system."
+
+[[entry]]
+name = "ehthumbs.db"
+category = "os-metadata"
+safe = true
+note = "Thumbnail cache of Windows Media Center for video files; it is rebuilt when needed."
+
+[[entry]]
+name = "ehthumbs_vista.db"
+category = "os-metadata"
+safe = true
+note = "Thumbnail cache of Windows Media Center on Windows Vista and later; it is rebuilt when needed."
+
+[[entry]]
+name = "desktop.ini"
+category = "os-metadata"
+safe = true
+note = "Windows Explorer folder customisation (icon, localised name, view); deleting it only resets how Explorer shows the folder."
+
+# --- Applications -------------------------------------------------------------
+#
+# The extension list holds "bridgecache" and "bridgecachet", but Adobe Bridge
+# writes these files under exact names that have no such extension.
+
+[[entry]]
+name = ".BridgeCacheT"
+category = "cache"
+safe = true
+note = "Adobe Bridge exported thumbnail cache of a folder; Bridge regenerates the thumbnails when it next browses the folder."
+
+[[entry]]
+name = ".BridgeCache"
+category = "cache"
+safe = false
+note = "Adobe Bridge exported folder cache; it can hold labels and ratings that are stored nowhere else."
+
+# --- Vim swap files of unnamed buffers --------------------------------------
+
+[[entry]]
+name = ".swp"
+category = "temp"
+safe = false
+note = "Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
+
+[[entry]]
+name = ".swo"
+category = "temp"
+safe = false
+note = "Second Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
+
+[[entry]]
+name = ".swn"
+category = "temp"
+safe = false
+note = "Third Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
+
+[[entry]]
+name = ".swm"
+category = "temp"
+safe = false
+note = "Fourth Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
+
+[[entry]]
+name = ".swl"
+category = "temp"
+safe = false
+note = "Fifth Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
+
+[[entry]]
+name = ".swk"
+category = "temp"
+safe = false
+note = "Sixth Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
+
+[[entry]]
+name = ".swh"
+category = "temp"
+safe = false
+note = "Ninth Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
+
+# --- Patterns ---------------------------------------------------------------
+#
+# The first two make the extension entries "thumbdata", "thumbdata3",
+# "thumbdata4", "thumbdata5" and "imgcache" effective: Android names these
+# files .thumbdata3--1967290299 and imgcache.0, which have no such extension.
+
+[[pattern]]
+glob = ".thumbdata*"
+category = "cache"
+safe = true
+note = "Android Gallery and media-provider thumbnail cache in DCIM/.thumbnails (.thumbdata3--<hash> and the like); Android rebuilds it."
+
+[[pattern]]
+glob = "imgcache.*"
+category = "cache"
+safe = true
+note = "Android Gallery (BlobCache) image cache files imgcache.0, imgcache.1 and imgcache.idx; the Gallery regenerates them."
+
+[[pattern]]
+glob = ".nfs*"
+category = "temp"
+safe = false
+note = "NFS client stand-in for a file deleted while still open; deleting it can break the program that has it open."
+
+[[pattern]]
+glob = ".fuse_hidden*"
+category = "temp"
+safe = false
+note = "FUSE stand-in for a file deleted while still open (for example on NTFS-3G); deleting it can break the program that has it open."
+
+[[pattern]]
+glob = "~$*"
+category = "lock"
+safe = false
+note = "Microsoft Office owner file marking a document as open; deleting it while the document is open lets another person overwrite it."
+
+[[pattern]]
+glob = ".~lock.*"
+category = "lock"
+safe = false
+note = "LibreOffice lock file (.~lock.NAME#) marking a document as open; deleting it while the document is open lets another person overwrite it."
+
+[[pattern]]
+glob = ".#*"
+category = "lock"
+safe = false
+note = "Emacs lock (usually a symbolic link) marking a file as being edited; removing it lets two sessions overwrite each other's changes."
+
+[[pattern]]
+glob = ".*.swp"
+category = "temp"
+safe = false
+note = "Vim swap file of a named buffer (.NAME.swp); it holds unsaved edits for crash recovery, so deleting it can lose work."
+
+[[pattern]]
+glob = "*.swp"
+category = "temp"
+safe = false
+note = "Vim swap file; it holds unsaved edits for crash recovery, so deleting it can lose work."
+
+[[pattern]]
+glob = "*.swo"
+category = "temp"
+safe = false
+note = "Second Vim swap file of a buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."

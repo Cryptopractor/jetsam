@@ -1,0 +1,556 @@
+# Research batch B: 50 extensions from the file-extensions.org "Temporary file" category
+# (the list matches that site's category listing at
+# https://www.file-extensions.org/file-types/temporary-files; fileinfo.com has no
+# page for 21 of these 50 extensions). Junk meanings verified against
+# fileinfo.com where a page exists, and against file-extensions.org for all 50.
+# Researched 2026-11-30.
+
+[[entry]]
+ext = "regtrans-ms"
+category = "os-metadata"
+safe = false
+note = "Windows Common Log File System container for registry transactions on NTUSER.DAT and system hives; a live transaction log, so deleting it can corrupt or roll back the registry."
+# junk: Windows CLFS (Transactional Registry) log container, paired with a .blf base log, that makes writes to NTUSER.DAT and other hives atomic.
+# other: none found; the junk meaning is itself a system transaction log, which the policy excludes.
+# naming: ends in .regtrans-ms, e.g. NTUSER.DAT{GUID}.TMContainer00000000000000000001.regtrans-ms in the user profile and in C:\Windows\System32\SMI\Store\Machine
+# evidence: https://fileinfo.com/extension/regtrans-ms ; https://www.file-extensions.org/extension/regtrans-ms
+# confidence: high
+
+[[entry]]
+ext = "ewc2"
+category = "cache"
+safe = true
+note = "Grass Valley EDIUS waveform cache for an audio clip; holds no audio and EDIUS regenerates it when the clip is next shown on the timeline."
+# junk: EDIUS waveform (peak) cache created beside each audio file registered in a project.
+# other: none found.
+# naming: ends in .ewc2, created in the same folder as the audio file it represents
+# evidence: https://fileinfo.com/extension/ewc2 ; https://www.file-extensions.org/extension/ewc2
+# confidence: high
+
+[[entry]]
+ext = "thumbdata5"
+category = "cache"
+safe = true
+note = "Android gallery thumbnail database in DCIM/.thumbnails; contains only thumbnails, which the gallery and media scanner rebuild automatically."
+# junk: Android thumbnail cache database (successor of .thumbdata3 and .thumbdata4).
+# other: none found.
+# naming: does NOT end in .thumbdata5. Real files are dot-prefixed names such as .thumbdata5--1967290299 or .thumbdata5--1967290299_0 (also listed as thumbdata5-1763508120_N) in DCIM/.thumbnails; a leading-dot name has no extension under Rust Path::extension or Python os.path.splitext, so match on a name prefix instead. fileinfo.com has no page for this token.
+# evidence: https://www.file-extensions.org/extension/thumbdata5 ; https://fileinfo.com/extension/thumbdata4-1763508120
+# confidence: high (meaning); medium (exact naming variants)
+
+[[entry]]
+ext = "lck"
+category = "lock"
+safe = false
+note = "Lock file of Paradox, Dreamweaver, Inventor, Pegasus Mail, ACT!, Java logging and VMware; live state guarding a file in use, so deleting it risks concurrent writes."
+# junk: generic lock file created while a database or document is open; a stale one remains after a crash.
+# other: java.util.logging FileHandler lock files (<log>.lck); VMware <disk>.vmdk.lck lock directories; Navicat; FrontPage; all are lock state rather than content.
+# naming: ends in .lck; the VMware ones are directories, not files
+# evidence: https://fileinfo.com/extension/lck ; https://www.file-extensions.org/extension/lck ; https://docs.oracle.com/javase/8/docs/api/java/util/logging/FileHandler.html
+# confidence: high
+
+[[entry]]
+ext = "blf"
+category = "os-metadata"
+safe = false
+note = "Windows CLFS base log for registry transactions, whose deletion can corrupt the hive log; Vector CANoe and CANalyzer also save vehicle bus recordings as .blf."
+# junk: Common Log File System base log file (metadata for the .regtrans-ms containers) beside NTUSER.DAT and in System32\SMI\Store\Machine.
+# other: Vector Informatik CANoe/CANalyzer Binary Logging Format (CAN bus measurement logs, the recommended format); Designer's Gallery MasterWorks embroidery designs; Colin McRae Rally car textures; ACA car simulation data.
+# naming: ends in .blf, e.g. NTUSER.DAT{GUID}.TM.blf
+# evidence: https://fileinfo.com/extension/blf ; https://www.file-extensions.org/extension/blf
+# confidence: high
+
+[[entry]]
+ext = "adadownload"
+category = "download"
+safe = true
+note = "Adobe Download Assistant partial download; the suffix is removed when the download completes, so a leftover is an incomplete installer."
+# junk: in-progress download written by Adobe Download Assistant (discontinued).
+# other: none found.
+# naming: <original file name>.adadownload
+# evidence: https://fileinfo.com/extension/adadownload ; https://www.file-extensions.org/extension/adadownload
+# confidence: high
+
+[[entry]]
+ext = "dtapart"
+category = "download"
+safe = true
+note = "DownThemAll! (Firefox add-on) incomplete download; renamed to the real name on completion, so a leftover is an unusable fragment that can be fetched again."
+# junk: DownThemAll! partial download file, equivalent to the Firefox .part file.
+# other: none found.
+# naming: <file name>.dtapart
+# evidence: https://fileinfo.com/extension/dtapart ; https://www.file-extensions.org/extension/dtapart
+# confidence: high
+
+[[entry]]
+ext = "sfk"
+category = "cache"
+safe = true
+note = "Sound Forge, Vegas, ACID and CD Architect peak (waveform) file; holds no audio and is rebuilt from the WAV file. A niche Modem Spy audio use is unverified."
+# junk: MAGIX (formerly Sony/Sonic Foundry) waveform peak file created beside each opened WAV; Rebuild Peak Data regenerates it.
+# other: Modem Spy (SoftCab) call-recording sound, reported only by file-extensions.org and not corroborated; niche.
+# naming: ends in .sfk, named after the audio file (audio.sfk, or audio.wav.sfk in some versions)
+# evidence: https://fileinfo.com/extension/sfk ; https://www.file-extensions.org/extension/sfk
+# confidence: medium (the Modem Spy claim could not be checked)
+
+[[entry]]
+ext = "h64"
+category = "temp"
+safe = false
+note = "Audio-less raw H.264 stream used as an intermediate by some editors and muxers; also reported as raw CCTV DVR footage, which may be the only copy of a recording."
+# junk: audio-less H.264 elementary stream written by some video tools before muxing into MKV (file-extensions.org).
+# other: raw H.264 video exported by CCTV DVRs (filext.com names Hikvision units; not corroborated); any raw video stream is user content.
+# naming: ends in .h64
+# evidence: https://www.file-extensions.org/extension/h64 ; https://filext.com/file-extension/H64 ; fileinfo.com has no page
+# confidence: medium
+
+[[entry]]
+ext = "lock"
+category = "lock"
+safe = false
+note = "Lock or marker file (Firefox parent.lock, Minecraft session.lock); also Cargo.lock, yarn.lock, Gemfile.lock, composer.lock and poetry.lock, which are source files."
+# junk: generic lock file used by Unix programs, Firefox, Apache, OneDrive and Minecraft to mark a resource in use.
+# other: dependency lockfiles kept in source control: Cargo.lock, yarn.lock, Gemfile.lock, composer.lock, poetry.lock, Pipfile.lock, pubspec.lock, Podfile.lock, flake.lock, mix.lock; Minecraft session.lock is part of every world save.
+# naming: ends in .lock (often a fixed full name such as Cargo.lock or session.lock)
+# evidence: https://fileinfo.com/extension/lock ; https://www.file-extensions.org/extension/lock ; https://doc.rust-lang.org/cargo/guide/cargo-toml-vs-cargo-lock.html
+# confidence: high
+
+[[entry]]
+ext = "rra"
+category = "temp"
+safe = false
+note = "InstallShield InstallScript copy of a file locked during installation, renamed into place at reboot, so deleting it leaves the update incomplete; vRigger also uses .rra."
+# junk: temporary copy of a locked file written by the InstallScript engine (file-extensions.org says Windows Installer) and moved into place by a pending rename at the next reboot.
+# other: Iterum vRigger (formerly RescueRigger) rigging-gear library and user-made gear files.
+# naming: ends in .rra
+# evidence: https://www.file-extensions.org/extension/rra ; https://community.revenera.com/s/article/locked-file-represented-by-rra-file ; https://fileinfo.com/extension/rra
+# confidence: high
+
+[[entry]]
+ext = "tec"
+category = "cache"
+safe = false
+note = "Samsung phone JPEG image cache; but .tec is also TECkit mappings shipped with XeTeX in TeX Live, Tecplot ASCII data, Tanner L-Edit technology files and TECO macros."
+# junk: cached JPEG images on some Samsung phones such as the Galaxy S2 (recoverable with TEC2JPG).
+# other: TECkit compiled encoding mappings (installed with XeTeX/TeX Live, deleting breaks typesetting); Tecplot ASCII scientific data; Tanner L-Edit layout technology data; PDP-10 TECO macros.
+# naming: ends in .tec
+# evidence: https://www.file-extensions.org/extension/tec ; https://fileinfo.com/extension/tec
+# confidence: high
+
+[[entry]]
+ext = "imgcache"
+category = "cache"
+safe = true
+note = "Android Gallery (Gallery3D BlobCache) image and thumbnail cache; cached copies only, regenerated automatically when deleted."
+# junk: Android gallery image cache, also reported for other Android apps caching web pictures.
+# other: none found.
+# naming: real files do NOT end in .imgcache: the AOSP BlobCache writes imgcache.0, imgcache.1 and imgcache.idx (also imgcacheBig, imgcacheMini and imgcacheMicro variants) in the gallery app's cache folder, so imgcache is the stem; no file ending in .imgcache was confirmed.
+# evidence: https://www.file-extensions.org/extension/imgcache ; https://android.googlesource.com/platform/packages/apps/Gallery3D/+/6e041c6%5E%21/ ; https://www.digitalforensics.com/blog/do-not-miss-new-thumbnail-databases-in-android-os/
+# confidence: medium
+
+[[entry]]
+ext = "steamstart"
+category = "temp"
+safe = true
+note = "Valve Steam temporary launch file left when a game fails to start properly; holds no game installation or save data."
+# junk: temporary file created by the Steam client when launching a game (DRM or start-up bookkeeping).
+# other: none found.
+# naming: <game executable>.<id>.steamstart, e.g. game.exe.1234.steamstart
+# evidence: https://fileinfo.com/extension/steamstart ; https://www.file-extensions.org/extension/steamstart
+# confidence: high
+
+[[entry]]
+ext = "bc"
+category = "download"
+safe = false
+note = "Incomplete BitTorrent download (BitComet, BitLord) or Adobe Bridge cache; but .bc is also LLVM bitcode, GNU bc programs and OpenTerrainGenerator biome configurations."
+# junk: BitTorrent unfinished download, plus Adobe Bridge Cache.bc (Bridge metadata cache).
+# other: LLVM bitcode (compiler output and shipped libraries); GNU bc calculator programs; OpenTerrainGenerator (Minecraft) biome configuration text; Print Artist business cards; BCwin projects; Operation Body Count data.
+# naming: ends in .bc for Bridge (Adobe Bridge Cache.bc), LLVM and bc; BitComet itself uses .bc! (file.ext.bc!), not .bc
+# evidence: https://fileinfo.com/extension/bc ; https://fileinfo.com/extension/bc%21 ; https://www.file-extensions.org/extension/bc ; https://llvm.org/docs/BitCodeFormat.html
+# confidence: high
+
+[[entry]]
+ext = "mmsyscache"
+category = "cache"
+safe = false
+note = "Reported as an Android system cache, but no creator or documented contents could be found and users report it holding deleted media, so deletion cannot be shown safe."
+# junk: Android system cache container (file-extensions.org; "in Windows Explorer seems like folder").
+# other: none verified; question-and-answer sites claim it holds deleted files that can be restored, which would make it a recovery area.
+# naming: does NOT end in .mmsyscache: it is the dot-prefixed name .mmsyscache (apparently a folder at the storage root, seen on Verizon-era Samsung and HTC phones); names such as mmsyscache356905m are also reported.
+# evidence: https://www.file-extensions.org/extension/mmsyscache ; https://forum.earlybird.club/threads/miscellaneous-files.770308/ ; https://forums.androidcentral.com/threads/system-cache-where-is-it-located-at.957195 ; https://www.askmefast.com/Htc_phone_file_restore_from_mmsyscache_files-qna9006269.html
+# confidence: low
+
+[[entry]]
+ext = "partial"
+category = "download"
+safe = true
+note = "Incomplete download from Internet Explorer 9 or later and legacy Edge, or an rclone in-progress transfer; the suffix is removed on completion and the source remains."
+# junk: partial download file of Internet Explorer 9 to 11 and EdgeHTML Edge; rclone also writes in-progress transfers with this suffix.
+# other: none found that holds user content.
+# naming: compound suffix ending in .partial, e.g. myfile.zip.owxpco0.partial (Internet Explorer) or name.ext.<random>.partial (rclone)
+# evidence: https://fileinfo.com/extension/partial ; https://www.file-extensions.org/extension/partial ; https://forum.rclone.org/t/pls-dont-encrypt-temporary-file-extensions/43327
+# confidence: high
+
+[[entry]]
+ext = "chkn"
+category = "temp"
+safe = false
+note = "Listed as IMVU Create Mode temporary data, but IMVU documents .CHKN as the product project file saved from Create Mode, so it is the work of the creator."
+# junk: IMVU Create Mode temporary data (file-extensions.org only).
+# other: IMVU Classic Create Mode saved product projects, importable into IMVU Studio (IMVU's own glossary).
+# naming: ends in .chkn (usually written .CHKN)
+# evidence: https://www.file-extensions.org/extension/chkn ; https://create.imvu.com/articles/studio/imvu-studio-creator-glossary-of-terms ; fileinfo.com has no page
+# confidence: high
+
+[[entry]]
+ext = "hex"
+category = "temp"
+safe = false
+note = "Hex dump text; but .hex is chiefly Intel HEX firmware and microcontroller images (Arduino, MPLAB, Keil, Arduboy, Pioneer and Magellan updates), which are user deliverables."
+# junk: hexadecimal dump of memory (file-extensions.org).
+# other: Intel HEX firmware and EEPROM images from embedded toolchains; Arduboy games; Pioneer CDJ and Magellan GPS firmware; WOW! diagnostic firmware modules; early BinHex archives.
+# naming: ends in .hex
+# evidence: https://fileinfo.com/extension/hex ; https://www.file-extensions.org/extension/hex
+# confidence: high
+
+[[entry]]
+ext = "pnf"
+category = "os-metadata"
+safe = false
+note = "Windows precompiled INF in the system INF folder; normally regenerated from its INF, but it is protected operating-system driver state, not junk."
+# junk: system-maintained precompiled form of each .inf, stored in %windir%\INF.
+# other: none found.
+# naming: ends in .pnf (e.g. oem12.PNF)
+# evidence: https://fileinfo.com/extension/pnf ; https://www.file-extensions.org/extension/pnf ; https://learn.microsoft.com/en-us/archive/blogs/alex_semi/harvesting-drivers-from-cwindowssystem32driverstorefilerepository-and-pnf-files
+# confidence: medium (regeneration is reported by third parties; held false because it lives in a protected system folder that Microsoft manages only through driver tools such as pnputil)
+
+[[entry]]
+ext = "waf"
+category = "cache"
+safe = false
+note = "Obsolete Internet Explorer for Mac cache; the extension is also claimed for WinAIR forms, documents mixing text and graphics, and audio, and none could be ruled out."
+# junk: Microsoft Internet Explorer for Mac cache file (obsolete; file signature .WAF).
+# other: WinAIR Forms form files; Words and Figures documents; Wearable Art embroidery; Mayim WAF compiler 3D content; Waveform audio (all from filext.com and pcmatic.com, unverified).
+# naming: ends in .waf; note the Waf build tool script is named waf with no extension, and CryEngine uses .waf_files
+# evidence: https://www.file-extensions.org/extension/waf ; https://filext.com/file-extension/WAF ; https://pcmatic.com/file-extension/open/extension/WinAIR~Forms~Form~File/waf.html ; fileinfo.com has no page
+# confidence: low
+
+[[entry]]
+ext = "tmt"
+category = "temp"
+safe = false
+note = "Generic application temporary file with no named creator; TimeCult projects, TRUMPF machine data and PTV TimetableManager data also use .tmt."
+# junk: generic temporary working file (file-extensions.org; no program named).
+# other: TimeCult time-tracking projects; TRUMPF TMT files (a parser exists as npm @scalenc/tmt-format); PTV TimetableManager timetable data; Matrix screensaver presets.
+# naming: ends in .tmt
+# evidence: https://www.file-extensions.org/extension/tmt ; https://www.npmjs.com/package/@scalenc/tmt-format ; fileinfo.com has no page
+# confidence: medium
+
+[[entry]]
+ext = "reapeaks"
+category = "cache"
+safe = true
+note = "Cockos REAPER peak (waveform display) file for an audio item; holds no audio and REAPER rebuilds it on demand."
+# junk: REAPER peak cache for a media file.
+# other: none found.
+# naming: full media name plus .reapeaks, e.g. kick.wav.reapeaks, beside the media or in a peaks folder
+# evidence: https://www.file-extensions.org/extension/reapeaks ; fileinfo.com has no page
+# confidence: high
+
+[[entry]]
+ext = "rec"
+category = "crash"
+safe = false
+note = "fsck FAT-repair recovery file (FSCK0000.REC) holding salvaged data, possibly the only copy; .rec is also Topfield PVR video, GNU recutils databases and game replays."
+# junk: data recovery file written by fsck (fsck_msdos on macOS) for lost clusters, comparable to CHKDSK .chk files. Not in the file-extensions.org temporary category; junk meaning taken from fileinfo.com.
+# other: Topfield PVR TV recordings; GNU recutils recfiles; Relic (Company of Heroes) replays; Deluxe Ski Jump records; EpiData data; ProMash brewing recipes; eJuice Me Up recipes; payroll bank reconciliation data; ARCserve and Easy CD Creator recovery data.
+# naming: ends in .rec; fsck names them FSCK0000.REC, FSCK0001.REC and so on
+# evidence: https://fileinfo.com/extension/rec ; https://www.file-extensions.org/extension/rec ; https://www.gnu.org/software/recutils/
+# confidence: high
+
+[[entry]]
+ext = "idlk"
+category = "lock"
+safe = false
+note = "Adobe InDesign lock file for an open .indd document; live owner state, and on a shared volume deleting it lets a second user edit the same document."
+# junk: InDesign lock file created when a document is opened and removed when it is closed.
+# other: none found.
+# naming: ~<document name>~<random string>.idlk beside the .indd
+# evidence: https://fileinfo.com/extension/idlk ; https://www.file-extensions.org/extension/idlk
+# confidence: high
+
+[[entry]]
+ext = "swo"
+category = "temp"
+safe = false
+note = "Vim second swap file, used when a .swp already exists; holds unsaved edits for crash recovery, so deleting it can lose work."
+# junk: Vim swap file (the next name after .swp).
+# other: none needed; the junk meaning is already unsafe.
+# naming: hidden dot-prefixed name ending in .swo, e.g. .notes.txt.swo beside the file or in the directory set by the Vim directory option
+# evidence: https://www.file-extensions.org/extension/swo ; https://vimhelp.org/recover.txt.html ; fileinfo.com has no page
+# confidence: high
+
+[[entry]]
+ext = "dap"
+category = "download"
+safe = false
+note = "SpeedBit Download Accelerator Plus partial download; but .dap is also Microsoft Access data access pages, Diet Analysis Plus profiles and Dragon Age: Origins settings."
+# junk: Download Accelerator Plus incomplete download.
+# other: Microsoft Access data access pages; Cengage Diet Analysis Plus personal health profiles; Dragon Age: Origins settings; Omnis 5 data.
+# naming: ends in .dap
+# evidence: https://fileinfo.com/extension/dap ; https://www.file-extensions.org/extension/dap
+# confidence: high
+
+[[entry]]
+ext = "pft"
+category = "temp"
+safe = false
+note = "Described as Corel WordPerfect temporary copies of the document being edited, which may hold unsaved work; ChiWriter printer fonts also use .pft."
+# junk: Corel WordPerfect temporary version of the document being edited (file-extensions.org only; not corroborated).
+# other: Horstmann ChiWriter printer fonts (fileinfo.com).
+# naming: ends in .pft
+# evidence: https://www.file-extensions.org/extension/pft ; https://fileinfo.com/extension/pft
+# confidence: low
+
+[[entry]]
+ext = "little"
+category = "cache"
+safe = true
+note = "Mozilla Firefox startup cache in the local profile startupCache folder; rebuilt automatically, and clearing it is a documented Firefox fix."
+# junk: Firefox startup cache file (little-endian variant).
+# other: none found.
+# naming: startupCache.<N>.little, where N is 4 or 8 (word size) and little is the byte order; ends in .little
+# evidence: https://www.file-extensions.org/extension/little ; https://bugzilla.mozilla.org/show_bug.cgi?id=1364235 ; https://sources.debian.org/src/firefox/148.0-1/startupcache/StartupCache.cpp ; fileinfo.com has no page
+# confidence: high
+
+[[entry]]
+ext = "glh"
+category = "temp"
+safe = true
+note = "Wise Installer temporary working file, obsolete since Wise was discontinued; no other use was found."
+# junk: Wise Installer (Wise Solutions, later Altiris and Symantec) temporary working file.
+# other: none found (no evidence that .glh is a common GLSL header extension).
+# naming: ends in .glh (not independently confirmed)
+# evidence: https://www.file-extensions.org/extension/glh ; fileinfo.com has no page
+# confidence: medium
+
+[[entry]]
+ext = "bu"
+category = "temp"
+safe = false
+note = "Pegasus Mail temporary file; but .bu is also Samsung CCTV DVR video recordings and SAP Business One backups, both irreplaceable user data."
+# junk: Pegasus Mail working file used while parsing HTML mail.
+# other: Samsung CCTV DVR surveillance video (with a .db2 index); SAP Business One backup data.
+# naming: ends in .bu
+# evidence: https://www.file-extensions.org/extension/bu ; https://fileinfo.com/extension/bu
+# confidence: high
+
+[[entry]]
+ext = "pkf"
+category = "cache"
+safe = true
+note = "Adobe Audition and Premiere Pro peak (waveform) file; holds no audio and is recreated automatically. A niche SecretAgent key use is unverified."
+# junk: Adobe peak file created beside imported audio or in the Media Cache.
+# other: SecretAgent (Information Security Corporation) encryption key, reported only by file-extensions.org; niche and unverified.
+# naming: ends in .pkf (Premiere Media Cache names such as <name> 48000.pkf)
+# evidence: https://fileinfo.com/extension/pkf ; https://www.file-extensions.org/extension/pkf
+# confidence: medium
+
+[[entry]]
+ext = "installstate"
+category = "temp"
+safe = false
+note = "Microsoft .NET InstallUtil state saved at installation and read at uninstallation; deleting it can break removal of the installed service or assembly."
+# junk: .NET Framework installation state file written by installutil.exe (may also hold values entered during installation).
+# other: none found.
+# naming: <AssemblyName>.InstallState (mixed case) beside the assembly
+# evidence: https://fileinfo.com/extension/installstate ; https://www.file-extensions.org/extension/installstate
+# confidence: high
+
+[[entry]]
+ext = "fsf"
+category = "cache"
+safe = false
+note = "Described as a Microsoft Office cache file; but .fsf is chiefly FSL FEAT fMRI analysis setup scripts (design.fsf), which are scientific user content."
+# junk: Microsoft Office cache data (file-extensions.org; no detail given).
+# other: FSL FEAT setup scripts from the Oxford FMRIB neuroimaging suite; Fox VB projects.
+# naming: ends in .fsf (FEAT writes design.fsf)
+# evidence: https://www.file-extensions.org/extension/fsf ; https://fsl.fmrib.ox.ac.uk/fsl/fslwiki/FEAT/UserGuide ; fileinfo.com has no page
+# confidence: high (unsafe); medium (Office junk meaning)
+
+[[entry]]
+ext = "dmp"
+category = "crash"
+safe = false
+note = "Windows and application crash or memory dump, a diagnostic record found nowhere else; Oracle Data Pump exports (expdat.dmp) are database backups."
+# junk: memory dump written by Windows (MEMORY.DMP, Minidump) and many programs after a crash, including the Steam client and Luma3DS.
+# other: Oracle Data Pump and legacy exp export files; BYOND Dream Maker maps; Total Commander data.
+# naming: ends in .dmp
+# evidence: https://fileinfo.com/extension/dmp ; https://www.file-extensions.org/extension/dmp ; https://docs.oracle.com/en/database/oracle/oracle-database/19/sutil/oracle-datapump-export-utility.html
+# confidence: high
+
+[[entry]]
+ext = "db-wal"
+category = "temp"
+safe = false
+note = "SQLite write-ahead log; holds committed transactions not yet checkpointed into the database, so deleting it loses data and can corrupt the database."
+# junk: SQLite write-ahead log created in WAL journal mode.
+# other: none needed; the junk meaning is already unsafe.
+# naming: <database>.db-wal; SQLite appends -wal to the full database file name, so only databases named *.db match (x.sqlite-wal or x.sqlite3-wal do not)
+# evidence: https://fileinfo.com/extension/db-wal ; https://www.sqlite.org/wal.html ; https://www.sqlite.org/howtocorrupt.html
+# confidence: high
+
+[[entry]]
+ext = "msj"
+category = "temp"
+safe = false
+note = "MicroSurvey CAD live project database kept beside the drawing; it holds survey data and crash-recovery states, so deleting it can lose work."
+# junk: MicroSurvey CAD temporary data (file-extensions.org).
+# other: MicroSurvey's own helpdesk says the MSJ is the live database of all non-CAD project information and the source of drawing recovery after a crash; only an empty one is safe to delete.
+# naming: normally a DIRECTORY named <PROJECT NAME>.MSJ beside the .dwg; a file only through an embeddedCAD 2022 defect
+# evidence: https://www.file-extensions.org/extension/msj ; https://helpdesk.microsurvey.com/article/2310-drawing-recovery-series-msj-database-folder ; https://helpdesk.microsurvey.com/article/1506-microsurvey-embeddedcad-2022-known-issues ; fileinfo.com has no page
+# confidence: high
+
+[[entry]]
+ext = "db-shm"
+category = "temp"
+safe = false
+note = "SQLite WAL shared-memory index and lock state; it normally exists only while the database is open, and deleting it under a live connection can corrupt the database."
+# junk: SQLite shared-memory WAL-index file; when every connection is closed it holds nothing persistent and is rebuilt.
+# other: none found.
+# naming: <database>.db-shm; as with -wal, only databases named *.db match
+# evidence: https://fileinfo.com/extension/db-shm ; https://www.sqlite.org/wal.html ; https://www.sqlite.org/howtocorrupt.html
+# confidence: medium (harmless if no process has the database open, but a name-only tool cannot know that, and many databases on macOS and Android are held open by daemons)
+
+[[entry]]
+ext = "tv5"
+category = "temp"
+safe = false
+note = "WordPerfect overflow file holding parts of the open document that do not fit in memory, so possibly unsaved work; TValue amortisation projects also use .tv5."
+# junk: overflow file of early WordPerfect versions (one of a .tv1 to .tv9 and .bv1 to .bv9 series).
+# other: TimeValue TValue amortisation and financial calculation projects.
+# naming: ends in .tv5
+# evidence: https://www.file-extensions.org/extension/tv5 ; fileinfo.com has no page
+# confidence: medium
+
+[[entry]]
+ext = "box"
+category = "temp"
+safe = false
+note = "Microsoft SMS temporary holding file; but .box is also mailboxes (Foxmail, Lotus Domino mail.box), Vagrant boxes, Corel Painter toolboxes and CCTV media."
+# junk: Microsoft Systems Management Server temporary holding area (file-extensions.org).
+# other: e-mail mailboxes (Foxmail, Calypso, Lotus Notes; Domino router mail.box); Vagrant box images; Corel Painter custom toolboxes; Kodicom and Digital Video Witness CCTV media; CARA loudspeaker designs; MediaShout scripts; Microsoft Store download data.
+# naming: ends in .box
+# evidence: https://www.file-extensions.org/extension/box ; https://fileinfo.com/extension/box ; https://developer.hashicorp.com/vagrant/docs/boxes/format
+# confidence: high
+
+[[entry]]
+ext = "exd"
+category = "cache"
+safe = true
+note = "Microsoft Office ActiveX control information cache (for example MSForms.exd); Microsoft states deleting it causes no problem and Office recreates it."
+# junk: Office and VBA editor control-information cache created when a control is inserted.
+# other: none found.
+# naming: ends in .exd, e.g. MSForms.exd under the user temporary and Forms folders
+# evidence: https://fileinfo.com/extension/exd ; https://www.file-extensions.org/extension/exd ; https://support.microsoft.com/kb/3025036 ; https://ftp.zx.net.nz/pub/archive/ftp.microsoft.com/MISC/KB/en-us/290/537.HTM
+# confidence: high
+
+[[entry]]
+ext = "rsc_tmp"
+category = "temp"
+safe = true
+note = "Generic temporary file of unidentified applications; no user-content use was found, though the creator is unknown and malware is reported to use the name."
+# junk: temporary data of various applications (file-extensions.org; record marked obsolete).
+# other: none found.
+# naming: ends in .rsc_tmp (not independently confirmed)
+# evidence: https://www.file-extensions.org/extension/rsc_tmp ; fileinfo.com has no page
+# confidence: low (creator unknown; consider safe = false if any doubt is unacceptable)
+
+[[entry]]
+ext = "onecache"
+category = "cache"
+safe = false
+note = "Microsoft OneNote offline cache (OneNoteOfflineCache.onecache); OneNote writes changes here first, so it can hold the only copy of unsynchronised notes."
+# junk: OneNote 2007 and 2010 offline cache of all open notebooks.
+# other: none needed; the junk meaning is already unsafe.
+# naming: OneNoteOfflineCache.onecache in the local OneNote application data folder
+# evidence: https://www.file-extensions.org/extension/onecache ; https://learn.microsoft.com/en-us/answers/questions/4764081/onenoteofflinecache-onecache ; https://support.microsoft.com/en-us/onenote/recovering-data-from-the-onenote-cache ; fileinfo.com has no page
+# confidence: high
+
+[[entry]]
+ext = "objectcache"
+category = "cache"
+safe = true
+note = "Game or application object cache, such as The Sims 3 world .objectCache files; rebuilt when missing, at the cost of slower loading."
+# junk: generic application cache (file-extensions.org); The Sims 3 ships and generates <world>.objectCache files.
+# other: none found.
+# naming: <world name>.objectCache (mixed case) in The Sims 3 Caches and WorldCaches folders
+# evidence: https://www.file-extensions.org/extension/objectcache ; https://www.nraas.net/community/chatterbox/topic12897 ; https://answers.ea.com/t5/Technical-Issues-PC/The-Sims-3-installproblem-objectcache/td-p/1246846 ; fileinfo.com has no page
+# confidence: medium
+
+[[entry]]
+ext = "swn"
+category = "temp"
+safe = false
+note = "Vim third swap file, used when .swp and .swo already exist; holds unsaved edits for crash recovery, so deleting it can lose work."
+# junk: Vim swap file (the name after .swo).
+# other: none needed; the junk meaning is already unsafe.
+# naming: hidden dot-prefixed name ending in .swn, e.g. .notes.txt.swn
+# evidence: https://www.file-extensions.org/extension/swn ; https://vimhelp.org/recover.txt.html ; fileinfo.com has no page
+# confidence: high
+
+[[entry]]
+ext = "cfa"
+category = "cache"
+safe = false
+note = "Adobe Media Encoder conformed audio cache (Premiere Pro, After Effects); but .cfa is also Frontline ComProbe Bluetooth protocol captures, which are user data."
+# junk: Adobe conformed audio media cache, rebuilt on demand.
+# other: Frontline (Teledyne LeCroy) ComProbe Bluetooth analyser capture files, also opened by Wireshark.
+# naming: ends in .cfa; Adobe names them like <media name> 48000.cfa in the Media Cache Files folder
+# evidence: https://fileinfo.com/extension/cfa ; https://www.file-extensions.org/extension/cfa
+# confidence: high
+
+[[entry]]
+ext = "temporaryitems"
+category = "os-metadata"
+safe = false
+note = "macOS .TemporaryItems folder at a volume root; apps stage safe-saves there, and macOS keeps orphaned temporary files as Recovered Files rather than deleting them."
+# junk: macOS per-volume temporary items folder (file-extensions.org).
+# other: none; but it is where applications stage document saves on that volume, so an orphan may hold the only copy of a saved version.
+# naming: NOT an extension: .TemporaryItems is a hidden DIRECTORY at the root of non-boot volumes (containing folders.<uid>/TemporaryItems); no file ends in .temporaryitems
+# evidence: https://www.file-extensions.org/extension/temporaryitems ; https://support.apple.com/guide/mac-help/mchlp2919/mac ; https://forums.macrumors.com/threads/how-to-access-folder-temporatyitems-folders-501.2122122 ; fileinfo.com has no page
+# confidence: medium
+
+[[entry]]
+ext = "nov"
+category = "cache"
+safe = true
+note = "Native Instruments Battery quick-load sample cache, created when a sample is loaded and safely deletable; the only other use is an obsolete Novell SDK format."
+# junk: NI Battery sample cache (file.org calls it Battery Quick Load Sample Data).
+# other: obsolete Novell SDK data.
+# naming: ends in .nov
+# evidence: https://www.file-extensions.org/extension/nov ; https://file.org/extension/nov ; fileinfo.com has no page
+# confidence: medium
+
+[[entry]]
+ext = "id3tag"
+category = "temp"
+safe = true
+note = "MP3 Skype Recorder temporary metadata file written during a recording; it contains no audio and cannot be used to recover a call."
+# junk: MP3 Skype Recorder temporary ID3 metadata, left behind when a recording fails.
+# other: none found.
+# naming: ends in .id3tag
+# evidence: https://fileinfo.com/extension/id3tag ; https://www.file-extensions.org/extension/id3tag
+# confidence: medium
+
+[[entry]]
+ext = "indexarrays"
+category = "cache"
+safe = true
+note = "macOS Spotlight index component in .Spotlight-V100; an automatically rebuilt index, though removing parts of it forces a full reindex of the volume."
+# junk: Spotlight store file created on indexed volumes, including USB drives.
+# other: none found.
+# naming: real names are 0.indexArrays and live.0.indexArrays (mixed case) inside .Spotlight-V100/Store-V2/<UUID>/; match case-insensitively
+# evidence: https://www.file-extensions.org/extension/indexarrays ; https://steamdb.info/depot/708269/ ; https://forums.macrumors.com/threads/erasing-external-drive-still-leaves-a-hidden-partition.1959664/ ; fileinfo.com has no page
+# confidence: medium

@@ -1,0 +1,564 @@
+# research-C.toml - junk-extension research, batch C (50 extensions)
+#
+# Source note: this batch was NOT scraped from fileinfo.com. 24 of the 50
+# extensions return "not found" at https://fileinfo.com/extension/<ext>, and
+# fileinfo.com no longer has a temporary-files category. Every one of the 50
+# appears, with the junk meaning used below, as a "Temporary file" record at
+# https://www.file-extensions.org/extension/<ext>, which is almost certainly the
+# real origin of the list. Where fileinfo.com does have a page, it usually gives
+# a different (user-content) meaning, which is recorded under "other".
+#
+# Naming: matching by extension cannot see entries whose real files are
+# dotfiles with no further dot (Rust Path::extension() and Python
+# os.path.splitext() both return no extension for ".thumbdata3--123" or
+# ".BridgeCacheT"). Those cases are flagged in the "naming" comment.
+
+[[entry]]
+ext = "bdm"
+category = "temp"
+safe = false
+note = "Pro/ENGINEER (Creo) scratch file, but AVCHD camcorders write INDEX.BDM and MOVIEOBJ.BDM, and deleting them breaks playback of the recorded video."
+# junk: Pro/ENGINEER / Creo working file; PTC Community clean-up scripts delete *.bdm; file-extensions.org lists it as Pro/E temporary data.
+# other: AVCHD disc/index information files (AVCHD/BDMV/INDEX.BDM, MOVIEOBJ.BDM) on camcorder SD cards and drives - required by camcorders and players; Blaise (Statistics Netherlands) survey data.
+# naming: ends in .bdm (AVCHD files are usually upper case, INDEX.BDM and MOVIEOBJ.BDM)
+# evidence: https://www.file-extensions.org/extension/bdm https://fileinfo.com/extension/bdm https://community.ptc.com/t5/3D-Part-Assembly-Design/How-not-to-create-m-p-bom-inf-files/m-p/765128
+# confidence: high
+
+[[entry]]
+ext = "dca"
+category = "build-artifact"
+safe = false
+note = "Visual Basic 6 active designer cache; command-line /MAKE builds can fail without it, and .dca is also the IBM DisplayWrite (DCA/RFT) document format."
+# junk: VB6 "Active designer cache" beside .dsr designers; holds type-library information; the IDE rebuilds it, but Microsoft KB Q190165 shows /MAKE compiles fail when it is missing.
+# other: IBM DisplayWrite / Document Content Architecture (DCA-RFT) word-processing documents (fileinfo.com primary meaning); DCA Archiver compressed archives.
+# naming: ends in .dca
+# evidence: https://learn.microsoft.com/en-us/previous-versions/visualstudio/visual-basic-6/aa241721(v=vs.60) https://github.com/jeffpar/kbarchive/blob/master/kb/190/Q190165 https://fileinfo.com/extension/dca https://www.file-extensions.org/extension/dca
+# confidence: high
+
+[[entry]]
+ext = "rld"
+category = "temp"
+safe = false
+note = "Norton Commander 5 temporary file, but RDWorks (Ruida laser control software) saves its editable laser-cutting projects as .rld files."
+# junk: Norton Commander 5.0 for MS-DOS temporary data (obsolete).
+# other: RDWorks V8 project files (graphics, layer and cut/engrave parameters) - widely used with Chinese CO2 laser cutters; aggregators also cite ReliaSoft BlockSim and Retes (unverified).
+# naming: ends in .rld
+# evidence: https://www.file-extensions.org/extension/rld https://forum.lightburnsoftware.com/t/can-i-open-rdworks-project-files/2009 https://filext.com/file-extension/RLD
+# confidence: high
+
+[[entry]]
+ext = "wfm"
+category = "cache"
+safe = false
+note = "Pro Tools waveform cache (WaveCache.wfm), but Tektronix oscilloscopes save measured waveform data and dBASE saves form source code as .wfm."
+# junk: Avid Pro Tools waveform overview cache; Pro Tools rebuilds it if deleted (Sweetwater, Sound on Sound).
+# other: Tektronix oscilloscope/logic analyser waveform data (scientific measurements); dBASE form (.wfm) source files.
+# naming: ends in .wfm; Pro Tools normally names it WaveCache.wfm (the session folder, or the shared Pro Tools folder of the computer)
+# evidence: https://fileinfo.com/extension/wfm https://www.file-extensions.org/extension/wfm https://www.sweetwater.com/sweetcare/articles/pro-tools-isnt-drawing-waveforms-for-my-audio-clips-but-i-can-hear-them/
+# confidence: high
+
+[[entry]]
+ext = "cah"
+category = "cache"
+safe = false
+note = "Ulead Photo Explorer thumbnail cache, but the 5e Companion App for Android stores user-created Dungeons and Dragons characters as .cah files."
+# junk: Ulead (later Corel) Photo Explorer thumbnail cache; product discontinued.
+# other: 5e Companion App character file (plain text, user-created) - the only meaning fileinfo.com lists.
+# naming: ends in .cah
+# evidence: https://www.file-extensions.org/extension/cah https://fileinfo.com/extension/cah
+# confidence: high
+
+[[entry]]
+ext = "aso"
+category = "build-artifact"
+safe = false
+note = "Flash authoring tool cache of compiled ActionScript 2 classes, but Sage Simply Accounting (Accpac) uses .aso for its data import files."
+# junk: Macromedia/Adobe Flash IDE writes compiled AS2 class caches to Classes/aso; "Delete ASO Files" forces recompilation, so it is a rebuildable intermediate.
+# other: Sage Accpac / Simply Accounting ASO import data (IANA-registered application/vnd.accpac.simply.aso); Turbo Assembler object files (file-extensions.org, unverified).
+# naming: ends in .aso
+# evidence: https://www.file-extensions.org/extension/aso https://mikechambers.com/blog/2004/07/27/new-aso-cache-clearing-commands/ https://www.iana.org/assignments/media-types/application/vnd.accpac.simply.aso
+# confidence: medium
+
+[[entry]]
+ext = "dia"
+category = "temp"
+safe = false
+note = "SharePoint 2007 backup copy of search index settings (SETTINGS.DIA); deleting breaks restore, and Dia diagram editor documents use .dia."
+# junk: Microsoft lists SETTINGS.DIA among "temporary files" of an Office SharePoint Server 2007 farm backup, but it sits in the backup set's copy of the search index (Indexer\CiFiles).
+# other: Dia (GNOME) diagram documents - widely used, user content; Do It Again macro tasks; Psion Organiser diary data; Arts and Letters graphics.
+# naming: SharePoint file is exactly SETTINGS.DIA; Dia documents end in .dia
+# evidence: https://learn.microsoft.com/en-us/previous-versions/office/sharepoint-2007-products-and-technologies/cc678867(v=office.12) https://fileinfo.com/extension/dia https://www.file-extensions.org/extension/dia
+# confidence: high
+
+[[entry]]
+ext = "heu"
+category = "cache"
+safe = true
+note = "Adobe Flash Player AssetCache metadata kept beside cached .swz runtime libraries; Flash Player is discontinued and the cache is rebuildable."
+# junk: Flash Player (9 and later) signed-RSL asset cache metadata, in the Macromedia/Flash Player/.../AssetCache folder next to .swz files.
+# other: none found (fileinfo.com, file.org and filext.com list nothing else)
+# naming: ends in .heu
+# evidence: https://community.adobe.com/questions-638/what-are-the-heu-and-swz-files-728444 https://www.file-extensions.org/extension/heu https://filext.com/file-extension/HEU
+# confidence: medium
+
+[[entry]]
+ext = "tof"
+category = "cache"
+safe = false
+note = "Presto! Mr. Photo temporary thumbnail, but other unidentified programs reportedly use .tof, so the meaning cannot be confirmed from the name alone."
+# junk: NewSoft Presto! Mr. Photo thumbnail working file (filext.com sees "POF:Prolab Object File" headers, names such as POF$$THM.TOF and Mr$Photo.TOF).
+# other: filext.com reports an unidentified NLV2_SYS-signature format and most samples unexplained; aggregators claim ACDSee, RSView Studio and Omiga Plus use .tof (all unverified). Doubt, so false.
+# naming: ends in .tof
+# evidence: https://www.file-extensions.org/extension/tof https://filext.com/file-extension/TOF
+# confidence: low
+
+[[entry]]
+ext = "meb"
+category = "temp"
+safe = false
+note = "WordPerfect Macro Editor overflow file, but PRO100 interior design software stores reusable catalogue furniture elements as .meb files."
+# junk: Corel WordPerfect (DOS-era) Macro Editor bottom overflow temporary file.
+# other: Ecru PRO100 catalogue element (fileinfo.com's only meaning, user/library content); obsolete Open eBook files.
+# naming: ends in .meb (WordPerfect DOS overflow files were typically named WP}WP{.<ext>; unconfirmed for this type)
+# evidence: https://www.file-extensions.org/extension/meb https://fileinfo.com/extension/meb
+# confidence: high
+
+[[entry]]
+ext = "bridgecachet"
+category = "cache"
+safe = true
+note = "Adobe Bridge exported thumbnail cache written into browsed folders; the thumbnails are regenerated when Bridge next browses the folder."
+# junk: Adobe Bridge (CS3 and later) "export cache to folders" thumbnail half of the per-folder cache (counterpart of Adobe Bridge Cache.bct); Bridge regenerates it.
+# other: none found
+# naming: NOT "<name>.bridgecachet" - the file is the dotfile named exactly ".BridgeCacheT" (mixed case); extension parsers see no extension, so it must be matched by exact file name.
+# evidence: https://www.file-extensions.org/extension/bridgecachet https://helpx.adobe.com/bridge/kb/cache-bridge-cs4-cs5.html https://fileinfo.com/extension/bct
+# confidence: medium
+
+[[entry]]
+ext = "thumbdata3"
+category = "cache"
+safe = true
+note = "Android media provider thumbnail cache in DCIM/.thumbnails; it is rebuilt automatically, so deleting it only costs regeneration time."
+# junk: Android MiniThumbFile (MediaProvider/Gallery) mini-thumbnail database, version 3.
+# other: none found
+# naming: NOT "<name>.thumbdata3" - the file is a dotfile ".thumbdata3-<hash>", e.g. ".thumbdata3--1967290299" (double dash when the hash is negative); no extension, so match by name prefix ".thumbdata3-".
+# evidence: https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-4.4_r1/media/java/android/media/MiniThumbFile.java https://www.file-extensions.org/extension/thumbdata3
+# confidence: high
+
+[[entry]]
+ext = "rsx"
+category = "temp"
+safe = false
+note = "RED Alert sidecar for RED R3D clips that holds the look the user defined, and RSLinx also stores configuration as .rsx, so it is not junk."
+# junk: file-extensions.org calls it temporary RED Alert camera data (history of the last 10 opens of an R3D clip).
+# other: fileinfo.com: RED metadata XML that saves a user-created "look" for an R3D clip (colour grading work); Rockwell RSLinx configuration files.
+# naming: ends in .rsx (sidecar beside the .R3D clip)
+# evidence: https://fileinfo.com/extension/rsx https://www.file-extensions.org/extension/rsx
+# confidence: medium
+
+[[entry]]
+ext = "snapdoc"
+category = "temp"
+safe = false
+note = "Ashampoo Snap project file holding the screenshot plus its editable annotations; it can be the only editable copy, so it is user content."
+# junk: file-extensions.org calls it a temporary file Ashampoo Snap makes when a screenshot is edited.
+# other: Ashampoo's manual: project files contain image and object data (arrows, shapes, text), survive deletion of the exported PNG and are reopened from the preview bar - user content.
+# naming: ends in .snapdoc; kept in a "projects" subfolder of the Snap output folder (older versions: hidden beside the PNG)
+# evidence: https://www.file-extensions.org/extension/snapdoc https://support.ashampoo.com/hc/en-us/articles/25074041718418-Snap-17-Manual https://www.softpedia.com/progChangelog/Ashampoo-Magical-Snap-Changelog-38517.html
+# confidence: high
+
+[[entry]]
+ext = "hrd"
+category = "temp"
+safe = false
+note = "MSC Patran device-dependent hardcopy temporary file, but the Colorer library (FarColorer and others) stores colour schemes as .hrd files."
+# junk: MSC Patran (Windows) hardcopy/print working file.
+# other: Colorer HRD colour-scheme definitions (paired with .hrc syntax files), shipped and user-edited in FarColorer and other Colorer-based editors.
+# naming: ends in .hrd
+# evidence: https://www.file-extensions.org/extension/hrd https://github.com/colorer/Colorer-schemes https://colorer.sourceforge.net/hrc-ref/index.html
+# confidence: high
+
+[[entry]]
+ext = "prmdc"
+category = "cache"
+safe = true
+note = "Adobe Premiere Pro media cache metadata file; Premiere rebuilds its media cache on demand, so deletion only costs re-indexing time."
+# junk: Adobe Premiere Pro media cache metadata (Media Cache folder); Adobe community experts confirm cache files are recreated as needed.
+# other: none found
+# naming: ends in .prmdc; newer Premiere versions also write .prmdc2, which this entry does not match
+# evidence: https://www.file-extensions.org/extension/prmdc https://community.adobe.com/t5/premiere-pro-discussions/prmdc2-files/td-p/11338563 https://community.adobe.com/t5/premiere-pro-discussions/media-cache-files/m-p/11236666
+# confidence: medium
+
+[[entry]]
+ext = "rdn"
+category = "temp"
+safe = false
+note = "Listed as OpenSSL temporary data, but no OpenSSL documentation mentions .rdn (probably confused with .rnd) and route tools also use .rdn."
+# junk: file-extensions.org only; OpenSSL documents a random seed file ~/.rnd (RANDFILE), not .rdn. Junk meaning unverified, so in doubt.
+# other: file.org: ITN Converter (GPS route conversion) opens .rdn files (user-submitted, unverified).
+# naming: ends in .rdn
+# evidence: https://www.file-extensions.org/extension/rdn https://file.org/extension/rdn https://man.openbsd.org/openssl.1
+# confidence: low
+
+[[entry]]
+ext = "phc"
+category = "cache"
+safe = false
+note = "Pegasus Mail IMAP folder header cache, but Brother home embroidery machines use .phc for stitch design files, which are user content."
+# junk: Pegasus Mail header cache for IMAP folders (in IMC* subfolders); rebuildable from the server.
+# other: Brother / Home Embroidery PHC stitch designs (Embird, Embroidermodder and others).
+# naming: ends in .phc
+# evidence: https://www.file-extensions.org/extension/phc
+# confidence: high
+
+[[entry]]
+ext = "clp"
+category = "temp"
+safe = false
+note = "Windows Clipboard Viewer file, which a user saves deliberately; .clp is also used by Finale clips, CrazyTalk, Clipper and Quattro Pro."
+# junk: Windows clipbrd.exe saved clipboard data (file-extensions.org calls it temporary, but it is only written on Save As).
+# other: MakeMusic Finale music clips; Reallusion CrazyTalk motion clips; CA-Clipper link scripts; Corel Quattro Pro clip art; PC Paint/Pictor bitmaps.
+# naming: ends in .clp
+# evidence: https://fileinfo.com/extension/clp https://www.file-extensions.org/extension/clp
+# confidence: high
+
+[[entry]]
+ext = "fuse_hidden"
+category = "temp"
+safe = true
+note = "libfuse placeholder for a file deleted while still open; libfuse removes it on last close, and a leftover after a crash is an already-deleted file."
+# junk: libfuse high-level API (sshfs, ntfs-3g, s3fs, rclone and others) renames an unlinked-but-open file instead of removing it unless hard_remove is set; file-extensions.org wrongly attributes it to Samba.
+# other: none found
+# naming: NOT "<name>.fuse_hidden" - the file is a dotfile ".fuse_hidden" followed by 16 hex digits, e.g. ".fuse_hidden0000000a00000001"; no extension, so match by name prefix ".fuse_hidden".
+# evidence: https://blog.hartwork.org/posts/fuse_hidden-files/ https://android.googlesource.com/platform/external/libfuse/+/refs/heads/android11-d2-release/include/fuse.h https://www.file-extensions.org/extension/fuse_hidden
+# confidence: high
+
+[[entry]]
+ext = "hax"
+category = "temp"
+safe = false
+note = "Unattributed temporary wave data whose creating program cannot be verified; .hax is also used by CyberLink TalkingShow and Outpost Firewall."
+# junk: file-extensions.org "temporary wave data", no program named, marked obsolete. Unverifiable, so in doubt.
+# other: CyberLink TalkingShow head animation packs (content); Agnitum Outpost Firewall heuristic data (security product data) - both per file.org.
+# naming: ends in .hax
+# evidence: https://www.file-extensions.org/extension/hax https://file.org/extension/hax
+# confidence: low
+
+[[entry]]
+ext = "ytf"
+category = "cache"
+safe = true
+note = "Google Picasa font cache (for example Arial-12-1.000000-400-0.ytf); Picasa regenerates it, and the program is discontinued."
+# junk: Picasa font rendering cache.
+# other: none found (fileinfo.com, file.org and file-extensions.org agree)
+# naming: ends in .ytf, e.g. Arial-12-1.000000-400-0.ytf
+# evidence: https://fileinfo.com/extension/ytf https://file.org/extension/ytf https://www.file-extensions.org/extension/ytf
+# confidence: medium
+
+[[entry]]
+ext = "bsd"
+category = "temp"
+safe = false
+note = "SharePoint 2007 backup copy of the search index, not junk; .bsd is also BSDL chip description source used for JTAG boundary-scan testing."
+# junk: Microsoft lists 0001000F.bsd and similar among "temporary files" of a SharePoint 2007 farm backup, but they are the backed-up content index (Indexer\CiFiles); deleting breaks a search restore.
+# other: Boundary Scan Description Language (BSDL) files supplied by chip vendors (Xilinx ISE and others); BASin ZX Spectrum data; FacetWin bitwise backup sets.
+# naming: ends in .bsd (SharePoint names such as 00010001.bsd)
+# evidence: https://learn.microsoft.com/en-us/previous-versions/office/sharepoint-2007-products-and-technologies/cc678867(v=office.12) https://fileinfo.com/extension/bsd https://www.file-extensions.org/extension/bsd
+# confidence: high
+
+[[entry]]
+ext = "cache-3"
+category = "cache"
+safe = true
+note = "Fontconfig font cache (cache format 3), as built by VLC on Windows and by older Linux systems; regenerated automatically when missing."
+# junk: fontconfig 2.8-era per-directory font cache (VLC bundles fontconfig and rebuilds it at start-up).
+# other: none found
+# naming: ends in .cache-3, e.g. <32-hex-digest>-le64.cache-3 or -x86.cache-3
+# evidence: https://www.file-extensions.org/extension/cache-3 https://www.freedesktop.org/software/fontconfig/fontconfig-user.html
+# confidence: high
+
+[[entry]]
+ext = "tic"
+category = "cache"
+safe = false
+note = "TruKnox application cache, but the TIC-80 fantasy console stores user-made game cartridges as .tic, and ArcInfo uses .tic for control points."
+# junk: TruKnox Tru-Designer / Tru-Scheduler data cache (file-extensions.org only).
+# other: TIC-80 game cartridges (cart.tic; fileinfo.com's only meaning, user content); Esri ArcInfo coverage tics; claimed Cognos TM1 and DOORS uses (unverified).
+# naming: ends in .tic
+# evidence: https://fileinfo.com/extension/tic https://github.com/nesbox/TIC-80/wiki/.tic-File-Format https://www.file-extensions.org/extension/tic
+# confidence: high
+
+[[entry]]
+ext = "indexpositions"
+category = "cache"
+safe = true
+note = "macOS Spotlight index component inside .Spotlight-V100; Spotlight rebuilds its index, although deleting live store files forces a full reindex."
+# junk: Spotlight (mds) index store file; the index is rebuilt automatically from the volume's files.
+# other: none found
+# naming: ends in ".indexPositions" (mixed case), e.g. 0.indexPositions and live.0.indexPositions inside .Spotlight-V100/Store-V2/<UUID>/; match case-insensitively. Note .Spotlight-V100 is also in the filename list.
+# evidence: https://www.file-extensions.org/extension/indexpositions
+# confidence: medium
+
+[[entry]]
+ext = "cdc"
+category = "cache"
+safe = false
+note = "AutoCAD DesignCenter preview cache, but Nero CoverDesigner and Canvastic save user-made cover and drawing documents as .cdc files."
+# junk: AutoCAD DesignCenter thumbnail cache; fileinfo.com says it can safely be deleted.
+# other: Nero CoverDesigner CD/DVD cover documents (common); Canvastic (macOS) drawings; Chromeleon driver configuration; CLAN debug data; Ovation style sheets.
+# naming: ends in .cdc
+# evidence: https://fileinfo.com/extension/cdc https://www.file-extensions.org/extension/cdc
+# confidence: high
+
+[[entry]]
+ext = "thumbdata4"
+category = "cache"
+safe = true
+note = "Android media provider thumbnail cache in DCIM/.thumbnails; it is rebuilt automatically, so deleting it only costs regeneration time."
+# junk: Android MiniThumbFile (MediaProvider/Gallery) mini-thumbnail database, version 4.
+# other: none found
+# naming: NOT "<name>.thumbdata4" - the file is a dotfile ".thumbdata4-<hash>", e.g. ".thumbdata4--1967290299"; no extension, so match by name prefix ".thumbdata4-".
+# evidence: https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-4.4_r1/media/java/android/media/MiniThumbFile.java https://www.file-extensions.org/extension/thumbdata4
+# confidence: high
+
+[[entry]]
+ext = "init"
+category = "temp"
+safe = false
+note = "Described as a WebMoney Keeper Classic temporary key file, which holds key material; Debian packaging also uses debian/<package>.init scripts."
+# junk: WM Keeper Classic temporary keys (file-extensions.org advises keeping the file in place).
+# other: Debian source packaging init scripts (debian/<package>.init, installed by dh_installinit) - source code.
+# naming: ends in .init (a file literally named "init" has no extension and is not matched)
+# evidence: https://www.file-extensions.org/extension/init https://manpages.debian.org/unstable/debhelper/dh_installinit.1.en.html
+# confidence: medium
+
+[[entry]]
+ext = "peb"
+category = "temp"
+safe = false
+note = "WordPerfect program editor overflow file, but ProEST+ Buildings stores pre-engineered building design and estimate projects as .peb."
+# junk: Corel WordPerfect (DOS-era) program editor bottom overflow temporary file.
+# other: AEC Logic ProEST+ Buildings project files (fileinfo.com's only meaning, user data).
+# naming: ends in .peb
+# evidence: https://fileinfo.com/extension/peb https://www.file-extensions.org/extension/peb
+# confidence: high
+
+[[entry]]
+ext = "lai"
+category = "build-artifact"
+safe = true
+note = "GNU Libtool build intermediate (.libs/libfoo.lai, installed as libfoo.la); rebuilt by relinking, although make install fails until then."
+# junk: libtool writes .libs/<lib>.lai at link time; libtool --mode=install copies it to the install directory under the .la name.
+# other: none found
+# naming: ends in .lai, normally inside a .libs/ directory of a build tree
+# evidence: https://www.file-extensions.org/extension/lai https://mail.gnu.org/archive/html/libtool/2017-03/msg00000.html https://gist.github.com/johnhawkinson/f2ba63eaf19f7b9f921943a83ebea1af
+# confidence: medium
+
+[[entry]]
+ext = "bmc"
+category = "cache"
+safe = false
+note = "Windows Remote Desktop bitmap cache (bcache22.bmc), but Bolide Movie Creator saves user video projects as .bmc, as do some embroidery tools."
+# junk: Remote Desktop Client / Terminal Services bitmap cache in ...\Microsoft\Terminal Server Client\Cache.
+# other: Bolide Movie Creator video projects (user content); embroidery images (XnView).
+# naming: ends in .bmc (RDP names such as bcache2.bmc, bcache22.bmc, bcache24.bmc; newer clients use Cache0000.bin)
+# evidence: https://fileinfo.com/extension/bmc https://www.file-extensions.org/extension/bmc
+# confidence: high
+
+[[entry]]
+ext = "adm"
+category = "lock"
+safe = false
+note = "Extensis Portfolio admin-mode flag, but .adm is also used by Group Policy templates, Advantage Database memo files and other user or system data."
+# junk: Extensis Portfolio admin-level access flag beside an open .fdb catalogue (live state while the catalogue is open).
+# other: Windows Group Policy administrative templates; Advantage Database Server memo files (.adt/.adi/.adm); Addict dictionaries; After Dark modules; Adobe CS application bars; Garmin data.
+# naming: ends in .adm
+# evidence: https://fileinfo.com/extension/adm https://www.file-extensions.org/extension/adm
+# confidence: high
+
+[[entry]]
+ext = "dtf"
+category = "temp"
+safe = false
+note = "Lotus Domino update-task temporary file, but Symantec Q&A stores user databases as .dtf, so the extension is not reliably junk."
+# junk: IBM Lotus Domino server temporary files (names such as s054321.dtf, idb98765.dtf); fileinfo.com says they may be deleted with the server shut down.
+# other: Symantec Q&A database files (user data); ACDSee thumbnail database (per file-extensions.org).
+# naming: ends in .dtf
+# evidence: https://fileinfo.com/extension/dtf https://www.file-extensions.org/extension/dtf
+# confidence: high
+
+[[entry]]
+ext = "bdi"
+category = "temp"
+safe = false
+note = "Pro/ENGINEER temporary file, but Baidu Input for iOS uses .bdi for keyboard skins and other tools reportedly store data as .bdi."
+# junk: Pro/ENGINEER (Creo Elements/Pro) temporary data (file-extensions.org only).
+# other: Baidu Input Method iOS keyboard skins (fileinfo.com's only meaning, user-made or downloaded); WinRail, FMS Feed Ration Balancer, Accountant's Drill per file.org (unverified).
+# naming: ends in .bdi
+# evidence: https://fileinfo.com/extension/bdi https://www.file-extensions.org/extension/bdi https://file.org/extension/bdi
+# confidence: medium
+
+[[entry]]
+ext = "buf"
+category = "temp"
+safe = false
+note = "SQL*Plus afiedt.buf edit buffer; after an EDIT session it may hold the only copy of a statement the user typed, so deleting it can lose work."
+# junk: Oracle SQL*Plus EDIT writes the SQL buffer to afiedt.buf and opens it in an external editor; fileinfo.com also names Emacs (unverified).
+# other: generic program buffer files with no common format; none with a clear user-content meaning found, but the SQL*Plus file itself is recovery material.
+# naming: ends in .buf; SQL*Plus default name afiedt.buf (changeable with SET EDITFILE)
+# evidence: https://docs.oracle.com/en/database/oracle/oracle-database/21/sqpug/EDIT.html https://fileinfo.com/extension/buf https://www.file-extensions.org/extension/buf
+# confidence: medium
+
+[[entry]]
+ext = "inprogress"
+category = "backup"
+safe = false
+note = "Time Machine in-progress backup folder that is resumed on the next run; Apache Spark also leaves .inprogress event logs that are the only record."
+# junk: Apple Time Machine partial backup, removed on completion and resumed after interruption.
+# other: Apache Spark event logs (<appId>.inprogress) left by abnormally ended applications - the only history record; the History Server cleaner deliberately skips them.
+# naming: Time Machine uses a DIRECTORY (package) named YYYY-MM-DD-HHMMSS.inProgress, not a file; Spark uses files ending in .inprogress
+# evidence: https://fileinfo.com/extension/inprogress https://www.file-extensions.org/extension/inprogress https://issues.apache.org/jira/browse/SPARK-17119
+# confidence: high
+
+[[entry]]
+ext = "bmb"
+category = "temp"
+safe = false
+note = "Reported as Pro/ENGINEER temporary data but not documented by PTC; other programs reportedly use .bmb for sprite banks and ZIP-based backups."
+# junk: file-extensions.org: temporary file of old Pro/ENGINEER versions; no PTC source found. Unverified, so in doubt.
+# other: SLICS chess bounding-box data; filext.com claims sprite-sheet images (BMB Extractor) and IFS Applications ZIP-based backup archives (unverified).
+# naming: ends in .bmb
+# evidence: https://www.file-extensions.org/extension/bmb https://filext.com/file-extension/BMB
+# confidence: low
+
+[[entry]]
+ext = "wov"
+category = "cache"
+safe = true
+note = "Cakewalk SONAR picture cache (waveform overview) in the Picture Cache folder; SONAR redraws missing images when a project is opened."
+# junk: Cakewalk / SONAR waveform picture cache (default C:\Cakewalk Projects\Picture Cache\*.wov); forum consensus that deletion is harmless.
+# other: filext.com claims WaveLab audio and a Witcher 3 save use .wov; Steinberg's format list does not include .wov and the claims look machine-generated, so not credited.
+# naming: ends in .wov
+# evidence: https://www.file-extensions.org/extension/wov https://homerecording.com/bbs/threads/emptying-the-cakewalk-picture-cache.76518/ https://filext.com/file-extension/WOV
+# confidence: medium
+
+[[entry]]
+ext = "xp"
+category = "temp"
+safe = false
+note = "WindowBlinds temporary data, but REXPaint ASCII art images, FastTracker 2 patterns and XPilot maps are user content using .xp."
+# junk: Stardock WindowBlinds working data (file-extensions.org).
+# other: REXPaint .xp images (widely used by roguelike developers, many libraries); FastTracker 2 patterns; XPilot maps (fileinfo.com).
+# naming: ends in .xp
+# evidence: https://fileinfo.com/extension/xp https://www.file-extensions.org/extension/xp https://docs.rs/rexpaint
+# confidence: high
+
+[[entry]]
+ext = "m_p"
+category = "temp"
+safe = false
+note = "Not temporary: Creo and Pro/ENGINEER write requested mass-properties reports as <model>.m_p in the working directory, which are user output."
+# junk: file-extensions.org calls it Pro/ENGINEER temporary data; users' clean-up scripts delete *.m_p*.
+# other: PTC documents it as the mass properties report objectname.m_p written to the working directory (analysis output the user requested).
+# naming: <model>.m_p; Creo may append iteration numbers (clean-up scripts use *.m_p*), e.g. part.m_p.2, which an extension match would miss
+# evidence: https://support.ptc.com/help/creo/creo_pma/usascii/model-based_definition/To_Generate_a_Mass_Properties_Rep.html https://community.ptc.com/t5/3D-Part-Assembly-Design/How-not-to-create-m-p-bom-inf-files/m-p/765128 https://www.file-extensions.org/extension/m_p
+# confidence: high
+
+[[entry]]
+ext = "mbc"
+category = "cache"
+safe = false
+note = "Mulberry e-mail client cache, but .mbc is also used for ModBus and other device configuration files, which cannot be rebuilt."
+# junk: Mulberry mailbox cache (file-extensions.org; no Mulberry documentation found).
+# other: ModBus configuration; ME Box Configurator, MbConfig and SkyWave IsatM2M toolkit files per file.org (user-submitted).
+# naming: ends in .mbc
+# evidence: https://www.file-extensions.org/extension/mbc https://file.org/extension/mbc
+# confidence: medium
+
+[[entry]]
+ext = "crc"
+category = "temp"
+safe = false
+note = "Pro/ENGINEER temporary file, but Total Commander writes .crc files holding the name, size and checksum needed to rejoin split files."
+# junk: Pro/ENGINEER / Creo working file (PTC Community clean-up scripts delete *.crc*).
+# other: Total Commander split-archive checksum files (fileinfo.com's only meaning); generic checksum files.
+# naming: ends in .crc (Creo variants may carry iteration numbers, *.crc.N)
+# evidence: https://fileinfo.com/extension/crc https://www.file-extensions.org/extension/crc https://community.ptc.com/t5/3D-Part-Assembly-Design/How-not-to-create-m-p-bom-inf-files/m-p/765128
+# confidence: high
+
+[[entry]]
+ext = "csstore"
+category = "os-metadata"
+safe = false
+note = "macOS LaunchServices database (com.apple.LaunchServices-*-v2.csstore); deleting it can break app and file associations until it is rebuilt."
+# junk: per-user LaunchServices registration database kept by the always-running lsd; Eclectic Light reports a reset can stop System Settings working until restart.
+# other: none found (it is a system database, not a cache in the disposable sense)
+# naming: ends in .csstore, e.g. $DARWIN_USER_DIR/com.apple.LaunchServices.dv/com.apple.LaunchServices-<n>-v2.csstore; older systems ~/Library/Caches/com.apple.LaunchServices.UserCache.csstore
+# evidence: https://www.file-extensions.org/extension/csstore https://eclecticlight.co/2023/10/11/launchservices-problems-in-sonoma-14-0/ https://eclecticlight.co/2017/08/11/launch-services-database-problems-correcting-and-rebuilding/
+# confidence: high
+
+[[entry]]
+ext = "md0"
+category = "cache"
+safe = false
+note = "Photoshop File Browser cache that holds ranks the user set, and Alcohol 120% disc image segments use .md0, so deletion can destroy data."
+# junk: Adobe Photoshop 7/CS File Browser metadata cache (paired with .tb0 thumbnails); fileinfo.com says it holds rotation and rank information.
+# other: Alcohol 120% disc image segment (fileinfo.com primary meaning).
+# naming: ends in .md0
+# evidence: https://fileinfo.com/extension/md0 https://www.file-extensions.org/extension/md0
+# confidence: high
+
+[[entry]]
+ext = "wcc"
+category = "cache"
+safe = false
+note = "Wincam 2000 cache is unverified and obsolete, and other programs such as Kvaser CanKing reportedly save their configurations as .wcc."
+# junk: Wincam 2000 screen recorder cache (file-extensions.org, marked obsolete, "no further information").
+# other: Kvaser CanKing, Sizer and Cara application files per file.org (user-submitted, unverified).
+# naming: ends in .wcc
+# evidence: https://www.file-extensions.org/extension/wcc https://file.org/extension/wcc
+# confidence: low
+
+[[entry]]
+ext = "bridgecache"
+category = "cache"
+safe = false
+note = "Adobe Bridge exported folder cache holding metadata, which can include labels and ratings that cannot be stored in the files themselves."
+# junk: Adobe Bridge "export cache to folders" metadata half of the per-folder cache.
+# other: none found; but Adobe states the cache holds metadata that cannot be written to the file (labels, ratings), and the exported copy travels with the folder to other machines.
+# naming: NOT "<name>.bridgecache" - the file is the dotfile named exactly ".BridgeCache" (mixed case); extension parsers see no extension, so match by exact file name.
+# evidence: https://fileinfo.com/extension/bridgecache https://fileinfo.com/extension/bcm https://helpx.adobe.com/bridge/kb/cache-bridge-cs4-cs5.html https://www.file-extensions.org/extension/bridgecache
+# confidence: medium
+
+[[entry]]
+ext = "mex"
+category = "temp"
+safe = false
+note = "WordPerfect Macro Editor temporary file, but Macro Express stores user macros as .mex and old MATLAB versions used .mex for compiled code."
+# junk: Corel WordPerfect Macro Editor "expound" working data.
+# other: Macro Express macro files (fileinfo.com's only meaning, current product); MATLAB MEX compiled subroutines on old Mac versions.
+# naming: ends in .mex
+# evidence: https://fileinfo.com/extension/mex https://www.file-extensions.org/extension/mex
+# confidence: high
+
+[[entry]]
+ext = "ci"
+category = "temp"
+safe = false
+note = "SharePoint 2007 backup copy of the search index, not junk; Windows Indexing Service catalogues and PolySpace output also use .ci."
+# junk: Microsoft lists 00010001.ci and similar among "temporary files" of a SharePoint 2007 farm backup, but they are the backed-up content index.
+# other: Windows Indexing Service / Search catalogue files (catalog.wci, system index); MathWorks PolySpace preprocessed code; CitectSCADA data.
+# naming: ends in .ci (names such as 00010001.ci)
+# evidence: https://learn.microsoft.com/en-us/previous-versions/office/sharepoint-2007-products-and-technologies/cc678867(v=office.12) https://fileinfo.com/extension/ci https://www.file-extensions.org/extension/ci
+# confidence: high
+
+[[entry]]
+ext = "qbt"
+category = "temp"
+safe = false
+note = "QuickBooks temporary file from a data rebuild; a leftover marks an interrupted rebuild of accounting data, and Intuit does not say it is disposable."
+# junk: QuickBooks rebuild phase-1 working file (e.g. Temp1234.qbt), deleted when the rebuild finishes - per third-party sites only.
+# other: none found; doubt arises from the hazard (financial records, interrupted rebuild) and the absence of any Intuit documentation.
+# naming: ends in .qbt, e.g. Temp1234.qbt
+# evidence: https://www.file-extensions.org/extension/qbt https://www.solvusoft.com/en/file-extensions/file-extension-qbt/
+# confidence: medium

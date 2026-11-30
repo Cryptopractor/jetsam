@@ -1,0 +1,1280 @@
+# ***************************************************************************
+# jetsam — detect junk and temporary files by name, and remove directory trees
+# that contain nothing else
+#
+# Canonical data: junk file extensions, shared by the Rust crate jetsam and
+# the Python package junk-cleaner.
+#
+# Authors: Chris Morrison
+#
+# Copyright (C) 2026 Xanagobe Development Operations
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see https://www.gnu.org/licenses/.
+# ***************************************************************************
+#
+# SCHEMA (version 1)
+#
+#   [meta]     schema = 1, kind = "extensions"
+#   [[entry]]  ext       the extension without its dot: 1 to 32 characters
+#                        from a-z, 0-9, "-" and "_", starting with a letter
+#                        or digit; matched case-insensitively (ASCII) with
+#                        the text after the last dot of a file name
+#              category  temp | backup | cache | lock | crash | os-metadata |
+#                        download | build-artifact (the meaning that put the
+#                        extension on the list)
+#              safe      true or false; required, there is no default
+#              note      one line; required when safe = false
+#
+# WHAT "safe" MEANS
+#
+#   safe = true only if deleting a file of this kind, at a time when the
+#   program that created it is not running, can neither destroy data that
+#   exists nowhere else nor stop any program from working, and no widely
+#   used program gives the same extension to files that would fail that
+#   test. Detection is by name alone, so the worst common meaning of an
+#   extension decides. Unsafe extensions stay listed, with the reason in the
+#   note, so that a classification can explain itself.
+#
+# PROVENANCE
+#
+#   The 150 extensions are the canonical list of the project brief, which
+#   matches the "Temporary files" category of file-extensions.org. Every
+#   extension was researched for its junk meaning and for every other common
+#   meaning; the evidence and the confidence of each finding are recorded in
+#   the comments below, and the full research, with the decisions taken in
+#   review, is kept in .agent/notes/extension-research of the repository.
+#   An extension whose real files carry a different name (a dotfile prefix
+#   or an exact name) is also covered by a rule in data/filenames.toml, as
+#   its note says.
+#
+# CONTRIBUTING
+#
+#   Add or change an entry, then run scripts/sync-data to copy the data into
+#   the Python package and validate it with both implementations. The build
+#   of the Rust crate fails on any schema error, naming the entry.
+
+[meta]
+schema = 1
+kind = "extensions"
+
+[[entry]]
+ext = "tmp"
+category = "temp"
+safe = true
+note = "Generic temporary file written by many programs; delete it only when no program that may still use it is running (Word can recover a lost document from a leftover .tmp file)."
+# review: safe = true by the project's policy, which names temporary files as safe; the research proposed false because of Word's recovery use, now stated in the note.
+# confidence: medium
+# evidence: https://fileinfo.com/extension/tmp ; https://learn.microsoft.com/en-us/office/troubleshoot/word/recover-lost-unsaved-corrupted-document ; https://mskb.pkisolutions.com/kb/211632
+
+[[entry]]
+ext = "temp"
+category = "temp"
+safe = true
+note = "Generic temporary file; delete it only when no program that may still use it is running (Acrobat keeps autosave recovery data in .temp files while it runs)."
+# review: safe = true by the project's policy, which names temporary files as safe; the research proposed false because of Acrobat's autosave use, now stated in the note.
+# confidence: medium
+# evidence: https://fileinfo.com/extension/temp ; https://community.adobe.com/t5/acrobat-reader-discussions/unable-to-open-temp-files/td-p/10653905 ; https://musescore.org/en/node/334954
+
+[[entry]]
+ext = "bak"
+category = "backup"
+safe = false
+note = "Backup copy made by AutoCAD, Chromium browsers, SQL Server, Act!, VEGAS, Terraria and many others; often the only copy of a previous version or of a whole database."
+# confidence: high
+# evidence: https://fileinfo.com/extension/bak
+
+[[entry]]
+ext = "log"
+category = "temp"
+safe = false
+note = "Plain-text log written by operating systems, servers, installers and applications; a diagnostic and audit record that exists nowhere else."
+# confidence: high
+# evidence: https://fileinfo.com/extension/log
+
+[[entry]]
+ext = "old"
+category = "backup"
+safe = false
+note = "Backup copy renamed to .old by installers, editors or users when a newer version is written; it may be the only copy of the previous version."
+# confidence: high
+# evidence: https://fileinfo.com/extension/old
+
+[[entry]]
+ext = "sav"
+category = "backup"
+safe = false
+note = "Saved game for many games and emulators, SPSS statistical dataset and Parallels Desktop suspended-VM state; all are irreplaceable user data, not junk."
+# confidence: high
+# evidence: https://fileinfo.com/extension/sav
+
+[[entry]]
+ext = "chk"
+category = "os-metadata"
+safe = false
+note = "CHKDSK and ScanDisk recovered fragments may hold the only copy of lost data; .chk is also Gaussian checkpoint files, ESE database checkpoints and StarCraft map data."
+# confidence: high
+# evidence: https://fileinfo.com/extension/chk ; https://ccl.net/cca/documents/dyoung/topics-orig/checkpoint.html
+
+[[entry]]
+ext = "gid"
+category = "cache"
+safe = true
+note = "Hidden Windows Help (WinHelp) global index beside a .hlp file; WinHelp rebuilds it on next use, losing only the remembered help-window position."
+# confidence: medium
+# evidence: https://fileinfo.com/extension/gid ; https://ftp.zx.net.nz/pub/archive/ftp.microsoft.com/MISC/KB/en-us/129/326.HTM ; https://www.file-extensions.org/extension/gid
+
+[[entry]]
+ext = "fts"
+category = "cache"
+safe = false
+note = "Windows Help full-text search index, rebuilt on demand; but .fts is also a standard FITS astronomical image and data extension, so files may be scientific data."
+# confidence: high
+# evidence: https://fileinfo.com/extension/fts ; https://www.iana.org/assignments/media-types/application/fits
+
+[[entry]]
+ext = "wbk"
+category = "backup"
+safe = false
+note = "Microsoft Word backup copy made when Always create backup copy is on; it is the only copy of the previous version and Microsoft cites it as a recovery source."
+# confidence: high
+# evidence: https://fileinfo.com/extension/wbk ; https://learn.microsoft.com/en-us/office/troubleshoot/word/recover-lost-unsaved-corrupted-document
+
+[[entry]]
+ext = "lic"
+category = "temp"
+safe = false
+note = "Software licence file (VMware, Autodesk, Citrix, FlexNet and others) and Lic LEGO instruction projects; deleting one can stop licensed software from running."
+# confidence: low
+# evidence: https://fileinfo.com/extension/lic
+
+[[entry]]
+ext = "cnt"
+category = "cache"
+safe = false
+note = "Android app media cache (Twitter, Facebook, Skype) is rebuildable, but .cnt is also the WinHelp contents file shipped with programs, whose loss breaks the Help contents."
+# confidence: high
+# evidence: https://fileinfo.com/extension/cnt
+
+[[entry]]
+ext = "diz"
+category = "temp"
+safe = false
+note = "FILE_ID.DIZ description shipped inside BBS-era and scene archives and left behind after extraction; it is descriptive text that may exist nowhere else once the archive is gone."
+# confidence: medium
+# evidence: https://fileinfo.com/extension/diz
+
+[[entry]]
+ext = "new"
+category = "temp"
+safe = false
+note = "Staged new copy of a file (Slackware .new configuration files, installers, editors); it may be the only copy of a pending configuration or of data from an interrupted save."
+# confidence: medium
+# evidence: https://fileinfo.com/extension/new ; https://www.linuxquestions.org/questions/slackware-14/new-configuration-files-installed-4175584191/
+
+[[entry]]
+ext = "out"
+category = "temp"
+safe = false
+note = "Generic program output (Pro/ENGINEER temporary data, redirected stdout); but a.out is a compiled executable and .out holds results from scientific codes, so files may be irreplaceable."
+# confidence: high
+# evidence: https://fileinfo.com/extension/out ; https://www.file-extensions.org/file-types/temporary
+
+[[entry]]
+ext = "query"
+category = "os-metadata"
+safe = false
+note = "Windows Me PCHealth and Windows Help query file of undocumented purpose; no authoritative source shows it is disposable, so it is kept."
+# confidence: low
+# evidence: https://filext.com/file-extension/QUERY ; https://www.file-extensions.org/extension/query (no fileinfo.com page: HTTP 404)
+
+[[entry]]
+ext = "syd"
+category = "backup"
+safe = false
+note = "Backup of AUTOEXEC.BAT, CONFIG.SYS, WIN.INI or SYSTEM.INI made by Windows SysEdit; .syd is also the SYSTAT statistical data format."
+# confidence: high
+# evidence: https://jeffpar.github.io/kbarchive/kb/073/Q73126 ; https://www.file-extensions.org/extension/syd (no fileinfo.com page: HTTP 404)
+
+[[entry]]
+ext = "umb"
+category = "backup"
+safe = false
+note = "MS-DOS MemMaker copy of the original CONFIG.SYS and AUTOEXEC.BAT, used to undo its changes; it is the only copy of those original startup files."
+# confidence: medium
+# evidence: https://www.file-extensions.org/extension/umb ; https://www.vogons.org/viewtopic.php?p=831537 (no fileinfo.com page: HTTP 404)
+
+[[entry]]
+ext = "lhx"
+category = "temp"
+safe = false
+note = "No temporary meaning could be verified; .lhx is documented as GridSense LineTracker firmware, so deleting it could remove the only copy of a firmware image."
+# confidence: low
+# evidence: https://www.file-extensions.org/extension/lhx (no fileinfo.com or filext.com page)
+
+[[entry]]
+ext = "nav"
+category = "cache"
+safe = false
+note = "Source and id Tech bot navigation mesh, generated per map but often hand-edited and shipped with custom maps and servers; also a legacy MSN program component."
+# confidence: medium
+# evidence: https://fileinfo.com/extension/nav
+
+[[entry]]
+ext = "prv"
+category = "backup"
+safe = false
+note = "Free Folder Hider backup holding hidden-folder data; .prv is also a SoftMaker Presentations template and an E-on Vue preview, so files may be user content."
+# confidence: medium
+# evidence: https://fileinfo.com/extension/prv
+
+[[entry]]
+ext = "sdi"
+category = "temp"
+safe = false
+note = "No temporary meaning verified; .sdi is the Windows System Deployment Image (boot.sdi is needed to boot WinPE and WinRE) and an index or data format in other programs."
+# confidence: low
+# evidence: https://fileinfo.com/extension/sdi ; https://filext.com/file-extension/SDI
+
+[[entry]]
+ext = "sik"
+category = "backup"
+safe = false
+note = "Backup copy (German Sicherungskopie) made by older German-language Microsoft Word versions; it may be the only copy of the previous version of a document."
+# confidence: medium
+# evidence: https://filext.com/file-extension/SIK ; https://www.file-extensions.org/extension/sik (no fileinfo.com page: HTTP 404)
+
+[[entry]]
+ext = "spc"
+category = "temp"
+safe = false
+note = "Corel WordPerfect temporary data; but .spc is also a PKCS #7 code-signing certificate, the Thermo Galactic spectroscopy format and SNES music, all user content."
+# confidence: high
+# evidence: https://fileinfo.com/extension/spc ; https://www.file-extensions.org/file-types/temporary ; https://en.wikipedia.org/wiki/SPC_file_format
+
+[[entry]]
+ext = "bk"
+category = "backup"
+safe = false
+note = "Samsung Smart Switch backup control file and generic backup copies; also Adobe FrameMaker book files, so deleting one can destroy a backup or a document."
+# confidence: high
+# evidence: https://fileinfo.com/extension/bk
+
+[[entry]]
+ext = "bmk"
+category = "backup"
+safe = false
+note = "BillMinder backup; .bmk is also WinHelp bookmarks (WINHELP.BMK), PowerDVD MovieMarks and Nokia bookmarks, all user data with no other copy."
+# confidence: medium
+# evidence: https://fileinfo.com/extension/bmk
+
+[[entry]]
+ext = "cam"
+category = "temp"
+safe = false
+note = "No temporary meaning verified; .cam holds Gerber and FastCAM manufacturing jobs, Casio camera pictures and MSN Messenger webcam recordings, all user content."
+# confidence: low
+# evidence: https://fileinfo.com/extension/cam
+
+[[entry]]
+ext = "cb"
+category = "os-metadata"
+safe = false
+note = "Windows 95 clean boot file per extension databases (no Microsoft confirmation); .cb is also CoolBASIC, Brief and COMBAS source code and Reckon Accounts data."
+# confidence: low
+# evidence: https://filext.com/file-extension/CB ; https://www.file-extensions.org/extension/cb (no fileinfo.com page: HTTP 404)
+
+[[entry]]
+ext = "cln"
+category = "backup"
+safe = false
+note = "Windows 3.x configuration backup (SYSTEM.CLN, WIN.CLN, PROTOCOL.CLN); a backup copy of configuration that may exist nowhere else."
+# confidence: medium
+# evidence: https://www.file-extensions.org/extension/cln ; https://filext.com/file-extension/CLN (no fileinfo.com page: HTTP 404)
+
+[[entry]]
+ext = "da1"
+category = "backup"
+safe = false
+note = "Windows 9x registry backup per extension databases; .da1 is also AGT adventure-game data and a Star Trek Generations saved game, so deleting it can break a game or lose a save."
+# confidence: low
+# evidence: https://fileinfo.com/extension/da1 ; https://www.file-extensions.org/extension/da1 ; https://filext.com/file-extension/DA1
+
+[[entry]]
+ext = "da2"
+category = "backup"
+safe = false
+note = "Numbered data or backup file like .da1; .da2 is also HammerTap DeepAnalysis eBay sales data, an Ad-Aware licence and AGT adventure-game data, all user data."
+# confidence: low
+# evidence: https://fileinfo.com/extension/da2 ; https://filext.com/file-extension/DA1
+
+[[entry]]
+ext = "edb"
+category = "cache"
+safe = false
+note = "Windows Search index (Windows.edb) is rebuildable, but .edb is also the Microsoft Exchange mailbox database and other ESE stores, so deleting one can destroy mail."
+# confidence: high
+# evidence: https://fileinfo.com/extension/edb
+
+[[entry]]
+ext = "err"
+category = "crash"
+safe = false
+note = "Error log written by AutoCAD (acad.err), Visual FoxPro and programs redirecting standard error; a diagnostic record that exists nowhere else."
+# confidence: high
+# evidence: https://fileinfo.com/extension/err
+
+[[entry]]
+ext = "fix"
+category = "temp"
+safe = false
+note = "No temporary meaning verified; .fix is used for FIX protocol message logs, Tobii eye-tracking data, Vimage images, patches and repaired-file output, all potentially unique."
+# confidence: low
+# evidence: https://filext.com/file-extension/FIX ; https://www.file-extensions.org/extension/fix (no fileinfo.com page: HTTP 404)
+
+[[entry]]
+ext = "fic"
+category = "temp"
+safe = false
+note = "No temporary meaning verified; .fic is the WinDev HFSQL data file that holds an application's database tables, so deleting it destroys data."
+# confidence: low
+# evidence: https://fileinfo.com/extension/fic ; https://windev.com/storage/en_US/ebook/windevmobile/concepts/52
+
+[[entry]]
+ext = "fnd"
+category = "os-metadata"
+safe = false
+note = "Windows 95 to XP saved search and Agent Ransack saved search criteria; these are files the user chose to save, not disposable state."
+# confidence: low
+# evidence: https://fileinfo.com/extension/fnd ; https://filext.com/file-extension/FND
+
+[[entry]]
+ext = "ftg"
+category = "cache"
+safe = false
+note = "Windows Help full-text group index, rebuilt on demand; but Dark Reign (still sold on GOG) stores its game assets in .ftg archives, so deleting one breaks the game."
+# confidence: medium
+# evidence: https://fileinfo.com/extension/ftg ; https://filext.com/file-extension/FTG ; https://corepunch.github.io/orca/dark-reign-formats/
+
+[[entry]]
+ext = "ms"
+category = "temp"
+safe = false
+note = "No temporary meaning verified; .ms is 3ds Max MAXScript and Maxwell Render source code and troff ms-macro documents, all user content."
+# confidence: low
+# evidence: https://fileinfo.com/extension/ms ; https://filext.com/file-extension/MS
+
+[[entry]]
+ext = "part"
+category = "download"
+safe = false
+note = "Partial download from Firefox, eMule, Transmission and yt-dlp, which can be fetched again; but BrickLink PartDesigner saves user-designed LEGO parts as .part files."
+# confidence: medium
+# evidence: https://fileinfo.com/extension/part ; https://github.com/Cheenzo/StudioParts
+
+[[entry]]
+ext = "crdownload"
+category = "download"
+safe = true
+note = "Partial download from Chrome, Edge and other Chromium browsers; the file can be fetched again, and no other use of the extension is known."
+# confidence: high
+# evidence: https://fileinfo.com/extension/crdownload
+
+[[entry]]
+ext = "cvr"
+category = "crash"
+safe = false
+note = "Microsoft Office and Outlook crash report written to the Temp folder; a diagnostic record that exists nowhere else."
+# confidence: high
+# evidence: https://fileinfo.com/extension/cvr ; https://www.file-extensions.org/file-types/temporary
+
+[[entry]]
+ext = "download"
+category = "download"
+safe = true
+note = "Safari partial download (also some P2P clients) that can be fetched again; Safari makes it a package folder, which jetsam's file test never matches."
+# confidence: medium
+# evidence: https://fileinfo.com/extension/download ; https://discussions.apple.com/thread/8106975
+
+[[entry]]
+ext = "mxdl"
+category = "download"
+safe = true
+note = "Maxthon browser incomplete download, renamed to its real extension when complete; the file can be fetched again, and no other use is known."
+# confidence: medium
+# evidence: https://www.file-extensions.org/extension/mxdl ; https://file.org/extension/mxdl ; https://www.file-extensions.org/file-types/temporary (no fileinfo.com page: HTTP 404)
+
+[[entry]]
+ext = "thumbdata"
+category = "cache"
+safe = true
+note = "Android Gallery thumbnail cache, rebuilt automatically; real files are dotfiles such as .thumbdata3--1967290299, matched by the pattern .thumbdata*."
+# review: note points to the pattern that matches the real files.
+# confidence: high
+# evidence: https://fileinfo.com/extension/thumbdata
+
+[[entry]]
+ext = "egt"
+category = "download"
+safe = false
+note = "EagleGet partial download, but .egt is also FaceGen texture data shipped with Oblivion and Fallout 3/New Vegas and GOLD Parser grammar tables, so deleting one breaks programs."
+# confidence: high
+# evidence: https://fileinfo.com/extension/egt ; https://en.wikipedia.org/wiki/GOLD_(parser) ; https://forums.nexusmods.com/topic/691337-modifying-egt-and-egm-files ; https://pyffi.readthedocs.io/en/latest/pyffi/formats/egt.html
+
+[[entry]]
+ext = "csi"
+category = "temp"
+safe = false
+note = "Microsoft SharePoint Server 2007 temporary data; .csi is also ContentServ and Campbell Scientific EdLog source code, so files may be user code."
+# confidence: medium
+# evidence: https://fileinfo.com/extension/csi ; https://www.file-extensions.org/file-types/temporary
+
+[[entry]]
+ext = "etl"
+category = "temp"
+safe = false
+note = "Windows Event Tracing log (kernel, setup, diagnostics, performance); a diagnostic record that exists nowhere else, and running trace sessions hold files open."
+# confidence: high
+# evidence: https://fileinfo.com/extension/etl
+
+[[entry]]
+ext = "csd"
+category = "backup"
+safe = false
+note = "Steam game backup; .csd is also Csound unified orchestra-and-score files, Manga Studio 3D scenes and embroidery designs, all user content."
+# confidence: high
+# evidence: https://fileinfo.com/extension/csd ; https://csound.com/manual/invoke/the-csd-file-format/
+
+[[entry]]
+ext = "tt2"
+category = "temp"
+safe = false
+note = "Office installer leftover font copy (such as WindowsLEELAWAD.tt2), but .tt2 is also a Perl Template Toolkit template extension, so files may be source code."
+# confidence: high
+# evidence: https://fileinfo.com/extension/tt2 ; https://metacpan.org/pod/Catalyst::View::TT
+
+[[entry]]
+ext = "laccdb"
+category = "lock"
+safe = false
+note = "Microsoft Access lock file beside an open .accdb; live locking state for multi-user databases, removed by Access itself when the database closes."
+# confidence: high
+# evidence: https://fileinfo.com/extension/laccdb
+
+[[entry]]
+ext = "regtrans-ms"
+category = "os-metadata"
+safe = false
+note = "Windows Common Log File System container for registry transactions on NTUSER.DAT and system hives; a live transaction log, so deleting it can corrupt or roll back the registry."
+# confidence: high
+# evidence: https://fileinfo.com/extension/regtrans-ms ; https://www.file-extensions.org/extension/regtrans-ms
+
+[[entry]]
+ext = "ewc2"
+category = "cache"
+safe = true
+note = "Grass Valley EDIUS waveform cache for an audio clip; holds no audio and EDIUS regenerates it when the clip is next shown on the timeline."
+# confidence: high
+# evidence: https://fileinfo.com/extension/ewc2 ; https://www.file-extensions.org/extension/ewc2
+
+[[entry]]
+ext = "thumbdata5"
+category = "cache"
+safe = true
+note = "Android gallery thumbnail database in DCIM/.thumbnails, rebuilt automatically; real files are named .thumbdata5--<hash> and match the pattern .thumbdata*."
+# review: note points to the pattern that matches the real files.
+# confidence: high (meaning); medium (exact naming variants)
+# evidence: https://www.file-extensions.org/extension/thumbdata5 ; https://fileinfo.com/extension/thumbdata4-1763508120
+
+[[entry]]
+ext = "lck"
+category = "lock"
+safe = false
+note = "Lock file of Paradox, Dreamweaver, Inventor, Pegasus Mail, ACT!, Java logging and VMware; live state guarding a file in use, so deleting it risks concurrent writes."
+# confidence: high
+# evidence: https://fileinfo.com/extension/lck ; https://www.file-extensions.org/extension/lck ; https://docs.oracle.com/javase/8/docs/api/java/util/logging/FileHandler.html
+
+[[entry]]
+ext = "blf"
+category = "os-metadata"
+safe = false
+note = "Windows CLFS base log for registry transactions, whose deletion can corrupt the hive log; Vector CANoe and CANalyzer also save vehicle bus recordings as .blf."
+# confidence: high
+# evidence: https://fileinfo.com/extension/blf ; https://www.file-extensions.org/extension/blf
+
+[[entry]]
+ext = "adadownload"
+category = "download"
+safe = true
+note = "Adobe Download Assistant partial download; the suffix is removed when the download completes, so a leftover is an incomplete installer."
+# confidence: high
+# evidence: https://fileinfo.com/extension/adadownload ; https://www.file-extensions.org/extension/adadownload
+
+[[entry]]
+ext = "dtapart"
+category = "download"
+safe = true
+note = "DownThemAll! (Firefox add-on) incomplete download; renamed to the real name on completion, so a leftover is an unusable fragment that can be fetched again."
+# confidence: high
+# evidence: https://fileinfo.com/extension/dtapart ; https://www.file-extensions.org/extension/dtapart
+
+[[entry]]
+ext = "sfk"
+category = "cache"
+safe = true
+note = "Sound Forge, Vegas, ACID and CD Architect peak (waveform) file; holds no audio and is rebuilt from the WAV file. A niche Modem Spy audio use is unverified."
+# confidence: medium (the Modem Spy claim could not be checked)
+# evidence: https://fileinfo.com/extension/sfk ; https://www.file-extensions.org/extension/sfk
+
+[[entry]]
+ext = "h64"
+category = "temp"
+safe = false
+note = "Audio-less raw H.264 stream used as an intermediate by some editors and muxers; also reported as raw CCTV DVR footage, which may be the only copy of a recording."
+# confidence: medium
+# evidence: https://www.file-extensions.org/extension/h64 ; https://filext.com/file-extension/H64 ; fileinfo.com has no page
+
+[[entry]]
+ext = "lock"
+category = "lock"
+safe = false
+note = "Lock or marker file (Firefox parent.lock, Minecraft session.lock); also Cargo.lock, yarn.lock, Gemfile.lock, composer.lock and poetry.lock, which are source files."
+# confidence: high
+# evidence: https://fileinfo.com/extension/lock ; https://www.file-extensions.org/extension/lock ; https://doc.rust-lang.org/cargo/guide/cargo-toml-vs-cargo-lock.html
+
+[[entry]]
+ext = "rra"
+category = "temp"
+safe = false
+note = "InstallShield InstallScript copy of a file locked during installation, renamed into place at reboot, so deleting it leaves the update incomplete; vRigger also uses .rra."
+# confidence: high
+# evidence: https://www.file-extensions.org/extension/rra ; https://community.revenera.com/s/article/locked-file-represented-by-rra-file ; https://fileinfo.com/extension/rra
+
+[[entry]]
+ext = "tec"
+category = "cache"
+safe = false
+note = "Samsung phone JPEG image cache; but .tec is also TECkit mappings shipped with XeTeX in TeX Live, Tecplot ASCII data, Tanner L-Edit technology files and TECO macros."
+# confidence: high
+# evidence: https://www.file-extensions.org/extension/tec ; https://fileinfo.com/extension/tec
+
+[[entry]]
+ext = "imgcache"
+category = "cache"
+safe = true
+note = "Android Gallery (BlobCache) image cache, regenerated automatically; real files are imgcache.0, imgcache.1 and imgcache.idx, matched by the pattern imgcache.*."
+# review: note points to the pattern that matches the real files.
+# confidence: medium
+# evidence: https://www.file-extensions.org/extension/imgcache ; https://android.googlesource.com/platform/packages/apps/Gallery3D/+/6e041c6%5E%21/ ; https://www.digitalforensics.com/blog/do-not-miss-new-thumbnail-databases-in-android-os/
+
+[[entry]]
+ext = "steamstart"
+category = "temp"
+safe = true
+note = "Valve Steam temporary launch file left when a game fails to start properly; holds no game installation or save data."
+# confidence: high
+# evidence: https://fileinfo.com/extension/steamstart ; https://www.file-extensions.org/extension/steamstart
+
+[[entry]]
+ext = "bc"
+category = "download"
+safe = false
+note = "Incomplete BitTorrent download (BitComet, BitLord) or Adobe Bridge cache; but .bc is also LLVM bitcode, GNU bc programs and OpenTerrainGenerator biome configurations."
+# confidence: high
+# evidence: https://fileinfo.com/extension/bc ; https://fileinfo.com/extension/bc%21 ; https://www.file-extensions.org/extension/bc ; https://llvm.org/docs/BitCodeFormat.html
+
+[[entry]]
+ext = "mmsyscache"
+category = "cache"
+safe = false
+note = "Reported as an Android system cache, but no creator or documented contents could be found and users report it holding deleted media, so deletion cannot be shown safe."
+# confidence: low
+# evidence: https://www.file-extensions.org/extension/mmsyscache ; https://forum.earlybird.club/threads/miscellaneous-files.770308/ ; https://forums.androidcentral.com/threads/system-cache-where-is-it-located-at.957195 ; https://www.askmefast.com/Htc_phone_file_restore_from_mmsyscache_files-qna9006269.html
+
+[[entry]]
+ext = "partial"
+category = "download"
+safe = true
+note = "Incomplete download from Internet Explorer 9 or later and legacy Edge, or an rclone in-progress transfer; the suffix is removed on completion and the source remains."
+# confidence: high
+# evidence: https://fileinfo.com/extension/partial ; https://www.file-extensions.org/extension/partial ; https://forum.rclone.org/t/pls-dont-encrypt-temporary-file-extensions/43327
+
+[[entry]]
+ext = "chkn"
+category = "temp"
+safe = false
+note = "Listed as IMVU Create Mode temporary data, but IMVU documents .CHKN as the product project file saved from Create Mode, so it is the work of the creator."
+# confidence: high
+# evidence: https://www.file-extensions.org/extension/chkn ; https://create.imvu.com/articles/studio/imvu-studio-creator-glossary-of-terms ; fileinfo.com has no page
+
+[[entry]]
+ext = "hex"
+category = "temp"
+safe = false
+note = "Hex dump text; but .hex is chiefly Intel HEX firmware and microcontroller images (Arduino, MPLAB, Keil, Arduboy, Pioneer and Magellan updates), which are user deliverables."
+# confidence: high
+# evidence: https://fileinfo.com/extension/hex ; https://www.file-extensions.org/extension/hex
+
+[[entry]]
+ext = "pnf"
+category = "os-metadata"
+safe = false
+note = "Windows precompiled INF in the system INF folder; normally regenerated from its INF, but it is protected operating-system driver state, not junk."
+# confidence: medium (regeneration is reported by third parties; held false because it lives in a protected system folder that Microsoft manages only through driver tools such as pnputil)
+# evidence: https://fileinfo.com/extension/pnf ; https://www.file-extensions.org/extension/pnf ; https://learn.microsoft.com/en-us/archive/blogs/alex_semi/harvesting-drivers-from-cwindowssystem32driverstorefilerepository-and-pnf-files
+
+[[entry]]
+ext = "waf"
+category = "cache"
+safe = false
+note = "Obsolete Internet Explorer for Mac cache; the extension is also claimed for WinAIR forms, documents mixing text and graphics, and audio, and none could be ruled out."
+# confidence: low
+# evidence: https://www.file-extensions.org/extension/waf ; https://filext.com/file-extension/WAF ; https://pcmatic.com/file-extension/open/extension/WinAIR~Forms~Form~File/waf.html ; fileinfo.com has no page
+
+[[entry]]
+ext = "tmt"
+category = "temp"
+safe = false
+note = "Generic application temporary file with no named creator; TimeCult projects, TRUMPF machine data and PTV TimetableManager data also use .tmt."
+# confidence: medium
+# evidence: https://www.file-extensions.org/extension/tmt ; https://www.npmjs.com/package/@scalenc/tmt-format ; fileinfo.com has no page
+
+[[entry]]
+ext = "reapeaks"
+category = "cache"
+safe = true
+note = "Cockos REAPER peak (waveform display) file for an audio item; holds no audio and REAPER rebuilds it on demand."
+# confidence: high
+# evidence: https://www.file-extensions.org/extension/reapeaks ; fileinfo.com has no page
+
+[[entry]]
+ext = "rec"
+category = "crash"
+safe = false
+note = "fsck FAT-repair recovery file (FSCK0000.REC) holding salvaged data, possibly the only copy; .rec is also Topfield PVR video, GNU recutils databases and game replays."
+# confidence: high
+# evidence: https://fileinfo.com/extension/rec ; https://www.file-extensions.org/extension/rec ; https://www.gnu.org/software/recutils/
+
+[[entry]]
+ext = "idlk"
+category = "lock"
+safe = false
+note = "Adobe InDesign lock file for an open .indd document; live owner state, and on a shared volume deleting it lets a second user edit the same document."
+# confidence: high
+# evidence: https://fileinfo.com/extension/idlk ; https://www.file-extensions.org/extension/idlk
+
+[[entry]]
+ext = "swo"
+category = "temp"
+safe = false
+note = "Vim second swap file, used when a .swp already exists; holds unsaved edits for crash recovery, so deleting it can lose work."
+# confidence: high
+# evidence: https://www.file-extensions.org/extension/swo ; https://vimhelp.org/recover.txt.html ; fileinfo.com has no page
+
+[[entry]]
+ext = "dap"
+category = "download"
+safe = false
+note = "SpeedBit Download Accelerator Plus partial download; but .dap is also Microsoft Access data access pages, Diet Analysis Plus profiles and Dragon Age: Origins settings."
+# confidence: high
+# evidence: https://fileinfo.com/extension/dap ; https://www.file-extensions.org/extension/dap
+
+[[entry]]
+ext = "pft"
+category = "temp"
+safe = false
+note = "Described as Corel WordPerfect temporary copies of the document being edited, which may hold unsaved work; ChiWriter printer fonts also use .pft."
+# confidence: low
+# evidence: https://www.file-extensions.org/extension/pft ; https://fileinfo.com/extension/pft
+
+[[entry]]
+ext = "little"
+category = "cache"
+safe = true
+note = "Mozilla Firefox startup cache in the local profile startupCache folder; rebuilt automatically, and clearing it is a documented Firefox fix."
+# confidence: high
+# evidence: https://www.file-extensions.org/extension/little ; https://bugzilla.mozilla.org/show_bug.cgi?id=1364235 ; https://sources.debian.org/src/firefox/148.0-1/startupcache/StartupCache.cpp ; fileinfo.com has no page
+
+[[entry]]
+ext = "glh"
+category = "temp"
+safe = true
+note = "Wise Installer temporary working file, obsolete since Wise was discontinued; no other use was found."
+# confidence: medium
+# evidence: https://www.file-extensions.org/extension/glh ; fileinfo.com has no page
+
+[[entry]]
+ext = "bu"
+category = "temp"
+safe = false
+note = "Pegasus Mail temporary file; but .bu is also Samsung CCTV DVR video recordings and SAP Business One backups, both irreplaceable user data."
+# confidence: high
+# evidence: https://www.file-extensions.org/extension/bu ; https://fileinfo.com/extension/bu
+
+[[entry]]
+ext = "pkf"
+category = "cache"
+safe = true
+note = "Adobe Audition and Premiere Pro peak (waveform) file; holds no audio and is recreated automatically. A niche SecretAgent key use is unverified."
+# confidence: medium
+# evidence: https://fileinfo.com/extension/pkf ; https://www.file-extensions.org/extension/pkf
+
+[[entry]]
+ext = "installstate"
+category = "temp"
+safe = false
+note = "Microsoft .NET InstallUtil state saved at installation and read at uninstallation; deleting it can break removal of the installed service or assembly."
+# confidence: high
+# evidence: https://fileinfo.com/extension/installstate ; https://www.file-extensions.org/extension/installstate
+
+[[entry]]
+ext = "fsf"
+category = "cache"
+safe = false
+note = "Described as a Microsoft Office cache file; but .fsf is chiefly FSL FEAT fMRI analysis setup scripts (design.fsf), which are scientific user content."
+# confidence: high (unsafe); medium (Office junk meaning)
+# evidence: https://www.file-extensions.org/extension/fsf ; https://fsl.fmrib.ox.ac.uk/fsl/fslwiki/FEAT/UserGuide ; fileinfo.com has no page
+
+[[entry]]
+ext = "dmp"
+category = "crash"
+safe = false
+note = "Windows and application crash or memory dump, a diagnostic record found nowhere else; Oracle Data Pump exports (expdat.dmp) are database backups."
+# confidence: high
+# evidence: https://fileinfo.com/extension/dmp ; https://www.file-extensions.org/extension/dmp ; https://docs.oracle.com/en/database/oracle/oracle-database/19/sutil/oracle-datapump-export-utility.html
+
+[[entry]]
+ext = "db-wal"
+category = "temp"
+safe = false
+note = "SQLite write-ahead log; holds committed transactions not yet checkpointed into the database, so deleting it loses data and can corrupt the database."
+# confidence: high
+# evidence: https://fileinfo.com/extension/db-wal ; https://www.sqlite.org/wal.html ; https://www.sqlite.org/howtocorrupt.html
+
+[[entry]]
+ext = "msj"
+category = "temp"
+safe = false
+note = "MicroSurvey CAD live project database kept beside the drawing; it holds survey data and crash-recovery states, so deleting it can lose work."
+# confidence: high
+# evidence: https://www.file-extensions.org/extension/msj ; https://helpdesk.microsurvey.com/article/2310-drawing-recovery-series-msj-database-folder ; https://helpdesk.microsurvey.com/article/1506-microsurvey-embeddedcad-2022-known-issues ; fileinfo.com has no page
+
+[[entry]]
+ext = "db-shm"
+category = "temp"
+safe = false
+note = "SQLite WAL shared-memory index and lock state; it normally exists only while the database is open, and deleting it under a live connection can corrupt the database."
+# confidence: medium (harmless if no process has the database open, but a name-only tool cannot know that, and many databases on macOS and Android are held open by daemons)
+# evidence: https://fileinfo.com/extension/db-shm ; https://www.sqlite.org/wal.html ; https://www.sqlite.org/howtocorrupt.html
+
+[[entry]]
+ext = "tv5"
+category = "temp"
+safe = false
+note = "WordPerfect overflow file holding parts of the open document that do not fit in memory, so possibly unsaved work; TValue amortisation projects also use .tv5."
+# confidence: medium
+# evidence: https://www.file-extensions.org/extension/tv5 ; fileinfo.com has no page
+
+[[entry]]
+ext = "box"
+category = "temp"
+safe = false
+note = "Microsoft SMS temporary holding file; but .box is also mailboxes (Foxmail, Lotus Domino mail.box), Vagrant boxes, Corel Painter toolboxes and CCTV media."
+# confidence: high
+# evidence: https://www.file-extensions.org/extension/box ; https://fileinfo.com/extension/box ; https://developer.hashicorp.com/vagrant/docs/boxes/format
+
+[[entry]]
+ext = "exd"
+category = "cache"
+safe = true
+note = "Microsoft Office ActiveX control information cache (for example MSForms.exd); Microsoft states deleting it causes no problem and Office recreates it."
+# confidence: high
+# evidence: https://fileinfo.com/extension/exd ; https://www.file-extensions.org/extension/exd ; https://support.microsoft.com/kb/3025036 ; https://ftp.zx.net.nz/pub/archive/ftp.microsoft.com/MISC/KB/en-us/290/537.HTM
+
+[[entry]]
+ext = "rsc_tmp"
+category = "temp"
+safe = false
+note = "Temporary file of unidentified programs; with no known creator its safety cannot be established, and malware is reported to use the name."
+# review: safe = false: the research marked it safe with low confidence and an unknown creator, which the policy treats as doubt.
+# confidence: low (creator unknown; consider safe = false if any doubt is unacceptable)
+# evidence: https://www.file-extensions.org/extension/rsc_tmp ; fileinfo.com has no page
+
+[[entry]]
+ext = "onecache"
+category = "cache"
+safe = false
+note = "Microsoft OneNote offline cache (OneNoteOfflineCache.onecache); OneNote writes changes here first, so it can hold the only copy of unsynchronised notes."
+# confidence: high
+# evidence: https://www.file-extensions.org/extension/onecache ; https://learn.microsoft.com/en-us/answers/questions/4764081/onenoteofflinecache-onecache ; https://support.microsoft.com/en-us/onenote/recovering-data-from-the-onenote-cache ; fileinfo.com has no page
+
+[[entry]]
+ext = "objectcache"
+category = "cache"
+safe = true
+note = "Game or application object cache, such as The Sims 3 world .objectCache files; rebuilt when missing, at the cost of slower loading."
+# confidence: medium
+# evidence: https://www.file-extensions.org/extension/objectcache ; https://www.nraas.net/community/chatterbox/topic12897 ; https://answers.ea.com/t5/Technical-Issues-PC/The-Sims-3-installproblem-objectcache/td-p/1246846 ; fileinfo.com has no page
+
+[[entry]]
+ext = "swn"
+category = "temp"
+safe = false
+note = "Vim third swap file, used when .swp and .swo already exist; holds unsaved edits for crash recovery, so deleting it can lose work."
+# confidence: high
+# evidence: https://www.file-extensions.org/extension/swn ; https://vimhelp.org/recover.txt.html ; fileinfo.com has no page
+
+[[entry]]
+ext = "cfa"
+category = "cache"
+safe = false
+note = "Adobe Media Encoder conformed audio cache (Premiere Pro, After Effects); but .cfa is also Frontline ComProbe Bluetooth protocol captures, which are user data."
+# confidence: high
+# evidence: https://fileinfo.com/extension/cfa ; https://www.file-extensions.org/extension/cfa
+
+[[entry]]
+ext = "temporaryitems"
+category = "os-metadata"
+safe = false
+note = "macOS .TemporaryItems folder at a volume root; apps stage safe-saves there, and macOS keeps orphaned temporary files as Recovered Files rather than deleting them."
+# confidence: medium
+# evidence: https://www.file-extensions.org/extension/temporaryitems ; https://support.apple.com/guide/mac-help/mchlp2919/mac ; https://forums.macrumors.com/threads/how-to-access-folder-temporatyitems-folders-501.2122122 ; fileinfo.com has no page
+
+[[entry]]
+ext = "nov"
+category = "cache"
+safe = true
+note = "Native Instruments Battery quick-load sample cache, created when a sample is loaded and safely deletable; the only other use is an obsolete Novell SDK format."
+# confidence: medium
+# evidence: https://www.file-extensions.org/extension/nov ; https://file.org/extension/nov ; fileinfo.com has no page
+
+[[entry]]
+ext = "id3tag"
+category = "temp"
+safe = true
+note = "MP3 Skype Recorder temporary metadata file written during a recording; it contains no audio and cannot be used to recover a call."
+# confidence: medium
+# evidence: https://fileinfo.com/extension/id3tag ; https://www.file-extensions.org/extension/id3tag
+
+[[entry]]
+ext = "indexarrays"
+category = "cache"
+safe = true
+note = "macOS Spotlight index component in .Spotlight-V100; an automatically rebuilt index, though removing parts of it forces a full reindex of the volume."
+# confidence: medium
+# evidence: https://www.file-extensions.org/extension/indexarrays ; https://steamdb.info/depot/708269/ ; https://forums.macrumors.com/threads/erasing-external-drive-still-leaves-a-hidden-partition.1959664/ ; fileinfo.com has no page
+
+[[entry]]
+ext = "bdm"
+category = "temp"
+safe = false
+note = "Pro/ENGINEER (Creo) scratch file, but AVCHD camcorders write INDEX.BDM and MOVIEOBJ.BDM, and deleting them breaks playback of the recorded video."
+# confidence: high
+# evidence: https://www.file-extensions.org/extension/bdm https://fileinfo.com/extension/bdm https://community.ptc.com/t5/3D-Part-Assembly-Design/How-not-to-create-m-p-bom-inf-files/m-p/765128
+
+[[entry]]
+ext = "dca"
+category = "build-artifact"
+safe = false
+note = "Visual Basic 6 active designer cache; command-line /MAKE builds can fail without it, and .dca is also the IBM DisplayWrite (DCA/RFT) document format."
+# confidence: high
+# evidence: https://learn.microsoft.com/en-us/previous-versions/visualstudio/visual-basic-6/aa241721(v=vs.60) https://github.com/jeffpar/kbarchive/blob/master/kb/190/Q190165 https://fileinfo.com/extension/dca https://www.file-extensions.org/extension/dca
+
+[[entry]]
+ext = "rld"
+category = "temp"
+safe = false
+note = "Norton Commander 5 temporary file, but RDWorks (Ruida laser control software) saves its editable laser-cutting projects as .rld files."
+# confidence: high
+# evidence: https://www.file-extensions.org/extension/rld https://forum.lightburnsoftware.com/t/can-i-open-rdworks-project-files/2009 https://filext.com/file-extension/RLD
+
+[[entry]]
+ext = "wfm"
+category = "cache"
+safe = false
+note = "Pro Tools waveform cache (WaveCache.wfm), but Tektronix oscilloscopes save measured waveform data and dBASE saves form source code as .wfm."
+# confidence: high
+# evidence: https://fileinfo.com/extension/wfm https://www.file-extensions.org/extension/wfm https://www.sweetwater.com/sweetcare/articles/pro-tools-isnt-drawing-waveforms-for-my-audio-clips-but-i-can-hear-them/
+
+[[entry]]
+ext = "cah"
+category = "cache"
+safe = false
+note = "Ulead Photo Explorer thumbnail cache, but the 5e Companion App for Android stores user-created Dungeons and Dragons characters as .cah files."
+# confidence: high
+# evidence: https://www.file-extensions.org/extension/cah https://fileinfo.com/extension/cah
+
+[[entry]]
+ext = "aso"
+category = "build-artifact"
+safe = false
+note = "Flash authoring tool cache of compiled ActionScript 2 classes, but Sage Simply Accounting (Accpac) uses .aso for its data import files."
+# confidence: medium
+# evidence: https://www.file-extensions.org/extension/aso https://mikechambers.com/blog/2004/07/27/new-aso-cache-clearing-commands/ https://www.iana.org/assignments/media-types/application/vnd.accpac.simply.aso
+
+[[entry]]
+ext = "dia"
+category = "temp"
+safe = false
+note = "SharePoint 2007 backup copy of search index settings (SETTINGS.DIA); deleting breaks restore, and Dia diagram editor documents use .dia."
+# confidence: high
+# evidence: https://learn.microsoft.com/en-us/previous-versions/office/sharepoint-2007-products-and-technologies/cc678867(v=office.12) https://fileinfo.com/extension/dia https://www.file-extensions.org/extension/dia
+
+[[entry]]
+ext = "heu"
+category = "cache"
+safe = true
+note = "Adobe Flash Player AssetCache metadata kept beside cached .swz runtime libraries; Flash Player is discontinued and the cache is rebuildable."
+# confidence: medium
+# evidence: https://community.adobe.com/questions-638/what-are-the-heu-and-swz-files-728444 https://www.file-extensions.org/extension/heu https://filext.com/file-extension/HEU
+
+[[entry]]
+ext = "tof"
+category = "cache"
+safe = false
+note = "Presto! Mr. Photo temporary thumbnail, but other unidentified programs reportedly use .tof, so the meaning cannot be confirmed from the name alone."
+# confidence: low
+# evidence: https://www.file-extensions.org/extension/tof https://filext.com/file-extension/TOF
+
+[[entry]]
+ext = "meb"
+category = "temp"
+safe = false
+note = "WordPerfect Macro Editor overflow file, but PRO100 interior design software stores reusable catalogue furniture elements as .meb files."
+# confidence: high
+# evidence: https://www.file-extensions.org/extension/meb https://fileinfo.com/extension/meb
+
+[[entry]]
+ext = "bridgecachet"
+category = "cache"
+safe = true
+note = "Adobe Bridge exported thumbnail cache, regenerated when Bridge next browses the folder; the real file is named exactly .BridgeCacheT (see the file-name rules)."
+# review: note points to the exact-name rule that matches the real file.
+# confidence: medium
+# evidence: https://www.file-extensions.org/extension/bridgecachet https://helpx.adobe.com/bridge/kb/cache-bridge-cs4-cs5.html https://fileinfo.com/extension/bct
+
+[[entry]]
+ext = "thumbdata3"
+category = "cache"
+safe = true
+note = "Android media thumbnail cache in DCIM/.thumbnails, rebuilt automatically; real files are named .thumbdata3--<hash> and match the pattern .thumbdata*."
+# review: note points to the pattern that matches the real files.
+# confidence: high
+# evidence: https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-4.4_r1/media/java/android/media/MiniThumbFile.java https://www.file-extensions.org/extension/thumbdata3
+
+[[entry]]
+ext = "rsx"
+category = "temp"
+safe = false
+note = "RED Alert sidecar for RED R3D clips that holds the look the user defined, and RSLinx also stores configuration as .rsx, so it is not junk."
+# confidence: medium
+# evidence: https://fileinfo.com/extension/rsx https://www.file-extensions.org/extension/rsx
+
+[[entry]]
+ext = "snapdoc"
+category = "temp"
+safe = false
+note = "Ashampoo Snap project file holding the screenshot plus its editable annotations; it can be the only editable copy, so it is user content."
+# confidence: high
+# evidence: https://www.file-extensions.org/extension/snapdoc https://support.ashampoo.com/hc/en-us/articles/25074041718418-Snap-17-Manual https://www.softpedia.com/progChangelog/Ashampoo-Magical-Snap-Changelog-38517.html
+
+[[entry]]
+ext = "hrd"
+category = "temp"
+safe = false
+note = "MSC Patran device-dependent hardcopy temporary file, but the Colorer library (FarColorer and others) stores colour schemes as .hrd files."
+# confidence: high
+# evidence: https://www.file-extensions.org/extension/hrd https://github.com/colorer/Colorer-schemes https://colorer.sourceforge.net/hrc-ref/index.html
+
+[[entry]]
+ext = "prmdc"
+category = "cache"
+safe = true
+note = "Adobe Premiere Pro media cache metadata file; Premiere rebuilds its media cache on demand, so deletion only costs re-indexing time."
+# confidence: medium
+# evidence: https://www.file-extensions.org/extension/prmdc https://community.adobe.com/t5/premiere-pro-discussions/prmdc2-files/td-p/11338563 https://community.adobe.com/t5/premiere-pro-discussions/media-cache-files/m-p/11236666
+
+[[entry]]
+ext = "rdn"
+category = "temp"
+safe = false
+note = "Listed as OpenSSL temporary data, but no OpenSSL documentation mentions .rdn (probably confused with .rnd) and route tools also use .rdn."
+# confidence: low
+# evidence: https://www.file-extensions.org/extension/rdn https://file.org/extension/rdn https://man.openbsd.org/openssl.1
+
+[[entry]]
+ext = "phc"
+category = "cache"
+safe = false
+note = "Pegasus Mail IMAP folder header cache, but Brother home embroidery machines use .phc for stitch design files, which are user content."
+# confidence: high
+# evidence: https://www.file-extensions.org/extension/phc
+
+[[entry]]
+ext = "clp"
+category = "temp"
+safe = false
+note = "Windows Clipboard Viewer file, which a user saves deliberately; .clp is also used by Finale clips, CrazyTalk, Clipper and Quattro Pro."
+# confidence: high
+# evidence: https://fileinfo.com/extension/clp https://www.file-extensions.org/extension/clp
+
+[[entry]]
+ext = "fuse_hidden"
+category = "temp"
+safe = false
+note = "FUSE stand-in (.fuse_hidden<hex>) for a file deleted while still open; deleting it can break the program that holds it. Real files match the pattern .fuse_hidden*."
+# review: safe = false, consistent with the pattern .fuse_hidden* and with .nfs*: a live stand-in and a leftover cannot be told apart by name.
+# confidence: high
+# evidence: https://blog.hartwork.org/posts/fuse_hidden-files/ https://android.googlesource.com/platform/external/libfuse/+/refs/heads/android11-d2-release/include/fuse.h https://www.file-extensions.org/extension/fuse_hidden
+
+[[entry]]
+ext = "hax"
+category = "temp"
+safe = false
+note = "Unattributed temporary wave data whose creating program cannot be verified; .hax is also used by CyberLink TalkingShow and Outpost Firewall."
+# confidence: low
+# evidence: https://www.file-extensions.org/extension/hax https://file.org/extension/hax
+
+[[entry]]
+ext = "ytf"
+category = "cache"
+safe = true
+note = "Google Picasa font cache (for example Arial-12-1.000000-400-0.ytf); Picasa regenerates it, and the program is discontinued."
+# confidence: medium
+# evidence: https://fileinfo.com/extension/ytf https://file.org/extension/ytf https://www.file-extensions.org/extension/ytf
+
+[[entry]]
+ext = "bsd"
+category = "temp"
+safe = false
+note = "SharePoint 2007 backup copy of the search index, not junk; .bsd is also BSDL chip description source used for JTAG boundary-scan testing."
+# confidence: high
+# evidence: https://learn.microsoft.com/en-us/previous-versions/office/sharepoint-2007-products-and-technologies/cc678867(v=office.12) https://fileinfo.com/extension/bsd https://www.file-extensions.org/extension/bsd
+
+[[entry]]
+ext = "cache-3"
+category = "cache"
+safe = true
+note = "Fontconfig font cache (cache format 3), as built by VLC on Windows and by older Linux systems; regenerated automatically when missing."
+# confidence: high
+# evidence: https://www.file-extensions.org/extension/cache-3 https://www.freedesktop.org/software/fontconfig/fontconfig-user.html
+
+[[entry]]
+ext = "tic"
+category = "cache"
+safe = false
+note = "TruKnox application cache, but the TIC-80 fantasy console stores user-made game cartridges as .tic, and ArcInfo uses .tic for control points."
+# confidence: high
+# evidence: https://fileinfo.com/extension/tic https://github.com/nesbox/TIC-80/wiki/.tic-File-Format https://www.file-extensions.org/extension/tic
+
+[[entry]]
+ext = "indexpositions"
+category = "cache"
+safe = true
+note = "macOS Spotlight index component inside .Spotlight-V100; Spotlight rebuilds its index, although deleting live store files forces a full reindex."
+# confidence: medium
+# evidence: https://www.file-extensions.org/extension/indexpositions
+
+[[entry]]
+ext = "cdc"
+category = "cache"
+safe = false
+note = "AutoCAD DesignCenter preview cache, but Nero CoverDesigner and Canvastic save user-made cover and drawing documents as .cdc files."
+# confidence: high
+# evidence: https://fileinfo.com/extension/cdc https://www.file-extensions.org/extension/cdc
+
+[[entry]]
+ext = "thumbdata4"
+category = "cache"
+safe = true
+note = "Android media thumbnail cache in DCIM/.thumbnails, rebuilt automatically; real files are named .thumbdata4--<hash> and match the pattern .thumbdata*."
+# review: note points to the pattern that matches the real files.
+# confidence: high
+# evidence: https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-4.4_r1/media/java/android/media/MiniThumbFile.java https://www.file-extensions.org/extension/thumbdata4
+
+[[entry]]
+ext = "init"
+category = "temp"
+safe = false
+note = "Described as a WebMoney Keeper Classic temporary key file, which holds key material; Debian packaging also uses debian/<package>.init scripts."
+# confidence: medium
+# evidence: https://www.file-extensions.org/extension/init https://manpages.debian.org/unstable/debhelper/dh_installinit.1.en.html
+
+[[entry]]
+ext = "peb"
+category = "temp"
+safe = false
+note = "WordPerfect program editor overflow file, but ProEST+ Buildings stores pre-engineered building design and estimate projects as .peb."
+# confidence: high
+# evidence: https://fileinfo.com/extension/peb https://www.file-extensions.org/extension/peb
+
+[[entry]]
+ext = "lai"
+category = "build-artifact"
+safe = true
+note = "GNU Libtool build intermediate (.libs/libfoo.lai, installed as libfoo.la); rebuilt by relinking, although make install fails until then."
+# confidence: medium
+# evidence: https://www.file-extensions.org/extension/lai https://mail.gnu.org/archive/html/libtool/2017-03/msg00000.html https://gist.github.com/johnhawkinson/f2ba63eaf19f7b9f921943a83ebea1af
+
+[[entry]]
+ext = "bmc"
+category = "cache"
+safe = false
+note = "Windows Remote Desktop bitmap cache (bcache22.bmc), but Bolide Movie Creator saves user video projects as .bmc, as do some embroidery tools."
+# confidence: high
+# evidence: https://fileinfo.com/extension/bmc https://www.file-extensions.org/extension/bmc
+
+[[entry]]
+ext = "adm"
+category = "lock"
+safe = false
+note = "Extensis Portfolio admin-mode flag, but .adm is also used by Group Policy templates, Advantage Database memo files and other user or system data."
+# confidence: high
+# evidence: https://fileinfo.com/extension/adm https://www.file-extensions.org/extension/adm
+
+[[entry]]
+ext = "dtf"
+category = "temp"
+safe = false
+note = "Lotus Domino update-task temporary file, but Symantec Q&A stores user databases as .dtf, so the extension is not reliably junk."
+# confidence: high
+# evidence: https://fileinfo.com/extension/dtf https://www.file-extensions.org/extension/dtf
+
+[[entry]]
+ext = "bdi"
+category = "temp"
+safe = false
+note = "Pro/ENGINEER temporary file, but Baidu Input for iOS uses .bdi for keyboard skins and other tools reportedly store data as .bdi."
+# confidence: medium
+# evidence: https://fileinfo.com/extension/bdi https://www.file-extensions.org/extension/bdi https://file.org/extension/bdi
+
+[[entry]]
+ext = "buf"
+category = "temp"
+safe = false
+note = "SQL*Plus afiedt.buf edit buffer; after an EDIT session it may hold the only copy of a statement the user typed, so deleting it can lose work."
+# confidence: medium
+# evidence: https://docs.oracle.com/en/database/oracle/oracle-database/21/sqpug/EDIT.html https://fileinfo.com/extension/buf https://www.file-extensions.org/extension/buf
+
+[[entry]]
+ext = "inprogress"
+category = "backup"
+safe = false
+note = "Time Machine in-progress backup folder that is resumed on the next run; Apache Spark also leaves .inprogress event logs that are the only record."
+# confidence: high
+# evidence: https://fileinfo.com/extension/inprogress https://www.file-extensions.org/extension/inprogress https://issues.apache.org/jira/browse/SPARK-17119
+
+[[entry]]
+ext = "bmb"
+category = "temp"
+safe = false
+note = "Reported as Pro/ENGINEER temporary data but not documented by PTC; other programs reportedly use .bmb for sprite banks and ZIP-based backups."
+# confidence: low
+# evidence: https://www.file-extensions.org/extension/bmb https://filext.com/file-extension/BMB
+
+[[entry]]
+ext = "wov"
+category = "cache"
+safe = true
+note = "Cakewalk SONAR picture cache (waveform overview) in the Picture Cache folder; SONAR redraws missing images when a project is opened."
+# confidence: medium
+# evidence: https://www.file-extensions.org/extension/wov https://homerecording.com/bbs/threads/emptying-the-cakewalk-picture-cache.76518/ https://filext.com/file-extension/WOV
+
+[[entry]]
+ext = "xp"
+category = "temp"
+safe = false
+note = "WindowBlinds temporary data, but REXPaint ASCII art images, FastTracker 2 patterns and XPilot maps are user content using .xp."
+# confidence: high
+# evidence: https://fileinfo.com/extension/xp https://www.file-extensions.org/extension/xp https://docs.rs/rexpaint
+
+[[entry]]
+ext = "m_p"
+category = "temp"
+safe = false
+note = "Not temporary: Creo and Pro/ENGINEER write requested mass-properties reports as <model>.m_p in the working directory, which are user output."
+# confidence: high
+# evidence: https://support.ptc.com/help/creo/creo_pma/usascii/model-based_definition/To_Generate_a_Mass_Properties_Rep.html https://community.ptc.com/t5/3D-Part-Assembly-Design/How-not-to-create-m-p-bom-inf-files/m-p/765128 https://www.file-extensions.org/extension/m_p
+
+[[entry]]
+ext = "mbc"
+category = "cache"
+safe = false
+note = "Mulberry e-mail client cache, but .mbc is also used for ModBus and other device configuration files, which cannot be rebuilt."
+# confidence: medium
+# evidence: https://www.file-extensions.org/extension/mbc https://file.org/extension/mbc
+
+[[entry]]
+ext = "crc"
+category = "temp"
+safe = false
+note = "Pro/ENGINEER temporary file, but Total Commander writes .crc files holding the name, size and checksum needed to rejoin split files."
+# confidence: high
+# evidence: https://fileinfo.com/extension/crc https://www.file-extensions.org/extension/crc https://community.ptc.com/t5/3D-Part-Assembly-Design/How-not-to-create-m-p-bom-inf-files/m-p/765128
+
+[[entry]]
+ext = "csstore"
+category = "os-metadata"
+safe = false
+note = "macOS LaunchServices database (com.apple.LaunchServices-*-v2.csstore); deleting it can break app and file associations until it is rebuilt."
+# confidence: high
+# evidence: https://www.file-extensions.org/extension/csstore https://eclecticlight.co/2023/10/11/launchservices-problems-in-sonoma-14-0/ https://eclecticlight.co/2017/08/11/launch-services-database-problems-correcting-and-rebuilding/
+
+[[entry]]
+ext = "md0"
+category = "cache"
+safe = false
+note = "Photoshop File Browser cache that holds ranks the user set, and Alcohol 120% disc image segments use .md0, so deletion can destroy data."
+# confidence: high
+# evidence: https://fileinfo.com/extension/md0 https://www.file-extensions.org/extension/md0
+
+[[entry]]
+ext = "wcc"
+category = "cache"
+safe = false
+note = "Wincam 2000 cache is unverified and obsolete, and other programs such as Kvaser CanKing reportedly save their configurations as .wcc."
+# confidence: low
+# evidence: https://www.file-extensions.org/extension/wcc https://file.org/extension/wcc
+
+[[entry]]
+ext = "bridgecache"
+category = "cache"
+safe = false
+note = "Adobe Bridge exported folder cache that can hold labels and ratings stored nowhere else; the real file is named exactly .BridgeCache (see the file-name rules)."
+# review: note points to the exact-name rule that matches the real file.
+# confidence: medium
+# evidence: https://fileinfo.com/extension/bridgecache https://fileinfo.com/extension/bcm https://helpx.adobe.com/bridge/kb/cache-bridge-cs4-cs5.html https://www.file-extensions.org/extension/bridgecache
+
+[[entry]]
+ext = "mex"
+category = "temp"
+safe = false
+note = "WordPerfect Macro Editor temporary file, but Macro Express stores user macros as .mex and old MATLAB versions used .mex for compiled code."
+# confidence: high
+# evidence: https://fileinfo.com/extension/mex https://www.file-extensions.org/extension/mex
+
+[[entry]]
+ext = "ci"
+category = "temp"
+safe = false
+note = "SharePoint 2007 backup copy of the search index, not junk; Windows Indexing Service catalogues and PolySpace output also use .ci."
+# confidence: high
+# evidence: https://learn.microsoft.com/en-us/previous-versions/office/sharepoint-2007-products-and-technologies/cc678867(v=office.12) https://fileinfo.com/extension/ci https://www.file-extensions.org/extension/ci
+
+[[entry]]
+ext = "qbt"
+category = "temp"
+safe = false
+note = "QuickBooks temporary file from a data rebuild; a leftover marks an interrupted rebuild of accounting data, and Intuit does not say it is disposable."
+# confidence: medium
+# evidence: https://www.file-extensions.org/extension/qbt https://www.solvusoft.com/en/file-extensions/file-extension-qbt/

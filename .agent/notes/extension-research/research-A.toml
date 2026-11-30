@@ -1,0 +1,564 @@
+# research-A.toml - research results for 50 candidate junk extensions.
+# Policy applied: safe = true only if deleting the file while its creator is
+# not running cannot destroy unique data or stop a program working, and no
+# widely used program uses the extension for files that fail that test.
+#
+# Provenance note: fileinfo.com has no "Temporary Files" category today (its
+# temporary types sit under Backup Files and Misc Files), and the Wayback
+# Machine holds no capture of one. Nine extensions in this batch (query, syd,
+# umb, lhx, sik, cb, cln, fix, mxdl) have no fileinfo.com page at all (HTTP
+# 404, no archived capture); they were researched on filext.com,
+# file-extensions.org and Microsoft Knowledge Base archives instead. Several
+# junk meanings in this list match file-extensions.org's "Temporary" category
+# (out, csi, spc, fts, egt, mxdl, tt2, cvr) and classic Windows disk-cleaner
+# masks (chk, gid, fts, ftg, syd, wbk, tmp, old).
+
+[[entry]]
+ext = "tmp"
+category = "temp"
+safe = false
+note = "Generic temporary file from many programs; Microsoft documents Word .tmp files as a way to recover lost documents, so a leftover one may be the only copy of unsaved work."
+# junk: generic scratch/intermediate file (Microsoft Word, Safari, Finale and countless others), normally deleted when the program closes.
+# other: Microsoft Word temporary files (~WRD####.tmp, ~WRL####.tmp, older ~WRA####.tmp AutoRecover) are named by Microsoft as a recovery source for lost documents; Word's save sequence (write temp, delete original, rename temp) means an interrupted save can leave the only copy in a .tmp; Adobe Acrobat AutoSave files are also reported as .tmp. Strict policy (auto-recovery files) therefore gives false.
+# naming: ends in .tmp; Word uses ~WR?####.tmp and ~DF####.tmp patterns.
+# evidence: https://fileinfo.com/extension/tmp ; https://learn.microsoft.com/en-us/office/troubleshoot/word/recover-lost-unsaved-corrupted-document ; https://mskb.pkisolutions.com/kb/211632
+# confidence: medium
+
+[[entry]]
+ext = "temp"
+category = "temp"
+safe = false
+note = "Generic temporary file; Adobe Acrobat keeps autosave recovery data as .temp files and MuseScore writes .temp during saves, so a leftover file may hold the only copy of unsaved work."
+# junk: generic temporary file (fileinfo.com: may include auto-saved documents, lock files, cache and backup files).
+# other: Adobe Acrobat/Reader AutoSave folder (AppData/Roaming/Adobe/Acrobat/DC/AutoSave) holds .temp autosave files that Acrobat offers to restore after a crash (community-reported, not in Adobe documentation); MuseScore leaves .temp files from interrupted saves.
+# naming: ends in .temp.
+# evidence: https://fileinfo.com/extension/temp ; https://community.adobe.com/t5/acrobat-reader-discussions/unable-to-open-temp-files/td-p/10653905 ; https://musescore.org/en/node/334954
+# confidence: medium
+
+[[entry]]
+ext = "bak"
+category = "backup"
+safe = false
+note = "Backup copy made by AutoCAD, Chromium browsers, SQL Server, Act!, VEGAS, Terraria and many others; often the only copy of a previous version or of a whole database."
+# junk: generic backup copy of a document, project or database.
+# other: Chromium Bookmarks.bak, Microsoft SQL Server database backups, Act! CRM database backups, AutoCAD drawing backups, Terraria world/player backups, VEGAS project backups, Wondershare MobileTrans phone backups, launcher settings backups.
+# naming: name.bak or name.ext.bak (Bookmarks.bak, world.wld.bak, project.veg.bak); Finale's backups end in .bak.mus and do not end in .bak.
+# evidence: https://fileinfo.com/extension/bak
+# confidence: high
+
+[[entry]]
+ext = "log"
+category = "temp"
+safe = false
+note = "Plain-text log written by operating systems, servers, installers and applications; a diagnostic and audit record that exists nowhere else."
+# junk: event/diagnostic log (OS, web servers, installers, Avira AntiVir, Minecraft servers).
+# other: Gaussian quantum-chemistry output is written to .log by default on Unix (scientific results); chat and game logs are user records.
+# naming: ends in .log; rotated logs such as name.log.1 or name.log.gz do not end in .log.
+# evidence: https://fileinfo.com/extension/log
+# confidence: high
+
+[[entry]]
+ext = "old"
+category = "backup"
+safe = false
+note = "Backup copy renamed to .old by installers, editors or users when a newer version is written; it may be the only copy of the previous version."
+# junk: backup copy of a superseded file.
+# other: none beyond backup use, but backups fail the policy by definition.
+# naming: usually name.ext.old (document.doc.old); sometimes name.old.
+# evidence: https://fileinfo.com/extension/old
+# confidence: high
+
+[[entry]]
+ext = "sav"
+category = "backup"
+safe = false
+note = "Saved game for many games and emulators, SPSS statistical dataset and Parallels Desktop suspended-VM state; all are irreplaceable user data, not junk."
+# junk: fileinfo.com files the Parallels Desktop saved-state type under Backup Files; cleaner lists treat .sav as a saved/backup copy.
+# other: Nintendo DS/Wii/GameCube and emulator saves, Mass Effect 3 and Satisfactory saves, SPSS .sav datasets (IBM SPSS native format), Fallout 2 map archives, Fortnite ClientSettings.sav; Parallels warns deleting .sav can lose unsaved VM work.
+# naming: ends in .sav.
+# evidence: https://fileinfo.com/extension/sav
+# confidence: high
+
+[[entry]]
+ext = "chk"
+category = "os-metadata"
+safe = false
+note = "CHKDSK and ScanDisk recovered fragments may hold the only copy of lost data; .chk is also Gaussian checkpoint files, ESE database checkpoints and StarCraft map data."
+# junk: lost-cluster fragments saved by Windows CHKDSK/ScanDisk into FOUND.nnn folders.
+# other: Gaussian binary checkpoint files (scientific results), ESE checkpoint files such as edb.chk (Exchange, Active Directory, Windows Search), Sophos InterCheck database (interchk.chk), Netgear router firmware, StarCraft scenario.chk.
+# naming: FILE0000.CHK, FILE0001.CHK ... inside FOUND.000 folders at a volume root; other meanings end in .chk normally.
+# evidence: https://fileinfo.com/extension/chk ; https://ccl.net/cca/documents/dyoung/topics-orig/checkpoint.html
+# confidence: high
+
+[[entry]]
+ext = "gid"
+category = "cache"
+safe = true
+note = "Hidden Windows Help (WinHelp) global index beside a .hlp file; WinHelp rebuilds it on next use, losing only the remembered help-window position."
+# junk: WinHelp index of topic pointers plus window status, created when a help file is first opened and recreated when outdated (Microsoft KB 129326).
+# other: GiD (CIMNE pre/post-processor) stores projects as folders named <project>.gid; these are directories, which jetsam's is_junk never matches, so they do not affect file deletion. No file-based user-content meaning found.
+# naming: hidden <helpfile>.GID beside <helpfile>.HLP; GiD projects are directories ending in .gid.
+# evidence: https://fileinfo.com/extension/gid ; https://ftp.zx.net.nz/pub/archive/ftp.microsoft.com/MISC/KB/en-us/129/326.HTM ; https://www.file-extensions.org/extension/gid
+# confidence: medium
+
+[[entry]]
+ext = "fts"
+category = "cache"
+safe = false
+note = "Windows Help full-text search index, rebuilt on demand; but .fts is also a standard FITS astronomical image and data extension, so files may be scientific data."
+# junk: WinHelp full-text search index created by the Find tab (Windows 3.1 to XP).
+# other: FITS (Flexible Image Transport System) files commonly use .fits, .fit or .fts (IANA registration notes .fts); used throughout astronomy and astrophotography.
+# naming: <helpfile>.FTS beside the .HLP; FITS files are name.fts.
+# evidence: https://fileinfo.com/extension/fts ; https://www.iana.org/assignments/media-types/application/fits
+# confidence: high
+
+[[entry]]
+ext = "wbk"
+category = "backup"
+safe = false
+note = "Microsoft Word backup copy made when Always create backup copy is on; it is the only copy of the previous version and Microsoft cites it as a recovery source."
+# junk: Word backup of the previously saved version.
+# other: Corel WordPerfect workbook (legacy document container).
+# naming: Backup of <name>.wbk.
+# evidence: https://fileinfo.com/extension/wbk ; https://learn.microsoft.com/en-us/office/troubleshoot/word/recover-lost-unsaved-corrupted-document
+# confidence: high
+
+[[entry]]
+ext = "lic"
+category = "temp"
+safe = false
+note = "Software licence file (VMware, Autodesk, Citrix, FlexNet and others) and Lic LEGO instruction projects; deleting one can stop licensed software from running."
+# junk: none found; no source describes .lic as temporary. Category temp is a placeholder.
+# other: licence files required by VMware, Citrix License Server, AutoCAD/Autodesk Network License Manager, Aspose, Visual Studio deployments; Lic (LEGO instruction booklet creator) project files.
+# naming: ends in .lic.
+# evidence: https://fileinfo.com/extension/lic
+# confidence: low
+
+[[entry]]
+ext = "cnt"
+category = "cache"
+safe = false
+note = "Android app media cache (Twitter, Facebook, Skype) is rebuildable, but .cnt is also the WinHelp contents file shipped with programs, whose loss breaks the Help contents."
+# junk: cached images/audio stored by Android apps in cache directories.
+# other: Windows Help contents file (.cnt) installed with applications beside their .HLP; not regenerated if deleted.
+# naming: ends in .cnt (Android caches use hashed names such as <hash>.cnt).
+# evidence: https://fileinfo.com/extension/cnt
+# confidence: high
+
+[[entry]]
+ext = "diz"
+category = "temp"
+safe = false
+note = "FILE_ID.DIZ description shipped inside BBS-era and scene archives and left behind after extraction; it is descriptive text that may exist nowhere else once the archive is gone."
+# junk: cleaner tools treat leftover FILE_ID.DIZ as clutter after an archive is extracted.
+# other: the file is itself content (release/description text), still used in the scene and in software archives.
+# naming: almost always FILE_ID.DIZ.
+# evidence: https://fileinfo.com/extension/diz
+# confidence: medium
+
+[[entry]]
+ext = "new"
+category = "temp"
+safe = false
+note = "Staged new copy of a file (Slackware .new configuration files, installers, editors); it may be the only copy of a pending configuration or of data from an interrupted save."
+# junk: generic new-version copy written before a rename or merge.
+# other: Slackware packages leave changed configuration files as name.new for the administrator to merge (slackpkg new-config); atomic-save leftovers; fileinfo's only listed meaning is Google doc.new style shortcuts, which are URLs not files.
+# naming: usually name.ext.new (rc.inet1.conf.new, passwd.new).
+# evidence: https://fileinfo.com/extension/new ; https://www.linuxquestions.org/questions/slackware-14/new-configuration-files-installed-4175584191/
+# confidence: medium
+
+[[entry]]
+ext = "out"
+category = "temp"
+safe = false
+note = "Generic program output (Pro/ENGINEER temporary data, redirected stdout); but a.out is a compiled executable and .out holds results from scientific codes, so files may be irreplaceable."
+# junk: file-extensions.org lists .out as Pro/ENGINEER temporary data; fileinfo lists a generic output/log file.
+# other: a.out executables from Unix compilers; output of computational chemistry and engineering codes (Gaussian on Windows, ORCA, CP2K and others conventionally write .out).
+# naming: a.out or name.out.
+# evidence: https://fileinfo.com/extension/out ; https://www.file-extensions.org/file-types/temporary
+# confidence: high
+
+[[entry]]
+ext = "query"
+category = "os-metadata"
+safe = false
+note = "Windows Me PCHealth and Windows Help query file of undocumented purpose; no authoritative source shows it is disposable, so it is kept."
+# junk: filext.com describes a Windows Help / PCHealth (Windows Me Help and Support) query file managed automatically by Windows; no source calls it temporary.
+# other: none confirmed; file-extensions.org lists .query as unknown.
+# naming: ends in .query (pattern unverified).
+# evidence: https://filext.com/file-extension/QUERY ; https://www.file-extensions.org/extension/query (no fileinfo.com page: HTTP 404)
+# confidence: low
+
+[[entry]]
+ext = "syd"
+category = "backup"
+safe = false
+note = "Backup of AUTOEXEC.BAT, CONFIG.SYS, WIN.INI or SYSTEM.INI made by Windows SysEdit; .syd is also the SYSTAT statistical data format."
+# junk: Microsoft SysEdit saves the original file with a .SYD extension before writing changes (KB Q73126).
+# other: SYSTAT native data files (.syd) used for statistical datasets.
+# naming: WIN.SYD, SYSTEM.SYD, CONFIG.SYD, AUTOEXEC.SYD; SYSTAT uses name.syd.
+# evidence: https://jeffpar.github.io/kbarchive/kb/073/Q73126 ; https://www.file-extensions.org/extension/syd (no fileinfo.com page: HTTP 404)
+# confidence: high
+
+[[entry]]
+ext = "umb"
+category = "backup"
+safe = false
+note = "MS-DOS MemMaker copy of the original CONFIG.SYS and AUTOEXEC.BAT, used to undo its changes; it is the only copy of those original startup files."
+# junk: MemMaker backup of startup files.
+# other: filext.com also mentions a User Manager association (unconfirmed).
+# naming: CONFIG.UMB and AUTOEXEC.UMB (community-confirmed).
+# evidence: https://www.file-extensions.org/extension/umb ; https://www.vogons.org/viewtopic.php?p=831537 (no fileinfo.com page: HTTP 404)
+# confidence: medium
+
+[[entry]]
+ext = "lhx"
+category = "temp"
+safe = false
+note = "No temporary meaning could be verified; .lhx is documented as GridSense LineTracker firmware, so deleting it could remove the only copy of a firmware image."
+# junk: none found; the LHA archiver's temporary files use the name )2(, not .lhx. Category temp is a placeholder.
+# other: GridSense LineTracker firmware upgrade (LineMan Remote).
+# naming: ends in .lhx.
+# evidence: https://www.file-extensions.org/extension/lhx (no fileinfo.com or filext.com page)
+# confidence: low
+
+[[entry]]
+ext = "nav"
+category = "cache"
+safe = false
+note = "Source and id Tech bot navigation mesh, generated per map but often hand-edited and shipped with custom maps and servers; also a legacy MSN program component."
+# junk: navigation mesh auto-generated by the game engine the first time a map is played with bots.
+# other: hand-edited nav meshes distributed with community maps (edits are lost on regeneration); MSN Content Plus / MSN Explorer extension files.
+# naming: <map>.nav beside <map>.bsp in the game's maps folder.
+# evidence: https://fileinfo.com/extension/nav
+# confidence: medium
+
+[[entry]]
+ext = "prv"
+category = "backup"
+safe = false
+note = "Free Folder Hider backup holding hidden-folder data; .prv is also a SoftMaker Presentations template and an E-on Vue preview, so files may be user content."
+# junk: Free Folder Hider backup (listed by fileinfo.com under Backup Files).
+# other: SoftMaker Presentations templates; E-on Vue scene previews.
+# naming: ends in .prv.
+# evidence: https://fileinfo.com/extension/prv
+# confidence: medium
+
+[[entry]]
+ext = "sdi"
+category = "temp"
+safe = false
+note = "No temporary meaning verified; .sdi is the Windows System Deployment Image (boot.sdi is needed to boot WinPE and WinRE) and an index or data format in other programs."
+# junk: none found. Category temp is a placeholder.
+# other: Windows System Deployment Image (boot.sdi used for RAM-disk boot of WinPE/WinRE); QuickBooks internal data; ArcGIS index; SeeYou flight data; Smart Diary Suite index.
+# naming: ends in .sdi (boot.sdi).
+# evidence: https://fileinfo.com/extension/sdi ; https://filext.com/file-extension/SDI
+# confidence: low
+
+[[entry]]
+ext = "sik"
+category = "backup"
+safe = false
+note = "Backup copy (German Sicherungskopie) made by older German-language Microsoft Word versions; it may be the only copy of the previous version of a document."
+# junk: Word backup file in German editions.
+# other: none found.
+# naming: ends in .sik.
+# evidence: https://filext.com/file-extension/SIK ; https://www.file-extensions.org/extension/sik (no fileinfo.com page: HTTP 404)
+# confidence: medium
+
+[[entry]]
+ext = "spc"
+category = "temp"
+safe = false
+note = "Corel WordPerfect temporary data; but .spc is also a PKCS #7 code-signing certificate, the Thermo Galactic spectroscopy format and SNES music, all user content."
+# junk: file-extensions.org lists .spc as Corel WordPerfect temporary data.
+# other: Software Publisher Certificate (PKCS #7, code signing); Thermo Galactic GRAMS SPC spectral data (widely used in spectroscopy); SNES SPC700 soundtrack rips; Spectrum 512 images.
+# naming: ends in .spc.
+# evidence: https://fileinfo.com/extension/spc ; https://www.file-extensions.org/file-types/temporary ; https://en.wikipedia.org/wiki/SPC_file_format
+# confidence: high
+
+[[entry]]
+ext = "bk"
+category = "backup"
+safe = false
+note = "Samsung Smart Switch backup control file and generic backup copies; also Adobe FrameMaker book files, so deleting one can destroy a backup or a document."
+# junk: backup file (Samsung Smart Switch, Samsung Kies, generic name.bk copies).
+# other: Adobe FrameMaker book files (pre-version 5).
+# naming: SmartSwitchBackup.bk; otherwise name.bk.
+# evidence: https://fileinfo.com/extension/bk
+# confidence: high
+
+[[entry]]
+ext = "bmk"
+category = "backup"
+safe = false
+note = "BillMinder backup; .bmk is also WinHelp bookmarks (WINHELP.BMK), PowerDVD MovieMarks and Nokia bookmarks, all user data with no other copy."
+# junk: BillMinder (iOS) encrypted backup, listed by fileinfo.com under Backup Files.
+# other: Windows Help bookmarks, CyberLink PowerDVD MovieMark bookmarks, Nokia bookmark files.
+# naming: WINHELP.BMK for WinHelp; otherwise name.bmk.
+# evidence: https://fileinfo.com/extension/bmk
+# confidence: medium
+
+[[entry]]
+ext = "cam"
+category = "temp"
+safe = false
+note = "No temporary meaning verified; .cam holds Gerber and FastCAM manufacturing jobs, Casio camera pictures and MSN Messenger webcam recordings, all user content."
+# junk: none found. Category temp is a placeholder.
+# other: Gerber CAM350 job files, FastCAM CAD/CAM data, CASIO QV camera images, MSN Messenger/aMSN webcam recordings.
+# naming: ends in .cam.
+# evidence: https://fileinfo.com/extension/cam
+# confidence: low
+
+[[entry]]
+ext = "cb"
+category = "os-metadata"
+safe = false
+note = "Windows 95 clean boot file per extension databases (no Microsoft confirmation); .cb is also CoolBASIC, Brief and COMBAS source code and Reckon Accounts data."
+# junk: Microsoft clean boot / safe-mode data for Windows 95, as listed by file-extensions.org and filext.com.
+# other: CoolBASIC source, Brief macro source, COMBAS source, Reckon Accounts Business databases, Crystal Button files, Gigascape virtual-town files.
+# naming: ends in .cb.
+# evidence: https://filext.com/file-extension/CB ; https://www.file-extensions.org/extension/cb (no fileinfo.com page: HTTP 404)
+# confidence: low
+
+[[entry]]
+ext = "cln"
+category = "backup"
+safe = false
+note = "Windows 3.x configuration backup (SYSTEM.CLN, WIN.CLN, PROTOCOL.CLN); a backup copy of configuration that may exist nowhere else."
+# junk: clean copies of Windows 3.x configuration files kept as backups.
+# other: filext.com associates .cln with HTTP Injector configuration files.
+# naming: SYSTEM.CLN, WIN.CLN, PROTOCOL.CLN.
+# evidence: https://www.file-extensions.org/extension/cln ; https://filext.com/file-extension/CLN (no fileinfo.com page: HTTP 404)
+# confidence: medium
+
+[[entry]]
+ext = "da1"
+category = "backup"
+safe = false
+note = "Windows 9x registry backup per extension databases; .da1 is also AGT adventure-game data and a Star Trek Generations saved game, so deleting it can break a game or lose a save."
+# junk: registry backup file (file-extensions.org); not confirmed by Microsoft, whose Windows 95 backups are SYSTEM.DA0 and USER.DA0.
+# other: AGiliTy/AGT interactive-fiction game data, Star Trek Generations saved-game slot.
+# naming: <game>.da1; registry backups as SYSTEM.DA1/USER.DA1 (unverified).
+# evidence: https://fileinfo.com/extension/da1 ; https://www.file-extensions.org/extension/da1 ; https://filext.com/file-extension/DA1
+# confidence: low
+
+[[entry]]
+ext = "da2"
+category = "backup"
+safe = false
+note = "Numbered data or backup file like .da1; .da2 is also HammerTap DeepAnalysis eBay sales data, an Ad-Aware licence and AGT adventure-game data, all user data."
+# junk: by analogy with .da1 (registry backup); no source confirms a temporary or backup meaning for .da2 specifically.
+# other: HammerTap DeepAnalysis sales data, Lavasoft Ad-Aware licence files, AGT game data, Star Trek Generations saved-game slot.
+# naming: ends in .da2.
+# evidence: https://fileinfo.com/extension/da2 ; https://filext.com/file-extension/DA1
+# confidence: low
+
+[[entry]]
+ext = "edb"
+category = "cache"
+safe = false
+note = "Windows Search index (Windows.edb) is rebuildable, but .edb is also the Microsoft Exchange mailbox database and other ESE stores, so deleting one can destroy mail."
+# junk: Windows Search index database, rebuildable at the cost of re-indexing.
+# other: Microsoft Exchange Server information store (all mailbox data); other Extensible Storage Engine databases used by Windows components.
+# naming: Windows.edb (Windows Search); Priv1.edb, Pub1.edb, Mailbox Database NNNN.edb (Exchange).
+# evidence: https://fileinfo.com/extension/edb
+# confidence: high
+
+[[entry]]
+ext = "err"
+category = "crash"
+safe = false
+note = "Error log written by AutoCAD (acad.err), Visual FoxPro and programs redirecting standard error; a diagnostic record that exists nowhere else."
+# junk: error log / crash information.
+# other: none beyond logs.
+# naming: ends in .err (acad.err, log.err).
+# evidence: https://fileinfo.com/extension/err
+# confidence: high
+
+[[entry]]
+ext = "fix"
+category = "temp"
+safe = false
+note = "No temporary meaning verified; .fix is used for FIX protocol message logs, Tobii eye-tracking data, Vimage images, patches and repaired-file output, all potentially unique."
+# junk: none found. Category temp is a placeholder.
+# other: Financial Information eXchange message files, Tobii Studio eye-tracking data, AGFA IMPAX index, Vimage relief images, Czech Form Studio templates, software patches, Axiom FileFixer repaired output.
+# naming: ends in .fix (FileFixer appends .fix to the repaired file's name).
+# evidence: https://filext.com/file-extension/FIX ; https://www.file-extensions.org/extension/fix (no fileinfo.com page: HTTP 404)
+# confidence: low
+
+[[entry]]
+ext = "fic"
+category = "temp"
+safe = false
+note = "No temporary meaning verified; .fic is the WinDev HFSQL data file that holds an application's database tables, so deleting it destroys data."
+# junk: none found. Category temp is a placeholder.
+# other: PC SOFT WinDev/WebDev HFSQL data file (paired with .ndx index and .mmo memo files); filext.com also names EBP accounting software.
+# naming: ends in .fic.
+# evidence: https://fileinfo.com/extension/fic ; https://windev.com/storage/en_US/ebook/windevmobile/concepts/52
+# confidence: low
+
+[[entry]]
+ext = "fnd"
+category = "os-metadata"
+safe = false
+note = "Windows 95 to XP saved search and Agent Ransack saved search criteria; these are files the user chose to save, not disposable state."
+# junk: none confirmed; the Windows Explorer saved search is the only Microsoft meaning, and it is user-created.
+# other: Agent Ransack/FileLocator saved searches, RISA and Informida files.
+# naming: ends in .fnd.
+# evidence: https://fileinfo.com/extension/fnd ; https://filext.com/file-extension/FND
+# confidence: low
+
+[[entry]]
+ext = "ftg"
+category = "cache"
+safe = false
+note = "Windows Help full-text group index, rebuilt on demand; but Dark Reign (still sold on GOG) stores its game assets in .ftg archives, so deleting one breaks the game."
+# junk: WinHelp Full Text Group file linking a set of .FTS indexes.
+# other: Dark Reign: The Future of War asset archives (SPRITES.FTG and others); filext.com reports about 20% of FTG files seen are Dark Reign archives.
+# naming: <helpfile>.FTG beside the .HLP; Dark Reign uses names such as SPRITES.FTG.
+# evidence: https://fileinfo.com/extension/ftg ; https://filext.com/file-extension/FTG ; https://corepunch.github.io/orca/dark-reign-formats/
+# confidence: medium
+
+[[entry]]
+ext = "ms"
+category = "temp"
+safe = false
+note = "No temporary meaning verified; .ms is 3ds Max MAXScript and Maxwell Render source code and troff ms-macro documents, all user content."
+# junk: none found (possibly a truncation of regtrans-ms). Category temp is a placeholder.
+# other: Autodesk 3ds Max MAXScript, Next Limit Maxwell Render scripts, groff/troff documents using the ms macros, Maple worksheets (filext.com).
+# naming: ends in .ms.
+# evidence: https://fileinfo.com/extension/ms ; https://filext.com/file-extension/MS
+# confidence: low
+
+[[entry]]
+ext = "part"
+category = "download"
+safe = false
+note = "Partial download from Firefox, eMule, Transmission and yt-dlp, which can be fetched again; but BrickLink PartDesigner saves user-designed LEGO parts as .part files."
+# junk: incomplete download (Firefox, eMule, Transmission with rename-partial-files, yt-dlp, KDE).
+# other: LEGO BrickLink PartDesigner custom part designs (companion to BrickLink Studio; shared in community repositories). Judged widely enough used to fail the policy; if the owner disagrees, this flips to true.
+# naming: name.ext.part (Firefox, yt-dlp, Transmission); eMule uses NNN.part beside NNN.part.met; yt-dlp fragments end in .part-FragN and do not match.
+# evidence: https://fileinfo.com/extension/part ; https://github.com/Cheenzo/StudioParts
+# confidence: medium
+
+[[entry]]
+ext = "crdownload"
+category = "download"
+safe = true
+note = "Partial download from Chrome, Edge and other Chromium browsers; the file can be fetched again, and no other use of the extension is known."
+# junk: in-progress or interrupted Chromium download.
+# other: none found.
+# naming: Unconfirmed NNNNNN.crdownload or name.ext.crdownload.
+# evidence: https://fileinfo.com/extension/crdownload
+# confidence: high
+
+[[entry]]
+ext = "cvr"
+category = "crash"
+safe = false
+note = "Microsoft Office and Outlook crash report written to the Temp folder; a diagnostic record that exists nowhere else."
+# junk: crash report from Word, Excel, PowerPoint, Outlook.
+# other: none found.
+# naming: ends in .cvr, in the user's Temp folder.
+# evidence: https://fileinfo.com/extension/cvr ; https://www.file-extensions.org/file-types/temporary
+# confidence: high
+
+[[entry]]
+ext = "download"
+category = "download"
+safe = true
+note = "Safari partial download (also some P2P clients) that can be fetched again; Safari makes it a package folder, which jetsam's file test never matches."
+# junk: in-progress or paused Safari download; double-clicking resumes it.
+# other: some P2P sites name active downloads .download; no user-content meaning found.
+# naming: Safari creates name.ext.download as a macOS package (a folder holding the partial file and an Info.plist), not a regular file, so an extension test on files will not match it.
+# evidence: https://fileinfo.com/extension/download ; https://discussions.apple.com/thread/8106975
+# confidence: medium
+
+[[entry]]
+ext = "mxdl"
+category = "download"
+safe = true
+note = "Maxthon browser incomplete download, renamed to its real extension when complete; the file can be fetched again, and no other use is known."
+# junk: Maxthon partial download.
+# other: none found.
+# naming: ends in .mxdl (exact pattern unverified).
+# evidence: https://www.file-extensions.org/extension/mxdl ; https://file.org/extension/mxdl ; https://www.file-extensions.org/file-types/temporary (no fileinfo.com page: HTTP 404)
+# confidence: medium
+
+[[entry]]
+ext = "thumbdata"
+category = "cache"
+safe = true
+note = "Android Gallery thumbnail cache, rebuilt automatically; real files are dotfiles such as .thumbdata3--1967290299 that have no .thumbdata extension."
+# junk: Android Gallery thumbnail index in DCIM/.thumbnails.
+# other: none found.
+# naming: does not end in .thumbdata; names are hidden dotfiles .thumbdata3--NNNNNNNNNN, .thumbdata4--NNNNNNNNNN (and later numbers), so Path::extension() returns nothing; match on a name prefix instead.
+# evidence: https://fileinfo.com/extension/thumbdata
+# confidence: high
+
+[[entry]]
+ext = "egt"
+category = "download"
+safe = false
+note = "EagleGet partial download, but .egt is also FaceGen texture data shipped with Oblivion and Fallout 3/New Vegas and GOLD Parser grammar tables, so deleting one breaks programs."
+# junk: EagleGet download manager temporary download file.
+# other: FaceGen .egt colour/texture morphs in Bethesda games and mods (must match head meshes or the game crashes); GOLD Parser compiled Enhanced Grammar Tables loaded at run time; EGT Universal Document (obsolete).
+# naming: ends in .egt (exact EagleGet pattern unverified).
+# evidence: https://fileinfo.com/extension/egt ; https://en.wikipedia.org/wiki/GOLD_(parser) ; https://forums.nexusmods.com/topic/691337-modifying-egt-and-egm-files ; https://pyffi.readthedocs.io/en/latest/pyffi/formats/egt.html
+# confidence: high
+
+[[entry]]
+ext = "csi"
+category = "temp"
+safe = false
+note = "Microsoft SharePoint Server 2007 temporary data; .csi is also ContentServ and Campbell Scientific EdLog source code, so files may be user code."
+# junk: file-extensions.org lists .csi as SharePoint Server temporary data (used during backup).
+# other: ContentServ include (source) files, EdLog data-logger programs, CorelDRAW association (filext.com).
+# naming: ends in .csi.
+# evidence: https://fileinfo.com/extension/csi ; https://www.file-extensions.org/file-types/temporary
+# confidence: medium
+
+[[entry]]
+ext = "etl"
+category = "temp"
+safe = false
+note = "Windows Event Tracing log (kernel, setup, diagnostics, performance); a diagnostic record that exists nowhere else, and running trace sessions hold files open."
+# junk: Event Trace Log written by Tracelog and Windows autologger sessions.
+# other: none beyond logs.
+# naming: ends in .etl.
+# evidence: https://fileinfo.com/extension/etl
+# confidence: high
+
+[[entry]]
+ext = "csd"
+category = "backup"
+safe = false
+note = "Steam game backup; .csd is also Csound unified orchestra-and-score files, Manga Studio 3D scenes and embroidery designs, all user content."
+# junk: Steam Backup and Restore game data (with .csm).
+# other: Csound unified file format (music source), Manga Studio EX 3D scenes, POEM/Huskygram/Singer EU embroidery designs, Compact Shared Document.
+# naming: ends in .csd.
+# evidence: https://fileinfo.com/extension/csd ; https://csound.com/manual/invoke/the-csd-file-format/
+# confidence: high
+
+[[entry]]
+ext = "tt2"
+category = "temp"
+safe = false
+note = "Office installer leftover font copy (such as WindowsLEELAWAD.tt2), but .tt2 is also a Perl Template Toolkit template extension, so files may be source code."
+# junk: temporary TrueType copy left by the Microsoft Office 2013/365 installer.
+# other: Template Toolkit 2 templates (.tt2), used in Catalyst and other Perl web applications.
+# naming: Office leftovers are Windows<FONT>.tt2 in the root of the system drive; templates are name.tt2.
+# evidence: https://fileinfo.com/extension/tt2 ; https://metacpan.org/pod/Catalyst::View::TT
+# confidence: high
+
+[[entry]]
+ext = "laccdb"
+category = "lock"
+safe = false
+note = "Microsoft Access lock file beside an open .accdb; live locking state for multi-user databases, removed by Access itself when the database closes."
+# junk: Access 2007+ record-locking file.
+# other: none found.
+# naming: <database>.laccdb beside <database>.accdb.
+# evidence: https://fileinfo.com/extension/laccdb
+# confidence: high
