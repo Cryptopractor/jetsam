@@ -1499,7 +1499,15 @@ def test_metadata_agrees_with_os_lstat(tmp_path: Path) -> None:
             meta = backend.stat_at(directory, name)
             status = os.lstat(root / name)
             assert meta.kind is _is_junk._kind_of(status), name
-            assert (meta.device, meta.inode) == (status.st_dev, status.st_ino), name
+            # CPython 3.12 and later read FILE_ID_INFO, as the backend does.
+            # 3.11 reads BY_HANDLE_FILE_INFORMATION, whose 32-bit volume
+            # serial is the low half of the 64-bit one (seen on the
+            # pipeline's Windows runner), and whose file index is, on NTFS,
+            # the 128-bit identifier itself. The backend compares only its
+            # own readings with each other, never with os.stat's.
+            assert meta.device is not None, name
+            device = meta.device if sys.version_info >= (3, 12) else meta.device & 0xFFFF_FFFF
+            assert (device, meta.inode) == (status.st_dev, status.st_ino), name
             assert (meta.mount, meta.owner, meta.sticky) == (None, None, False)
         named = backend.stat_at(directory, "sub")
         child = backend.open_dir_at(directory, "sub")
