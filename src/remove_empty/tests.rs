@@ -322,7 +322,7 @@ fn deep_refusal<B: Backend>(backend: B) {
     let (_guard, root) = tree(&["a/", "a/z.py", "a/y.tmp", "b.py", ".DS_Store"]);
     match run(&backend, &root, true, true) {
         Err(JetsamError::ContainsNonJunk { path, .. }) => {
-            assert_eq!(path, root.join("a").join("z.py"))
+            assert_eq!(path, root.join("a").join("z.py"));
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -685,7 +685,7 @@ fn staged_metadata<B: Backend + Copy>(backend: B) {
     let (_guard, root) = tree(&["sub/"]);
     let result = run(
         &alter(backend, Op::StatAt, "sub", |meta| {
-            meta.device = Some(u64::MAX)
+            meta.device = Some(u64::MAX);
         }),
         &root,
         true,
@@ -703,7 +703,7 @@ fn staged_metadata<B: Backend + Copy>(backend: B) {
     let (_guard, root) = tree(&[]);
     let result = run(
         &alter(backend, Op::StatAt, "t", |meta| {
-            meta.device = Some(u64::MAX)
+            meta.device = Some(u64::MAX);
         }),
         &root,
         true,
@@ -718,7 +718,7 @@ fn staged_metadata<B: Backend + Copy>(backend: B) {
     let (_guard, root) = tree(&["odd.tmp"]);
     let result = run(
         &alter(backend, Op::StatAt, "odd.tmp", |meta| {
-            meta.kind = FileKind::Other
+            meta.kind = FileKind::Other;
         }),
         &root,
         true,
