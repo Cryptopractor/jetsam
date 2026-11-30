@@ -393,9 +393,9 @@ backups), `.goutputstream-*` (an interrupted save of GLib), `._sync_*.db*`
    mount point (another device, or on Linux another mount of the same
    device, a bind mount). The refusals that can be predicted are predicted
    here too — a directory this process may not modify, the macOS immutable
-   and append-only flags, a sticky directory owned by someone else, a macOS
-   access control list that denies deletion (macOS puts one on
-   `~/Desktop`), a read-only file or folder on Windows — so that if anything
+   and append-only flags, a sticky directory owned by someone else, an access
+   control list that denies deletion (macOS puts one on `~/Desktop`;
+   Windows ones are predicted too), a read-only file or folder on Windows — so that if anything
    is refused, **nothing has been removed**, and the error names the first
    offending entry (entries are taken depth first, in bytewise order).
 2. **Remove.** The tree is walked again and every entry is checked again at
@@ -422,10 +422,11 @@ The invariant is that **nothing that is not junk is ever removed** — even if
 the tree changes during the removal. On Unix every operation is made
 relative to an open directory handle and never follows a symbolic link
 (`openat`, `fstatat`, `unlinkat` with `O_NOFOLLOW`, the technique the Rust
-standard library adopted after CVE-2022-21658). On Windows the Rust crate
-does the same through `cap-std`: every entry is opened relative to its
+standard library adopted after CVE-2022-21658). On Windows both libraries
+do the same through directory handles, the Rust crate through `cap-std` and
+the Python package through ctypes: every entry is opened relative to its
 folder's handle without following a reparse point, checked, and deleted
-through that very handle. So replacing a directory with a link or a junction
+through a handle to that very object. So replacing a directory with a link or a junction
 in mid-removal cannot redirect the removal outside the tree. Each directory
 opened is also compared with the status read before opening it, so one
 replaced in between is refused. What no program can close on a live file
@@ -629,7 +630,7 @@ decisions taken in review (`decisions.toml`) and the head of the file
 |----------|------------|----------------|
 | macOS    | tested (Apple silicon): every test, every gate | tested (Apple silicon): every test, 100% coverage |
 | Linux    | tested by the pipeline (Ubuntu): every test | tested by the pipeline on Python 3.11 to 3.14 |
-| Windows  | tested on Windows 11 (ARM64, NTFS, Defender on): every test, the C2 attack included, and by the pipeline (x86-64); handle-based backend | tested by the pipeline; path-based, with the gap described under Known limitations |
+| Windows  | tested on Windows 11 (ARM64, NTFS, Defender on): every test, the C2 attack included, and by the pipeline (x86-64); handle-based backend (`cap-std`) | tested on Windows 11 (ARM64, Python 3.13): every test, the C2 attack included, and by the pipeline; handle-based backend (ctypes) |
 
 The pipeline runs every Rust test on Linux, macOS and Windows with Rust 1.89
 and the current stable Rust, and every Python test on the three systems
@@ -650,7 +651,7 @@ Python package with its tools: `python3 -m pip install -e 'python[dev]'`.
 |----------------------------|--------------|
 | `make check`               | every gate below, in this order: `toolchain`, `check-data`, `fmt-check`, `lint`, `test`, `coverage`, `doc`, `msrv`, `publish-check`; what a release must pass |
 | `make toolchain`           | fails unless cargo is Rust 1.100 (current stable) or later |
-| `make test`                | both test suites (Rust: 183 tests on macOS; Python: 545, and 2 that run only on Linux) |
+| `make test`                | both test suites (Rust: 183 tests on macOS; Python: 641 on macOS, 2 that run only on Linux and 44 only on Windows) |
 | `make coverage`            | coverage of both, each with a floor: Rust fails if any line is run by no test; Python fails below 100% of statements and branches |
 | `make lint`                | Clippy (pedantic, warnings as errors, with and without the `cli` feature), ruff, mypy (strict) |
 | `make fmt` / `fmt-check`   | rustfmt and ruff format |
@@ -673,7 +674,9 @@ Coverage is complete too: every Rust line is run by a test, as
 `cargo llvm-cov --show-missing-lines` counts them (each source line once;
 code that only another platform compiles is measured there), and Python's
 statements and branches are covered in full. The crate forbids `unsafe`
-code: its Windows backend calls the system through `cap-std`.
+code: its Windows backend calls the system through `cap-std`. The Python
+package's Windows backend calls it through ctypes; that binding can only be
+measured on Windows, where its tests cover it in full.
 
 The digit grouping of the programs comes from a table derived from CLDR 48
 through ICU; `.agent/scripts/cldr-grouping` holds the programs that derive
@@ -721,7 +724,9 @@ The changes of the hostile review of 30th November 2026:
   inside; late mounts, bind mounts and replaced directories refused; macOS
   access control lists and Windows read-only folders predicted.
 - Windows: a backend that works through directory handles (`cap-std`), so a
-  junction swapped in cannot redirect a removal.
+  junction swapped in cannot redirect a removal; the Python package
+  likewise, through ctypes (POSIX deletion semantics, listing through the
+  handle).
 - Command-line programs: no panic on a closed pipe; digit grouping after
   CLDR 48; ASCII separators outside UTF-8 locales; a complete `--help`.
 - Python: every finding of the review for the package (exceptions that
@@ -780,18 +785,13 @@ at its own acceptance criteria. Each departure, and why:
   (`chattr +i`) is invisible to `stat`, so a removal meeting it stops with
   `Incomplete` rather than being refused up front; so does any other
   refusal that cannot be seen beforehand.
-- **The Python package on Windows** works through paths: before every
-  listing and every deletion it checks that each directory from the target
-  down is still the one it opened (not a link or junction, with the same
-  identity), which narrows, but does not close, the window in which a
-  directory swapped for a junction could redirect it. Until the package
-  works through handles there too, do not use it on Windows in folders that
-  people you do not trust can write to; the Rust crate is not affected.
-- **Windows deletion is classic, not POSIX.** A file that another program
-  (an antivirus, the indexer) holds open lingers, marked for deletion, and
-  the removal stops with `Incomplete`. Names that Windows reserves for
-  devices (`aux.temp`, `CON`) cannot be opened, so a tree holding one is
-  refused. Over SMB, the server resolves the relative names by path.
+- **Windows deletion in the Rust crate is classic, not POSIX.** A file that
+  another program (an antivirus, the indexer) holds open lingers, marked for
+  deletion, and the removal stops with `Incomplete`; the Python package
+  deletes with POSIX semantics where the file system has them. Names that
+  Windows reserves for devices (`aux.temp`, `CON`) cannot be opened by the
+  Rust crate, so a tree holding one is refused; the Python package opens
+  them exactly. Over SMB, the server resolves the relative names by path.
 - **Names only.** File contents are never examined, by design; an unusual
   file that happens to carry a safe name (`notes.temp`) is treated as junk,
   and everything inside a junk folder is treated as junk. Checking the
