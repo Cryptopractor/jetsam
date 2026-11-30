@@ -1,0 +1,65 @@
+# ***************************************************************************
+# jetsam — detect junk and temporary files by name, and remove directory trees
+# that contain nothing else
+#
+# Cargo manifest of the jetsam crate: package metadata, the files that are
+# published, the lint policy and the dependencies.
+#
+# Authors: Chris Morrison
+#
+# Copyright (C) 2026 Xanagobe Development Operations
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see https://www.gnu.org/licenses/.
+# ***************************************************************************
+
+[package]
+name = "jetsam"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+authors = ["Chris Morrison"]
+license = "GPL-3.0-or-later"
+description = "Detect junk and temporary files by name, and remove directory trees that contain nothing else"
+readme = "README.md"
+keywords = ["cleanup", "junk", "temp", "filesystem"]
+categories = ["filesystem", "command-line-utilities"]
+# Only what the crate needs is published. The canonical data in data/ lies
+# inside the package, so the published crate compiles exactly as the
+# repository does; the Python package and the agent folders stay out.
+include = [
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/LICENSE",
+    "/README.md",
+    "/src/**/*.rs",
+    "/tests/**/*.rs",
+]
+
+[dependencies]
+
+[lints.rust]
+# Every item, public or private, is documented (see also the Clippy lint
+# missing_docs_in_private_items below).
+missing_docs = "warn"
+# The crate is safe Rust throughout; system calls go through rustix.
+unsafe_code = "forbid"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+missing_docs_in_private_items = "warn"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
