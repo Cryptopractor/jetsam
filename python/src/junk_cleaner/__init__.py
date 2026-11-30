@@ -41,20 +41,45 @@ from ._data import (
     find_filename,
     patterns,
 )
-from .exceptions import DataError, JunkCleanerError
+from ._is_junk import (
+    FileKind,
+    NameVerdict,
+    Verdict,
+    classify,
+    classify_name,
+    is_junk_file,
+    is_junk_name,
+)
+from .exceptions import (
+    DataError,
+    JunkCleanerError,
+    JunkCleanerIOError,
+    NotAFileError,
+    PathNotFoundError,
+)
 
 __version__ = "0.1.0"
 
 __all__ = [
     "Category",
     "DataError",
+    "FileKind",
     "JunkCleanerError",
+    "JunkCleanerIOError",
+    "NameVerdict",
+    "NotAFileError",
+    "PathNotFoundError",
     "Rule",
     "RuleKind",
+    "Verdict",
     "__version__",
+    "classify",
+    "classify_name",
     "extensions",
     "filenames",
     "find_extension",
     "find_filename",
+    "is_junk_file",
+    "is_junk_name",
     "patterns",
 ]

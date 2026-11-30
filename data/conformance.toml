@@ -159,7 +159,7 @@ verdict = "unlisted"
 
 # The Kelvin sign lower-cases to "k" in Unicode, but matching is ASCII-only.
 [[name]]
-name = "x.locK"
+name = "x.loc\u212A"
 verdict = "unlisted"
 
 # --- Exact names: case-sensitive --------------------------------------------

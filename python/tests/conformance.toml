@@ -1,0 +1,416 @@
+# ***************************************************************************
+# jetsam — detect junk and temporary files by name, and remove directory trees
+# that contain nothing else
+#
+# Conformance cases: the expected behaviour that the Rust crate jetsam and
+# the Python package junk-cleaner must both reproduce exactly. Both test
+# suites read this file; scripts/sync-data copies it to python/tests.
+#
+# Authors: Chris Morrison
+#
+# Copyright (C) 2026 Xanagobe Development Operations
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see https://www.gnu.org/licenses/.
+# ***************************************************************************
+#
+# [[name]]  the classification of a file name by the rules alone:
+#             name     the file name
+#             verdict  junk | unsafe | unlisted
+#             rule     extension | filename | pattern (absent when unlisted)
+#             key      the extension, name or pattern that decided (absent
+#                      when unlisted)
+
+[meta]
+schema = 1
+kind = "conformance"
+
+# --- Extensions: matched case-insensitively after the last dot -------------
+
+[[name]]
+name = "report.tmp"
+verdict = "junk"
+rule = "extension"
+key = "tmp"
+
+[[name]]
+name = "REPORT.TMP"
+verdict = "junk"
+rule = "extension"
+key = "tmp"
+
+[[name]]
+name = "Report.Tmp"
+verdict = "junk"
+rule = "extension"
+key = "tmp"
+
+[[name]]
+name = "installer.zip.crdownload"
+verdict = "junk"
+rule = "extension"
+key = "crdownload"
+
+[[name]]
+name = "0.indexArrays"
+verdict = "junk"
+rule = "extension"
+key = "indexarrays"
+
+[[name]]
+name = "startupCache.4.little"
+verdict = "junk"
+rule = "extension"
+key = "little"
+
+[[name]]
+name = "kick.wav.reapeaks"
+verdict = "junk"
+rule = "extension"
+key = "reapeaks"
+
+[[name]]
+name = "..tmp"
+verdict = "junk"
+rule = "extension"
+key = "tmp"
+
+[[name]]
+name = ".hidden.tmp"
+verdict = "junk"
+rule = "extension"
+key = "tmp"
+
+[[name]]
+name = "Cargo.lock"
+verdict = "unsafe"
+rule = "extension"
+key = "lock"
+
+[[name]]
+name = "app.db-wal"
+verdict = "unsafe"
+rule = "extension"
+key = "db-wal"
+
+[[name]]
+name = "000003.log"
+verdict = "unsafe"
+rule = "extension"
+key = "log"
+
+[[name]]
+name = "notes.bak"
+verdict = "unsafe"
+rule = "extension"
+key = "bak"
+
+[[name]]
+name = "slot1.SAV"
+verdict = "unsafe"
+rule = "extension"
+key = "sav"
+
+[[name]]
+name = "firmware.hex"
+verdict = "unsafe"
+rule = "extension"
+key = "hex"
+
+# --- No extension: no dot, a leading dot only, or a trailing dot -----------
+
+[[name]]
+name = "README"
+verdict = "unlisted"
+
+[[name]]
+name = ".tmp"
+verdict = "unlisted"
+
+[[name]]
+name = "report."
+verdict = "unlisted"
+
+[[name]]
+name = ""
+verdict = "unlisted"
+
+[[name]]
+name = "archive.tar.gz"
+verdict = "unlisted"
+
+[[name]]
+name = "report.tmp.txt"
+verdict = "unlisted"
+
+[[name]]
+name = "report.tmp "
+verdict = "unlisted"
+
+# The Kelvin sign lower-cases to "k" in Unicode, but matching is ASCII-only.
+[[name]]
+name = "x.loc\u212A"
+verdict = "unlisted"
+
+# --- Exact names: case-sensitive --------------------------------------------
+
+[[name]]
+name = ".DS_Store"
+verdict = "junk"
+rule = "filename"
+key = ".DS_Store"
+
+[[name]]
+name = "Thumbs.db"
+verdict = "junk"
+rule = "filename"
+key = "Thumbs.db"
+
+[[name]]
+name = "thumbs.db"
+verdict = "junk"
+rule = "filename"
+key = "thumbs.db"
+
+[[name]]
+name = "desktop.ini"
+verdict = "junk"
+rule = "filename"
+key = "desktop.ini"
+
+[[name]]
+name = ".BridgeCacheT"
+verdict = "junk"
+rule = "filename"
+key = ".BridgeCacheT"
+
+[[name]]
+name = ".BridgeCache"
+verdict = "unsafe"
+rule = "filename"
+key = ".BridgeCache"
+
+[[name]]
+name = ".fseventsd"
+verdict = "unsafe"
+rule = "filename"
+key = ".fseventsd"
+
+[[name]]
+name = ".Trashes"
+verdict = "unsafe"
+rule = "filename"
+key = ".Trashes"
+
+[[name]]
+name = ".ds_store"
+verdict = "unlisted"
+
+[[name]]
+name = "THUMBS.DB"
+verdict = "unlisted"
+
+[[name]]
+name = "Desktop.ini"
+verdict = "unlisted"
+
+# An exact name outranks the pattern "*.swp" that also matches it.
+[[name]]
+name = ".swp"
+verdict = "unsafe"
+rule = "filename"
+key = ".swp"
+
+# --- Patterns: whole name, case-sensitive, "*" for any run ------------------
+
+[[name]]
+name = ".thumbdata3--1967290299"
+verdict = "junk"
+rule = "pattern"
+key = ".thumbdata*"
+
+[[name]]
+name = "imgcache.0"
+verdict = "junk"
+rule = "pattern"
+key = "imgcache.*"
+
+[[name]]
+name = "~$Report.docx"
+verdict = "unsafe"
+rule = "pattern"
+key = "~$*"
+
+[[name]]
+name = ".~lock.Report.odt#"
+verdict = "unsafe"
+rule = "pattern"
+key = ".~lock.*"
+
+[[name]]
+name = ".#notes.txt"
+verdict = "unsafe"
+rule = "pattern"
+key = ".#*"
+
+[[name]]
+name = ".nfs000000000123abcd00000001"
+verdict = "unsafe"
+rule = "pattern"
+key = ".nfs*"
+
+[[name]]
+name = ".fuse_hidden0000000a00000001"
+verdict = "unsafe"
+rule = "pattern"
+key = ".fuse_hidden*"
+
+# Two unsafe patterns match; the first in data/filenames.toml is reported.
+[[name]]
+name = ".notes.txt.swp"
+verdict = "unsafe"
+rule = "pattern"
+key = ".*.swp"
+
+[[name]]
+name = "notes.txt.swo"
+verdict = "unsafe"
+rule = "pattern"
+key = "*.swo"
+
+# A safe and an unsafe pattern match; the unsafe one wins.
+[[name]]
+name = "imgcache.swp"
+verdict = "unsafe"
+rule = "pattern"
+key = "*.swp"
+
+# A pattern outranks the safe extension "tmp".
+[[name]]
+name = "~$draft.tmp"
+verdict = "unsafe"
+rule = "pattern"
+key = "~$*"
+
+[[name]]
+name = "~notes.txt"
+verdict = "unlisted"
+
+# [[tree]]  the removal of a directory tree built from "entries" (a name
+#           ending in "/" is a directory, any other an empty file):
+#             description  what the case shows
+#             entries      the tree, below the directory to remove
+#             recursive    whether the removal descends into subdirectories
+#             expect       removed | contains-non-junk
+#             directories  when removed: the directories removed
+#             files        when removed: the files removed
+#             entry        when refused: the first offending entry, with "/"
+#                          between components (bytewise, depth-first order)
+#             reason       when refused: unlisted | unsafe | not-regular |
+#                          subdirectory | mount-point
+
+[[tree]]
+description = "An empty directory is removed."
+entries = []
+recursive = false
+expect = "removed"
+directories = 1
+files = 0
+
+[[tree]]
+description = "A directory of junk files is removed."
+entries = [".DS_Store", "a.tmp", "Thumbs.db"]
+recursive = false
+expect = "removed"
+directories = 1
+files = 3
+
+[[tree]]
+description = "A file whose name matches no rule blocks the removal."
+entries = ["a.tmp", "keep.txt"]
+recursive = false
+expect = "contains-non-junk"
+entry = "keep.txt"
+reason = "unlisted"
+
+[[tree]]
+description = "A listed but unsafe file blocks the removal."
+entries = ["Cargo.lock"]
+recursive = false
+expect = "contains-non-junk"
+entry = "Cargo.lock"
+reason = "unsafe"
+
+[[tree]]
+description = "Without recursion, a subdirectory blocks the removal."
+entries = ["a.tmp", "sub/", "sub/b.tmp"]
+recursive = false
+expect = "contains-non-junk"
+entry = "sub"
+reason = "subdirectory"
+
+[[tree]]
+description = "Without recursion, even an empty subdirectory blocks the removal."
+entries = ["empty/"]
+recursive = false
+expect = "contains-non-junk"
+entry = "empty"
+reason = "subdirectory"
+
+[[tree]]
+description = "A nested tree of junk is removed with recursion."
+entries = ["a/", "a/b/", "a/b/x.tmp", "a/.DS_Store", "c.tmp", "d/"]
+recursive = true
+expect = "removed"
+directories = 4
+files = 3
+
+[[tree]]
+description = "Empty directories alone are removed with recursion."
+entries = ["a/", "a/b/", "c/"]
+recursive = true
+expect = "removed"
+directories = 4
+files = 0
+
+[[tree]]
+description = "The first offending entry is found depth first, in bytewise order."
+entries = ["a/", "a/z.py", "a/y.tmp", "b.py"]
+recursive = true
+expect = "contains-non-junk"
+entry = "a/z.py"
+reason = "unlisted"
+
+[[tree]]
+description = "Bytewise order puts upper case before lower case."
+entries = ["B.py", "a.py"]
+recursive = false
+expect = "contains-non-junk"
+entry = "B.py"
+reason = "unlisted"
+
+[[tree]]
+description = "An unsafe pattern deep in the tree blocks the removal."
+entries = ["x/", "x/.~lock.report.odt#"]
+recursive = true
+expect = "contains-non-junk"
+entry = "x/.~lock.report.odt#"
+reason = "unsafe"
+
+[[tree]]
+description = "Junk matched by a pattern is removed."
+entries = ["DCIM/", "DCIM/.thumbnails/", "DCIM/.thumbnails/.thumbdata3--1967290299"]
+recursive = true
+expect = "removed"
+directories = 3
+files = 1

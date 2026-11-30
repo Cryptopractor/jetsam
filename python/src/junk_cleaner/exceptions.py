@@ -24,10 +24,20 @@
 
 """The exceptions of junk-cleaner.
 
-Every exception derives from :class:`JunkCleanerError`.
+Every exception derives from :class:`JunkCleanerError`. Those that describe
+an operating-system condition also derive from the matching built-in
+exception, so that code written against the standard library catches them:
+:class:`PathNotFoundError` is a :class:`FileNotFoundError`, and
+:class:`JunkCleanerIOError` an :class:`OSError`.
 """
 
 from __future__ import annotations
+
+import errno
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ._is_junk import FileKind
 
 
 class JunkCleanerError(Exception):
@@ -40,3 +50,30 @@ class DataError(JunkCleanerError):
     This can only happen if the package was built from data that fails the
     schema; the message names the file and the entry.
     """
+
+
+class PathNotFoundError(JunkCleanerError, FileNotFoundError):
+    """The given path does not exist (or runs through something that is not a directory)."""
+
+    def __init__(self, path: str) -> None:
+        """Record the path that does not exist."""
+        super().__init__(errno.ENOENT, "path does not exist", path)
+
+
+class NotAFileError(JunkCleanerError):
+    """The given path exists but is not a regular file.
+
+    Attributes:
+        path: The path given.
+        kind: What the path is instead.
+    """
+
+    def __init__(self, path: str, kind: FileKind) -> None:
+        """Record the path and its kind."""
+        self.path = path
+        self.kind = kind
+        super().__init__(f"not a regular file: '{path}' is a {kind}")
+
+
+class JunkCleanerIOError(JunkCleanerError, OSError):
+    """An operating-system error on a path; ``errno``, ``strerror`` and ``filename`` say which."""
