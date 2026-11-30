@@ -3,8 +3,9 @@
 # that contain nothing else
 #
 # Git ignore rules of the repository: build, test and coverage artefacts of
-# the Rust crate and the Python package, the folders kept by the agent
-# tooling, and the private copy of the global CLAUDE.md.
+# the Rust crate (merged with GitHub's Rust template) and of the Python
+# package, the folders kept by the agent tooling, and the private copy of
+# the global CLAUDE.md.
 #
 # Authors: Chris Morrison
 #
@@ -24,7 +25,21 @@
 # along with this program.  If not, see https://www.gnu.org/licenses/.
 # ***************************************************************************
 
+# Cargo's compiled output, at the root only. GitHub's Rust template writes
+# "target" and "debug" without the leading slash, which would also hide a
+# source folder of either name anywhere in the tree.
 /target
+/debug/
+
+# The rest of GitHub's Rust template, merged on 30th November 2026.
+# Backups that rustfmt once wrote beside the sources it reformatted.
+**/*.rs.bk
+# Debugging information written by MSVC builds of rustc on Windows.
+*.pdb
+# The results of mutation testing with cargo-mutants.
+**/mutants.out*/
+# The stack traces rustc dumps into the working folder when it crashes.
+rustc-ice-*.txt
 
 # Added by make-claude-project.
 # "Icon[<carriage return>]" ignores the hidden macOS custom-icon files.
