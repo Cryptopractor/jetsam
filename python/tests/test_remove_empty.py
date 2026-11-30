@@ -71,6 +71,7 @@ from junk_cleaner._remove_empty import (
     FdBackend,
     Meta,
     PathBackend,
+    _canonical,
     _deletion_denied,
     _enclosing_unsafe,
     _Identity,
@@ -1297,18 +1298,66 @@ def test_resolution_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
         _resolve(str(tmp_path / "a\0b" / ".."))
     with pytest.raises(JunkCleanerIOError):
         remove_empty_dir(str(tmp_path / "a\0b"))
-    # realpath failing after the kernel has said the path is a directory.
+    # The canonical path failing after the kernel has said the path is a
+    # directory (a component made unsearchable in between).
     dot_dot = str(tmp_path / "x" / "y" / "..")
 
     def refuse(*_args: Any, **_kwargs: Any) -> str:
         """Fail as realpath fails on a component that cannot be searched."""
         raise PermissionError(errno.EACCES, "Permission denied")
 
-    with monkeypatch.context() as patched:
-        patched.setattr(os.path, "realpath", refuse)
-        with pytest.raises(JunkCleanerIOError) as refused:
-            _resolve(dot_dot)
+    monkeypatch.setattr(_remove_empty, "_canonical", refuse)
+    with pytest.raises(JunkCleanerIOError) as refused:
+        _resolve(dot_dot)
     assert refused.value.errno == errno.EACCES
+
+
+def folds_long_s(directory: Path) -> bool:
+    """Whether the volume of ``directory`` finds ``.Trashes`` spelt with a long s (U+017F).
+
+    A case-insensitive APFS volume folds the long s (U+017F) into "s".
+    """
+    return (directory / ".Trashes").is_dir() and (directory / ".Tra\u017fhes").is_dir()
+
+
+def test_canonical_paths_use_the_stored_names(tmp_path: Path) -> None:
+    """The canonical path gives the names the volume stores, as the C library's realpath does.
+
+    On macOS the path is read back from an open descriptor; elsewhere
+    os.path.realpath agrees with the C library. Links are resolved either way.
+    """
+    real = tree(tmp_path, ["sub/"], name=".Trashes")
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    assert _canonical(str(link / "sub" / ".."), "linux") == os.path.realpath(real)
+    assert os.path.basename(_canonical(str(link / "sub" / ".."))) == ".Trashes"
+    if sys.platform == "darwin" and (tmp_path / ".TRASHES").is_dir():
+        # A case-insensitive volume: the stored name, whatever the spelling.
+        assert _canonical(str(tmp_path / ".TRASHES")) == _canonical(str(real))
+        assert _canonical(str(tmp_path / ".TRASHES")).endswith(".Trashes")
+    with pytest.raises(FileNotFoundError):
+        _canonical(str(tmp_path / "missing"))
+
+
+def test_unsafe_names_folded_by_the_volume(tmp_path: Path) -> None:
+    """A directory inside .Trashes, spelt with a long s, is refused as the Rust crate refuses it.
+
+    The ancestors are read from the canonical path, which on macOS names
+    them as the volume stores them; a target named so itself is not (in the
+    Rust crate neither), since its name is judged as given.
+    """
+    real = tree(tmp_path, ["501/", "501/draft.temp", "sub/"], name=".Trashes")
+    if not folds_long_s(tmp_path):
+        pytest.skip("the volume does not fold the long s")
+    folded = tmp_path / ".Tra\u017fhes"
+    with pytest.raises(ContainsNonJunkError) as inside:
+        check_removable(folded / "501")
+    assert inside.value.reason is NonJunkReason.INSIDE_UNSAFE
+    with pytest.raises(ContainsNonJunkError) as through:
+        check_removable(str(folded / "sub" / ".."), recursive=True)
+    assert through.value.reason is NonJunkReason.UNSAFE
+    assert through.value.entry_name == ".Trashes"
+    assert (real / "501" / "draft.temp").exists()
 
 
 def test_dot_dot_naming_something_else_is_not_a_directory(

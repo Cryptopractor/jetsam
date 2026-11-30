@@ -676,13 +676,54 @@ def _resolve(path: str) -> tuple[str, str]:
     if not stat.S_ISDIR(status.st_mode):
         raise NotADirectory(path, _kind_of(status))
     try:
-        canonical = os.path.realpath(path, strict=True)
+        canonical = _canonical(path)
     except (OSError, ValueError) as error:
         raise _not_found_or_io(path, error) from error
     target = _split(canonical)
     if target is None:
         raise JunkCleanerIOError(errno.EINVAL, "the root of a file system cannot be removed", path)
     return target
+
+
+#: ``F_GETPATH`` of macOS ``<sys/fcntl.h>``: the command that reads the path
+#: of an open descriptor back, as the volume stores its names; and the size of
+#: the buffer it fills (``MAXPATHLEN``).
+_F_GETPATH: Final = 50
+_MAXPATHLEN: Final = 1024
+
+
+def _canonical(directory: str, platform: str = sys.platform) -> str:
+    """The canonical path of an existing directory, as the Rust crate's ``fs::canonicalize``.
+
+    Links are resolved and ``.`` and ``..`` removed. On macOS the C library's
+    ``realpath``, which the Rust crate calls, also gives every name as the
+    volume stores it: ``.Trashes`` for ``.trashes``, and, on a
+    case-insensitive volume, for a spelling with the long s (U+017F) in
+    place of an s, which such a volume folds into an s. Python's
+    :func:`os.path.realpath` keeps the spelling given, so on macOS the path
+    is read back from an open descriptor (``F_GETPATH``), which gives the
+    same answer as the C library for a directory; elsewhere the two agree
+    (glibc keeps the spelling given, and Windows gives the stored names to
+    both).
+
+    Raises:
+        OSError: The directory cannot be reached or opened.
+        ValueError: The path holds a NUL character.
+    """
+    if platform != "darwin":
+        return os.path.realpath(directory, strict=True)
+    # Imported here: fcntl does not exist on Windows. O_EVTONLY opens for
+    # event notification only, which needs no permission to read the
+    # directory, only to search the path, as realpath needs.
+    import fcntl  # noqa: PLC0415
+
+    flags = getattr(os, "O_EVTONLY", os.O_RDONLY) | os.O_DIRECTORY
+    descriptor = os.open(directory, flags)
+    try:
+        stored = fcntl.fcntl(descriptor, _F_GETPATH, bytes(_MAXPATHLEN))
+    finally:
+        os.close(descriptor)
+    return os.fsdecode(stored.split(b"\0", 1)[0])
 
 
 def _unsafe_directory_named(name: bytes) -> Rule | None:
@@ -703,11 +744,11 @@ def _enclosing_unsafe(parent: str) -> Rule | None:
     """The rule of the first unsafe directory above the target, if any.
 
     The parent's canonical path names every directory above the target,
-    links resolved; if it cannot be had, the path as given is the best
-    there is.
+    links resolved, as the volume stores the names (see :func:`_canonical`);
+    if it cannot be had, the path as given is the best there is.
     """
     try:
-        ancestors = os.path.realpath(parent, strict=True)
+        ancestors = _canonical(parent)
     except (OSError, ValueError):
         ancestors = parent
     _drive, rest = os.path.splitdrive(ancestors)
