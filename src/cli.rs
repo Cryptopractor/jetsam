@@ -76,8 +76,16 @@ pub mod exit {
 #[must_use]
 pub fn exit_code(error: &JetsamError) -> u8 {
     match error {
+        // A refusal is a definite "no": the tree holds something that is not
+        // junk, and nothing was removed, so it mirrors is-junk-file's 1.
         JetsamError::ContainsNonJunk { .. } => exit::NEGATIVE,
+        // Something was removed before the removal stopped: a caller must be
+        // able to tell this apart from both success and refusal.
         JetsamError::Incomplete { .. } => exit::INCOMPLETE,
+        // Everything else (not found, not a directory, I/O and permission
+        // errors) means the question could not be answered; nothing was
+        // removed. JetsamError is non-exhaustive, so a future variant falls
+        // here too, the conservative status.
         _ => exit::ERROR,
     }
 }
@@ -114,6 +122,9 @@ impl Grouping {
     /// `LC_ALL`, `LC_NUMERIC` and `LANG` that is set and not empty.
     #[must_use]
     pub fn from_environment() -> Self {
+        // POSIX precedence: LC_ALL overrides every category, LC_NUMERIC is
+        // the category that governs digit grouping, and LANG is the default.
+        // An empty variable counts as unset, as POSIX says.
         let locale = ["LC_ALL", "LC_NUMERIC", "LANG"]
             .iter()
             .filter_map(|name| std::env::var(name).ok())
@@ -127,12 +138,19 @@ impl Grouping {
     /// language, `C` and `POSIX` group with commas.
     #[must_use]
     pub fn for_locale(locale: &str) -> Self {
+        // A POSIX locale name is language[_territory][.codeset][@modifier]:
+        // the codeset and the modifier say nothing about digit grouping, so
+        // they are cut off first.
         let name = locale.split(['.', '@']).next().unwrap_or_default();
         let (language, territory) = name.split_once('_').unwrap_or((name, ""));
+        // Most locales differ from English only in the separator.
         let plain = |separator| Self {
             separator,
             ..Self::COMMA
         };
+        // The arms run from the most specific (a language in one territory)
+        // to the least (a language anywhere); the first match wins, so the
+        // territory exceptions must stay above their language's general arm.
         match (language, territory) {
             ("de" | "it" | "rm", "CH" | "LI") => plain(SWISS_APOSTROPHE),
             ("es", "MX" | "US" | "419") => Self::COMMA,
@@ -172,6 +190,9 @@ impl Grouping {
     #[must_use]
     pub fn format(self, number: usize) -> String {
         let digits = number.to_string();
+        // A number short enough to stand alone is not grouped: below 1,000
+        // everywhere, and below 10,000 where the first group must hold at
+        // least two digits (minimum_leading = 2).
         if digits.len() < 3 + self.minimum_leading {
             return digits;
         }
@@ -195,6 +216,7 @@ impl Grouping {
 /// `1,234 files`.
 #[must_use]
 pub fn count(number: usize, singular: &str, plural: &str, grouping: Grouping) -> String {
+    // English: one is singular; zero and everything else are plural.
     let unit = if number == 1 { singular } else { plural };
     format!("{} {unit}", grouping.format(number))
 }
@@ -218,6 +240,9 @@ pub fn outcome(removed: RemoveOutcome, grouping: Grouping) -> String {
 /// incomplete removal formatted with `grouping`.
 #[must_use]
 pub fn render_error(error: &JetsamError, grouping: Grouping) -> String {
+    // An incomplete removal is rendered here rather than through Display,
+    // so that its counts get the locale's grouping, which the library's
+    // locale-independent Display deliberately does not apply.
     if let JetsamError::Incomplete { removed, source } = error {
         return format!(
             "removal stopped after removing {}: {}",
@@ -225,6 +250,9 @@ pub fn render_error(error: &JetsamError, grouping: Grouping) -> String {
             render_error(source, grouping)
         );
     }
+    // The library's messages do not repeat their causes (the Rust API
+    // guidelines), so a person-facing message walks the chain itself:
+    // "I/O error on 'x': Permission denied (os error 13)".
     let mut text = error.to_string();
     let mut cause = error.source();
     while let Some(inner) = cause {

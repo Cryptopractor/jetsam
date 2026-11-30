@@ -417,6 +417,7 @@ def test_unreadable_neighbours_keep_companions(
     real_lstat = os.lstat
 
     def lstat(path: Any) -> os.stat_result:
+        """Refuse the neighbour, as an unreadable one would; pass everything else on."""
         if os.fsencode(path) == neighbour:
             raise PermissionError(errno.EACCES, "Permission denied")
         return real_lstat(path)

@@ -45,21 +45,32 @@ use crate::remove_empty::RemoveOutcome;
 pub enum NonJunkReason {
     /// A regular file whose name matches no rule.
     Unlisted,
-    /// A regular file whose name matches a rule that is not safe.
+    /// A regular file, or a directory, whose name matches a rule that is not
+    /// safe (`Cargo.lock`, a volume's `.Trashes`).
     Unsafe(&'static Rule),
     /// Something other than a regular file or a directory, such as a
-    /// symbolic link, which is never junk whatever its name.
+    /// symbolic link, which is never junk whatever its name (even inside a
+    /// junk directory).
     NotRegular(FileKind),
-    /// A directory, met by a removal that is not recursive.
+    /// A directory that is not a junk directory, met by a removal that is
+    /// not recursive.
     Subdirectory,
-    /// A directory on another file system, which a removal never enters.
+    /// A directory on another file system, which a removal never enters
+    /// (junk directory or not).
     MountPoint,
 }
 
 impl fmt::Display for NonJunkReason {
+    /// Completes the sentence "found non-junk entry 'PATH': ...", so each
+    /// reason reads as a clause that says why, naming the rule where one
+    /// decided.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unlisted => formatter.write_str("its name matches no junk rule"),
+            // The note of an unsafe rule is the reason a person needs to see:
+            // "extension "lock" lists it as lock, but not as safe to delete:
+            // Lock or marker file ...". The schema requires the note for every
+            // unsafe rule; the noteless arm is for rules built by hand.
             Self::Unsafe(rule) => match rule.note {
                 Some(note) => write!(
                     formatter,
@@ -85,6 +96,10 @@ impl fmt::Display for NonJunkReason {
 }
 
 /// An error of this crate.
+///
+/// Every variant names the path concerned, as the caller gave it (joined
+/// with the entry's path within the tree, for entries of a tree), so that a
+/// message can be acted on without further context.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum JetsamError {

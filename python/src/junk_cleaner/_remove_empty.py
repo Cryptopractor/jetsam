@@ -236,36 +236,51 @@ class FdBackend:
 
     def open_dir(self, path: str) -> int:
         """Open a directory by path."""
+        # Only the parent of the target is opened by path, following links as a
+        # path through a linked folder should. O_DIRECTORY makes the open fail if a
+        # file was swapped in; Python opens descriptors non-inheritable (PEP 446).
         return os.open(path, os.O_RDONLY | os.O_DIRECTORY)
 
     def open_dir_at(self, directory: int, name: str) -> int:
         """Open a subdirectory, refusing a symbolic link."""
+        # O_NOFOLLOW makes a symbolic link fail (ELOOP) instead of being followed,
+        # and dir_fd resolves the name inside the open directory: a directory swapped
+        # for a link mid-removal cannot redirect the removal outside the tree.
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         return os.open(name, flags, dir_fd=directory)
 
     def stat_at(self, directory: int, name: str) -> Meta:
         """Read the metadata of an entry without following it."""
+        # fstatat without following: a link reports itself, never its target.
         return _meta_of(os.stat(name, dir_fd=directory, follow_symlinks=False))
 
     def stat_dir(self, directory: int) -> Meta:
         """Read the metadata of an open directory."""
+        # The very directory the descriptor holds, whatever its name has become.
         return _meta_of(os.fstat(directory))
 
     def list(self, directory: int) -> list[str]:
         """List a directory (scandir rewinds the shared position when it closes)."""
+        # scandir on a descriptor duplicates it and rewinds the shared position when
+        # it closes, so the same directory can be listed again after a refused rmdir.
         with os.scandir(directory) as entries:
             return [entry.name for entry in entries]
 
     def unlink_at(self, directory: int, name: str) -> None:
         """Remove a file."""
+        # unlink never removes a directory, and removes a link rather than its target.
         os.unlink(name, dir_fd=directory)
 
     def rmdir_at(self, directory: int, name: str) -> None:
         """Remove an empty directory."""
+        # rmdir refuses a directory that is not empty: the atomic last line of defence
+        # against something that arrived after the directory's entries were dealt with.
         os.rmdir(name, dir_fd=directory)
 
     def check_writable(self, directory: int) -> None:
         """Raise PermissionError if the directory cannot be modified."""
+        # Removing entries needs write and search permission on the directory; where
+        # faccessat is missing, the refusal surfaces when the removal is attempted.
         if _ACCESS_AT and not os.access(".", os.W_OK | os.X_OK, dir_fd=directory):
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
 
@@ -283,6 +298,8 @@ class PathBackend:
 
     def open_dir(self, path: str) -> str:
         """Check that a path is a directory, following links."""
+        # "Opening" by path is checking that the path is a directory (following links,
+        # as for the parent of the target).
         if not stat.S_ISDIR(os.stat(path).st_mode):
             raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
         return path
@@ -290,6 +307,9 @@ class PathBackend:
     def open_dir_at(self, directory: str, name: str) -> str:
         """Check that an entry is a directory, without following it."""
         path = os.path.join(directory, name)
+        # lstat: a link (or a Windows junction) is refused rather than entered. Nothing
+        # can stop a component above this one from being swapped for a link later;
+        # that is the guarantee only the descriptor backend gives.
         if _kind_of(os.lstat(path)) is not FileKind.DIRECTORY:
             raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
         return path

@@ -68,8 +68,11 @@ struct Arguments {
 }
 
 fn main() -> ExitCode {
+    // clap handles -h, -v and usage errors (status 2) itself.
     let arguments = Arguments::parse();
+    // Counts are printed with the thousand separator of the locale.
     let grouping = Grouping::from_environment();
+    // A dry run is exactly the removal's first phase, which changes nothing.
     let result = if arguments.dry_run {
         jetsam::check_removable(&arguments.path, arguments.recursive)
     } else {
@@ -86,6 +89,8 @@ fn main() -> ExitCode {
             ExitCode::from(exit::POSITIVE)
         }
         Err(error) => {
+            // A refusal is reported as "not removed" (status 1); anything else
+            // as an error (2), or as a removal that stopped part-way (3).
             let status = cli::exit_code(&error);
             let label = if status == exit::NEGATIVE {
                 "not removed"

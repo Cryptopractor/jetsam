@@ -496,13 +496,17 @@ impl<B: Backend> Walk<'_, B> {
 }
 
 /// Opens the parent of the target, and reads the metadata of the parent
-/// and of the target, refusing a target that is not a directory or that is
-/// a mount point.
+/// and of the target, refusing a target that is not a directory, that is
+/// listed as an unsafe directory, or that is a mount point.
 fn open_target<B: Backend>(
     backend: &B,
     path: &Path,
     target: &Target,
 ) -> Result<(B::Dir, Meta, Meta)> {
+    // The parent is opened following links (a path through a linked folder
+    // is still that folder); only the last component is never followed. A
+    // parent that does not exist, or that is not a directory, means the
+    // target cannot exist either.
     let parent = backend
         .open_dir(&target.parent)
         .map_err(|cause| match cause.kind() {
@@ -518,6 +522,8 @@ fn open_target<B: Backend>(
         path: target.parent.clone(),
         source: cause,
     })?;
+    // The target's own metadata, read without following it: a link to a
+    // directory is a link, and is refused as not being a directory.
     let root_meta = backend
         .stat_at(&parent, &target.name)
         .map_err(|cause| lstat_error(path, cause))?;
@@ -535,6 +541,9 @@ fn open_target<B: Backend>(
             reason: NonJunkReason::Unsafe(rule),
         });
     }
+    // A target on another device than its parent is a mount point: rmdir
+    // would fail (EBUSY) after its contents were gone, so it is refused
+    // before anything is touched.
     if different_devices(parent_meta.device, root_meta.device) {
         return Err(JetsamError::Io {
             path: path.to_path_buf(),
@@ -548,6 +557,10 @@ fn open_target<B: Backend>(
 }
 
 /// Opens the target directory itself, never following a symbolic link.
+///
+/// Called once per phase: between the phases the target could have been
+/// replaced, and opening it again (still without following links) makes
+/// phase 2 work on whatever directory is there now, re-checking all of it.
 fn open_root<B: Backend>(
     backend: &B,
     path: &Path,
@@ -572,6 +585,8 @@ pub(crate) fn run<B: Backend>(
     recursive: bool,
     remove: bool,
 ) -> Result<RemoveOutcome> {
+    // Find and open the target; every refusal here happens before anything
+    // in the tree has been looked at, let alone changed.
     let target = resolve(path)?;
     let (parent, parent_meta, root_meta) = open_target(backend, path, &target)?;
     let walk = Walk {
@@ -594,6 +609,7 @@ pub(crate) fn run<B: Backend>(
     }
     let root = open_root(backend, path, &parent, &target)?;
     let planned = walk.walk(&parent, root, root_meta, &target.name, Phase::Check)?;
+    // check_removable stops here: the counts are what would be removed.
     if !remove {
         return Ok(planned);
     }

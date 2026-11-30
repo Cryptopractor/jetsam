@@ -60,9 +60,14 @@ struct Arguments {
 }
 
 fn main() -> ExitCode {
+    // clap prints help or version and exits 0, or reports a usage error and
+    // exits 2, before this line is reached.
     let arguments = Arguments::parse();
+    // classify (rather than is_junk_file) tells a definite "no" apart from
+    // "cannot say", which need different exit statuses.
     match jetsam::classify(&arguments.path) {
         Ok(verdict) => {
+            // The answer on standard output, for scripts: "true" or "false".
             println!("{}", verdict.is_junk());
             if arguments.explain {
                 println!("{}", cli::explain(verdict));
@@ -74,6 +79,8 @@ fn main() -> ExitCode {
             })
         }
         Err(error) => {
+            // Not found, not a regular file, or not examinable: an error on
+            // standard error, named after the program, and status 2.
             eprintln!(
                 "is-junk-file: error: {}",
                 cli::render_error(&error, Grouping::from_environment())

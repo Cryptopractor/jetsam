@@ -26,11 +26,38 @@
 """junk-cleaner: detect junk files by name and remove directories holding nothing else.
 
 The decision rests on one canonical, reviewed data source of junk
-extensions, exact file names and name patterns, shared with the Rust crate
-``jetsam``. Every rule says whether a match is *safe* to delete; a name
-that matches an unsafe rule is never junk.
+extensions, exact file names, exact directory names and name patterns,
+shared with the Rust crate ``jetsam``. Every rule says whether a match is
+*safe* to delete; a name that matches an unsafe rule is never junk.
+
+Questions about names (no file system involved)::
+
+    >>> from junk_cleaner import classify_name, classify_directory_name, is_junk_name
+    >>> is_junk_name("report.TMP")
+    True
+    >>> classify_name("Cargo.lock").verdict.value
+    'unsafe'
+    >>> classify_directory_name("@eaDir").is_junk
+    True
+
+Questions about files on disk: :func:`is_junk_file` (a yes or no) and
+:func:`classify` (the verdict and the rule, with errors for paths that do not
+exist or are not regular files). Only regular files are ever junk; symbolic
+links are never followed; a companion such as ``._photo.jpg`` is junk only
+once the file it accompanies is gone or is junk itself.
+
+Removal: :func:`remove_empty_dir` removes a directory (or, with
+``recursive``, a tree) that holds nothing but junk, and :func:`check_removable`
+reports what it would remove. Nothing that is not junk is ever removed.
+
+The rules themselves: :func:`extensions`, :func:`filenames`,
+:func:`directories`, :func:`patterns`, :func:`find_extension`,
+:func:`find_filename` and :func:`find_directory`.
+
+Every exception derives from :class:`JunkCleanerError`.
 """
 
+# The rules of the canonical data.
 from ._data import (
     Category,
     Rule,
@@ -43,6 +70,8 @@ from ._data import (
     find_filename,
     patterns,
 )
+
+# The classification of names and files.
 from ._is_junk import (
     FileKind,
     NameVerdict,
@@ -53,7 +82,11 @@ from ._is_junk import (
     is_junk_file,
     is_junk_name,
 )
+
+# The removal of directory trees.
 from ._remove_empty import RemoveOutcome, check_removable, remove_empty_dir
+
+# The exceptions, all derived from JunkCleanerError.
 from .exceptions import (
     ContainsNonJunkError,
     DataError,
@@ -66,8 +99,10 @@ from .exceptions import (
     PathNotFoundError,
 )
 
+#: The version of the package, the same as the Rust crate's (sync-data checks).
 __version__ = "0.2.0"
 
+#: The public interface; everything else is private and may change.
 __all__ = [
     "Category",
     "ContainsNonJunkError",

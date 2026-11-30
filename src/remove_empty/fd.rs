@@ -51,6 +51,9 @@ pub(crate) struct FdBackend;
 /// The flags with which every directory is opened: for reading, never
 /// inherited by child processes, and failing if it is not a directory.
 fn directory_flags() -> OFlags {
+    // RDONLY: reading the entries is all a handle is used for.
+    // DIRECTORY: the open fails (ENOTDIR) if a file was swapped in.
+    // CLOEXEC: a program this process starts never inherits the handle.
     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC
 }
 
@@ -71,6 +74,9 @@ fn immutable(_stat: &Stat) -> bool {
 
 /// Converts the result of `fstat` or `fstatat` into [`Meta`].
 fn meta_of(stat: &Stat) -> Meta {
+    // The type bits of st_mode, mapped one to one; Unknown covers what no
+    // ordinary user can create (union-mount whiteouts), so no test reaches
+    // that arm.
     let kind = match FileType::from_raw_mode(stat.st_mode) {
         FileType::RegularFile => FileKind::RegularFile,
         FileType::Directory => FileKind::Directory,
@@ -93,6 +99,8 @@ fn meta_of(stat: &Stat) -> Meta {
     Meta {
         kind,
         device: Some(device),
+        // The owner and the sticky bit decide who may remove an entry from a
+        // sticky directory such as /tmp (see removal_blocker).
         owner: Some(stat.st_uid),
         sticky: Mode::from_raw_mode(stat.st_mode).contains(Mode::SVTX),
         immutable: immutable(stat),
@@ -103,10 +111,17 @@ impl Backend for FdBackend {
     type Dir = OwnedFd;
 
     fn open_dir(&self, path: &Path) -> io::Result<OwnedFd> {
+        // Used only for the parent of the target, where following links is
+        // expected (a path through a linked folder is still that folder).
+        // The `?` turns rustix's Errno into an io::Error with its kind.
         Ok(rustix::fs::open(path, directory_flags(), Mode::empty())?)
     }
 
     fn open_dir_at(&self, dir: &OwnedFd, name: &OsStr) -> io::Result<OwnedFd> {
+        // openat resolves the name inside the open directory, and NOFOLLOW
+        // makes a symbolic link fail (ELOOP) instead of being followed: this
+        // is what stops a directory swapped for a link from redirecting the
+        // removal outside the tree.
         Ok(rustix::fs::openat(
             dir,
             name,
@@ -116,6 +131,8 @@ impl Backend for FdBackend {
     }
 
     fn stat_at(&self, dir: &OwnedFd, name: &OsStr) -> io::Result<Meta> {
+        // fstatat with SYMLINK_NOFOLLOW is lstat relative to the handle: a
+        // link reports itself, never its target.
         Ok(meta_of(&rustix::fs::statat(
             dir,
             name,
@@ -124,6 +141,8 @@ impl Backend for FdBackend {
     }
 
     fn stat_dir(&self, dir: &OwnedFd) -> io::Result<Meta> {
+        // The metadata of the very directory the handle holds, whatever has
+        // happened to its name since it was opened.
         Ok(meta_of(&rustix::fs::fstat(dir)?))
     }
 
@@ -132,7 +151,11 @@ impl Backend for FdBackend {
         // handle's own position is untouched and the listing can be redone.
         let mut names = Vec::new();
         for entry in rustix::fs::Dir::read_from(dir)? {
+            // Names are bytes on Unix; they are kept as bytes (no UTF-8
+            // decoding), so names that are not valid UTF-8 survive intact.
             let bytes = entry?.file_name().to_bytes().to_vec();
+            // Every directory lists itself and its parent; neither is an
+            // entry to judge.
             if bytes != b"." && bytes != b".." {
                 names.push(OsStr::from_bytes(&bytes).to_owned());
             }
@@ -141,10 +164,16 @@ impl Backend for FdBackend {
     }
 
     fn unlink_at(&self, dir: &OwnedFd, name: &OsStr) -> io::Result<()> {
+        // unlinkat without REMOVEDIR never removes a directory (EISDIR or
+        // EPERM), and removing a link removes only the link: the name that
+        // was checked is the only thing that can go.
         Ok(rustix::fs::unlinkat(dir, name, AtFlags::empty())?)
     }
 
     fn rmdir_at(&self, dir: &OwnedFd, name: &OsStr) -> io::Result<()> {
+        // REMOVEDIR is rmdir: it refuses (ENOTEMPTY) a directory that is not
+        // empty, which is the atomic last line of defence if something
+        // arrived after the directory's entries were dealt with.
         Ok(rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR)?)
     }
 
@@ -161,6 +190,8 @@ impl Backend for FdBackend {
     }
 
     fn effective_uid(&self) -> Option<u32> {
+        // The user the kernel checks permissions against, for the sticky
+        // rule; geteuid cannot fail.
         Some(rustix::process::geteuid().as_raw())
     }
 }

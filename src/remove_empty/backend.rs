@@ -101,12 +101,18 @@ pub(crate) trait Backend {
 /// anything is removed. It cannot catch every one: the Linux immutable
 /// attribute, for example, is invisible to `stat`.
 pub(crate) fn removal_blocker(dir: &Meta, entry: &Meta, euid: Option<u32>) -> Option<&'static str> {
+    // A flagged entry cannot be unlinked, even by the superuser, until the
+    // flag is cleared (a Windows read-only file likewise).
     if entry.immutable {
         return Some("it is marked read-only, immutable or append-only");
     }
+    // A flagged directory forbids changes to its list of entries.
     if dir.immutable {
         return Some("its directory is marked immutable or append-only");
     }
+    // In a sticky directory (S_ISVTX, as /tmp), only the superuser, the
+    // directory's owner and the entry's owner may remove the entry. Where
+    // the platform has no owners (None), the rule cannot apply.
     if dir.sticky
         && let (Some(euid), Some(dir_owner), Some(entry_owner)) = (euid, dir.owner, entry.owner)
         && euid != 0

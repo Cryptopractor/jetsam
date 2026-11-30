@@ -377,6 +377,8 @@ both_backends!(
 fn deep_tree<B: Backend>(backend: B) {
     let (_guard, root) = tree(&[]);
     let mut path = root.clone();
+    // Sixty-four nested levels, each with one junk file: deep enough to show
+    // the explicit stack at work without straining the open-file limit.
     for _ in 0..64 {
         path.push("d");
         fs::create_dir(&path).expect("create a level");
@@ -397,6 +399,8 @@ fn vanishing<B: Backend>(backend: B) {
     let (_guard, root) = tree(&["a.tmp", "gone.tmp", "sub/"]);
     let (file, dir) = (root.join("gone.tmp"), root.join("sub"));
     let backend = Faulty::new(backend).on(move |op, name| {
+        // Another process removes gone.tmp, and then sub, just before this
+        // process looks at them: both must be skipped, not reported.
         if op == Op::StatAt && name == "gone.tmp" {
             let _ = fs::remove_file(&file);
         }
@@ -421,6 +425,8 @@ fn removed_meanwhile<B: Backend>(backend: B) {
     let (_guard, root) = tree(&["a.tmp", "b.tmp"]);
     let (file, top) = (root.join("b.tmp"), root.clone());
     let backend = Faulty::new(backend).on(move |op, name| {
+        // Another process removes b.tmp, and then the target itself, just before
+        // this process does: neither is counted, and neither is an error.
         if op == Op::Unlink && name == "b.tmp" {
             let _ = fs::remove_file(&file);
         }
@@ -521,6 +527,9 @@ fn stubborn<B: Backend>(backend: B) {
     assert_eq!(attempts.get(), usize::from(MAX_RELISTS) + 1);
 
     let (_guard, root) = tree(&[]);
+    // rmdir always reports "not empty" (EEXIST, as some systems do); the
+    // relisting that follows (the third listing in all) then fails, which
+    // must surface as an I/O error.
     let mut lists = 0;
     let backend = Faulty::new(backend.inner).on(move |op, _| match op {
         Op::Rmdir => Some(error(io::ErrorKind::AlreadyExists)),
@@ -569,11 +578,18 @@ fn failures<B: Backend + Copy>(backend: B) {
     let denied = io::ErrorKind::PermissionDenied;
 
     // Phase 1 failures: plain I/O errors naming the entry; nothing removed.
+    // Each row: the operation, the name it concerns (empty for any), which
+    // call of it fails (counting from 1), and the entry the error must name
+    // ("" for the target itself, ".." for its parent). The call order of
+    // phase 1 is fixed: the parent is checked for writing, the target is
+    // listed and checked, then its entries are taken in byte order.
     for (op, name, nth, expected) in [
         (Op::StatAt, "a.tmp", 1, "a.tmp"),
         (Op::OpenDirAt, "sub", 1, "sub"),
         (Op::List, "", 2, "sub"),
         (Op::List, "", 1, ""),
+        // The first writability check is the parent's (it must allow the target
+        // itself to be removed); the second is the target's, the third sub's.
         (Op::Writable, "", 1, ".."),
         (Op::Writable, "", 2, ""),
         (Op::Writable, "", 3, "sub"),
@@ -599,6 +615,9 @@ fn failures<B: Backend + Copy>(backend: B) {
 
     // The parent, the target and phase 2's reopening of the target.
     for (op, name, nth) in [
+        // The parent cannot be opened or read; the target cannot be read or
+        // opened (the first open is phase 1's, the second phase 2's, after the
+        // whole tree was checked); the reopened target cannot be read.
         (Op::OpenDir, "", 1),
         (Op::StatDir, "", 1),
         (Op::StatAt, "t", 1),
@@ -649,6 +668,9 @@ fn failures<B: Backend + Copy>(backend: B) {
         }
     }
     // A subdirectory that fails to open or list in phase 2.
+    // The second opening of sub, and the fourth listing (phase 1 lists the
+    // target and sub, phase 2 the target and then sub), fail after a.tmp,
+    // which sorts first, has already been removed: hence Incomplete.
     for (op, name, nth) in [(Op::OpenDirAt, "sub", 2), (Op::List, "", 4)] {
         let (_guard, root) = tree(&["a.tmp", "sub/", "sub/b.tmp"]);
         let result = run(&inject(backend, op, name, nth, denied), &root, true, true);
@@ -755,6 +777,10 @@ fn staged_metadata<B: Backend + Copy>(backend: B) {
     // cannot be removed (only when the backend knows users).
     if backend.effective_uid().is_some_and(|uid| uid != 0) {
         let (_guard, root) = tree(&["a.tmp"]);
+        // The target is staged as a sticky directory owned by one stranger, and
+        // a.tmp as owned by another: this process may not remove a.tmp, and the
+        // check must predict it. Staged, because only root can create files that
+        // belong to other users.
         let staged = Faulty::new(backend).meta(|op, name, mut meta| {
             if op == Op::StatAt && name == "a.tmp" {
                 meta.owner = Some(u32::MAX - 1);
@@ -1037,6 +1063,9 @@ mod unix {
         }
         let (_guard, root) = tree(&["a.tmp", "sub/", "sub/b.tmp"]);
         let sub = root.join("sub");
+        // sub becomes read-only: its entries cannot be removed. The descriptor
+        // backend asks the kernel beforehand (access) and refuses up front; the
+        // portable backend cannot ask, and finds out part-way.
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).expect("chmod 555");
         let fd = run(&FdBackend, &root, true, true);
         let portable = run(&PortableBackend, &root, true, true);
@@ -1067,6 +1096,9 @@ mod unix {
                 .expect("run chflags")
                 .success()
         };
+        // chflags uchg makes b.tmp immutable; both backends read the flag from
+        // stat on macOS and refuse before removing a.tmp. The flag is cleared
+        // again before any assertion can fail, so the tree can be cleaned up.
         assert!(flag("uchg"));
         let fd = run(&FdBackend, &root, false, true);
         let portable = run(&PortableBackend, &root, false, true);

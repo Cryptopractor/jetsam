@@ -119,46 +119,57 @@ class Faulty:
         self.meta_hook = meta_hook or (lambda _op, _name, meta: meta)
 
     def _before(self, op: str, name: str) -> None:
+        """Run the hook for an operation and raise the error it returns, if any."""
         error = self.hook(op, name)
         if error is not None:
             raise error
 
     def open_dir(self, path: str) -> Any:
+        """Open a directory by path, once the hook has run."""
         self._before("open_dir", path)
         return self.inner.open_dir(path)
 
     def open_dir_at(self, directory: Any, name: str) -> Any:
+        """Open a subdirectory, once the hook has run."""
         self._before("open_dir_at", name)
         return self.inner.open_dir_at(directory, name)
 
     def stat_at(self, directory: Any, name: str) -> Meta:
+        """Read an entry's metadata, once the hook has run, through the metadata hook."""
         self._before("stat_at", name)
         return self.meta_hook("stat_at", name, self.inner.stat_at(directory, name))
 
     def stat_dir(self, directory: Any) -> Meta:
+        """Read a directory's metadata, once the hook has run, through the metadata hook."""
         self._before("stat_dir", "")
         return self.meta_hook("stat_dir", "", self.inner.stat_dir(directory))
 
     def list(self, directory: Any) -> list[str]:
+        """List a directory, once the hook has run."""
         self._before("list", "")
         return self.inner.list(directory)  # type: ignore[no-any-return]
 
     def unlink_at(self, directory: Any, name: str) -> None:
+        """Remove a file, once the hook has run."""
         self._before("unlink", name)
         self.inner.unlink_at(directory, name)
 
     def rmdir_at(self, directory: Any, name: str) -> None:
+        """Remove an empty directory, once the hook has run."""
         self._before("rmdir", name)
         self.inner.rmdir_at(directory, name)
 
     def check_writable(self, directory: Any) -> None:
+        """Check a directory for writing, once the hook has run."""
         self._before("writable", "")
         self.inner.check_writable(directory)
 
     def effective_uid(self) -> int | None:
+        """Report the user of the wrapped backend."""
         return self.inner.effective_uid()  # type: ignore[no-any-return]
 
     def close(self, directory: Any) -> None:
+        """Release a directory through the wrapped backend."""
         self.inner.close(directory)
 
 
@@ -167,6 +178,7 @@ def inject(inner: Any, target: str, wanted: str, nth: int, error: OSError) -> Fa
     seen = 0
 
     def hook(op: str, name: str) -> OSError | None:
+        """Fail the chosen call of the chosen operation; let every other call through."""
         nonlocal seen
         if op == target and (not wanted or name == wanted):
             seen += 1
@@ -343,6 +355,7 @@ def test_vanishing_entries_are_skipped(backend: Any, tmp_path: Path) -> None:
     root = tree(tmp_path, ["a.tmp", "gone.tmp", "sub/"])
 
     def hook(op: str, name: str) -> OSError | None:
+        """Remove gone.tmp and sub just before this process looks at them."""
         if op == "stat_at" and name == "gone.tmp" and (root / "gone.tmp").exists():
             (root / "gone.tmp").unlink()
         if op == "open_dir_at" and name == "sub" and (root / "sub").exists():
@@ -357,6 +370,7 @@ def test_removals_by_others_are_tolerated(backend: Any, tmp_path: Path) -> None:
     root = tree(tmp_path, ["a.tmp", "b.tmp"])
 
     def hook(op: str, name: str) -> OSError | None:
+        """Remove b.tmp, then the target, just before this process does."""
         if op == "unlink" and name == "b.tmp":
             (root / "b.tmp").unlink(missing_ok=True)
         if op == "rmdir" and name == "t" and root.exists():
@@ -373,6 +387,7 @@ def test_newcomers(backend: Any, tmp_path: Path) -> None:
     staged: list[bool] = []
 
     def junk(op: str, name: str) -> OSError | None:
+        """Write a .DS_Store just before the first attempt to remove the target."""
         if op == "rmdir" and name == "t" and not staged:
             staged.append(True)
             (root / ".DS_Store").write_bytes(b"")
@@ -384,6 +399,7 @@ def test_newcomers(backend: Any, tmp_path: Path) -> None:
     root2 = tree(tmp_path / "2", ["a.tmp"])
 
     def other(op: str, name: str) -> OSError | None:
+        """Write a file that is not junk just before the target is removed."""
         if op == "rmdir" and name == "t":
             (root2 / "new.py").write_bytes(b"")
         return None
@@ -398,6 +414,7 @@ def test_newcomers(backend: Any, tmp_path: Path) -> None:
     root3 = tree(tmp_path / "3", [])
 
     def plain(op: str, name: str) -> OSError | None:
+        """Write a file that is not junk before anything has been removed."""
         if op == "rmdir" and name == "t":
             (root3 / "new.py").write_bytes(b"")
         return None
@@ -412,6 +429,7 @@ def test_persistently_non_empty_directories_give_up(backend: Any, tmp_path: Path
     attempts = 0
 
     def hook(op: str, _name: str) -> OSError | None:
+        """Count each attempt to remove a directory, and refuse it as not empty."""
         nonlocal attempts
         if op == "rmdir":
             attempts += 1
@@ -430,10 +448,13 @@ def test_persistently_non_empty_directories_give_up(backend: Any, tmp_path: Path
     lists = 0
 
     def relist_fails(op: str, _name: str) -> OSError | None:
+        """Refuse every rmdir as not empty, and fail the relisting that follows."""
         nonlocal lists
         if op == "rmdir":
             return OSError(errno.EEXIST, "File exists")
         if op == "list":
+            # Phase 1 and phase 2 each list the target once; the third listing is the
+            # relisting after the refused rmdir, and it fails.
             lists += 1
             if lists == 3:
                 return denied()
@@ -446,6 +467,10 @@ def test_persistently_non_empty_directories_give_up(backend: Any, tmp_path: Path
 @pytest.mark.parametrize(
     ("op", "name", "nth", "expected"),
     [
+        # Each row: the operation, the name it concerns (empty for any), which call of
+        # it fails (from 1), and the entry the error must name ("" for the target,
+        # ".." for its parent). The first writability check is the parent's, the
+        # second the target's, the third sub's; entries are taken in byte order.
         ("stat_at", "a.tmp", 1, "a.tmp"),
         ("open_dir_at", "sub", 1, "sub"),
         ("list", "", 2, "sub"),
@@ -471,6 +496,9 @@ def test_check_phase_failures(
 @pytest.mark.parametrize(
     ("op", "name", "nth"),
     [
+        # The parent cannot be opened or read; the target cannot be read or opened
+        # (the second open is phase 2's, after the whole tree was checked); the
+        # reopened target cannot be read. All before anything is removed.
         ("open_dir", "", 1),
         ("stat_dir", "", 1),
         ("stat_at", "t", 1),
@@ -523,6 +551,7 @@ def alter(backend: Any, target: str, wanted: str, change: Callable[[Meta], Meta]
     """Alter the metadata of ``wanted`` returned by ``target``."""
 
     def meta_hook(op: str, name: str, meta: Meta) -> Meta:
+        """Apply the change to the metadata of the chosen entry only."""
         return change(meta) if op == target and name == wanted else meta
 
     return Faulty(backend, meta_hook=meta_hook)
@@ -589,6 +618,7 @@ def test_staged_metadata(backend: Any, tmp_path: Path) -> None:
         root = tree(tmp_path / "s", ["a.tmp"])
 
         def sticky(op: str, name: str, meta: Meta) -> Meta:
+            """Stage a sticky target owned by one stranger, and a.tmp owned by another."""
             if op == "stat_at" and name == "a.tmp":
                 return dataclasses.replace(meta, owner=2**31 - 2)
             if op == "stat_at" and name == "t":
@@ -667,6 +697,9 @@ def test_devices_are_recognised(backend: Any) -> None:
 def test_unwritable_subdirectories(tmp_path: Path) -> None:
     """The descriptor backend refuses up front; the path backend stops part-way."""
     root = tree(tmp_path, ["a.tmp", "sub/", "sub/b.tmp"])
+    # sub becomes read-only. The descriptor backend asks the kernel beforehand
+    # (faccessat) and refuses up front; the path backend cannot ask, so it removes
+    # a.tmp first and then stops, which is why its result is Incomplete.
     (root / "sub").chmod(0o555)
     try:
         with pytest.raises(JunkCleanerIOError) as fd:
@@ -683,6 +716,8 @@ def test_unwritable_subdirectories(tmp_path: Path) -> None:
 def test_immutable_files_are_predicted(backend: Any, tmp_path: Path) -> None:
     """A file locked with chflags is predicted to be refused; nothing is removed."""
     root = tree(tmp_path, ["a.tmp", "b.tmp"])
+    # chflags uchg makes b.tmp immutable; both backends read st_flags on macOS
+    # and refuse before removing a.tmp. The flag is cleared in "finally".
     subprocess.run(["chflags", "uchg", str(root / "b.tmp")], check=True)  # noqa: S603, S607
     try:
         with pytest.raises(JunkCleanerIOError):
@@ -695,6 +730,9 @@ def test_immutable_files_are_predicted(backend: Any, tmp_path: Path) -> None:
 @pytest.mark.skipif(not Path("/dev/fd").is_dir(), reason="needs /dev/fd to count descriptors")
 def test_no_descriptor_leaks(tmp_path: Path) -> None:
     """Every path through the descriptor backend closes what it opened."""
+    # Count this process's open descriptors, run removals that fail at every
+    # stage (refused, failing in phase 1, stopping in phase 2) and one that
+    # succeeds, twenty times over, and count again: any leak would show.
     before = len(os.listdir("/dev/fd"))
     for index in range(20):
         base = tmp_path / str(index)
@@ -723,6 +761,8 @@ def test_meta_on_each_platform() -> None:
     assert (linux.device, linux.owner, linux.immutable) == (3, 501, False)
 
     class Flagged:
+        """A stand-in stat result carrying macOS flags and Windows attributes."""
+
         st_mode = stat.S_IFREG
         st_dev = 1
         st_uid = 501
@@ -739,6 +779,8 @@ def test_meta_on_each_platform() -> None:
     )
 
     class ReadOnlyDirectory(Flagged):
+        """The same stand-in, for a directory."""
+
         st_mode = stat.S_IFDIR
 
     assert not _meta_of(ReadOnlyDirectory(), "win32").immutable  # type: ignore[arg-type]
@@ -865,6 +907,7 @@ def test_junk_directory_newcomers_are_removed(backend: Any, tmp_path: Path) -> N
     staged: list[bool] = []
 
     def hook(op: str, name: str) -> OSError | None:
+        """Write a file with an arbitrary name into @eaDir just before it is removed."""
         if op == "rmdir" and name == "@eaDir" and not staged:
             staged.append(True)
             (root / "@eaDir" / "SYNOINDEX_MEDIA_INFO").write_bytes(b"")

@@ -50,7 +50,12 @@ pub(crate) struct PortableBackend;
 
 /// Converts the metadata of the standard library into [`Meta`].
 fn meta_of(metadata: &fs::Metadata) -> Meta {
+    // The same classification of kinds as is_junk uses (links first, then
+    // Windows reparse points, then the rest).
     let kind = FileKind::of(metadata);
+    // On Unix the standard library exposes the device, the owner and the
+    // mode bits, so mount points and sticky directories are detected exactly
+    // as the descriptor backend detects them (S_ISVTX is 0o1000).
     #[cfg(unix)]
     let (device, owner, sticky) = {
         use std::os::unix::fs::MetadataExt;
@@ -60,6 +65,8 @@ fn meta_of(metadata: &fs::Metadata) -> Meta {
             metadata.mode() & 0o1000 != 0,
         )
     };
+    // Elsewhere none of the three is available from the standard library;
+    // None makes the device and sticky checks pass rather than guess.
     #[cfg(not(unix))]
     let (device, owner, sticky) = (None, None, false);
     #[cfg(target_os = "macos")]
@@ -72,6 +79,8 @@ fn meta_of(metadata: &fs::Metadata) -> Meta {
     // A read-only Windows file cannot be deleted.
     #[cfg(windows)]
     let immutable = kind == FileKind::RegularFile && metadata.permissions().readonly();
+    // Linux keeps its immutable attribute out of stat, so it cannot be
+    // predicted here; a refusal then surfaces when the removal is attempted.
     #[cfg(not(any(target_os = "macos", windows)))]
     let immutable = false;
     Meta {
@@ -87,6 +96,8 @@ impl Backend for PortableBackend {
     type Dir = PathBuf;
 
     fn open_dir(&self, path: &Path) -> io::Result<PathBuf> {
+        // "Opening" a directory is checking it is one; fs::metadata follows
+        // links, as opening the parent should.
         if fs::metadata(path)?.is_dir() {
             Ok(path.to_path_buf())
         } else {
@@ -96,6 +107,10 @@ impl Backend for PortableBackend {
 
     fn open_dir_at(&self, dir: &PathBuf, name: &OsStr) -> io::Result<PathBuf> {
         let path = dir.join(name);
+        // symlink_metadata does not follow the last component, so a link (or
+        // a Windows junction) is refused rather than entered. Unlike the
+        // descriptor backend, nothing can stop a component *above* this one
+        // from being swapped for a link afterwards; see the module docs.
         if FileKind::of(&fs::symlink_metadata(&path)?) == FileKind::Directory {
             Ok(path)
         } else {
@@ -104,6 +119,7 @@ impl Backend for PortableBackend {
     }
 
     fn stat_at(&self, dir: &PathBuf, name: &OsStr) -> io::Result<Meta> {
+        // lstat: the entry itself, never what a link points to.
         Ok(meta_of(&fs::symlink_metadata(dir.join(name))?))
     }
 
@@ -112,16 +128,22 @@ impl Backend for PortableBackend {
     }
 
     fn list(&self, dir: &PathBuf) -> io::Result<Vec<OsString>> {
+        // read_dir never yields "." or ".."; the first failing entry fails
+        // the whole listing (collect stops at the first Err).
         fs::read_dir(dir)?
             .map(|entry| entry.map(|entry| entry.file_name()))
             .collect()
     }
 
     fn unlink_at(&self, dir: &PathBuf, name: &OsStr) -> io::Result<()> {
+        // remove_file never removes a directory, and removes a link rather
+        // than its target.
         fs::remove_file(dir.join(name))
     }
 
     fn rmdir_at(&self, dir: &PathBuf, name: &OsStr) -> io::Result<()> {
+        // remove_dir (not remove_dir_all): it refuses a directory that is not
+        // empty, the last line of defence against a late arrival.
         fs::remove_dir(dir.join(name))
     }
 

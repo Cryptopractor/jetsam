@@ -54,6 +54,7 @@ fn files(dir: &Path, names: &[&str]) {
 #[test]
 fn empty_directory_is_removed() {
     let (_guard, root) = fresh();
+    // One directory (the target itself) and no files.
     let outcome = remove_empty_dir(&root, false).expect("removed");
     assert_eq!(
         outcome,
@@ -69,6 +70,7 @@ fn empty_directory_is_removed() {
 #[test]
 fn tmp_files_only_is_removed() {
     let (_guard, root) = fresh();
+    // Extensions match in any ASCII case: b.TMP is as much junk as a.tmp.
     files(&root, &["a.tmp", "b.TMP", "c.tmp"]);
     assert_eq!(
         remove_empty_dir(&root, false)
@@ -83,6 +85,8 @@ fn tmp_files_only_is_removed() {
 #[test]
 fn python_file_blocks_removal() {
     let (_guard, root) = fresh();
+    // One junk file beside the offender: the refusal must leave it in place,
+    // because nothing is removed unless everything can be.
     files(&root, &["a.tmp", "script.py"]);
     match remove_empty_dir(&root, false) {
         Err(JetsamError::ContainsNonJunk { path, reason }) => {
@@ -99,6 +103,7 @@ fn python_file_blocks_removal() {
 fn nested_junk_is_removed_recursively() {
     let (_guard, root) = fresh();
     fs::create_dir_all(root.join("a/b")).expect("create directories");
+    // Three levels, each with one junk file: three directories, three files.
     files(&root, &["x.tmp", "a/.DS_Store", "a/b/Thumbs.db"]);
     let outcome = remove_empty_dir(&root, true).expect("removed");
     assert_eq!((outcome.directories_removed, outcome.files_removed), (3, 3));
@@ -111,6 +116,8 @@ fn nested_junk_is_removed_recursively() {
 fn nested_non_junk_removes_nothing() {
     let (_guard, root) = fresh();
     fs::create_dir_all(root.join("a/b")).expect("create directories");
+    // The offender is two levels down. The whole tree is checked before
+    // anything is removed, so even x.tmp at the top must survive.
     files(&root, &["x.tmp", "a/.DS_Store", "a/b/notes.txt"]);
     assert!(matches!(
         remove_empty_dir(&root, true),
@@ -128,6 +135,7 @@ fn nested_non_junk_removes_nothing() {
 #[test]
 fn subdirectory_blocks_flat_removal() {
     let (_guard, root) = fresh();
+    // Even an empty subdirectory blocks a removal that is not recursive.
     fs::create_dir(root.join("sub")).expect("create a subdirectory");
     assert!(matches!(
         remove_empty_dir(&root, false),
@@ -143,6 +151,7 @@ fn subdirectory_blocks_flat_removal() {
 #[test]
 fn missing_path_is_not_found() {
     let (_guard, root) = fresh();
+    // The error carries the path exactly as it was given.
     let missing = root.join("absent");
     assert!(
         matches!(remove_empty_dir(&missing, true), Err(JetsamError::NotFound(path)) if path == missing)
@@ -155,6 +164,7 @@ fn file_is_not_a_directory() {
     let (_guard, root) = fresh();
     files(&root, &["a.tmp"]);
     assert!(matches!(
+        // A regular file, however junk its name, is not a directory to remove.
         remove_empty_dir(root.join("a.tmp"), false),
         Err(JetsamError::NotADirectory {
             kind: FileKind::RegularFile,
@@ -167,6 +177,7 @@ fn file_is_not_a_directory() {
 #[test]
 fn unsafe_junk_blocks_removal() {
     let (_guard, root) = fresh();
+    // Listed, but unsafe: the message must name the rule and say why.
     files(&root, &["Cargo.lock"]);
     let error = remove_empty_dir(&root, false).expect_err("refused");
     assert!(
@@ -184,6 +195,8 @@ fn check_changes_nothing() {
     let (_guard, root) = fresh();
     fs::create_dir(root.join("a")).expect("create a directory");
     files(&root, &["x.tmp", "a/y.tmp"]);
+    // The counts are those a removal would report, and nothing changes; the
+    // same tree without recursion is refused, because of the subdirectory.
     let outcome = check_removable(&root, true).expect("removable");
     assert_eq!(outcome.to_string(), "2 directories, 2 files");
     assert!(root.join("a/y.tmp").exists());

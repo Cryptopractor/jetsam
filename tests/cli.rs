@@ -24,6 +24,11 @@
  * ************************************************************************* */
 
 //! Integration tests of the command-line programs.
+//!
+//! Each test runs the real, built program (cargo builds it for the tests,
+//! instrumented when coverage is measured) in a fresh temporary directory,
+//! and checks three things a script relies on: the exit status, standard
+//! output and standard error.
 
 #![cfg(feature = "cli")]
 
@@ -38,6 +43,8 @@ use tempfile::TempDir;
 /// sets another.
 fn program(name: &str) -> Command {
     let mut command = Command::cargo_bin(name).expect("the program is built");
+    // LC_ALL overrides every other locale variable, so the expected counts
+    // ("1,234 files") do not depend on the machine the tests run on.
     command.env("LC_ALL", "en_GB.UTF-8");
     command
 }
@@ -45,6 +52,8 @@ fn program(name: &str) -> Command {
 /// A temporary directory with an empty directory `t` inside.
 fn fresh() -> (TempDir, PathBuf) {
     let guard = tempfile::tempdir().expect("a temporary directory");
+    // The tree lives one level down, so removing it leaves the temporary
+    // directory itself for the guard to clean up.
     let root = guard.path().join("t");
     fs::create_dir(&root).expect("create t");
     (guard, root)
@@ -56,6 +65,8 @@ fn junk_file_is_true() {
     let (_guard, root) = fresh();
     let file = root.join("a.tmp");
     fs::write(&file, b"").expect("create a file");
+    // "true" on standard output and status 0: the two signals a script
+    // can test, by reading the output or by `if is-junk-file ...`.
     program("is-junk-file")
         .arg(&file)
         .assert()
@@ -69,6 +80,7 @@ fn other_file_is_false() {
     let (_guard, root) = fresh();
     let file = root.join("main.py");
     fs::write(&file, b"").expect("create a file");
+    // A definite "no" is status 1 with "false", distinct from errors (2).
     program("is-junk-file")
         .arg(&file)
         .assert()
@@ -81,6 +93,7 @@ fn other_file_is_false() {
 fn missing_file_is_an_error() {
     let (_guard, root) = fresh();
     program("is-junk-file")
+        // Nothing on standard output: a missing path has no verdict.
         .arg(root.join("absent.tmp"))
         .assert()
         .code(2)
@@ -94,6 +107,7 @@ fn missing_file_is_an_error() {
 #[test]
 fn directory_is_an_error() {
     let (_guard, root) = fresh();
+    // A directory is a usage mistake for is-junk-file, so an error, not "false".
     program("is-junk-file").arg(&root).assert().code(2).stderr(
         predicate::str::contains("not a regular file")
             .and(predicate::str::contains("is a directory")),
@@ -104,6 +118,9 @@ fn directory_is_an_error() {
 #[test]
 fn explain_names_the_rule() {
     let (_guard, root) = fresh();
+    // One file of each verdict: safe by extension, unsafe by extension, safe
+    // by exact name, and unlisted. Each prints the verdict, then one line of
+    // explanation.
     for (name, status, second_line) in [
         ("a.tmp", 0, "extension \"tmp\", temp, safe to delete: "),
         (
@@ -137,6 +154,7 @@ fn explain_names_the_rule() {
 #[test]
 fn explain_resolves_companions() {
     let (_guard, root) = fresh();
+    // First the companion alone: its file is gone, so it is junk.
     let companion = root.join("._photo.jpg");
     fs::write(&companion, b"").expect("create a file");
     program("is-junk-file")
@@ -147,6 +165,8 @@ fn explain_resolves_companions() {
         .stdout(predicate::str::starts_with(
             "true\npattern \"._*\", os-metadata, safe to delete: ",
         ));
+    // Then with photo.jpg beside it: the companion now holds the metadata
+    // of a file that is kept, so it is kept too.
     fs::write(root.join("photo.jpg"), b"").expect("create a file");
     program("is-junk-file")
         .arg("--explain")
@@ -161,6 +181,8 @@ fn explain_resolves_companions() {
 /// -v and --version print the version, the licence and the disclaimer.
 #[test]
 fn version_prints_the_licence() {
+    // Both programs, both spellings: the version line, then the licence
+    // and the warranty disclaimer, as every program of the project prints.
     for name in ["is-junk-file", "remove-empty-dir"] {
         for flag in ["-v", "--version"] {
             program(name).arg(flag).assert().code(0).stdout(
@@ -175,6 +197,8 @@ fn version_prints_the_licence() {
 /// -h and --help print the usage, the version and the licence.
 #[test]
 fn help_prints_usage_and_licence() {
+    // The help names -v for the version (not clap's default -V) and ends
+    // with the licence.
     for name in ["is-junk-file", "remove-empty-dir"] {
         for flag in ["-h", "--help"] {
             program(name).arg(flag).assert().code(0).stdout(
@@ -189,6 +213,7 @@ fn help_prints_usage_and_licence() {
 /// A usage error exits with 2.
 #[test]
 fn usage_errors_exit_with_two() {
+    // No path at all, and an unknown option: clap reports both, status 2.
     program("is-junk-file").assert().code(2);
     program("remove-empty-dir")
         .arg("--bogus")
@@ -201,6 +226,7 @@ fn usage_errors_exit_with_two() {
 #[test]
 fn empty_directory_is_removed() {
     let (_guard, root) = fresh();
+    // The singular "directory" and the plural "files" (zero is plural).
     program("remove-empty-dir")
         .arg(&root)
         .assert()
@@ -215,6 +241,8 @@ fn empty_directory_is_removed() {
 fn non_junk_is_refused() {
     let (_guard, root) = fresh();
     fs::write(root.join("a.tmp"), b"").expect("create a file");
+    // One junk file and one that is not: the refusal must name keep.txt
+    // and leave a.tmp where it was.
     fs::write(root.join("keep.txt"), b"").expect("create a file");
     program("remove-empty-dir")
         .arg(&root)
@@ -225,6 +253,7 @@ fn non_junk_is_refused() {
             predicate::str::starts_with("remove-empty-dir: not removed: found non-junk entry")
                 .and(predicate::str::contains("keep.txt")),
         );
+    // Nothing was removed, not even the junk.
     assert!(root.join("a.tmp").exists());
 }
 
@@ -233,6 +262,8 @@ fn non_junk_is_refused() {
 fn bad_targets_exit_with_two() {
     let (_guard, root) = fresh();
     program("remove-empty-dir")
+        // A path that does not exist, then a file: neither can be removed as a
+        // directory, and both are errors (2) rather than refusals (1).
         .arg(root.join("absent"))
         .assert()
         .code(2)
@@ -250,6 +281,7 @@ fn bad_targets_exit_with_two() {
 #[test]
 fn recursion_is_optional() {
     let (_guard, root) = fresh();
+    // A subdirectory holding only junk: refused without -r, removed with it.
     fs::create_dir(root.join("sub")).expect("create a directory");
     fs::write(root.join("sub").join("Thumbs.db"), b"").expect("create a file");
     program("remove-empty-dir")
@@ -272,6 +304,8 @@ fn dry_run_removes_nothing() {
     let (_guard, root) = fresh();
     fs::write(root.join("a.tmp"), b"").expect("create a file");
     program("remove-empty-dir")
+        // The dry run reports the same counts a removal would, then the junk
+        // is checked to be still there.
         .args(["--dry-run", "--recursive"])
         .arg(&root)
         .assert()
@@ -288,6 +322,7 @@ fn counts_follow_the_locale() {
         ("de_DE.UTF-8", "would remove 1 directory, 1.234 files\n"),
     ] {
         let (_guard, root) = fresh();
+        // 1,234 empty junk files: the smallest count that shows a separator.
         for index in 0..1_234 {
             fs::write(root.join(format!("{index}.tmp")), b"").expect("create a file");
         }

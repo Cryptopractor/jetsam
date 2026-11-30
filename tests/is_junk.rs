@@ -48,6 +48,7 @@ fn scratch() -> TempDir {
 #[test]
 fn tmp_file_is_junk() {
     let dir = scratch();
+    // The extension "tmp" is listed as safe.
     assert!(is_junk_file(touch(dir.path(), "report.tmp")));
 }
 
@@ -55,6 +56,7 @@ fn tmp_file_is_junk() {
 #[test]
 fn python_file_is_not_junk() {
     let dir = scratch();
+    // "py" is not listed: the file is unlisted, not junk.
     let path = touch(dir.path(), "script.py");
     assert!(!is_junk_file(&path));
     assert!(matches!(classify(&path), Ok(NameVerdict::Unlisted)));
@@ -78,6 +80,7 @@ fn pdf_is_not_junk() {
 #[test]
 fn missing_path_is_not_junk() {
     let dir = scratch();
+    // A junk name is not enough: nothing exists at the path.
     let path = dir.path().join("absent.tmp");
     assert!(!is_junk_file(&path));
     assert!(matches!(classify(&path), Err(JetsamError::NotFound(p)) if p == path));
@@ -88,6 +91,7 @@ fn missing_path_is_not_junk() {
 #[test]
 fn directory_is_not_junk() {
     let dir = scratch();
+    // A directory named like junk is still a directory, never a junk file.
     let sub = dir.path().join("cache.tmp");
     fs::create_dir(&sub).expect("create a directory");
     assert!(!is_junk_file(&sub));
@@ -105,6 +109,7 @@ fn directory_is_not_junk() {
 #[test]
 fn extension_case_is_ignored() {
     let dir = scratch();
+    // Only ASCII letters are folded, which is all an extension can hold.
     for name in ["upper.TMP", "mixed.Tmp", "lower.tmp"] {
         assert!(is_junk_file(touch(dir.path(), name)), "{name}");
     }
@@ -126,6 +131,7 @@ fn filename_case_matters() {
 #[test]
 fn unsafe_rules_are_not_junk() {
     let dir = scratch();
+    // "lock" is listed but unsafe: committed lockfiles must never be junk.
     let path = touch(dir.path(), "Cargo.lock");
     assert!(!is_junk_file(&path));
     let verdict = classify(&path).expect("a regular file");
@@ -137,6 +143,8 @@ fn unsafe_rules_are_not_junk() {
 #[test]
 fn dotfiles_and_extensionless_files() {
     let dir = scratch();
+    // ".tmp" has no extension (its only dot is its first character);
+    // ".cache.tmp" has "tmp"; "README" and "trailing." have none.
     assert!(!is_junk_file(touch(dir.path(), ".tmp")));
     assert!(is_junk_file(touch(dir.path(), ".cache.tmp")));
     assert!(!is_junk_file(touch(dir.path(), "README")));
@@ -147,6 +155,7 @@ fn dotfiles_and_extensionless_files() {
 #[test]
 fn path_through_a_file_does_not_exist() {
     let dir = scratch();
+    // A file cannot have children: the path cannot exist.
     let file = touch(dir.path(), "plain.tmp");
     assert!(matches!(
         classify(file.join("child.tmp")),
@@ -185,6 +194,8 @@ mod unix {
     #[test]
     fn symlinks_are_never_junk() {
         let dir = scratch();
+        // A link to junk, a dangling link and a link to a directory: all links,
+        // none junk, none followed.
         let target = touch(dir.path(), "target.tmp");
         let link = dir.path().join("link.tmp");
         symlink(&target, &link).expect("create a symbolic link");
@@ -243,6 +254,8 @@ mod unix {
     #[test]
     fn special_files_are_never_junk() {
         let dir = scratch();
+        // Special files carry junk names here on purpose: the name never decides
+        // for anything that is not a regular file.
         let fifo = dir.path().join("pipe.tmp");
         let status = Command::new("mkfifo")
             .arg(&fifo)
@@ -307,6 +320,7 @@ mod unix {
         let locked = dir.path().join("locked");
         fs::create_dir(&locked).expect("create a directory");
         let inside = touch(&locked, "inside.tmp");
+        // Without search permission on its folder, the file cannot be examined.
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod 000");
         // The superuser ignores permissions; the assertion only holds for
         // an ordinary user.
@@ -330,6 +344,7 @@ mod unix {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
         let dir = scratch();
+        // Bytes 0xFF 0xFE are not UTF-8; the extension is still found and matched.
         let path = dir.path().join(OsStr::from_bytes(b"\xff\xfe.tmp"));
         fs::write(&path, b"").expect("create a file with a non-UTF-8 name");
         assert!(is_junk_file(&path));
