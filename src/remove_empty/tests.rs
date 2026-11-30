@@ -725,14 +725,7 @@ fn staged_metadata<B: Backend + Copy>(backend: B) {
 
     // A subdirectory on another device is a mount point, never crossed.
     let (_guard, root) = tree(&["sub/"]);
-    let result = run(
-        &alter(backend, Op::StatAt, "sub", |meta| {
-            meta.device = Some(u64::MAX);
-        }),
-        &root,
-        true,
-        true,
-    );
+    let result = run(&on_another_device(backend, "sub"), &root, true, true);
     assert!(matches!(
         result,
         Err(JetsamError::ContainsNonJunk {
@@ -743,14 +736,7 @@ fn staged_metadata<B: Backend + Copy>(backend: B) {
 
     // The target itself on another device than its parent is refused.
     let (_guard, root) = tree(&[]);
-    let result = run(
-        &alter(backend, Op::StatAt, "t", |meta| {
-            meta.device = Some(u64::MAX);
-        }),
-        &root,
-        true,
-        true,
-    );
+    let result = run(&on_another_device(backend, "t"), &root, true, true);
     assert!(
         matches!(&result, Err(JetsamError::Io { source, .. }) if source.kind() == io::ErrorKind::ResourceBusy),
         "{result:?}"
@@ -845,9 +831,13 @@ both_backends!(
 );
 
 /// Alters, in the metadata that `stat_at` returns for `wanted`, the device,
-/// as if it were the mount point of another file system.
+/// as if it were the mount point of another file system. Every other status
+/// is given a device too, as Unix and the Windows backend give one and the
+/// path-based backend on Windows does not: without one, nothing could
+/// differ from the staged device.
 fn on_another_device<B: Backend>(backend: B, wanted: &'static str) -> Faulty<B> {
     Faulty::new(backend).meta(move |op, name, mut meta| {
+        meta.device = Some(meta.device.unwrap_or(1));
         if op == Op::StatAt && name == wanted {
             meta.device = Some(u64::MAX);
         }
