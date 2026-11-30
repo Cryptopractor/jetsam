@@ -177,7 +177,7 @@ def _explain(reason: NonJunkReason, rule: Rule | None, kind: FileKind | None) ->
                 "whose metadata it holds"
             )
         if reason is NonJunkReason.INSIDE_UNSAFE:
-            text = f"it lies inside a directory that {rule} lists as not safe to delete"
+            text = f"it lies inside a directory listed as not safe to delete ({rule})"
             return f"{text}: {rule.note}" if rule.note else text
     if reason is NonJunkReason.NOT_REGULAR:
         return f"it is a {kind}, and only regular files are junk"

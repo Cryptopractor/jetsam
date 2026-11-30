@@ -1459,7 +1459,7 @@ mod tests {
         let text = render_error(&inside, comma);
         assert!(
             text.starts_with(
-                "found non-junk entry 'V/.Trashes/501': it lies inside a directory that directory name \".Trashes\" lists as not safe to delete: "
+                "found non-junk entry 'V/.Trashes/501': it lies inside a directory listed as not safe to delete (directory name \".Trashes\"): "
             ),
             "{text}"
         );

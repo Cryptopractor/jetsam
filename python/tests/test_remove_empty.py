@@ -1542,13 +1542,13 @@ def test_exceptions_carry_their_details(tmp_path: Path) -> None:
     assert trashes is not None
     inside = ContainsNonJunkError("p", NonJunkReason.INSIDE_UNSAFE, rule=trashes)
     assert str(inside).endswith(
-        'it lies inside a directory that directory name ".Trashes" lists as not safe to '
-        f"delete: {trashes.note}"
+        'it lies inside a directory listed as not safe to delete (directory name ".Trashes"): '
+        f"{trashes.note}"
     )
     bare = ContainsNonJunkError(
         "p", NonJunkReason.INSIDE_UNSAFE, rule=dataclasses.replace(trashes, note=None)
     )
-    assert str(bare).endswith('directory name ".Trashes" lists as not safe to delete')
+    assert str(bare).endswith('listed as not safe to delete (directory name ".Trashes")')
     stopped = IncompleteRemovalError(RemoveOutcome(1, 2))
     assert str(stopped) == "removal stopped after removing 1 directory, 2 files"
     not_directory = NotADirectoryError(str(tmp_path), FileKind.SYMLINK)

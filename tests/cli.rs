@@ -440,7 +440,7 @@ fn unsafe_folders_are_refused_around_the_target() {
         .assert()
         .code(1)
         .stderr(predicate::str::contains(
-            "it lies inside a directory that directory name \".Trashes\" lists as not safe to delete: ",
+            "it lies inside a directory listed as not safe to delete (directory name \".Trashes\"): ",
         ));
     assert!(inside.exists());
 }

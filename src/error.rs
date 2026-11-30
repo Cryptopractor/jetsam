@@ -105,11 +105,11 @@ impl fmt::Display for NonJunkReason {
             Self::InsideUnsafe(rule) => match rule.note {
                 Some(note) => write!(
                     formatter,
-                    "it lies inside a directory that {rule} lists as not safe to delete: {note}"
+                    "it lies inside a directory listed as not safe to delete ({rule}): {note}"
                 ),
                 None => write!(
                     formatter,
-                    "it lies inside a directory that {rule} lists as not safe to delete"
+                    "it lies inside a directory listed as not safe to delete ({rule})"
                 ),
             },
         }
