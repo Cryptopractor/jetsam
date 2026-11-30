@@ -997,6 +997,25 @@ mod tests {
         assert!(!same(None, None));
     }
 
+    /// Only a refusal of the system is a predicted refusal: an answer it
+    /// cannot give (the entry has gone, the question is not supported) is
+    /// not. Linux never refuses beforehand, so this is tested directly.
+    #[test]
+    fn only_refusals_are_predicted() {
+        let path = Path::new("d/x.temp");
+        assert!(deletion_denied(path, Ok(())).is_ok());
+        for unanswered in [io::ErrorKind::NotFound, io::ErrorKind::Unsupported] {
+            assert!(deletion_denied(path, Err(io::Error::from(unanswered))).is_ok());
+        }
+        let refused = deletion_denied(path, Err(io::Error::from(io::ErrorKind::PermissionDenied)))
+            .expect_err("a refusal");
+        assert!(
+            matches!(&refused, JetsamError::Io { path: shown, source }
+                if shown == path && source.kind() == io::ErrorKind::PermissionDenied),
+            "{refused:?}"
+        );
+    }
+
     /// Both spellings of "not empty" are recognised, and nothing else is.
     #[test]
     fn not_empty_errors_are_recognised() {

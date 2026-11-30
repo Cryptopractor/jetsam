@@ -166,55 +166,98 @@ pub enum FileKind {
     Other,
 }
 
+/// The kind of a Windows object, from what its metadata says of it: whether
+/// it is a symbolic link (the standard library and cap-std call a reparse
+/// point whose tag is a name surrogate, a junction included, a symbolic
+/// link), its attributes, and whether it is a directory or a file.
+///
+/// A link is a link before it is anything else; any other reparse point (a
+/// cloud placeholder, a deduplicated file) is a reparse point whatever else
+/// it claims to be, never entered and never junk; then a directory; then a
+/// file. The standard library calls everything that is neither a directory
+/// nor a link a file, so the last arm is reached only through cap-std, which
+/// tells a character device or a pipe apart through an open handle: nothing
+/// a tree on disk holds, and never junk.
+///
+/// Written once, for [`FileKind::of`] and for the Windows backend, and
+/// compiled wherever the tests run, so that every arm is tested on every
+/// platform (no test runner holds a placeholder or a device to stage).
+#[cfg(any(windows, test))]
+pub(crate) const fn windows_kind(
+    symlink: bool,
+    attributes: u32,
+    directory: bool,
+    file: bool,
+) -> FileKind {
+    /// `FILE_ATTRIBUTE_REPARSE_POINT` of `winnt.h`.
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    if symlink {
+        FileKind::Symlink
+    } else if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        FileKind::ReparsePoint
+    } else if directory {
+        FileKind::Directory
+    } else if file {
+        FileKind::RegularFile
+    } else {
+        FileKind::Other
+    }
+}
+
 impl FileKind {
     /// The kind of the object that `metadata` (from
     /// [`fs::symlink_metadata`]) describes.
     #[must_use]
     pub fn of(metadata: &fs::Metadata) -> Self {
         let file_type = metadata.file_type();
-        // A link is a link before it is anything else: its target is never
-        // looked at.
-        if file_type.is_symlink() {
-            return Self::Symlink;
-        }
-        // On Windows, junctions and cloud placeholders are reparse points
-        // that the standard library may report as directories or files;
-        // they are never entered and never junk.
+        // On Windows the attributes decide, in the one function that the
+        // Windows backend uses too: junctions and cloud placeholders are
+        // reparse points that the standard library may report as
+        // directories or files; they are never entered and never junk.
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;
-            /// The Windows attribute of a reparse point.
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Self::ReparsePoint;
+            windows_kind(
+                file_type.is_symlink(),
+                metadata.file_attributes(),
+                file_type.is_dir(),
+                file_type.is_file(),
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            // A link is a link before it is anything else: its target is
+            // never looked at.
+            if file_type.is_symlink() {
+                return Self::Symlink;
             }
-        }
-        if file_type.is_dir() {
-            return Self::Directory;
-        }
-        if file_type.is_file() {
-            return Self::RegularFile;
-        }
-        // The special files of Unix, in a table: the first test that holds
-        // names the kind. Only exotic objects (union-mount whiteouts), which
-        // no ordinary user can create, pass none of them, and are Other.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileTypeExt;
-            let special = [
-                (file_type.is_fifo(), Self::Fifo),
-                (file_type.is_socket(), Self::Socket),
-                (file_type.is_char_device(), Self::CharDevice),
-                (file_type.is_block_device(), Self::BlockDevice),
-            ];
-            special
-                .iter()
-                .find(|(holds, _)| *holds)
-                .map_or(Self::Other, |&(_, kind)| kind)
-        }
-        #[cfg(not(unix))]
-        {
-            Self::Other
+            if file_type.is_dir() {
+                return Self::Directory;
+            }
+            if file_type.is_file() {
+                return Self::RegularFile;
+            }
+            // The special files of Unix, in a table: the first test that holds
+            // names the kind. Only exotic objects (union-mount whiteouts), which
+            // no ordinary user can create, pass none of them, and are Other.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                let special = [
+                    (file_type.is_fifo(), Self::Fifo),
+                    (file_type.is_socket(), Self::Socket),
+                    (file_type.is_char_device(), Self::CharDevice),
+                    (file_type.is_block_device(), Self::BlockDevice),
+                ];
+                special
+                    .iter()
+                    .find(|(holds, _)| *holds)
+                    .map_or(Self::Other, |&(_, kind)| kind)
+            }
+            #[cfg(not(unix))]
+            {
+                Self::Other
+            }
         }
     }
 
@@ -496,15 +539,7 @@ fn resolve_companion_with(
         // Present but unreadable: the companion is kept, as nothing can be
         // known about the file it describes.
         Err(_) => return kept,
-        Ok(metadata) => match FileKind::of(&metadata) {
-            // A regular file that is junk itself (its own companion or
-            // describer settled in turn) makes its companion junk too.
-            FileKind::RegularFile => classify(&own).is_ok_and(NameVerdict::is_junk),
-            // The metadata of a junk folder or of a describer folder is no
-            // more worth keeping than the folder.
-            FileKind::Directory => disposable_by_name(target, FileKind::Directory),
-            _ => false,
-        },
+        Ok(metadata) => accompanied_disposable(&own, target, FileKind::of(&metadata)),
     };
     // The file found must be stored under exactly the name the companion
     // implies: on a case-insensitive volume "._desktop.ini" finds
@@ -516,6 +551,20 @@ fn resolve_companion_with(
     }
 }
 
+/// Whether the file that a companion accompanies, found at `own` under the
+/// name `target` and of kind `kind`, lets the companion go: a regular file
+/// only if it is junk itself (its own companion or describer settled in
+/// turn), a folder only if it is a junk or a describer folder, whose
+/// metadata is no more worth keeping than the folder; anything else (a
+/// link, a reparse point, a special file) never.
+fn accompanied_disposable(own: &Path, target: &[u8], kind: FileKind) -> bool {
+    match kind {
+        FileKind::RegularFile => classify(own).is_ok_and(NameVerdict::is_junk),
+        FileKind::Directory => disposable_by_name(target, FileKind::Directory),
+        _ => false,
+    }
+}
+
 /// Resolves a describer verdict for the file at `path` by listing its
 /// folder: the describer is junk if every other entry is another
 /// describer, a junk regular file, a junk directory, or a companion that
@@ -523,8 +572,19 @@ fn resolve_companion_with(
 /// whose metadata (Finder comments, resource forks, extended attributes)
 /// may exist nowhere else.
 fn resolve_describer(path: &Path, rule: &'static Rule) -> NameVerdict {
+    resolve_describer_with(path, rule, listing)
+}
+
+/// [`resolve_describer`], listing the folder with `list` (the tests pass a
+/// failing one: a folder that cannot be listed while a file in it can be
+/// examined is staged only with POSIX permissions).
+fn resolve_describer_with(
+    path: &Path,
+    rule: &'static Rule,
+    list: impl Fn(&Path) -> Option<Vec<(Vec<u8>, FileKind)>>,
+) -> NameVerdict {
     let kept = NameVerdict::Describer(rule);
-    let Some(entries) = listing(folder_of(path)) else {
+    let Some(entries) = list(folder_of(path)) else {
         return kept;
     };
     let own = path.file_name().unwrap_or_default().as_encoded_bytes();
@@ -592,26 +652,36 @@ pub fn classify(path: impl AsRef<Path>) -> Result<NameVerdict> {
     let metadata = fs::symlink_metadata(path).map_err(|cause| lstat_error(path, cause))?;
     match FileKind::of(&metadata) {
         FileKind::RegularFile => {
-            // On Windows the stored name may be unknowable; the file is then
-            // kept. Elsewhere a regular file always has a last component.
+            // On Windows the stored name may be unknowable (see
+            // judged_name). Elsewhere a regular file always has a last
+            // component, and it is the name stored.
             #[cfg(windows)]
-            let Some(name) = judged_name(path) else {
-                return Ok(NameVerdict::Unlisted);
-            };
+            let name = judged_name(path);
             #[cfg(not(windows))]
-            let name = path.file_name().unwrap_or_default().to_owned();
-            // Settling looks beside the file under the name it is judged by.
-            let path = path.with_file_name(&name);
-            Ok(match classify_name(&name) {
-                NameVerdict::Companion(rule) => resolve_companion(&path, rule),
-                NameVerdict::Describer(rule) => resolve_describer(&path, rule),
-                verdict => verdict,
-            })
+            let name = Some(path.file_name().unwrap_or_default().to_owned());
+            Ok(classify_stored(path, name.as_deref()))
         }
         kind => Err(JetsamError::NotAFile {
             path: path.to_path_buf(),
             kind,
         }),
+    }
+}
+
+/// Classifies the regular file at `path` by `name`, the name the file
+/// system stores for it, settling a companion or a describer by looking
+/// beside it under that name. `None`, a stored name that cannot be known,
+/// keeps the file (the safe outcome).
+fn classify_stored(path: &Path, name: Option<&OsStr>) -> NameVerdict {
+    let Some(name) = name else {
+        return NameVerdict::Unlisted;
+    };
+    // Settling looks beside the file under the name it is judged by.
+    let path = path.with_file_name(name);
+    match classify_name(name) {
+        NameVerdict::Companion(rule) => resolve_companion(&path, rule),
+        NameVerdict::Describer(rule) => resolve_describer(&path, rule),
+        verdict => verdict,
     }
 }
 
@@ -784,6 +854,101 @@ mod tests {
             collect_listing([Ok(here)].into_iter()),
             Some(vec![(b"here".to_vec(), FileKind::Directory)])
         );
+    }
+
+    /// The kinds of Windows objects are decided in order: a link before
+    /// anything else, any other reparse point before what it claims to be,
+    /// then a directory, then a file; what is neither is something else.
+    #[test]
+    fn windows_kinds_are_decided_in_order() {
+        const REPARSE: u32 = 0x0000_0400;
+        const DIRECTORY: u32 = 0x0000_0010;
+        const ARCHIVE: u32 = 0x0000_0020;
+        let cases = [
+            ((true, REPARSE | DIRECTORY, true, false), FileKind::Symlink),
+            ((true, REPARSE | ARCHIVE, false, true), FileKind::Symlink),
+            (
+                (false, REPARSE | DIRECTORY, true, false),
+                FileKind::ReparsePoint,
+            ),
+            (
+                (false, REPARSE | ARCHIVE, false, true),
+                FileKind::ReparsePoint,
+            ),
+            ((false, DIRECTORY, true, false), FileKind::Directory),
+            ((false, ARCHIVE, false, true), FileKind::RegularFile),
+            ((false, 0, false, false), FileKind::Other),
+        ];
+        for ((symlink, attributes, directory, file), kind) in cases {
+            assert_eq!(
+                windows_kind(symlink, attributes, directory, file),
+                kind,
+                "{symlink} {attributes:#x} {directory} {file}"
+            );
+        }
+    }
+
+    /// Only a junk file, or a junk or describer folder, lets its companion
+    /// go; a link, a reparse point or a special file never does.
+    #[test]
+    fn only_junk_targets_release_companions() {
+        let guard = tempfile::tempdir().expect("a temporary directory");
+        let junk = guard.path().join("a.temp");
+        let kept = guard.path().join("notes.txt");
+        fs::write(&junk, b"").expect("create a junk file");
+        fs::write(&kept, b"").expect("create a file");
+        assert!(accompanied_disposable(
+            &junk,
+            b"a.temp",
+            FileKind::RegularFile
+        ));
+        assert!(!accompanied_disposable(
+            &kept,
+            b"notes.txt",
+            FileKind::RegularFile
+        ));
+        let folder = Path::new("d/__pycache__");
+        assert!(accompanied_disposable(
+            folder,
+            b"__pycache__",
+            FileKind::Directory
+        ));
+        let photos = Path::new("d/Photos");
+        assert!(!accompanied_disposable(
+            photos,
+            b"Photos",
+            FileKind::Directory
+        ));
+        for kind in [
+            FileKind::Symlink,
+            FileKind::ReparsePoint,
+            FileKind::Fifo,
+            FileKind::Socket,
+            FileKind::CharDevice,
+            FileKind::BlockDevice,
+            FileKind::Other,
+        ] {
+            assert!(!accompanied_disposable(&junk, b"a.temp", kind), "{kind:?}");
+        }
+    }
+
+    /// A describer is kept when its folder cannot be listed, on every
+    /// platform (the test below stages it with POSIX permissions).
+    #[test]
+    fn describers_are_kept_when_listings_fail() {
+        let rule = classify_name(".DS_Store").rule().expect("a describer rule");
+        assert!(rule.describer);
+        let verdict = resolve_describer_with(Path::new("d/.DS_Store"), rule, |_| None);
+        assert_eq!(verdict, NameVerdict::Describer(rule));
+    }
+
+    /// A file whose stored name cannot be known is kept, whatever the name
+    /// it was reached by; a name that is known is judged as usual.
+    #[test]
+    fn files_of_unknowable_names_are_kept() {
+        let path = Path::new("d/a.temp");
+        assert_eq!(classify_stored(path, None), NameVerdict::Unlisted);
+        assert!(classify_stored(path, Some(OsStr::new("a.temp"))).is_junk());
     }
 
     /// A companion whose file is there but cannot be examined is kept.

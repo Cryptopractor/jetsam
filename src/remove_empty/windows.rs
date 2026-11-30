@@ -194,7 +194,7 @@ use cap_fs_ext::MetadataExt as _;
 use cap_std::fs::{Dir, File, Metadata, MetadataExt as _, OpenOptions, OpenOptionsExt as _};
 
 use super::backend::{Backend, Meta};
-use crate::is_junk::FileKind;
+use crate::is_junk::{FileKind, windows_kind};
 
 /// The backend that works through open directory handles on Windows.
 #[derive(Debug, Clone, Copy, Default)]
@@ -223,8 +223,6 @@ const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
 /// `FILE_ATTRIBUTE_DIRECTORY` of `winnt.h`.
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
-/// `FILE_ATTRIBUTE_REPARSE_POINT` of `winnt.h`.
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
 /// The access with which a directory is held open: listing its entries and
 /// reading its attributes and identity.
@@ -268,26 +266,17 @@ fn single_name(name: &OsStr) -> io::Result<&OsStr> {
     Ok(name)
 }
 
-/// The kind of the object that `metadata` describes, decided exactly as
-/// [`FileKind::of`] decides it from the standard library's metadata of the
-/// same object (cap-std's file type is the standard library's): a reparse
-/// point whose tag is a name surrogate (a junction or a symbolic link) is a
-/// [`FileKind::Symlink`]; any other reparse point is a
-/// [`FileKind::ReparsePoint`]; then a directory; then a regular file.
+/// The kind of the object that `metadata` describes, decided by the same
+/// function as [`FileKind::of`] (cap-std's file type is the standard
+/// library's, except that it can tell a character device or a pipe apart
+/// through an open handle).
 fn kind_of(metadata: &Metadata) -> FileKind {
-    if metadata.file_type().is_symlink() {
-        FileKind::Symlink
-    } else if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        FileKind::ReparsePoint
-    } else if metadata.is_dir() {
-        FileKind::Directory
-    } else if metadata.is_file() {
-        FileKind::RegularFile
-    } else {
-        // A character device or a pipe, which cap-std tells apart through
-        // the open handle; nothing a tree on disk holds.
-        FileKind::Other
-    }
+    windows_kind(
+        metadata.file_type().is_symlink(),
+        metadata.file_attributes(),
+        metadata.is_dir(),
+        metadata.is_file(),
+    )
 }
 
 /// The [`Meta`] of an object examined as an entry of its directory, whose
@@ -515,25 +504,10 @@ impl Backend for WindowsBackend {
         // if an entry arrives before the close, is kept at the close without
         // a word: hence the look below.
         delete_opened(opened, true)?;
-        match dir.symlink_metadata(name) {
-            // Gone.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            // Marked for deletion, waiting for the last handle to it (the
-            // walk's own) to close: cap-std reports STATUS_DELETE_PENDING as
-            // access denied. If it were denied for another reason and still
-            // there, its parent would refuse its own removal.
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(()),
-            Err(error) => Err(error),
-            // The same directory, still there and not marked: it was not
-            // empty at the close.
-            Ok(now) if (now.dev(), now.ino()) == identity => Err(io::Error::new(
-                io::ErrorKind::DirectoryNotEmpty,
-                "it was not empty when it was to be deleted",
-            )),
-            // Something else has taken the name; the directory that was
-            // checked went.
-            Ok(_) => Ok(()),
-        }
+        after_removal(
+            dir.symlink_metadata(name).map(|now| (now.dev(), now.ino())),
+            identity,
+        )
     }
 
     fn check_writable(&self, _dir: &Dir) -> io::Result<()> {
@@ -568,6 +542,33 @@ impl Backend for WindowsBackend {
     }
 }
 
+/// Judges the look taken at a directory's name after its deletion was asked
+/// for (see `rmdir_at`): `look` is the identity of what holds the name now,
+/// or why nothing could be read, and `identity` that of the directory
+/// deleted. In a function of its own so that every outcome is tested,
+/// including those no test can stage on a live file system.
+fn after_removal(look: io::Result<(u64, u64)>, identity: (u64, u64)) -> io::Result<()> {
+    match look {
+        // Gone.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        // Marked for deletion, waiting for the last handle to it (the
+        // walk's own) to close: cap-std reports STATUS_DELETE_PENDING as
+        // access denied. If it were denied for another reason and still
+        // there, its parent would refuse its own removal.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+        Err(error) => Err(error),
+        // The same directory, still there and not marked: it was not empty
+        // at the close.
+        Ok(now) if now == identity => Err(io::Error::new(
+            io::ErrorKind::DirectoryNotEmpty,
+            "it was not empty when it was to be deleted",
+        )),
+        // Something else has taken the name; the directory that was checked
+        // went.
+        Ok(_) => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Tests of the pieces of the Windows backend that the scenarios of
@@ -587,6 +588,25 @@ mod tests {
         for accepted in ["a.temp", "...", ".DS_Store", "@eaDir", "x.", "y "] {
             assert!(single_name(OsStr::new(accepted)).is_ok(), "{accepted:?}");
         }
+    }
+
+    /// After a directory's deletion, what holds its name decides: nothing,
+    /// or the directory pending deletion, is success; the same directory
+    /// still there was not empty; another in its place means the one
+    /// checked went; any other failure is reported as it is.
+    #[test]
+    fn removals_are_judged_by_what_holds_the_name() {
+        let identity = (7, 42);
+        let gone = io::Error::from(io::ErrorKind::NotFound);
+        assert!(after_removal(Err(gone), identity).is_ok());
+        let pending = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert!(after_removal(Err(pending), identity).is_ok());
+        let failed = io::Error::from(io::ErrorKind::InvalidData);
+        let error = after_removal(Err(failed), identity).expect_err("reported");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let kept = after_removal(Ok(identity), identity).expect_err("not empty");
+        assert_eq!(kept.kind(), io::ErrorKind::DirectoryNotEmpty);
+        assert!(after_removal(Ok((7, 43)), identity).is_ok());
     }
 
     /// The deletion reaches the object that was opened, not the name: a

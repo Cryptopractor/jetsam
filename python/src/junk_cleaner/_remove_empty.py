@@ -333,7 +333,7 @@ _DELETE_AT: Final = (
 _DELETE_BY_PATH: Final = sys.platform == "darwin" and os.access in os.supports_follow_symlinks
 
 
-def _denied() -> PermissionError:  # pragma: not windows
+def _denied() -> PermissionError:  # pragma: macos only
     """The error of a deletion that the system says it will refuse."""
     return PermissionError(errno.EACCES, os.strerror(errno.EACCES))
 
