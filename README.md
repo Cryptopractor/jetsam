@@ -629,7 +629,7 @@ decisions taken in review (`decisions.toml`) and the head of the file
 |----------|------------|----------------|
 | macOS    | tested (Apple silicon): every test, every gate | tested (Apple silicon): every test, 100% coverage |
 | Linux    | tested by the pipeline (Ubuntu): every test | tested by the pipeline on Python 3.11 to 3.14 |
-| Windows  | tested by the pipeline (x86-64); handle-based backend | tested by the pipeline; path-based, with the gap described under Known limitations |
+| Windows  | tested on Windows 11 (ARM64, NTFS, Defender on): every test, the C2 attack included, and by the pipeline (x86-64); handle-based backend | tested by the pipeline; path-based, with the gap described under Known limitations |
 
 The pipeline runs every Rust test on Linux, macOS and Windows with Rust 1.89
 and the current stable Rust, and every Python test on the three systems
