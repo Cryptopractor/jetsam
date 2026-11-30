@@ -48,7 +48,31 @@ include = [
     "/tests/**/*.rs",
 ]
 
+# The binaries are declared explicitly below, with the feature they need.
+autobins = false
+
+[lib]
+name = "jetsam"
+path = "src/lib.rs"
+
+[[bin]]
+name = "is-junk-file"
+path = "src/bin/is-junk-file.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "remove-empty-dir"
+path = "src/bin/remove-empty-dir.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+# The command-line programs. A library user who does not want them, nor the
+# argument parser they bring, turns this off with default-features = false.
+cli = ["dep:clap"]
+
 [dependencies]
+clap = { version = "4.6.10", features = ["derive"], optional = true }
 thiserror = "2.0.21"
 
 # Directory-handle system calls (openat, fstatat, unlinkat) for the removal
@@ -63,6 +87,8 @@ serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.3"
 
 [dev-dependencies]
+assert_cmd = "2.2.2"
+predicates = "3.1.4"
 # The unit tests of src/schema.rs compile the same module as the build script.
 serde = { version = "1.0.229", features = ["derive"] }
 tempfile = "3.27.0"

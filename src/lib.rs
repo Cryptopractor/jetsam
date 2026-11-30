@@ -44,6 +44,9 @@
 //! [`is_junk_file`] asks the same question of a file on disk, where only a
 //! regular file can be junk and symbolic links are never followed.
 
+#[cfg(feature = "cli")]
+#[doc(hidden)]
+pub mod cli;
 pub mod data;
 mod error;
 mod is_junk;
