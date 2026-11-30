@@ -29,7 +29,7 @@
 //!
 //! A name is compared, as the bytes the operating system stores (so a name
 //! that is not valid UTF-8 is still classified), with the rules of
-//! [`data`](crate::data), most specific first:
+//! [`data`], most specific first:
 //!
 //! 1. an exact **file-name** rule;
 //! 2. the **pattern** rules: if any matching pattern is not safe, it
@@ -267,6 +267,22 @@ pub(crate) fn classify_bytes(name: &[u8]) -> NameVerdict {
 /// Classifies a file name (the last component of a path, not a path) by
 /// the rules alone, without looking at the file system.
 ///
+/// The name is compared, as the bytes the operating system stores (so a
+/// name that is not valid UTF-8 is still classified), with the rules of
+/// [`data`], most specific first:
+///
+/// 1. an exact **file-name** rule;
+/// 2. the **pattern** rules: if any matching pattern is not safe, it
+///    decides; otherwise the first matching pattern in the data decides;
+/// 3. the **extension** rule for the text after the last dot, compared
+///    case-insensitively for ASCII letters only. A name has no extension
+///    when it has no dot, when its only dot is its first character
+///    (`.profile`), or when it ends with a dot (`name.`).
+///
+/// A safe rule makes the name [`Junk`](NameVerdict::Junk), an unsafe rule
+/// [`Unsafe`](NameVerdict::Unsafe), and no rule
+/// [`Unlisted`](NameVerdict::Unlisted).
+///
 /// ```
 /// use jetsam::{classify_name, NameVerdict};
 ///
@@ -325,11 +341,10 @@ pub fn classify(path: impl AsRef<Path>) -> Result<NameVerdict> {
 /// deleted.
 ///
 /// A file is junk if it is a regular file (not a symbolic link, directory
-/// or special file) and its name is junk by the rules of
-/// [`data`](crate::data) (see [the module documentation](self) for how a
-/// name is decided). A path that does not exist, cannot be examined, or
-/// names anything but a regular file is not junk; [`classify`] tells these
-/// cases apart.
+/// or special file) and its name is junk by the rules of [`data`] (see
+/// [`classify_name`] for how a name is decided). A path that does not
+/// exist, cannot be examined, or names anything but a regular file is not
+/// junk; [`classify`] tells these cases apart.
 #[must_use]
 pub fn is_junk_file(path: impl AsRef<Path>) -> bool {
     classify(path).is_ok_and(NameVerdict::is_junk)

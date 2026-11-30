@@ -1,0 +1,344 @@
+#!/usr/bin/env sh
+#
+# ***************************************************************************
+# jetsam — detect junk and temporary files by name, and remove directory trees
+# that contain nothing else
+#
+# sync-data: copies the canonical data of the repository into the Python
+# package and validates it with both implementations.
+#
+# Authors: Chris Morrison
+#
+# Copyright (C) 2026 Xanagobe Development Operations
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see https://www.gnu.org/licenses/.
+# ***************************************************************************
+#
+# -----------------------------------------------------------------------------
+# Behaviour summary
+#
+#   The canonical data lives in data/ at the root of the repository. The Rust
+#   crate compiles it in from there (its build script validates it). The
+#   Python package cannot reach outside its own folder once it is built, so
+#   it ships byte-identical copies, which this script maintains:
+#
+#     data/extensions.toml   -> python/src/junk_cleaner/data/extensions.toml
+#     data/filenames.toml    -> python/src/junk_cleaner/data/filenames.toml
+#     data/conformance.toml  -> python/tests/conformance.toml
+#     LICENSE                -> python/LICENSE
+#
+#   0. Before anything is changed, the options and the prerequisites are
+#      checked: python3 (3.11 or later, for tomllib), cargo, a SHA-512 tool,
+#      and the layout of the repository. The script refuses to run as root.
+#   1. The three canonical TOML files are parsed with Python's tomllib, so
+#      that a syntax error is reported plainly.
+#   2. The versions of the crate (Cargo.toml) and of the package
+#      (junk_cleaner.__version__) must be equal.
+#   3. The Rust crate is checked (cargo check), which runs its build script:
+#      the schema is validated exactly as a build of the crate validates it,
+#      before anything is copied, so data that fails is never propagated.
+#   4. Each copy is compared with its source by SHA-512. A copy that differs
+#      is replaced atomically (a temporary file in the same folder, then a
+#      rename). The copies are generated from data/, and git keeps their
+#      history, so the old copy is not kept elsewhere.
+#   5. The Python package is imported from python/src, which validates the
+#      copies by the same schema, and the sizes of its tables are reported.
+#
+#   With --check nothing is changed: the run fails with status 3 if any copy
+#   is out of date. With --dry-run nothing is changed either: the run reports
+#   what it would copy and succeeds. (cargo may still update its build cache
+#   in target/, which is not part of the repository.)
+#
+# Exit status:
+#   0  done: the copies are current and the data is valid
+#   1  usage error: an unknown option, or two that contradict each other
+#   2  failure: a prerequisite is missing, the data is invalid, the versions
+#      differ, or a step failed
+#   3  with --check only: a copy is out of date (nothing was changed)
+# -----------------------------------------------------------------------------
+
+set -eu
+# pipefail is part of POSIX.1-2024; the dash of older Debian releases lacks
+# it, so it is enabled where the shell supports it.
+# shellcheck disable=SC3040 # Guarded: enabled only where the shell has it.
+if (set -o pipefail) 2>/dev/null
+then
+    set -o pipefail
+fi
+
+script_name='sync-data'
+script_version='1.0.0'
+
+# The temporary file of a copy in progress, removed if the run stops.
+temporary=''
+
+# usage: print how to call the script.
+usage() {
+    cat <<EOF
+Usage: ${script_name} [--check | --dry-run]
+
+Copy the canonical data in data/ (and the licence) into the Python package,
+and validate the data with the Rust build script and the Python package.
+
+Options:
+  --check        Change nothing; fail with status 3 if a copy is out of date.
+  -n, --dry-run  Change nothing; report what would be copied.
+  -h, --help     Show this help, the version and the licence, and exit.
+  -v, --version  Show the version and the licence, and exit.
+
+Exit status: 0 done, 1 usage error, 2 failure, 3 out of date (--check).
+EOF
+}
+
+# version: print the version and the licence.
+version() {
+    cat <<EOF
+${script_name} ${script_version} (jetsam)
+Copyright (C) 2026 Xanagobe Development Operations
+Licence GPLv3+: GNU GPL version 3 or later <https://www.gnu.org/licenses/gpl.html>.
+This is free software: you are free to change and redistribute it.
+There is NO WARRANTY, to the extent permitted by law.
+EOF
+}
+
+# log MESSAGE: print a progress line, stamped in ISO 8601, to standard error.
+log() {
+    stamp="$(date '+%Y-%m-%dT%H:%M:%S' || true)"
+    printf '%s %s\n' "${stamp}" "$*" >&2
+}
+
+# fail MESSAGE: report a failure and stop with status 2.
+fail() {
+    log "error: $*"
+    exit 2
+}
+
+# cleanup: remove the temporary file of an interrupted copy.
+cleanup() {
+    if [ -n "${temporary}" ] && [ -f "${temporary}" ]
+    then
+        rm -f -- "${temporary}"
+    fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 129' HUP
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
+# --- Options -----------------------------------------------------------------
+
+mode='sync'
+while [ "$#" -gt 0 ]
+do
+    case "$1" in
+        --check)
+            if [ "${mode}" = 'dry-run' ]
+            then
+                { printf '%s: --check and --dry-run contradict each other\n\n' "${script_name}"; usage; } >&2
+                exit 1
+            fi
+            mode='check'
+            ;;
+        -n|--dry-run)
+            if [ "${mode}" = 'check' ]
+            then
+                { printf '%s: --check and --dry-run contradict each other\n\n' "${script_name}"; usage; } >&2
+                exit 1
+            fi
+            mode='dry-run'
+            ;;
+        -h|--help)
+            usage
+            printf '\n'
+            version
+            exit 0
+            ;;
+        -v|--version)
+            version
+            exit 0
+            ;;
+        *)
+            { printf '%s: unknown option: %s\n\n' "${script_name}" "$1"; usage; } >&2
+            exit 1
+            ;;
+    esac
+    shift
+done
+
+# --- Prerequisites -----------------------------------------------------------
+
+user_id="$(id -u)"
+if [ "${user_id}" -eq 0 ]
+then
+    fail "do not run ${script_name} as root: it only touches files of the repository"
+fi
+
+# The repository is the parent of the folder holding this script, wherever
+# the script is called from.
+script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)"
+root="$(dirname -- "${script_dir}")"
+for required in Cargo.toml LICENSE data/extensions.toml data/filenames.toml data/conformance.toml python/src/junk_cleaner/__init__.py
+do
+    if [ ! -f "${root}/${required}" ]
+    then
+        fail "not a jetsam repository: ${root}/${required} is missing"
+    fi
+done
+
+for program in python3 cargo cmp mktemp
+do
+    if ! command -v "${program}" >/dev/null 2>&1
+    then
+        fail "${program} is required but not installed (MacPorts: port install python312 rust; Debian: apt install python3 cargo diffutils coreutils)"
+    fi
+done
+if ! python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 11))'
+then
+    found="$(python3 -V 2>&1 || true)"
+    fail "python3 must be version 3.11 or later (for tomllib); found ${found}"
+fi
+
+# sha512 FILE: print the SHA-512 of FILE in hexadecimal, with whichever tool
+# the system has.
+if command -v sha512sum >/dev/null 2>&1
+then
+    sha512() { sha512sum -- "$1" | cut -d ' ' -f 1; }
+elif command -v shasum >/dev/null 2>&1
+then
+    sha512() { shasum -a 512 -- "$1" | cut -d ' ' -f 1; }
+elif command -v openssl >/dev/null 2>&1
+then
+    sha512() { openssl dgst -sha512 -r "$1" | cut -d ' ' -f 1; }
+else
+    fail "a SHA-512 tool is required (sha512sum, shasum or openssl)"
+fi
+
+log "${script_name} ${script_version}: ${mode} in ${root}"
+
+# --- 1. Syntax of the canonical data ---------------------------------------
+
+python3 -I -B - "${root}/data/extensions.toml" "${root}/data/filenames.toml" "${root}/data/conformance.toml" <<'EOF' || fail "the canonical data is not valid TOML"
+import sys
+import tomllib
+
+for path in sys.argv[1:]:
+    try:
+        with open(path, "rb") as stream:
+            tomllib.load(stream)
+    except tomllib.TOMLDecodeError as error:
+        sys.exit(f"{path}: {error}")
+EOF
+log 'the canonical data parses as TOML'
+
+# --- 2. Versions ---------------------------------------------------------------
+
+crate_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' "${root}/Cargo.toml" | head -n 1)"
+package_version="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "${root}/python/src/junk_cleaner/__init__.py" | head -n 1)"
+if [ -z "${crate_version}" ] || [ "${crate_version}" != "${package_version}" ]
+then
+    fail "the versions differ: the crate is '${crate_version}', the Python package '${package_version}'"
+fi
+log "the crate and the package are both version ${crate_version}"
+
+# --- 3. The Rust build script: no copy is made of data it rejects -----------
+
+if ! cargo check --quiet --lib --manifest-path "${root}/Cargo.toml"
+then
+    fail "the Rust build script rejected the data (see its message above)"
+fi
+log 'the Rust build script accepts the data'
+
+# --- 4. Copies -------------------------------------------------------------------
+
+stale=0
+while read -r source target
+do
+    target_path="${root}/${target}"
+    # Each digest is taken on its own, so that a failing tool stops the run
+    # instead of yielding two empty strings that compare equal.
+    # The status of sha512 is checked explicitly (which suspends set -e
+    # inside it), and an empty digest is refused as well, because without
+    # pipefail a failing tool shows only as missing output.
+    # shellcheck disable=SC2310 # The status is checked explicitly here.
+    source_digest="$(sha512 "${root}/${source}")" || fail "cannot take the SHA-512 of ${source}"
+    [ -n "${source_digest}" ] || fail "empty SHA-512 for ${source}"
+    target_digest=''
+    if [ -f "${target_path}" ]
+    then
+        # shellcheck disable=SC2310 # The status is checked explicitly here.
+        target_digest="$(sha512 "${target_path}")" || fail "cannot take the SHA-512 of ${target}"
+        [ -n "${target_digest}" ] || fail "empty SHA-512 for ${target}"
+    fi
+    if [ "${source_digest}" = "${target_digest}" ]
+    then
+        log "current: ${target}"
+        continue
+    fi
+    stale=$((stale + 1))
+    case "${mode}" in
+        check)
+            log "out of date: ${target} differs from ${source}"
+            ;;
+        dry-run)
+            log "would copy: ${source} -> ${target}"
+            ;;
+        sync)
+            temporary="$(mktemp "$(dirname -- "${target_path}")/.${script_name}.XXXXXX")"
+            cp -- "${root}/${source}" "${temporary}"
+            chmod 644 "${temporary}"
+            mv -f -- "${temporary}" "${target_path}"
+            temporary=''
+            if ! cmp -s -- "${root}/${source}" "${target_path}"
+            then
+                fail "the copy of ${source} to ${target} does not match after writing"
+            fi
+            log "copied: ${source} -> ${target}"
+            ;;
+        *)
+            fail "internal error: unknown mode '${mode}'"
+            ;;
+    esac
+done <<EOF
+data/extensions.toml python/src/junk_cleaner/data/extensions.toml
+data/filenames.toml python/src/junk_cleaner/data/filenames.toml
+data/conformance.toml python/tests/conformance.toml
+LICENSE python/LICENSE
+EOF
+
+# --- 5. The Python package -------------------------------------------------------------
+
+if [ "${mode}" != 'sync' ] && [ "${stale}" -gt 0 ]
+then
+    log 'the Python package was not validated: its copies are out of date'
+else
+    tables="$(python3 -I -B -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import junk_cleaner
+print(len(junk_cleaner.extensions()), "extensions,", len(junk_cleaner.filenames()), "file names,", len(junk_cleaner.patterns()), "patterns")
+' "${root}/python/src")" || fail "the Python package rejected the data (see its message above)"
+    log "the Python package accepts the data: ${tables}"
+fi
+
+if [ "${stale}" -gt 0 ] && [ "${mode}" = 'check' ]
+then
+    if [ "${stale}" -eq 1 ]
+    then
+        log "1 copy is out of date; run ${script_name} to update it"
+    else
+        log "${stale} copies are out of date; run ${script_name} to update them"
+    fi
+    exit 3
+fi
+log 'done'
