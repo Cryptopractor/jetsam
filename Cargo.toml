@@ -42,11 +42,24 @@ include = [
     "/Cargo.lock",
     "/LICENSE",
     "/README.md",
+    "/build.rs",
+    "/data/*.toml",
     "/src/**/*.rs",
     "/tests/**/*.rs",
 ]
 
 [dependencies]
+
+# The data files are parsed and validated at build time only; the library
+# itself carries static tables and depends on neither crate.
+[build-dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"
+
+[dev-dependencies]
+# The unit tests of src/schema.rs compile the same module as the build script.
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"
 
 [lints.rust]
 # Every item, public or private, is documented (see also the Clippy lint

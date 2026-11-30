@@ -29,3 +29,10 @@
 //!
 //! The crate is being assembled step by step; its public interface appears
 //! in the commits that follow the scaffold.
+
+pub mod data;
+
+/// The schema of the data files, shared with the build script; compiled
+/// into the library only for its tests.
+#[cfg(test)]
+mod schema;

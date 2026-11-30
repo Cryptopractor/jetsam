@@ -1,0 +1,399 @@
+/* ***************************************************************************
+ * jetsam — detect junk and temporary files by name, and remove directory
+ * trees that contain nothing else
+ *
+ * The canonical junk data compiled into the crate: the rule types, and the
+ * tables that build.rs generates from data/extensions.toml and
+ * data/filenames.toml.
+ *
+ * Authors: Chris Morrison
+ *
+ * Copyright (C) 2026 Xanagobe Development Operations
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see https://www.gnu.org/licenses/.
+ * ************************************************************************* */
+
+//! The canonical junk data, compiled into the crate.
+//!
+//! The data lives in `data/extensions.toml` and `data/filenames.toml` at the
+//! root of the repository, shared with the Python package `junk-cleaner`.
+//! The build script validates it and turns it into static tables, so the
+//! crate parses nothing at run time and allocates nothing to look a rule up.
+//!
+//! There are three kinds of [`Rule`]:
+//!
+//! - **extension** rules, matched case-insensitively (ASCII only) against
+//!   the text after the last dot of a name;
+//! - **file-name** rules, matched exactly and case-sensitively against the
+//!   whole name;
+//! - **pattern** rules, matched case-sensitively against the whole name, in
+//!   which `*` stands for any run of characters, including none.
+//!
+//! Every rule says whether a matching file is [`safe`](Rule::safe) to delete
+//! automatically. A rule is safe only if deleting such a file, while the
+//! program that made it is not running, can neither destroy data that
+//! exists nowhere else nor stop a program from working, and no widely used
+//! program gives the same name to files that would fail that test. Rules
+//! that are not safe are kept in the data, with the reason in their
+//! [`note`](Rule::note), so that the classification can explain itself.
+
+use std::fmt;
+use std::str::FromStr;
+
+/// What kind of junk a rule describes.
+///
+/// The category describes the meaning that put the rule in the data, even
+/// where that meaning is not the most common one (which is then the reason
+/// the rule is not safe).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum Category {
+    /// Temporary and scratch files, and logs.
+    Temp,
+    /// Backup copies of other files.
+    Backup,
+    /// Caches, thumbnails and indexes that are rebuilt automatically.
+    Cache,
+    /// Lock and owner files that mark a file or resource as in use.
+    Lock,
+    /// Crash dumps and error reports.
+    Crash,
+    /// Housekeeping files of an operating system or its file manager.
+    OsMetadata,
+    /// Incomplete downloads.
+    Download,
+    /// Intermediate files of compilers and development tools.
+    BuildArtifact,
+}
+
+impl Category {
+    /// Every category, in the order of the documentation.
+    pub const ALL: [Self; 8] = [
+        Self::Temp,
+        Self::Backup,
+        Self::Cache,
+        Self::Lock,
+        Self::Crash,
+        Self::OsMetadata,
+        Self::Download,
+        Self::BuildArtifact,
+    ];
+
+    /// The name of the category as written in the data files, such as
+    /// `"os-metadata"`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Temp => "temp",
+            Self::Backup => "backup",
+            Self::Cache => "cache",
+            Self::Lock => "lock",
+            Self::Crash => "crash",
+            Self::OsMetadata => "os-metadata",
+            Self::Download => "download",
+            Self::BuildArtifact => "build-artifact",
+        }
+    }
+}
+
+impl fmt::Display for Category {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// The error returned when parsing a [`Category`] from an unknown name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownCategory(
+    /// The name that is not a category.
+    pub String,
+);
+
+impl fmt::Display for UnknownCategory {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "unknown category {:?}", self.0)
+    }
+}
+
+impl std::error::Error for UnknownCategory {}
+
+impl FromStr for Category {
+    type Err = UnknownCategory;
+
+    /// Parses the name of a category as written in the data files.
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|category| category.as_str() == name)
+            .ok_or_else(|| UnknownCategory(name.to_owned()))
+    }
+}
+
+/// Which part of a name a rule matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum RuleKind {
+    /// The text after the last dot, compared case-insensitively.
+    Extension,
+    /// The whole name, compared exactly.
+    Filename,
+    /// The whole name, compared with a pattern in which `*` stands for any
+    /// run of characters.
+    Pattern,
+}
+
+impl RuleKind {
+    /// The name of the kind, as used in the conformance tests and in
+    /// explanations: `"extension"`, `"filename"` or `"pattern"`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Extension => "extension",
+            Self::Filename => "filename",
+            Self::Pattern => "pattern",
+        }
+    }
+}
+
+impl fmt::Display for RuleKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// One rule of the canonical data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Rule {
+    /// Which part of a name the rule matches.
+    pub kind: RuleKind,
+    /// The extension (lower case, without its dot), the exact file name, or
+    /// the pattern.
+    pub key: &'static str,
+    /// What kind of junk the rule describes.
+    pub category: Category,
+    /// Whether a file matching the rule may be deleted automatically.
+    pub safe: bool,
+    /// Why the rule exists and, for a rule that is not safe, why not.
+    pub note: Option<&'static str>,
+}
+
+impl fmt::Display for Rule {
+    /// Describes the rule briefly, such as `extension "tmp"` or
+    /// `file name ".DS_Store"`.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.kind {
+            RuleKind::Extension => "extension",
+            RuleKind::Filename => "file name",
+            RuleKind::Pattern => "pattern",
+        };
+        write!(formatter, "{kind} {:?}", self.key)
+    }
+}
+
+/// The tables generated by the build script from the data files.
+mod generated {
+    use super::{Category, Rule, RuleKind};
+
+    include!(concat!(env!("OUT_DIR"), "/junk_data.rs"));
+}
+
+/// Every extension rule, sorted bytewise by extension.
+#[must_use]
+pub fn extensions() -> &'static [Rule] {
+    &generated::EXTENSIONS
+}
+
+/// Every exact file-name rule, sorted bytewise by name.
+#[must_use]
+pub fn filenames() -> &'static [Rule] {
+    &generated::FILENAMES
+}
+
+/// Every pattern rule, in the order of the data file. When two patterns
+/// match a name, the order decides which is reported (see
+/// [`classify_name`](crate::classify_name)).
+#[must_use]
+pub fn patterns() -> &'static [Rule] {
+    &generated::PATTERNS
+}
+
+/// Looks up the rule for an extension, given without its dot. The lookup is
+/// case-insensitive for ASCII letters, and finds nothing for an extension
+/// with any other character outside the data's alphabet.
+///
+/// ```
+/// let rule = jetsam::data::find_extension("TMP").expect("tmp is listed");
+/// assert_eq!(rule.key, "tmp");
+/// assert!(jetsam::data::find_extension("rs").is_none());
+/// ```
+#[must_use]
+pub fn find_extension(ext: &str) -> Option<&'static Rule> {
+    find_extension_bytes(ext.as_bytes())
+}
+
+/// Looks up the rule for an extension given as the bytes of a name, as
+/// [`find_extension`] does, without allocating.
+pub(crate) fn find_extension_bytes(ext: &[u8]) -> Option<&'static Rule> {
+    // No listed extension is empty or longer than the longest in the table,
+    // and the bound lets the lower-case copy live in a fixed buffer.
+    if ext.is_empty() || ext.len() > generated::LONGEST_EXTENSION {
+        return None;
+    }
+    let mut buffer = [0_u8; generated::LONGEST_EXTENSION];
+    let lowered = &mut buffer[..ext.len()];
+    for (target, source) in lowered.iter_mut().zip(ext) {
+        *target = source.to_ascii_lowercase();
+    }
+    let lowered: &[u8] = lowered;
+    generated::EXTENSIONS
+        .binary_search_by(|rule| rule.key.as_bytes().cmp(lowered))
+        .ok()
+        .map(|index| &generated::EXTENSIONS[index])
+}
+
+/// Looks up the rule for an exact, case-sensitive file name.
+///
+/// ```
+/// assert!(jetsam::data::find_filename(".DS_Store").is_some());
+/// assert!(jetsam::data::find_filename(".ds_store").is_none());
+/// ```
+#[must_use]
+pub fn find_filename(name: &str) -> Option<&'static Rule> {
+    find_filename_bytes(name.as_bytes())
+}
+
+/// Looks up the rule for an exact file name given as bytes.
+pub(crate) fn find_filename_bytes(name: &[u8]) -> Option<&'static Rule> {
+    generated::FILENAMES
+        .binary_search_by(|rule| rule.key.as_bytes().cmp(name))
+        .ok()
+        .map(|index| &generated::FILENAMES[index])
+}
+
+#[cfg(test)]
+mod tests {
+    //! Tests of the rule types and of the generated tables.
+
+    use super::*;
+
+    /// Every category survives a round trip through its name, and the names
+    /// are those of the data files.
+    #[test]
+    fn categories_round_trip() {
+        for category in Category::ALL {
+            assert_eq!(category.as_str().parse::<Category>(), Ok(category));
+            assert_eq!(category.to_string(), category.as_str());
+        }
+        let names: Vec<_> = Category::ALL.iter().map(|category| category.as_str()).collect();
+        assert_eq!(
+            names,
+            ["temp", "backup", "cache", "lock", "crash", "os-metadata", "download", "build-artifact"]
+        );
+    }
+
+    /// An unknown category name is an error that names it.
+    #[test]
+    fn unknown_categories_are_errors() {
+        let failure = "junk".parse::<Category>().expect_err("not a category");
+        assert_eq!(failure, UnknownCategory("junk".to_owned()));
+        assert_eq!(failure.to_string(), "unknown category \"junk\"");
+        assert!(std::error::Error::source(&failure).is_none());
+    }
+
+    /// Rule kinds print as the conformance tests name them.
+    #[test]
+    fn rule_kinds_have_names() {
+        assert_eq!(RuleKind::Extension.to_string(), "extension");
+        assert_eq!(RuleKind::Filename.to_string(), "filename");
+        assert_eq!(RuleKind::Pattern.to_string(), "pattern");
+    }
+
+    /// Rules describe themselves by kind and key.
+    #[test]
+    fn rules_describe_themselves() {
+        let rule = find_extension("tmp").expect("tmp is listed");
+        assert_eq!(rule.to_string(), "extension \"tmp\"");
+        let rule = find_filename(".DS_Store").expect(".DS_Store is listed");
+        assert_eq!(rule.to_string(), "file name \".DS_Store\"");
+        let rule = patterns().first().expect("there are patterns");
+        assert_eq!(rule.to_string(), format!("pattern {:?}", rule.key));
+    }
+
+    /// The tables are sorted (binary search depends on it), unique, and each
+    /// holds only its own kind of rule.
+    #[test]
+    fn tables_are_sorted_and_consistent() {
+        for (table, kind) in [
+            (extensions(), RuleKind::Extension),
+            (filenames(), RuleKind::Filename),
+        ] {
+            assert_ne!(table.len(), 0, "the {kind} table is empty");
+            assert!(
+                table.windows(2).all(|pair| pair[0].key.as_bytes() < pair[1].key.as_bytes()),
+                "{kind} table is not strictly sorted"
+            );
+            assert!(table.iter().all(|rule| rule.kind == kind));
+        }
+        assert!(patterns().iter().all(|rule| rule.kind == RuleKind::Pattern));
+        // Every rule that is not safe says why.
+        for rule in extensions().iter().chain(filenames()).chain(patterns()) {
+            assert!(rule.safe || rule.note.is_some(), "{rule} is unsafe without a note");
+        }
+    }
+
+    /// Extension lookup ignores ASCII case and finds every listed rule.
+    #[test]
+    fn extension_lookup_ignores_ascii_case() {
+        for rule in extensions() {
+            assert_eq!(find_extension(rule.key), Some(rule));
+            assert_eq!(find_extension(&rule.key.to_ascii_uppercase()), Some(rule));
+        }
+        assert_eq!(find_extension("TmP").map(|rule| rule.key), Some("tmp"));
+    }
+
+    /// Extension lookup finds nothing for the empty string, for strings
+    /// longer than any listed extension, for unlisted extensions and for
+    /// non-ASCII look-alikes (the Kelvin sign is not the letter k).
+    #[test]
+    fn extension_lookup_rejects_non_matches() {
+        assert_eq!(find_extension(""), None);
+        assert_eq!(find_extension(&"x".repeat(generated::LONGEST_EXTENSION + 1)), None);
+        assert_eq!(find_extension("rs"), None);
+        assert_eq!(find_extension(".tmp"), None);
+        assert_eq!(find_extension("loc\u{212A}"), None);
+    }
+
+    /// File-name lookup is exact and case-sensitive.
+    #[test]
+    fn filename_lookup_is_exact() {
+        for rule in filenames() {
+            assert_eq!(find_filename(rule.key), Some(rule));
+        }
+        assert_eq!(find_filename(".DS_STORE"), None);
+        assert_eq!(find_filename("x.DS_Store"), None);
+        assert_eq!(find_filename(""), None);
+    }
+
+    /// The canonical decisions that the whole design rests on hold.
+    #[test]
+    fn canonical_decisions_hold() {
+        assert!(find_extension("tmp").expect("listed").safe);
+        assert!(!find_extension("lock").expect("listed").safe);
+        assert!(!find_extension("db-wal").expect("listed").safe);
+        assert!(find_filename(".DS_Store").expect("listed").safe);
+        assert!(find_filename("Thumbs.db").expect("listed").safe);
+        assert!(!find_filename(".fseventsd").expect("listed").safe);
+    }
+}
