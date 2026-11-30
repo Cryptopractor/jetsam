@@ -29,32 +29,41 @@
 from __future__ import annotations
 
 import builtins
+import copy
 import dataclasses
 import errno
 import os
+import pickle
 import socket
 import stat
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from junk_cleaner import (
     ContainsNonJunkError,
+    DataError,
     FileKind,
     IncompleteRemovalError,
     JunkCleanerError,
     JunkCleanerIOError,
     NonJunkReason,
     NotADirectoryError,
+    NotAFileError,
     PathNotFoundError,
     RemoveOutcome,
     _is_junk,
     _remove_empty,
     check_removable,
+    classify_name,
+    find_directory,
     remove_empty_dir,
 )
 from junk_cleaner._remove_empty import (
@@ -62,15 +71,22 @@ from junk_cleaner._remove_empty import (
     FdBackend,
     Meta,
     PathBackend,
+    _deletion_denied,
+    _enclosing_unsafe,
+    _Identity,
     _meta_of,
+    _mount_id,
     _removal_blocker,
     _resolve,
     _run,
     _split,
+    _verify_identity,
 )
 
 POSIX = os.name == "posix"
 BACKENDS = [PathBackend(), *([FdBackend()] if _remove_empty._USE_FD else [])]
+#: A device number no real file system has, for staged mount points.
+ELSEWHERE = 2**63
 
 
 @pytest.fixture(params=BACKENDS, ids=lambda backend: type(backend).__name__)
@@ -79,10 +95,10 @@ def backend(request: pytest.FixtureRequest) -> Any:
     return request.param
 
 
-def tree(base: Path, spec: list[str]) -> Path:
-    """Build a tree ``t`` under ``base`` (``name/`` a directory, ``a -> b`` a link)."""
-    root = base / "t"
-    root.mkdir()
+def tree(base: Path, spec: list[str], name: str = "t") -> Path:
+    """Build a tree ``name`` under ``base`` (``x/`` a directory, ``a -> b`` a link)."""
+    root = base / name
+    root.mkdir(parents=True)
     for item in spec:
         if item.endswith("/"):
             (root / item).mkdir(parents=True, exist_ok=True)
@@ -164,6 +180,11 @@ class Faulty:
         self._before("writable", "")
         self.inner.check_writable(directory)
 
+    def check_deletable(self, directory: Any, name: str) -> None:
+        """Ask whether an entry may be deleted, once the hook has run."""
+        self._before("deletable", name)
+        self.inner.check_deletable(directory, name)
+
     def effective_uid(self) -> int | None:
         """Report the user of the wrapped backend."""
         return self.inner.effective_uid()  # type: ignore[no-any-return]
@@ -194,6 +215,44 @@ def denied() -> PermissionError:
     return PermissionError(errno.EACCES, "Permission denied")
 
 
+def mounted_at(inner: Any, nth: int, field: str = "device") -> Faulty:
+    """Stage a file system mounted at the ``nth`` directory opened (stat_dir, from 1).
+
+    Every status gets a device, as on Unix (the path backend on Windows has
+    none), and every opened directory a mount, as on Linux; the ``nth``
+    opened directory then gets another value of ``field``. stat_dir is
+    called for the parent (1), the target opened for phase 1 (2), each
+    subdirectory opened, and the target reopened for phase 2.
+    """
+    seen = 0
+
+    def meta_hook(op: str, _name: str, meta: Meta) -> Meta:
+        """Give the status its device and mount, and move the chosen one elsewhere."""
+        nonlocal seen
+        meta = dataclasses.replace(meta, device=meta.device or 1)
+        if op != "stat_dir":
+            return meta
+        seen += 1
+        meta = dataclasses.replace(meta, mount=meta.mount or 1)
+        if seen != nth:
+            return meta
+        if field == "mount":
+            return dataclasses.replace(meta, mount=ELSEWHERE)
+        return dataclasses.replace(meta, device=ELSEWHERE)
+
+    return Faulty(inner, meta_hook=meta_hook)
+
+
+@contextmanager
+def access_control(path: Path, rule: str) -> Iterator[None]:
+    """Put a macOS access control entry on ``path`` for the duration of a block."""
+    subprocess.run(["chmod", "+a", rule, str(path)], check=True)  # noqa: S603, S607
+    try:
+        yield
+    finally:
+        subprocess.run(["chmod", "-a", rule, str(path)], check=True)  # noqa: S603, S607
+
+
 # --- The brief ------------------------------------------------------------------
 
 
@@ -204,37 +263,37 @@ def test_empty_directory_is_removed(tmp_path: Path) -> None:
     assert not root.exists()
 
 
-def test_tmp_files_only_is_removed(tmp_path: Path) -> None:
-    """Brief: a directory holding only .tmp files is removed."""
-    root = tree(tmp_path, ["a.tmp", "b.TMP", "c.tmp"])
+def test_temp_files_only_is_removed(tmp_path: Path) -> None:
+    """Brief: a directory holding only .temp files (in any ASCII case) is removed."""
+    root = tree(tmp_path, ["a.temp", "b.TEMP", "c.temp"])
     assert remove_empty_dir(root, recursive=False).files_removed == 3
     assert not root.exists()
 
 
 def test_python_file_blocks_removal(tmp_path: Path) -> None:
     """Brief: a .py file blocks the removal, which removes nothing."""
-    root = tree(tmp_path, ["a.tmp", "script.py"])
+    root = tree(tmp_path, ["a.temp", "script.py"])
     with pytest.raises(ContainsNonJunkError) as caught:
         remove_empty_dir(root)
     assert caught.value.entry_name == "script.py"
     assert caught.value.path == str(root / "script.py")
     assert caught.value.reason is NonJunkReason.UNLISTED
-    assert (root / "a.tmp").exists()
+    assert (root / "a.temp").exists()
 
 
 def test_nested_junk_is_removed_recursively(tmp_path: Path) -> None:
     """Brief: a nested tree of junk is removed recursively."""
-    root = tree(tmp_path, ["a/b/", "x.tmp", "a/.DS_Store", "a/b/Thumbs.db"])
+    root = tree(tmp_path, ["a/b/", "x.temp", "a/.DS_Store", "a/b/Thumbs.db"])
     assert counts(remove_empty_dir(root, recursive=True)) == (3, 3)
     assert not root.exists()
 
 
 def test_nested_non_junk_removes_nothing(tmp_path: Path) -> None:
     """Brief: a non-junk file deep in the tree blocks the removal; nothing is removed."""
-    root = tree(tmp_path, ["a/b/", "x.tmp", "a/.DS_Store", "a/b/notes.txt"])
+    root = tree(tmp_path, ["a/b/", "x.temp", "a/.DS_Store", "a/b/notes.txt"])
     with pytest.raises(ContainsNonJunkError):
         remove_empty_dir(root, recursive=True)
-    for name in ["x.tmp", "a/.DS_Store", "a/b/notes.txt"]:
+    for name in ["x.temp", "a/.DS_Store", "a/b/notes.txt"]:
         assert (root / name).exists()
 
 
@@ -256,9 +315,9 @@ def test_missing_path_is_not_found(tmp_path: Path) -> None:
 
 def test_file_is_not_a_directory(tmp_path: Path) -> None:
     """Brief: a file raises NotADirectoryError (also the built-in exception)."""
-    root = tree(tmp_path, ["a.tmp"])
+    root = tree(tmp_path, ["a.temp"])
     with pytest.raises(builtins.NotADirectoryError) as caught:
-        remove_empty_dir(root / "a.tmp")
+        remove_empty_dir(root / "a.temp")
     assert isinstance(caught.value, NotADirectoryError)
     assert caught.value.kind is FileKind.REGULAR_FILE
 
@@ -276,10 +335,10 @@ def test_unsafe_junk_names_its_rule(tmp_path: Path) -> None:
 
 def test_check_changes_nothing(tmp_path: Path) -> None:
     """A check reports what would be removed and changes nothing."""
-    root = tree(tmp_path, ["a/", "x.tmp", "a/y.tmp"])
+    root = tree(tmp_path, ["a/", "x.temp", "a/y.temp"])
     outcome = check_removable(root, recursive=True)
     assert str(outcome) == "2 directories, 2 files"
-    assert (root / "a" / "y.tmp").exists()
+    assert (root / "a" / "y.temp").exists()
     with pytest.raises(ContainsNonJunkError):
         check_removable(root)
 
@@ -298,24 +357,23 @@ def test_outcomes_use_correct_plurals() -> None:
 def test_empty_and_junk_directories(backend: Any, tmp_path: Path) -> None:
     """Empty and junk-only directories are removed, recursively or not."""
     for index, recursive in enumerate([False, True]):
-        (tmp_path / str(index)).mkdir()
         root = tree(tmp_path / str(index), [])
         assert counts(_run(backend, root, recursive, remove=True)) == (1, 0)
-    root = tree(tmp_path, ["a.tmp", ".DS_Store", "Thumbs.db"])
+    root = tree(tmp_path, ["a.temp", ".DS_Store", "Thumbs.db"])
     assert counts(_run(backend, root, False, remove=True)) == (1, 3)
     assert not root.exists()
 
 
 def test_checking_changes_nothing(backend: Any, tmp_path: Path) -> None:
     """A check counts and changes nothing."""
-    root = tree(tmp_path, ["a/", "a/x.tmp", "b.tmp"])
+    root = tree(tmp_path, ["a/", "a/x.temp", "b.temp"])
     assert counts(_run(backend, root, True, remove=False)) == (2, 2)
-    assert (root / "a" / "x.tmp").exists()
+    assert (root / "a" / "x.temp").exists()
 
 
 def test_deep_refusal(backend: Any, tmp_path: Path) -> None:
     """The first offender is reported depth first in byte order; nothing is removed."""
-    root = tree(tmp_path, ["a/", "a/z.py", "a/y.tmp", "b.py", ".DS_Store"])
+    root = tree(tmp_path, ["a/", "a/z.py", "a/y.temp", "b.py", ".DS_Store"])
     with pytest.raises(ContainsNonJunkError) as caught:
         _run(backend, root, True, remove=True)
     assert caught.value.path == os.path.join(str(root), "a", "z.py")
@@ -324,17 +382,17 @@ def test_deep_refusal(backend: Any, tmp_path: Path) -> None:
 
 def test_bad_targets(backend: Any, tmp_path: Path) -> None:
     """Files, missing paths and paths through files are refused."""
-    root = tree(tmp_path, ["file.tmp"])
+    root = tree(tmp_path, ["file.temp"])
     with pytest.raises(NotADirectoryError):
-        _run(backend, root / "file.tmp", False, remove=True)
-    for path in [root / "missing", root / "missing" / "deeper", root / "file.tmp" / "deeper"]:
+        _run(backend, root / "file.temp", False, remove=True)
+    for path in [root / "missing", root / "missing" / "deeper", root / "file.temp" / "deeper"]:
         with pytest.raises(PathNotFoundError):
             _run(backend, path, False, remove=True)
 
 
 def test_dot_dot_paths_are_resolved(backend: Any, tmp_path: Path) -> None:
     """A path ending in .. removes the directory it names."""
-    root = tree(tmp_path, ["x/", "x/a.tmp"])
+    root = tree(tmp_path, ["x/", "x/a.temp"])
     assert counts(_run(backend, str(root / "x" / ".."), True, remove=True)) == (2, 1)
     assert not root.exists()
 
@@ -346,18 +404,18 @@ def test_deep_trees(backend: Any, tmp_path: Path) -> None:
     for _ in range(64):
         path = path / "d"
         path.mkdir()
-        (path / "x.tmp").write_bytes(b"")
+        (path / "x.temp").write_bytes(b"")
     assert counts(_run(backend, root, True, remove=True)) == (65, 64)
 
 
 def test_vanishing_entries_are_skipped(backend: Any, tmp_path: Path) -> None:
     """Entries that vanish between listing and examination are skipped."""
-    root = tree(tmp_path, ["a.tmp", "gone.tmp", "sub/"])
+    root = tree(tmp_path, ["a.temp", "gone.temp", "sub/"])
 
     def hook(op: str, name: str) -> OSError | None:
-        """Remove gone.tmp and sub just before this process looks at them."""
-        if op == "stat_at" and name == "gone.tmp" and (root / "gone.tmp").exists():
-            (root / "gone.tmp").unlink()
+        """Remove gone.temp and sub just before this process looks at them."""
+        if op == "stat_at" and name == "gone.temp" and (root / "gone.temp").exists():
+            (root / "gone.temp").unlink()
         if op == "open_dir_at" and name == "sub" and (root / "sub").exists():
             (root / "sub").rmdir()
         return None
@@ -367,12 +425,12 @@ def test_vanishing_entries_are_skipped(backend: Any, tmp_path: Path) -> None:
 
 def test_removals_by_others_are_tolerated(backend: Any, tmp_path: Path) -> None:
     """Files and directories removed by someone else are skipped and not counted."""
-    root = tree(tmp_path, ["a.tmp", "b.tmp"])
+    root = tree(tmp_path, ["a.temp", "b.temp"])
 
     def hook(op: str, name: str) -> OSError | None:
-        """Remove b.tmp, then the target, just before this process does."""
-        if op == "unlink" and name == "b.tmp":
-            (root / "b.tmp").unlink(missing_ok=True)
+        """Remove b.temp, then the target, just before this process does."""
+        if op == "unlink" and name == "b.temp":
+            (root / "b.temp").unlink(missing_ok=True)
         if op == "rmdir" and name == "t" and root.exists():
             root.rmdir()
         return None
@@ -382,8 +440,7 @@ def test_removals_by_others_are_tolerated(backend: Any, tmp_path: Path) -> None:
 
 def test_newcomers(backend: Any, tmp_path: Path) -> None:
     """Junk that appears is removed after a relisting; anything else stops the removal."""
-    (tmp_path / "1").mkdir()
-    root = tree(tmp_path / "1", ["a.tmp"])
+    root = tree(tmp_path / "1", ["a.temp"])
     staged: list[bool] = []
 
     def junk(op: str, name: str) -> OSError | None:
@@ -395,8 +452,7 @@ def test_newcomers(backend: Any, tmp_path: Path) -> None:
 
     assert counts(_run(Faulty(backend, junk), root, False, remove=True)) == (1, 2)
 
-    (tmp_path / "2").mkdir()
-    root2 = tree(tmp_path / "2", ["a.tmp"])
+    root2 = tree(tmp_path / "2", ["a.temp"])
 
     def other(op: str, name: str) -> OSError | None:
         """Write a file that is not junk just before the target is removed."""
@@ -410,7 +466,6 @@ def test_newcomers(backend: Any, tmp_path: Path) -> None:
     assert isinstance(caught.value.__cause__, ContainsNonJunkError)
     assert (root2 / "new.py").exists()
 
-    (tmp_path / "3").mkdir()
     root3 = tree(tmp_path / "3", [])
 
     def plain(op: str, name: str) -> OSError | None:
@@ -425,7 +480,7 @@ def test_newcomers(backend: Any, tmp_path: Path) -> None:
 
 def test_persistently_non_empty_directories_give_up(backend: Any, tmp_path: Path) -> None:
     """A directory that stays not empty is given up after the bounded relists."""
-    root = tree(tmp_path, ["a.tmp"])
+    root = tree(tmp_path, ["a.temp"])
     attempts = 0
 
     def hook(op: str, _name: str) -> OSError | None:
@@ -443,7 +498,6 @@ def test_persistently_non_empty_directories_give_up(backend: Any, tmp_path: Path
     assert caught.value.__cause__.errno == errno.ENOTEMPTY
     assert attempts == MAX_RELISTS + 1
 
-    (tmp_path / "2").mkdir()
     root2 = tree(tmp_path / "2", [])
     lists = 0
 
@@ -471,8 +525,9 @@ def test_persistently_non_empty_directories_give_up(backend: Any, tmp_path: Path
         # it fails (from 1), and the entry the error must name ("" for the target,
         # ".." for its parent). The first writability check is the parent's, the
         # second the target's, the third sub's; entries are taken in byte order.
-        ("stat_at", "a.tmp", 1, "a.tmp"),
+        ("stat_at", "a.temp", 1, "a.temp"),
         ("open_dir_at", "sub", 1, "sub"),
+        ("stat_dir", "", 3, "sub"),
         ("list", "", 2, "sub"),
         ("list", "", 1, ""),
         ("writable", "", 1, ".."),
@@ -484,13 +539,13 @@ def test_check_phase_failures(
     backend: Any, tmp_path: Path, op: str, name: str, nth: int, expected: str
 ) -> None:
     """Failures in phase 1 name the entry, and nothing is removed."""
-    root = tree(tmp_path, ["a.tmp", "sub/", "sub/b.tmp"])
+    root = tree(tmp_path, ["a.temp", "sub/", "sub/b.temp"])
     with pytest.raises(JunkCleanerIOError) as caught:
         _run(inject(backend, op, name, nth, denied()), root, True, remove=True)
     assert caught.value.errno == errno.EACCES
     expected_path = {"": str(root), "..": str(root.parent)}.get(expected, str(root / expected))
     assert caught.value.filename == expected_path
-    assert (root / "sub" / "b.tmp").exists()
+    assert (root / "sub" / "b.temp").exists()
 
 
 @pytest.mark.parametrize(
@@ -498,26 +553,28 @@ def test_check_phase_failures(
     [
         # The parent cannot be opened or read; the target cannot be read or opened
         # (the second open is phase 2's, after the whole tree was checked); the
-        # reopened target cannot be read. All before anything is removed.
+        # target opened for either phase cannot be read. All before anything is
+        # removed.
         ("open_dir", "", 1),
         ("stat_dir", "", 1),
         ("stat_at", "t", 1),
         ("open_dir_at", "t", 1),
         ("open_dir_at", "t", 2),
         ("stat_dir", "", 2),
+        ("stat_dir", "", 3),
     ],
 )
 def test_target_failures(backend: Any, tmp_path: Path, op: str, name: str, nth: int) -> None:
     """Failures on the parent, the target and its reopening are I/O errors."""
-    root = tree(tmp_path, ["a.tmp"])
+    root = tree(tmp_path, ["a.temp"])
     with pytest.raises(JunkCleanerIOError):
         _run(inject(backend, op, name, nth, denied()), root, False, remove=True)
-    assert (root / "a.tmp").exists()
+    assert (root / "a.temp").exists()
 
 
 def test_target_vanishing_between_phases(backend: Any, tmp_path: Path) -> None:
     """A target gone when phase 2 reopens it is not found."""
-    root = tree(tmp_path, ["a.tmp"])
+    root = tree(tmp_path, ["a.temp"])
     with pytest.raises(PathNotFoundError):
         _run(
             inject(backend, "open_dir_at", "t", 2, FileNotFoundError(errno.ENOENT, "gone")),
@@ -529,20 +586,21 @@ def test_target_vanishing_between_phases(backend: Any, tmp_path: Path) -> None:
 
 def test_removal_phase_failures(backend: Any, tmp_path: Path) -> None:
     """Phase 2 failures are plain before anything is removed and incomplete after."""
-    root = tree(tmp_path, ["a.tmp", "b.tmp"])
+    root = tree(tmp_path, ["a.temp", "b.temp"])
     with pytest.raises(JunkCleanerIOError):
-        _run(inject(backend, "unlink", "a.tmp", 1, denied()), root, False, remove=True)
+        _run(inject(backend, "unlink", "a.temp", 1, denied()), root, False, remove=True)
     for index, (op, name, nth) in enumerate(
-        [("unlink", "b.tmp", 1), ("rmdir", "t", 1), ("stat_at", "b.tmp", 2)]
+        [("unlink", "b.temp", 1), ("rmdir", "t", 1), ("stat_at", "b.temp", 2)]
     ):
-        (tmp_path / str(index)).mkdir()
-        fresh = tree(tmp_path / str(index), ["a.tmp", "b.tmp"])
+        fresh = tree(tmp_path / str(index), ["a.temp", "b.temp"])
         with pytest.raises(IncompleteRemovalError) as caught:
             _run(inject(backend, op, name, nth, denied()), fresh, False, remove=True)
         assert caught.value.removed.files_removed >= 1
+    # A subdirectory that fails to open or list in phase 2: the second opening of
+    # sub, and the fourth listing (phase 1 lists the target and sub, phase 2 the
+    # target and then sub), fail after a.temp, which sorts first, is gone.
     for index, (op, name, nth) in enumerate([("open_dir_at", "sub", 2), ("list", "", 4)]):
-        (tmp_path / f"s{index}").mkdir()
-        fresh = tree(tmp_path / f"s{index}", ["a.tmp", "sub/", "sub/b.tmp"])
+        fresh = tree(tmp_path / f"s{index}", ["a.temp", "sub/", "sub/b.temp"])
         with pytest.raises(IncompleteRemovalError):
             _run(inject(backend, op, name, nth, denied()), fresh, True, remove=True)
 
@@ -559,36 +617,37 @@ def alter(backend: Any, target: str, wanted: str, change: Callable[[Meta], Meta]
 
 def test_staged_metadata(backend: Any, tmp_path: Path) -> None:
     """Mount points, unusual kinds, flags and sticky directories are honoured."""
-    (tmp_path / "m").mkdir()
     root = tree(tmp_path / "m", ["sub/"])
     with pytest.raises(ContainsNonJunkError) as caught:
         _run(
-            alter(backend, "stat_at", "sub", lambda meta: dataclasses.replace(meta, device=-1)),
+            alter(
+                backend, "stat_at", "sub", lambda meta: dataclasses.replace(meta, device=ELSEWHERE)
+            ),
             root,
             True,
             remove=True,
         )
     assert caught.value.reason is NonJunkReason.MOUNT_POINT
 
-    (tmp_path / "r").mkdir()
     root = tree(tmp_path / "r", [])
     with pytest.raises(JunkCleanerIOError) as busy:
         _run(
-            alter(backend, "stat_at", "t", lambda meta: dataclasses.replace(meta, device=-1)),
+            alter(
+                backend, "stat_at", "t", lambda meta: dataclasses.replace(meta, device=ELSEWHERE)
+            ),
             root,
             True,
             remove=True,
         )
     assert busy.value.errno == errno.EBUSY
 
-    (tmp_path / "o").mkdir()
-    root = tree(tmp_path / "o", ["odd.tmp"])
+    root = tree(tmp_path / "o", ["odd.temp"])
     with pytest.raises(ContainsNonJunkError) as odd:
         _run(
             alter(
                 backend,
                 "stat_at",
-                "odd.tmp",
+                "odd.temp",
                 lambda meta: dataclasses.replace(meta, kind=FileKind.OTHER),
             ),
             root,
@@ -598,8 +657,7 @@ def test_staged_metadata(backend: Any, tmp_path: Path) -> None:
     assert odd.value.reason is NonJunkReason.NOT_REGULAR
     assert odd.value.kind is FileKind.OTHER
 
-    for index, (name, spec) in enumerate([("a.tmp", ["a.tmp"]), ("sub", ["sub/"]), ("t", [])]):
-        (tmp_path / f"f{index}").mkdir()
+    for index, (name, spec) in enumerate([("a.temp", ["a.temp"]), ("sub", ["sub/"]), ("t", [])]):
         root = tree(tmp_path / f"f{index}", spec)
         with pytest.raises(JunkCleanerIOError) as flagged:
             _run(
@@ -614,14 +672,22 @@ def test_staged_metadata(backend: Any, tmp_path: Path) -> None:
 
     uid = backend.effective_uid()
     if uid is not None and uid != 0:
-        (tmp_path / "s").mkdir()
-        root = tree(tmp_path / "s", ["a.tmp"])
+        root = tree(tmp_path / "s", ["a.temp"])
+        stat_dirs = 0
 
         def sticky(op: str, name: str, meta: Meta) -> Meta:
-            """Stage a sticky target owned by one stranger, and a.tmp owned by another."""
-            if op == "stat_at" and name == "a.tmp":
+            """Stage a sticky target owned by one stranger, and a.temp owned by another.
+
+            The target's status is read by name before it is opened, and from
+            the open directory after (the second stat_dir; the first is the
+            parent's): its entries are judged against the latter.
+            """
+            nonlocal stat_dirs
+            if op == "stat_at" and name == "a.temp":
                 return dataclasses.replace(meta, owner=2**31 - 2)
-            if op == "stat_at" and name == "t":
+            if op == "stat_dir":
+                stat_dirs += 1
+            if (op == "stat_at" and name == "t") or (op == "stat_dir" and stat_dirs == 2):
                 return dataclasses.replace(meta, owner=2**31 - 3, sticky=True)
             return meta
 
@@ -632,13 +698,13 @@ def test_staged_metadata(backend: Any, tmp_path: Path) -> None:
 
 def test_files_are_not_opened_as_directories(backend: Any, tmp_path: Path) -> None:
     """Opening a file as a directory fails, by path and by name."""
-    root = tree(tmp_path, ["file.tmp"])
+    root = tree(tmp_path, ["file.temp"])
     directory = backend.open_dir(str(root))
     try:
         with pytest.raises(builtins.NotADirectoryError):
-            backend.open_dir_at(directory, "file.tmp")
+            backend.open_dir_at(directory, "file.temp")
         with pytest.raises(builtins.NotADirectoryError):
-            backend.open_dir(str(root / "file.tmp"))
+            backend.open_dir(str(root / "file.temp"))
     finally:
         backend.close(directory)
 
@@ -646,29 +712,26 @@ def test_files_are_not_opened_as_directories(backend: Any, tmp_path: Path) -> No
 @pytest.mark.skipif(not POSIX, reason="needs POSIX links, pipes and sockets")
 def test_links_pipes_and_sockets(backend: Any, tmp_path: Path) -> None:
     """Links, pipes and sockets block removals; a link is never a target."""
-    root = tree(tmp_path, ["real/", "link.tmp -> real"])
+    root = tree(tmp_path, ["real/", "link.temp -> real"])
     with pytest.raises(ContainsNonJunkError) as caught:
         _run(backend, root, True, remove=True)
     assert caught.value.kind is FileKind.SYMLINK
-    (tmp_path / "l").mkdir()
     linked = tree(tmp_path / "l", ["real/", "alias -> real"])
     with pytest.raises(NotADirectoryError) as not_directory:
         _run(backend, linked / "alias", True, remove=True)
     assert not_directory.value.kind is FileKind.SYMLINK
     assert (linked / "real").exists()
-    (tmp_path / "p").mkdir()
     piped = tree(tmp_path / "p", [])
-    os.mkfifo(piped / "p.tmp")
+    os.mkfifo(piped / "p.temp")
     with pytest.raises(ContainsNonJunkError) as fifo:
         _run(backend, piped, False, remove=True)
     assert fifo.value.kind is FileKind.FIFO
-    (tmp_path / "k").mkdir()
     socketed = tree(tmp_path / "k", [])
     previous = Path.cwd()
     os.chdir(socketed)
     try:
         with socket.socket(socket.AF_UNIX) as server:
-            server.bind("s.tmp")
+            server.bind("s.temp")
             with pytest.raises(ContainsNonJunkError) as sock:
                 _run(backend, socketed, False, remove=True)
     finally:
@@ -695,58 +758,592 @@ def test_devices_are_recognised(backend: Any) -> None:
     reason="needs an ordinary POSIX user",
 )
 def test_unwritable_subdirectories(tmp_path: Path) -> None:
-    """The descriptor backend refuses up front; the path backend stops part-way."""
-    root = tree(tmp_path, ["a.tmp", "sub/", "sub/b.tmp"])
-    # sub becomes read-only. The descriptor backend asks the kernel beforehand
-    # (faccessat) and refuses up front; the path backend cannot ask, so it removes
-    # a.tmp first and then stops, which is why its result is Incomplete.
+    """A subdirectory this process may not modify.
+
+    The descriptor backend asks the kernel beforehand (faccessat) and refuses
+    up front, naming the subdirectory; the path backend asks only on macOS
+    (whether each entry may be deleted) and refuses up front there, naming
+    the entry, and elsewhere stops part-way.
+    """
+    root = tree(tmp_path, ["a.temp", "sub/", "sub/b.temp"])
     (root / "sub").chmod(0o555)
     try:
         with pytest.raises(JunkCleanerIOError) as fd:
             _run(FdBackend(), root, True, remove=True)
-        with pytest.raises(IncompleteRemovalError):
+        with pytest.raises(JunkCleanerError) as portable:
             _run(PathBackend(), root, True, remove=True)
     finally:
         (root / "sub").chmod(0o755)
     assert fd.value.filename == str(root / "sub")
-    assert (root / "sub" / "b.tmp").exists()
+    assert fd.value.errno == errno.EACCES
+    if sys.platform == "darwin":
+        assert isinstance(portable.value, JunkCleanerIOError)
+        assert portable.value.filename == str(root / "sub" / "b.temp")
+        assert (root / "a.temp").exists(), "nothing removed"
+    else:
+        assert isinstance(portable.value, IncompleteRemovalError)
+    assert (root / "sub" / "b.temp").exists()
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="chflags is a macOS command")
 def test_immutable_files_are_predicted(backend: Any, tmp_path: Path) -> None:
     """A file locked with chflags is predicted to be refused; nothing is removed."""
-    root = tree(tmp_path, ["a.tmp", "b.tmp"])
-    # chflags uchg makes b.tmp immutable; both backends read st_flags on macOS
-    # and refuse before removing a.tmp. The flag is cleared in "finally".
-    subprocess.run(["chflags", "uchg", str(root / "b.tmp")], check=True)  # noqa: S603, S607
+    root = tree(tmp_path, ["a.temp", "b.temp"])
+    # chflags uchg makes b.temp immutable; both backends read st_flags on macOS
+    # and refuse before removing a.temp. The flag is cleared in "finally".
+    subprocess.run(["chflags", "uchg", str(root / "b.temp")], check=True)  # noqa: S603, S607
     try:
         with pytest.raises(JunkCleanerIOError):
             _run(backend, root, False, remove=True)
     finally:
-        subprocess.run(["chflags", "nouchg", str(root / "b.tmp")], check=True)  # noqa: S603, S607
-    assert (root / "a.tmp").exists()
+        subprocess.run(["chflags", "nouchg", str(root / "b.temp")], check=True)  # noqa: S603, S607
+    assert (root / "a.temp").exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="access control lists of macOS")
+@pytest.mark.parametrize(
+    ("entry", "rule"), [("b.temp", "everyone deny delete"), ("sub", "everyone deny delete_child")]
+)
+def test_access_control_lists_are_predicted(
+    backend: Any, tmp_path: Path, entry: str, rule: str
+) -> None:
+    """An access control list that denies a deletion is predicted; nothing is removed.
+
+    It may deny the deletion of a file, or of every entry of a directory;
+    macOS puts such a list on ~/Desktop by default.
+    """
+    root = tree(tmp_path, ["a.temp", "b.temp", "sub/", "sub/c.temp"])
+    with access_control(root / entry, rule), pytest.raises(JunkCleanerIOError) as caught:
+        _run(backend, root, True, remove=True)
+    assert caught.value.errno == errno.EACCES
+    assert (root / "a.temp").exists(), "nothing removed"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="access control lists of macOS")
+def test_access_control_lists_on_the_target(backend: Any, tmp_path: Path) -> None:
+    """A target whose own deletion is denied is refused before anything is removed."""
+    root = tree(tmp_path, ["a.temp"])
+    with access_control(root, "everyone deny delete"), pytest.raises(JunkCleanerIOError) as caught:
+        _run(backend, root, False, remove=True)
+    assert caught.value.filename == str(root)
+    assert "denies its deletion" in str(caught.value)
+    assert (root / "a.temp").exists()
+
+
+def test_deletion_checks_ignore_what_they_cannot_answer(backend: Any, tmp_path: Path) -> None:
+    """Only a refusal counts: a vanished entry, or an error that is not one, refuses nothing."""
+    root = tree(tmp_path, ["a.temp"])
+    directory = backend.open_dir(str(root))
+    try:
+        backend.check_deletable(directory, "a.temp")
+        backend.check_deletable(directory, "vanished.temp")
+        # The same question through the walk's wrapper, with injected answers.
+        broken = inject(backend, "deletable", "", 1, OSError(errno.EIO, "I/O error"))
+        _deletion_denied(broken, "shown", directory, "a.temp")
+        with pytest.raises(JunkCleanerIOError) as refused:
+            _deletion_denied(inject(backend, "deletable", "", 1, denied()), "s", directory, "x")
+    finally:
+        backend.close(directory)
+    assert (refused.value.errno, refused.value.filename) == (errno.EACCES, "s")
 
 
 @pytest.mark.skipif(not Path("/dev/fd").is_dir(), reason="needs /dev/fd to count descriptors")
 def test_no_descriptor_leaks(tmp_path: Path) -> None:
     """Every path through the descriptor backend closes what it opened."""
     # Count this process's open descriptors, run removals that fail at every
-    # stage (refused, failing in phase 1, stopping in phase 2) and one that
-    # succeeds, twenty times over, and count again: any leak would show.
+    # stage (refused, failing in phase 1, stopping in phase 2, a subdirectory
+    # failing after it was opened) and one that succeeds, twenty times over,
+    # and count again: any leak would show.
     before = len(os.listdir("/dev/fd"))
     for index in range(20):
-        base = tmp_path / str(index)
-        base.mkdir()
-        root = tree(base, ["a.tmp", "sub/", "sub/b.tmp", "sub/deeper/", "sub/deeper/c.py"])
+        root = tree(tmp_path / str(index), ["a.temp", "sub/", "sub/b.temp", "sub/deeper/"])
+        (root / "sub" / "deeper" / "c.py").write_bytes(b"")
         with pytest.raises(JunkCleanerError):
             remove_empty_dir(root, recursive=True)
         with pytest.raises(JunkCleanerError):
             _run(inject(FdBackend(), "list", "", 3, denied()), root, True, remove=True)
+        with pytest.raises(JunkCleanerError):
+            _run(inject(FdBackend(), "stat_dir", "", 3, denied()), root, True, remove=True)
+        with pytest.raises(JunkCleanerError):
+            _run(mounted_at(FdBackend(), 2), root, True, remove=True)
         (root / "sub" / "deeper" / "c.py").unlink()
         with pytest.raises(IncompleteRemovalError):
-            _run(inject(FdBackend(), "unlink", "b.tmp", 1, denied()), root, True, remove=True)
+            _run(inject(FdBackend(), "unlink", "b.temp", 1, denied()), root, True, remove=True)
         remove_empty_dir(root, recursive=True)
     assert len(os.listdir("/dev/fd")) == before
+
+
+# --- Companions, describers, mounts and replaced directories (the hostile review) ----
+
+
+@pytest.mark.parametrize(
+    ("spec", "removed"), [(["._photo.jpg"], (0, 0)), (["._photo.jpg", "a.temp"], (0, 1))]
+)
+def test_companions_are_checked_again(
+    backend: Any, tmp_path: Path, spec: list[str], removed: tuple[int, int]
+) -> None:
+    """A companion whose file arrives after the check stays, with the file.
+
+    The file arrives at the moment the removal looks for it, just before it
+    would unlink the companion: with nothing removed yet, the refusal is a
+    plain one; after a.temp (an ordinary entry, taken first), it is an
+    incomplete removal.
+    """
+    root = tree(tmp_path, spec)
+    photo = root / "photo.jpg"
+
+    def hook(op: str, name: str) -> OSError | None:
+        """Bring photo.jpg in at the moment the removal looks for it."""
+        if op == "stat_at" and name == "photo.jpg" and not photo.exists():
+            photo.write_bytes(b"")
+        return None
+
+    with pytest.raises(JunkCleanerError) as caught:
+        _run(Faulty(backend, hook), root, False, remove=True)
+    refusal = caught.value
+    if isinstance(refusal, IncompleteRemovalError):
+        assert counts(refusal.removed) == removed
+        refusal = refusal.__cause__  # type: ignore[assignment]
+    else:
+        assert removed == (0, 0)
+    assert isinstance(refusal, ContainsNonJunkError)
+    assert refusal.reason is NonJunkReason.ACCOMPANIES
+    assert refusal.entry_name == "._photo.jpg"
+    assert refusal.rule is not None
+    assert refusal.rule.key == "._*"
+    assert str(refusal).endswith(
+        'pattern "._*" makes it the companion of a file that is there and is not junk, '
+        "whose metadata it holds"
+    )
+    assert (root / "._photo.jpg").exists(), "the companion stays"
+    assert photo.exists()
+
+
+@pytest.mark.parametrize(
+    "spec", [["._a.temp", "a.temp"], ["._.DS_Store", ".DS_Store"], ["._._a", "._a"]]
+)
+def test_companions_go_once_their_files_have_gone(
+    backend: Any, tmp_path: Path, spec: list[str]
+) -> None:
+    """Companions of junk, of a describer and of a companion go after what they accompany."""
+    root = tree(tmp_path, spec)
+    assert counts(_run(backend, root, False, remove=True)) == (1, 2)
+
+
+def test_companions_whose_files_cannot_be_examined_stop_the_removal(
+    backend: Any, tmp_path: Path
+) -> None:
+    """The second look at a companion's file failing stops the removal, naming the companion."""
+    root = tree(tmp_path, ["._photo.jpg"])
+    with pytest.raises(JunkCleanerIOError) as caught:
+        _run(inject(backend, "stat_at", "photo.jpg", 1, denied()), root, False, remove=True)
+    assert caught.value.filename == str(root / "._photo.jpg")
+    assert (root / "._photo.jpg").exists()
+
+
+def test_describers_go_last(backend: Any, tmp_path: Path) -> None:
+    """Describers go last, after the directory has been listed again.
+
+    Whatever arrived meanwhile is dealt with first, and a describer never
+    goes while something it could describe is there.
+    """
+    # A photo arrives once the junk is gone: the .DS_Store that may hold its
+    # Finder comment stays.
+    root = tree(tmp_path / "1", [".DS_Store", "a.temp"])
+
+    def photo(op: str, name: str) -> OSError | None:
+        """Bring a photo in as a.temp is removed."""
+        if op == "unlink" and name == "a.temp":
+            (root / "photo.jpg").write_bytes(b"")
+        return None
+
+    with pytest.raises(IncompleteRemovalError) as caught:
+        _run(Faulty(backend, photo), root, False, remove=True)
+    assert counts(caught.value.removed) == (0, 1)
+    assert isinstance(caught.value.__cause__, ContainsNonJunkError)
+    assert caught.value.__cause__.reason is NonJunkReason.UNLISTED
+    assert (root / ".DS_Store").exists(), "the describer stays"
+
+    # Junk that arrives is removed first, then the describers.
+    root2 = tree(tmp_path / "2", [".DS_Store", ".AppleDouble/", ".AppleDouble/a.jpg", "a.temp"])
+
+    def junk(op: str, name: str) -> OSError | None:
+        """Bring junk in as a.temp is removed."""
+        if op == "unlink" and name == "a.temp":
+            (root2 / "b.temp").write_bytes(b"")
+        return None
+
+    assert counts(_run(Faulty(backend, junk), root2, False, remove=True)) == (2, 4)
+
+    # Junk that keeps arriving exhausts the bounded relisting: the removal
+    # stops, and the describer stays.
+    root3 = tree(tmp_path / "3", [".DS_Store", "n0.temp"])
+    arrivals = 0
+
+    def endless(op: str, name: str) -> OSError | None:
+        """Bring another junk file in each time one is removed."""
+        nonlocal arrivals
+        if op == "unlink" and name.startswith("n"):
+            arrivals += 1
+            (root3 / f"n{arrivals}.temp").write_bytes(b"")
+        return None
+
+    with pytest.raises(IncompleteRemovalError) as exhausted:
+        _run(Faulty(backend, endless), root3, False, remove=True)
+    assert counts(exhausted.value.removed) == (0, MAX_RELISTS + 1)
+    cause = exhausted.value.__cause__
+    assert isinstance(cause, JunkCleanerIOError)
+    assert cause.errno is None
+    assert str(cause) == f"entries kept arriving in it while it was being removed: {str(root3)!r}"
+    assert (root3 / ".DS_Store").exists()
+
+
+def test_describer_listing_failures_stop_the_removal(backend: Any, tmp_path: Path) -> None:
+    """The fresh look before the describers failing stops the removal, naming the directory."""
+    root = tree(tmp_path, [".DS_Store", "a.temp"])
+    # Phase 1 lists the target (1), phase 2 too (2); the third is the fresh look.
+    with pytest.raises(IncompleteRemovalError) as caught:
+        _run(inject(backend, "list", "", 3, denied()), root, False, remove=True)
+    assert isinstance(caught.value.__cause__, JunkCleanerIOError)
+    assert caught.value.__cause__.filename == str(root)
+    assert (root / ".DS_Store").exists()
+
+
+def test_late_mounts_are_refused(backend: Any, tmp_path: Path) -> None:
+    """A file system mounted on a subdirectory between its status and its opening is refused."""
+    root = tree(tmp_path, ["sub/", "sub/a.temp"])
+    with pytest.raises(ContainsNonJunkError) as caught:
+        _run(mounted_at(backend, 3), root, True, remove=True)
+    assert caught.value.reason is NonJunkReason.MOUNT_POINT
+    assert caught.value.entry_name == "sub"
+    assert (root / "sub" / "a.temp").exists()
+
+
+@pytest.mark.parametrize(("nth", "field"), [(2, "device"), (3, "device"), (2, "mount")])
+def test_late_mounts_on_the_target_are_refused(
+    backend: Any, tmp_path: Path, nth: int, field: str
+) -> None:
+    """A file system mounted on the target, in either phase, is refused before anything goes.
+
+    The device tells another file system; on Linux the mount ID also tells
+    a bind mount of the same file system.
+    """
+    root = tree(tmp_path, ["a.temp"])
+    with pytest.raises(JunkCleanerIOError) as caught:
+        _run(mounted_at(backend, nth, field), root, False, remove=True)
+    assert caught.value.errno == errno.EBUSY
+    assert (root / "a.temp").exists()
+
+
+def test_bind_mounts_of_subdirectories_are_refused(backend: Any, tmp_path: Path) -> None:
+    """A subdirectory on another mount of the same device (a Linux bind mount) is refused."""
+    root = tree(tmp_path, ["sub/", "sub/a.temp"])
+    with pytest.raises(ContainsNonJunkError) as caught:
+        _run(mounted_at(backend, 3, "mount"), root, True, remove=True)
+    assert caught.value.reason is NonJunkReason.MOUNT_POINT
+
+
+@pytest.mark.skipif(not POSIX, reason="platforms without inodes cannot tell, and are not asked")
+@pytest.mark.parametrize(("wanted", "spec"), [("sub", ["sub/", "sub/a.temp"]), ("t", ["a.temp"])])
+def test_replaced_directories_are_refused(
+    backend: Any, tmp_path: Path, wanted: str, spec: list[str]
+) -> None:
+    """A directory whose status shows another inode than what is then opened is refused."""
+    root = tree(tmp_path, spec)
+    swapped = alter(
+        backend,
+        "stat_at",
+        wanted,
+        lambda meta: dataclasses.replace(meta, inode=(meta.inode or 0) ^ 1),
+    )
+    with pytest.raises(JunkCleanerIOError) as caught:
+        _run(swapped, root, True, remove=True)
+    assert caught.value.errno is None
+    assert "it was replaced while it was being examined" in str(caught.value)
+    assert (root / "a.temp").exists() or (root / "sub" / "a.temp").exists()
+
+
+@pytest.mark.parametrize("target", [".TRASHES", ".trashes", ".Trashes/501", ".fseventsd/x/y"])
+def test_unsafe_targets_are_refused(backend: Any, tmp_path: Path, target: str) -> None:
+    """An unsafe directory is refused as the target in any spelling, and so is anything inside."""
+    root = tmp_path.joinpath(*target.split("/"))
+    root.mkdir(parents=True)
+    (root / "a.temp").write_bytes(b"")
+    with pytest.raises(ContainsNonJunkError) as caught:
+        _run(backend, root, False, remove=True)
+    inside = "/" in target
+    assert caught.value.reason is (NonJunkReason.INSIDE_UNSAFE if inside else NonJunkReason.UNSAFE)
+    assert caught.value.rule is not None
+    assert caught.value.entry_name == root.name
+    assert (root / "a.temp").exists()
+
+
+def test_unsafe_targets_reached_through_dot_dot(tmp_path: Path) -> None:
+    """A path ending in .. that resolves to an unsafe directory is refused, whatever its case.
+
+    Python's realpath keeps the case as typed, where the C library's keeps
+    the stored case; the refusal holds either way, because it ignores the
+    ASCII case of the name.
+    """
+    root = tree(tmp_path, ["sub/"], name=".Trashes")
+    spellings = [root / "sub" / ".."]
+    if (tmp_path / ".trashes").exists():  # A case-insensitive volume.
+        spellings.append(tmp_path / ".trashes" / "sub" / "..")
+    for path in spellings:
+        with pytest.raises(ContainsNonJunkError) as caught:
+            check_removable(str(path), recursive=True)
+        assert caught.value.reason is NonJunkReason.UNSAFE
+        assert caught.value.entry_name.lower() == ".trashes"
+    assert (root / "sub").exists()
+
+
+@pytest.mark.parametrize("suffix", ["/", "/.", "/sub/.."])
+def test_refused_targets_name_the_entry(tmp_path: Path, suffix: str) -> None:
+    """The entry name of a refused target is the name it resolved to, not '', '.' or '..'."""
+    root = tree(tmp_path, ["sub/"], name=".Trashes")
+    path = str(root) + suffix
+    with pytest.raises(ContainsNonJunkError) as caught:
+        check_removable(path)
+    assert caught.value.entry_name == ".Trashes"
+    assert caught.value.path == path
+
+
+def test_enclosing_unsafe_directories_are_found_without_a_canonical_path() -> None:
+    """When the parent's canonical path cannot be had, the path as given is searched."""
+    rule = _enclosing_unsafe(os.path.join(os.sep, "nowhere", ".Spotlight-V100", "x", ".."))
+    assert rule is not None
+    assert rule.key == ".Spotlight-V100"
+    assert _enclosing_unsafe(os.path.join(os.sep, "nowhere", "fine")) is None
+
+
+# --- The path backend's verification (stop-gap for the Windows backend) -------------
+
+
+def test_directories_swapped_for_links_are_never_followed(backend: Any, tmp_path: Path) -> None:
+    """A junk directory swapped for a link mid-removal sends nothing outside the tree.
+
+    The attack of the review: @eaDir, where every file is junk whatever its
+    name, is renamed away just before its second file is unlinked, and a
+    link to a folder of the victim's put in its place. The descriptor
+    backend keeps working in the directory it opened; the path backend
+    verifies, before the unlink, that @eaDir is still the directory it
+    opened, and refuses.
+    """
+    root = tree(tmp_path, ["@eaDir/", "@eaDir/a.jpg", "@eaDir/thesis.docx"])
+    victim = tree(tmp_path, ["thesis.docx"], name="victim")
+
+    def swap(op: str, name: str) -> OSError | None:
+        """Swap @eaDir for a link to the victim's folder just before thesis.docx goes."""
+        if op == "unlink" and name == "thesis.docx" and not (root / "moved").exists():
+            (root / "@eaDir").rename(root / "moved")
+            (root / "@eaDir").symlink_to(victim)
+        return None
+
+    with pytest.raises(IncompleteRemovalError) as caught:
+        _run(Faulty(backend, swap), root, False, remove=True)
+    assert caught.value.removed.files_removed >= 1
+    assert (victim / "thesis.docx").exists(), "nothing outside the tree is removed"
+
+
+def test_directories_replaced_by_others_are_never_entered_again(
+    backend: Any, tmp_path: Path
+) -> None:
+    """A junk directory replaced by another real directory mid-removal: its files are kept."""
+    root = tree(tmp_path, ["@eaDir/", "@eaDir/a.jpg", "@eaDir/b.jpg"])
+
+    def replace(op: str, name: str) -> OSError | None:
+        """Put another @eaDir, holding a file, in the place of the one being emptied."""
+        if op == "unlink" and name == "b.jpg" and not (root / "moved").exists():
+            (root / "@eaDir").rename(root / "moved")
+            (root / "@eaDir").mkdir()
+            (root / "@eaDir" / "thesis.docx").write_bytes(b"")
+        return None
+
+    with pytest.raises(IncompleteRemovalError):
+        _run(Faulty(backend, replace), root, False, remove=True)
+    assert (root / "@eaDir" / "thesis.docx").exists()
+
+
+def test_replaced_parents_stop_the_path_backend(tmp_path: Path) -> None:
+    """The parent of the target, opened following links, must stay the directory opened."""
+    root = tree(tmp_path / "p", ["a.temp"])
+    parent = root.parent
+
+    def replace(op: str, name: str) -> OSError | None:
+        """Move the parent away and put an empty directory in its place."""
+        if op == "rmdir" and name == "t":
+            parent.rename(tmp_path / "moved")
+            parent.mkdir()
+        return None
+
+    with pytest.raises(IncompleteRemovalError) as caught:
+        _run(Faulty(PathBackend(), replace), root, False, remove=True)
+    cause = caught.value.__cause__
+    assert isinstance(cause, JunkCleanerIOError)
+    assert cause.errno is None
+    assert "is no longer the one that was opened" in str(cause)
+    assert (tmp_path / "moved" / "t").is_dir(), "the target was not removed through the new parent"
+
+
+def test_identities_are_verified(tmp_path: Path) -> None:
+    """A directory gone, turned into something else, or replaced fails its verification."""
+    directory = tmp_path / "d"
+    directory.mkdir()
+    status = os.lstat(directory)
+    identity = _Identity(str(directory), status.st_dev, status.st_ino)
+    _verify_identity(identity, follow=False)
+    _verify_identity(identity, follow=True)
+    for wrong in [
+        dataclasses.replace(identity, inode=status.st_ino ^ 1),
+        dataclasses.replace(identity, path=str(tmp_path / "missing")),
+    ]:
+        with pytest.raises(OSError, match="is no longer the one that was opened") as caught:
+            _verify_identity(wrong, follow=False)
+        assert caught.value.errno is None
+    if POSIX:
+        link = tmp_path / "link"
+        link.symlink_to(directory)
+        _verify_identity(dataclasses.replace(identity, path=str(link)), follow=True)
+        with pytest.raises(OSError, match="swapped for a link"):
+            _verify_identity(dataclasses.replace(identity, path=str(link)), follow=False)
+
+
+# --- The descriptor backend's questions to the system ---------------------------------
+
+
+@pytest.mark.skipif(not _remove_empty._USE_FD, reason="needs the descriptor backend")
+def test_read_only_file_systems_are_reported_as_such(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A directory on a read-only file system is refused with EROFS, as the kernel says.
+
+    os.access answers only yes or no; the status of the file system tells a
+    read-only mount apart from a lack of permission. The refusal is staged,
+    since mounting a read-only file system needs the superuser.
+    """
+    root = tree(tmp_path, ["a.temp"])
+    monkeypatch.setattr(os, "access", lambda *_args, **_kwargs: False)
+    for flags, expected in [(os.ST_RDONLY, errno.EROFS), (0, errno.EACCES)]:
+        monkeypatch.setattr(os, "fstatvfs", lambda _fd, flags=flags: SimpleNamespace(f_flag=flags))
+        with pytest.raises(JunkCleanerIOError) as caught:
+            check_removable(root)
+        assert (caught.value.errno, caught.value.filename) == (expected, str(tmp_path))
+        assert caught.value.strerror == os.strerror(expected)
+
+    def unanswered(_fd: int) -> Any:
+        """Fail as statvfs fails on a file system that cannot say."""
+        raise OSError(errno.ENOSYS, "Function not implemented")
+
+    monkeypatch.setattr(os, "fstatvfs", unanswered)
+    with pytest.raises(JunkCleanerIOError) as caught:
+        check_removable(root)
+    assert caught.value.errno == errno.EACCES
+
+
+def test_mount_ids_are_read_from_fdinfo(tmp_path: Path) -> None:
+    """The mount ID of an open directory comes from the mnt_id line of its fdinfo (Linux)."""
+    fdinfo = tmp_path / "fdinfo"
+    fdinfo.mkdir()
+    (fdinfo / "7").write_text("pos:\t0\nflags:\t02104000\nmnt_id:\t42\nino:\t5\n", "ascii")
+    (fdinfo / "8").write_text("pos:\t0\nflags:\t02104000\n", "ascii")
+    (fdinfo / "9").write_text("mnt_id:\tforty-two\n", "ascii")
+    assert _mount_id(7, "linux", str(fdinfo)) == 42
+    assert _mount_id(7, "android", str(fdinfo)) == 42
+    assert _mount_id(7, "darwin", str(fdinfo)) is None
+    assert _mount_id(8, "linux", str(fdinfo)) is None
+    assert _mount_id(9, "linux", str(fdinfo)) is None
+    assert _mount_id(10, "linux", str(fdinfo)) is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="mount IDs are Linux's")
+def test_mount_ids_of_real_directories(tmp_path: Path) -> None:
+    """On Linux the descriptor backend reads a mount ID for every directory it opens."""
+    backend = FdBackend()
+    directory = backend.open_dir(str(tmp_path))
+    try:
+        assert backend.stat_dir(directory).mount is not None
+    finally:
+        backend.close(directory)
+
+
+# --- Resolution of targets ----------------------------------------------------------
+
+
+def test_paths_through_files_are_not_found(backend: Any, tmp_path: Path) -> None:
+    """'file/..' is not found on every Python version and platform, and nothing is removed.
+
+    Python 3.11 and 3.12 drop the '..' by text, 3.13 and later refuse it,
+    and the C libraries differ too; asking the kernel first settles it.
+    """
+    root = tree(tmp_path, ["inner/", "inner/a.temp"])
+    with pytest.raises(PathNotFoundError):
+        _run(backend, str(root / "inner" / "a.temp" / ".."), True, remove=True)
+    assert (root / "inner" / "a.temp").exists()
+
+
+def test_resolution_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Empty paths do not exist, the root is refused, and .. is made canonical."""
+    with pytest.raises(PathNotFoundError):
+        _resolve("")
+    with pytest.raises(JunkCleanerIOError) as root:
+        _resolve(os.path.abspath(os.sep))
+    assert root.value.errno == errno.EINVAL
+    (tmp_path / "x" / "y").mkdir(parents=True)
+    parent, name = _resolve(str(tmp_path / "x" / "y" / ".."))
+    assert os.path.join(parent, name) == os.path.realpath(tmp_path / "x")
+    with pytest.raises(PathNotFoundError):
+        _resolve(str(tmp_path / "missing" / ".."))
+    with pytest.raises(JunkCleanerIOError):
+        _resolve(str(tmp_path / "a\0b" / ".."))
+    with pytest.raises(JunkCleanerIOError):
+        remove_empty_dir(str(tmp_path / "a\0b"))
+    # realpath failing after the kernel has said the path is a directory.
+    dot_dot = str(tmp_path / "x" / "y" / "..")
+
+    def refuse(*_args: Any, **_kwargs: Any) -> str:
+        """Fail as realpath fails on a component that cannot be searched."""
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os.path, "realpath", refuse)
+        with pytest.raises(JunkCleanerIOError) as refused:
+            _resolve(dot_dot)
+    assert refused.value.errno == errno.EACCES
+
+
+def test_dot_dot_naming_something_else_is_not_a_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Should the kernel report a path ending in .. as something else, it is not a directory.
+
+    No real file system does; the answer is staged.
+    """
+    dot_dot = str(tmp_path / "x" / "..")
+    real_stat = os.stat
+
+    def stat_as_file(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        """Report the staged path as a regular file; pass everything else on."""
+        if path == dot_dot:
+            return os.stat_result((stat.S_IFREG, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat_as_file)
+    with pytest.raises(NotADirectoryError) as caught:
+        _resolve(dot_dot)
+    assert caught.value.kind is FileKind.REGULAR_FILE
+
+
+@pytest.mark.skipif(not POSIX, reason="POSIX path syntax")
+def test_paths_split_like_rust() -> None:
+    """Splitting follows Rust's path components."""
+    assert _split("a/b") == ("a", "b")
+    assert _split("b") == (".", "b")
+    assert _split("a/./b/") == ("a", "b")
+    assert _split("/b") == ("/", "b")
+    assert _split("./a") == (".", "a")
+    assert _split("a/..") is None
+    assert _split(".") is None
+    assert _split("/") is None
 
 
 # --- Unit tests of the pieces -----------------------------------------------------
@@ -756,22 +1353,30 @@ def test_meta_on_each_platform() -> None:
     """Metadata conversion follows the platform, as the Rust backends do."""
     status = os.stat_result((stat.S_IFREG | stat.S_ISVTX, 7, 3, 1, 501, 20, 0, 0, 0, 0))
     darwin = _meta_of(status, "darwin")
-    assert (darwin.device, darwin.owner, darwin.sticky, darwin.immutable) == (3, 501, True, False)
-    linux = _meta_of(status, "linux")
-    assert (linux.device, linux.owner, linux.immutable) == (3, 501, False)
+    assert (darwin.device, darwin.inode, darwin.owner, darwin.sticky, darwin.immutable) == (
+        3,
+        7,
+        501,
+        True,
+        False,
+    )
+    linux = _meta_of(status, "linux", mount=9)
+    assert (linux.device, linux.owner, linux.immutable, linux.mount) == (3, 501, False, 9)
 
     class Flagged:
         """A stand-in stat result carrying macOS flags and Windows attributes."""
 
         st_mode = stat.S_IFREG
         st_dev = 1
+        st_ino = 2
         st_uid = 501
         st_flags = stat.UF_IMMUTABLE
         st_file_attributes = stat.FILE_ATTRIBUTE_READONLY
 
     assert _meta_of(Flagged(), "darwin").immutable  # type: ignore[arg-type]
     windows = _meta_of(Flagged(), "win32")  # type: ignore[arg-type]
-    assert (windows.device, windows.owner, windows.sticky, windows.immutable) == (
+    assert (windows.device, windows.inode, windows.owner, windows.sticky, windows.immutable) == (
+        None,
         None,
         None,
         False,
@@ -779,16 +1384,23 @@ def test_meta_on_each_platform() -> None:
     )
 
     class ReadOnlyDirectory(Flagged):
-        """The same stand-in, for a directory."""
+        """The same stand-in, for a directory: Windows refuses to remove it too."""
 
         st_mode = stat.S_IFDIR
 
-    assert not _meta_of(ReadOnlyDirectory(), "win32").immutable  # type: ignore[arg-type]
+    assert _meta_of(ReadOnlyDirectory(), "win32").immutable  # type: ignore[arg-type]
+
+    class ReadOnlyDevice(Flagged):
+        """The same stand-in, for a device, which is never removed anyway."""
+
+        st_mode = stat.S_IFCHR
+
+    assert not _meta_of(ReadOnlyDevice(), "win32").immutable  # type: ignore[arg-type]
 
 
 def meta(owner: int) -> Meta:
     """A plain entry owned by ``owner``."""
-    return Meta(FileKind.REGULAR_FILE, 1, owner, sticky=False, immutable=False)
+    return Meta(FileKind.REGULAR_FILE, 1, 2, None, owner, sticky=False, immutable=False)
 
 
 def test_removal_blockers() -> None:
@@ -810,42 +1422,13 @@ def test_removal_blockers() -> None:
     assert _removal_blocker(sticky, other, None) is None
 
 
-@pytest.mark.skipif(not POSIX, reason="POSIX path syntax")
-def test_paths_split_like_rust() -> None:
-    """Splitting follows Rust's path components."""
-    assert _split("a/b") == ("a", "b")
-    assert _split("b") == (".", "b")
-    assert _split("a/./b/") == ("a", "b")
-    assert _split("/b") == ("/", "b")
-    assert _split("./a") == (".", "a")
-    assert _split("a/..") is None
-    assert _split(".") is None
-    assert _split("/") is None
-
-
-def test_resolution_errors(tmp_path: Path) -> None:
-    """Empty paths do not exist, the root is refused, and .. is made canonical."""
-    with pytest.raises(PathNotFoundError):
-        _resolve("")
-    with pytest.raises(JunkCleanerIOError) as root:
-        _resolve(os.path.abspath(os.sep))
-    assert root.value.errno == errno.EINVAL
-    (tmp_path / "x" / "y").mkdir(parents=True)
-    parent, name = _resolve(str(tmp_path / "x" / "y" / ".."))
-    assert os.path.join(parent, name) == os.path.realpath(tmp_path / "x")
-    with pytest.raises(PathNotFoundError):
-        _resolve(str(tmp_path / "missing" / ".."))
-    with pytest.raises(JunkCleanerIOError):
-        _resolve(str(tmp_path / "a\0b" / ".."))
-    with pytest.raises(JunkCleanerIOError):
-        remove_empty_dir(str(tmp_path / "a\0b"))
-
-
 def test_exceptions_carry_their_details(tmp_path: Path) -> None:
-    """The exceptions of a removal carry paths, reasons and counts."""
+    """The exceptions of a removal carry paths, reasons and counts, in the Rust crate's words."""
     error = ContainsNonJunkError("t/a.py", NonJunkReason.UNLISTED)
     assert (error.entry_name, error.path) == ("a.py", "t/a.py")
     assert str(error) == "found non-junk entry 't/a.py': its name matches no junk rule"
+    named = ContainsNonJunkError("t/.Trashes/", NonJunkReason.UNLISTED, entry_name=".Trashes")
+    assert named.entry_name == ".Trashes"
     messages = {
         NonJunkReason.SUBDIRECTORY: "it is a subdirectory, and the removal is not recursive",
         NonJunkReason.MOUNT_POINT: (
@@ -856,16 +1439,103 @@ def test_exceptions_carry_their_details(tmp_path: Path) -> None:
         assert str(ContainsNonJunkError("p", reason)).endswith(text)
     symlink = ContainsNonJunkError("p", NonJunkReason.NOT_REGULAR, kind=FileKind.SYMLINK)
     assert str(symlink).endswith("it is a symbolic link, and only regular files are junk")
-    rule = _is_junk._classify_bytes(b"x.tmp").rule
+    rule = _is_junk._classify_bytes(b"x.temp").rule
     assert rule is not None
     noteless = dataclasses.replace(rule, safe=False, note=None)
     unsafe = ContainsNonJunkError("p", NonJunkReason.UNSAFE, rule=noteless)
-    assert str(unsafe).endswith('extension "tmp" lists it as temp, but not as safe to delete')
+    assert str(unsafe).endswith('extension "temp" lists it as temp, but not as safe to delete')
+    # A reason without the rule it needs, or a rule given with a reason that
+    # does not use one, falls back to the plain words.
+    assert str(ContainsNonJunkError("p", NonJunkReason.UNSAFE)).endswith("matches no junk rule")
+    with_rule = ContainsNonJunkError("p", NonJunkReason.UNLISTED, rule=rule)
+    assert str(with_rule).endswith("its name matches no junk rule")
+    trashes = find_directory(".Trashes")
+    assert trashes is not None
+    inside = ContainsNonJunkError("p", NonJunkReason.INSIDE_UNSAFE, rule=trashes)
+    assert str(inside).endswith(
+        'it lies inside a directory that directory name ".Trashes" lists as not safe to '
+        f"delete: {trashes.note}"
+    )
+    bare = ContainsNonJunkError(
+        "p", NonJunkReason.INSIDE_UNSAFE, rule=dataclasses.replace(trashes, note=None)
+    )
+    assert str(bare).endswith('directory name ".Trashes" lists as not safe to delete')
     stopped = IncompleteRemovalError(RemoveOutcome(1, 2))
     assert str(stopped) == "removal stopped after removing 1 directory, 2 files"
     not_directory = NotADirectoryError(str(tmp_path), FileKind.SYMLINK)
     assert not_directory.errno == errno.ENOTDIR
     assert isinstance(not_directory, OSError)
+
+
+def test_io_errors_without_an_error_number_read_well() -> None:
+    """A refusal with no error number of the system is shown without "[Errno None]"."""
+    assert str(JunkCleanerIOError(None, "it was replaced", "t")) == "it was replaced: 't'"
+    assert str(JunkCleanerIOError(None, "it was replaced")) == "it was replaced"
+    assert str(JunkCleanerIOError(errno.EACCES, "Permission denied", "t")) == (
+        "[Errno 13] Permission denied: 't'"
+    )
+    assert str(JunkCleanerIOError("plain message")) == "plain message"
+
+
+def every_exception() -> list[BaseException]:
+    """One instance of every exception class of the package, with every attribute set."""
+    lock = classify_name("Cargo.lock").rule
+    error = ContainsNonJunkError(
+        "t/.Trashes/", NonJunkReason.UNSAFE, rule=lock, entry_name=".Trashes"
+    )
+    error.add_note("A note added by a caller.")
+    return [
+        PathNotFoundError("p"),
+        NotAFileError("p", FileKind.DIRECTORY),
+        NotADirectoryError("p", FileKind.SYMLINK),
+        error,
+        ContainsNonJunkError("t/link", NonJunkReason.NOT_REGULAR, kind=FileKind.SYMLINK),
+        JunkCleanerIOError(errno.EACCES, "Permission denied", "p"),
+        JunkCleanerIOError(None, "it was replaced while it was being examined", "p"),
+        IncompleteRemovalError(RemoveOutcome(1, 2)),
+        DataError("data/extensions.toml: bad"),
+        JunkCleanerError("anything"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "clone",
+    [lambda error: pickle.loads(pickle.dumps(error)), copy.copy, copy.deepcopy],  # noqa: S301
+    ids=["pickle", "copy", "deepcopy"],
+)
+def test_exceptions_survive_pickle_and_copy(clone: Callable[[Any], Any]) -> None:
+    """Every exception crosses process boundaries with its attributes and message."""
+    for error in every_exception():
+        copied = clone(error)
+        assert type(copied) is type(error)
+        assert str(copied) == str(error)
+        assert copied.args == error.args
+        assert vars(copied) == vars(error)
+        if isinstance(error, OSError):
+            assert isinstance(copied, OSError)
+            assert (copied.errno, copied.strerror, copied.filename) == (
+                error.errno,
+                error.strerror,
+                error.filename,
+            )
+
+
+def test_refusals_cross_process_pools(tmp_path: Path) -> None:
+    """A refusal in a worker reaches the caller, and other trees are unaffected.
+
+    The scenario of the review: one tree that is not removable used to
+    break the whole pool, the removable tree's result included.
+    """
+    kept = tree(tmp_path, ["x.py"], name="a")
+    removable = tree(tmp_path, ["y.temp"], name="b")
+    with ProcessPoolExecutor(max_workers=1) as pool:
+        refused = pool.submit(check_removable, str(kept), True)
+        allowed = pool.submit(check_removable, str(removable), True)
+        with pytest.raises(ContainsNonJunkError) as caught:
+            refused.result(timeout=60)
+        assert allowed.result(timeout=60) == RemoveOutcome(1, 1)
+    assert caught.value.entry_name == "x.py"
+    assert caught.value.reason is NonJunkReason.UNLISTED
 
 
 # --- Junk directories, unsafe directories and companions ----------------------
@@ -894,7 +1564,9 @@ def test_junk_directories_are_removed_whole(backend: Any, tmp_path: Path) -> Non
 def test_junk_directories_stop_at_mount_points(backend: Any, tmp_path: Path, wanted: str) -> None:
     """A junk directory never crosses into another file system, at any depth."""
     root = tree(tmp_path, ["@eaDir/", "@eaDir/inner/", "@eaDir/inner/x"])
-    staged = alter(backend, "stat_at", wanted, lambda meta: dataclasses.replace(meta, device=-1))
+    staged = alter(
+        backend, "stat_at", wanted, lambda meta: dataclasses.replace(meta, device=ELSEWHERE)
+    )
     with pytest.raises(ContainsNonJunkError) as caught:
         _run(staged, root, True, remove=True)
     assert caught.value.reason is NonJunkReason.MOUNT_POINT
@@ -926,7 +1598,6 @@ def test_special_directories_as_targets(backend: Any, tmp_path: Path) -> None:
     assert caught.value.reason is NonJunkReason.UNSAFE
     assert caught.value.rule is not None
     assert caught.value.rule.key == ".Trashes"
-    (tmp_path / "a").mkdir()
     apple = tree(tmp_path / "a", [".AppleDouble/", ".AppleDouble/photo.jpg"]) / ".AppleDouble"
     with pytest.raises(ContainsNonJunkError) as judged:
         _run(backend, apple, False, remove=True)
@@ -945,9 +1616,8 @@ def test_unsafe_directories_stop_the_removal(backend: Any, tmp_path: Path) -> No
 
 def test_companions_are_removed_with_the_tree(backend: Any, tmp_path: Path) -> None:
     """Companions are junk during a removal, but never excuse their own files."""
-    root = tree(tmp_path, ["._report.tmp", "report.tmp", "._gone.jpg"])
+    root = tree(tmp_path, ["._report.temp", "report.temp", "._gone.jpg"])
     assert counts(_run(backend, root, False, remove=True)) == (1, 3)
-    (tmp_path / "k").mkdir()
     kept = tree(tmp_path / "k", ["._photo.jpg", "photo.jpg"])
     with pytest.raises(ContainsNonJunkError) as caught:
         _run(backend, kept, False, remove=True)
@@ -961,7 +1631,6 @@ def test_links_and_junk_directories(backend: Any, tmp_path: Path) -> None:
     with pytest.raises(ContainsNonJunkError) as inside:
         _run(backend, root, True, remove=True)
     assert inside.value.kind is FileKind.SYMLINK
-    (tmp_path / "n").mkdir()
     named = tree(tmp_path / "n", ["real/", "@eaDir -> real"])
     with pytest.raises(ContainsNonJunkError) as link:
         _run(backend, named, True, remove=True)

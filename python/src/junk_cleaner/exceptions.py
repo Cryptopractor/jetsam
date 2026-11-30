@@ -29,6 +29,12 @@ an operating-system condition also derive from the matching built-in
 exception, so that code written against the standard library catches them:
 :class:`PathNotFoundError` is a :class:`FileNotFoundError`, and
 :class:`JunkCleanerIOError` an :class:`OSError`.
+
+Every exception survives :mod:`pickle` and :mod:`copy` with its attributes
+and its message, so that it can cross the boundary of a process (a
+``concurrent.futures.ProcessPoolExecutor`` that checks many trees, for
+example). As for every Python exception, the chained ``__cause__`` and the
+traceback are not carried across.
 """
 
 from __future__ import annotations
@@ -37,7 +43,7 @@ import builtins
 import enum
 import errno
 import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from ._data import Rule
@@ -51,13 +57,21 @@ class NonJunkReason(enum.StrEnum):
     UNLISTED = "unlisted"
     """A regular file whose name matches no rule."""
     UNSAFE = "unsafe"
-    """A regular file whose name matches a rule that is not safe."""
+    """A regular file or a directory whose name matches a rule that is not safe."""
     NOT_REGULAR = "not-regular"
     """Something other than a regular file or a directory, such as a link."""
     SUBDIRECTORY = "subdirectory"
     """A directory, met by a removal that is not recursive."""
     MOUNT_POINT = "mount-point"
     """A directory on another file system, which a removal never enters."""
+    ACCOMPANIES = "accompanies"
+    """A companion (``._NAME``) whose file is there and is not junk.
+
+    The file arrived after the tree was checked, and the companion holds its
+    metadata, so it stays.
+    """
+    INSIDE_UNSAFE = "inside-unsafe"
+    """The directory to remove lies inside a directory listed as not safe (``.Trashes``)."""
 
 
 class JunkCleanerError(Exception):
@@ -65,10 +79,11 @@ class JunkCleanerError(Exception):
 
 
 class DataError(JunkCleanerError):
-    """The canonical data shipped with the package is invalid.
+    """The canonical data shipped with the package is invalid, or cannot be read.
 
     This can only happen if the package was built from data that fails the
-    schema; the message names the file and the entry.
+    schema, or if its data files were damaged or left out; the message
+    names the file and, where there is one, the entry.
     """
 
 
@@ -78,6 +93,12 @@ class PathNotFoundError(JunkCleanerError, FileNotFoundError):
     def __init__(self, path: str) -> None:
         """Record the path that does not exist."""
         super().__init__(errno.ENOENT, "path does not exist", path)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Rebuild from the path alone, which is all the constructor takes."""
+        # BaseException would rebuild from self.args, which hold the error
+        # number and the message too, and which this constructor refuses.
+        return (type(self), (self.filename,), self.__dict__)
 
 
 class NotAFileError(JunkCleanerError):
@@ -94,9 +115,27 @@ class NotAFileError(JunkCleanerError):
         self.kind = kind
         super().__init__(f"not a regular file: '{path}' is a {kind}")
 
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Rebuild from the path and the kind, as the constructor takes them."""
+        return (type(self), (self.path, self.kind), self.__dict__)
+
 
 class JunkCleanerIOError(JunkCleanerError, OSError):
-    """An operating-system error on a path; ``errno``, ``strerror`` and ``filename`` say which."""
+    """An operating-system error on a path; ``errno``, ``strerror`` and ``filename`` say which.
+
+    ``errno`` is None for a refusal that has no error number of the
+    operating system behind it ("it was replaced while it was being
+    examined"), as the Rust crate reports such a refusal through
+    ``io::Error::other``.
+    """
+
+    def __str__(self) -> str:
+        """Describe the error as OSError does, without an error number that is not there."""
+        if self.errno is None and self.strerror is not None:
+            if self.filename is None:
+                return str(self.strerror)
+            return f"{self.strerror}: {self.filename!r}"
+        return super().__str__()
 
 
 class NotADirectoryError(JunkCleanerError, builtins.NotADirectoryError):
@@ -104,8 +143,9 @@ class NotADirectoryError(JunkCleanerError, builtins.NotADirectoryError):
 
     A symbolic link to a directory is not a directory: links are never
     followed. The name is the brief's; the class is also the built-in
-    :class:`NotADirectoryError`, so ``except NotADirectoryError`` written
-    against either catches it.
+    :class:`NotADirectoryError`, so ``except builtins.NotADirectoryError``
+    catches it. It is not in the package's ``__all__``, so that
+    ``from junk_cleaner import *`` never hides the built-in of that name.
 
     Attributes:
         kind: What the path is instead.
@@ -116,12 +156,29 @@ class NotADirectoryError(JunkCleanerError, builtins.NotADirectoryError):
         self.kind = kind
         super().__init__(errno.ENOTDIR, f"not a directory, it is a {kind}", path)
 
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Rebuild from the path and the kind, as the constructor takes them."""
+        return (type(self), (self.filename, self.kind), self.__dict__)
 
-def _explain(reason: NonJunkReason, rule: Rule | None, kind: FileKind | None) -> str:
-    """Explain a reason in the words the Rust crate uses."""
-    if reason is NonJunkReason.UNSAFE and rule is not None:
-        text = f"{rule} lists it as {rule.category}, but not as safe to delete"
-        return f"{text}: {rule.note}" if rule.note else text
+
+def _explain(reason: NonJunkReason, rule: Rule | None, kind: FileKind | None) -> str:  # noqa: PLR0911
+    """Explain a reason in the words the Rust crate uses (``NonJunkReason``'s ``Display``).
+
+    One return per reason keeps each wording on its own line, as the Rust
+    ``match`` does.
+    """
+    if rule is not None:
+        if reason is NonJunkReason.UNSAFE:
+            text = f"{rule} lists it as {rule.category}, but not as safe to delete"
+            return f"{text}: {rule.note}" if rule.note else text
+        if reason is NonJunkReason.ACCOMPANIES:
+            return (
+                f"{rule} makes it the companion of a file that is there and is not junk, "
+                "whose metadata it holds"
+            )
+        if reason is NonJunkReason.INSIDE_UNSAFE:
+            text = f"it lies inside a directory that {rule} lists as not safe to delete"
+            return f"{text}: {rule.note}" if rule.note else text
     if reason is NonJunkReason.NOT_REGULAR:
         return f"it is a {kind}, and only regular files are junk"
     if reason is NonJunkReason.SUBDIRECTORY:
@@ -136,10 +193,16 @@ class ContainsNonJunkError(JunkCleanerError):
 
     Attributes:
         path: The entry, as the path given joined with the entry's path
-            within the tree.
-        entry_name: The name of the entry (the last component of ``path``).
+            within the tree (for the directory to remove itself, the path
+            as given).
+        entry_name: The name of the entry: the name listed in its directory,
+            or, for the directory to remove itself, the name it resolved to
+            (so ``.Trashes`` for ``vol/.Trashes/`` and for
+            ``vol/.Trashes/501/..``).
         reason: Why the entry is not junk.
-        rule: For an unsafe file, the rule that lists it.
+        rule: For an unsafe entry, the rule that lists it; for a companion,
+            its companion rule; for an entry inside an unsafe directory, the
+            rule of that directory.
         kind: For something that is not a regular file, what it is.
     """
 
@@ -150,14 +213,39 @@ class ContainsNonJunkError(JunkCleanerError):
         *,
         rule: Rule | None = None,
         kind: FileKind | None = None,
+        entry_name: str | None = None,
     ) -> None:
-        """Record the entry and why it is not junk."""
+        """Record the entry and why it is not junk.
+
+        ``entry_name`` defaults to the last component of ``path``, which is
+        the entry's name whenever ``path`` ends in it.
+        """
         self.path = path
-        self.entry_name = os.path.basename(path)
+        self.entry_name = os.path.basename(path) if entry_name is None else entry_name
         self.reason = reason
         self.rule = rule
         self.kind = kind
         super().__init__(f"found non-junk entry '{path}': {_explain(reason, rule, kind)}")
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Rebuild through the constructor, whose keyword arguments pickle cannot pass."""
+        return (
+            _rebuild_contains_non_junk,
+            (type(self), self.path, self.reason, self.rule, self.kind, self.entry_name),
+            self.__dict__,
+        )
+
+
+def _rebuild_contains_non_junk(  # noqa: PLR0913, PLR0917 - every attribute of the error
+    cls: type[ContainsNonJunkError],
+    path: str,
+    reason: NonJunkReason,
+    rule: Rule | None,
+    kind: FileKind | None,
+    entry_name: str,
+) -> ContainsNonJunkError:
+    """Rebuild a :class:`ContainsNonJunkError` (or a subclass) for :mod:`pickle` and :mod:`copy`."""
+    return cls(path, reason, rule=rule, kind=kind, entry_name=entry_name)
 
 
 class IncompleteRemovalError(JunkCleanerError):
@@ -174,3 +262,7 @@ class IncompleteRemovalError(JunkCleanerError):
         """Record what had been removed."""
         self.removed = removed
         super().__init__(f"removal stopped after removing {removed}")
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Rebuild from the counts, as the constructor takes them."""
+        return (type(self), (self.removed,), self.__dict__)

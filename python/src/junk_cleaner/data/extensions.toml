@@ -23,9 +23,9 @@
 # along with this program.  If not, see https://www.gnu.org/licenses/.
 # ***************************************************************************
 #
-# SCHEMA (version 2)
+# SCHEMA (version 3)
 #
-#   [meta]     schema = 2, kind = "extensions"
+#   [meta]     schema = 3, kind = "extensions"
 #   [[entry]]  ext       the extension without its dot: 1 to 32 characters
 #                        from a-z, 0-9, "-" and "_", starting with a letter
 #                        or digit; matched case-insensitively (ASCII) with
@@ -65,17 +65,17 @@
 #   of the Rust crate fails on any schema error, naming the entry.
 
 [meta]
-schema = 2
+schema = 3
 kind = "extensions"
 
 [[entry]]
 ext = "tmp"
 category = "temp"
-safe = true
-note = "Generic temporary file written by many programs; delete it only when no program that may still use it is running (Word can recover a lost document from a leftover .tmp file)."
-# review: safe = true by the project's policy, which names temporary files as safe; the research proposed false because of Word's recovery use, now stated in the note.
+safe = false
+note = "Temporary file of many programs, and after a crash or power cut often the only copy of the work: Word (~wrd####.tmp), PowerPoint (PPT####.tmp), Acrobat autosave, KeePass (Database.kdbx.tmp) and Subversion (svn-commit.tmp) leave data in .tmp files."
+# review: downgraded on 30th November 2026 after the hostile review proved that deleting a match can lose data that exists nowhere else.
 # confidence: medium
-# evidence: https://fileinfo.com/extension/tmp ; https://learn.microsoft.com/en-us/office/troubleshoot/word/recover-lost-unsaved-corrupted-document ; https://mskb.pkisolutions.com/kb/211632
+# evidence: https://mskb.pkisolutions.com/kb/211632 ; https://learn.microsoft.com/en-us/office/troubleshoot/powerpoint/damaged-presentation ; https://sources.debian.org/src/keepass2/2.57%2Bdfsg-3/KeePassLib/Serialization/FileTransactionEx.cs ; https://raw.githubusercontent.com/apache/subversion/1.14.x/subversion/libsvn_subr/cmdline.c
 
 [[entry]]
 ext = "temp"
@@ -401,10 +401,11 @@ note = "Microsoft Office and Outlook crash report written to the Temp folder; a 
 [[entry]]
 ext = "download"
 category = "download"
-safe = true
-note = "Safari partial download (also some P2P clients) that can be fetched again; Safari makes it a package folder, which jetsam's file test never matches."
+safe = false
+note = "Safari and P2P partial download, but Chrome and Edge also rename the scripts of a page saved as 'Webpage, Complete' to NAME.js.download: complete, permanent parts of the saved page."
+# review: downgraded on 30th November 2026 after the hostile review proved that deleting a match can lose data that exists nowhere else.
 # confidence: medium
-# evidence: https://fileinfo.com/extension/download ; https://discussions.apple.com/thread/8106975
+# evidence: https://codereview.chromium.org/2060923002 ; https://chromium.googlesource.com/chromium/src/+/refs/heads/main/chrome/browser/download/chrome_download_manager_delegate.cc ; https://fileinfo.com/extension/download
 
 [[entry]]
 ext = "mxdl"
@@ -708,10 +709,11 @@ note = "Mozilla Firefox startup cache in the local profile startupCache folder; 
 [[entry]]
 ext = "glh"
 category = "temp"
-safe = true
-note = "Wise Installer temporary working file, obsolete since Wise was discontinued; no other use was found."
+safe = false
+note = "Gallery Lock for Android (over 10 million installs) hides a video by renaming it to .glh and moving it, so the file is the video itself; also an obsolete Wise Installer working file."
+# review: downgraded on 30th November 2026 after the hostile review proved that deleting a match can lose data that exists nowhere else.
 # confidence: medium
-# evidence: https://www.file-extensions.org/extension/glh ; fileinfo.com has no page
+# evidence: https://stackpointer.io/software/how-to-recover-media-files-from-gallery-lock-pro/228/ ; https://doi.org/10.12816/0026463 ; https://www.file-extensions.org/extension/glh
 
 [[entry]]
 ext = "bu"
@@ -1121,10 +1123,11 @@ note = "WordPerfect program editor overflow file, but ProEST+ Buildings stores p
 [[entry]]
 ext = "lai"
 category = "build-artifact"
-safe = true
-note = "GNU Libtool build intermediate (.libs/libfoo.lai, installed as libfoo.la); rebuilt by relinking, although make install fails until then."
+safe = false
+note = "GNU Libtool build intermediate (.libs/libfoo.lai, installed as libfoo.la); deleting it makes make install fail part-way, leaving a half-installed library until make clean."
+# review: downgraded on 30th November 2026 after the hostile review proved that deleting a match can lose data that exists nowhere else.
 # confidence: medium
-# evidence: https://www.file-extensions.org/extension/lai https://mail.gnu.org/archive/html/libtool/2017-03/msg00000.html https://gist.github.com/johnhawkinson/f2ba63eaf19f7b9f921943a83ebea1af
+# evidence: https://www.file-extensions.org/extension/lai ; file:///opt/local/share/libtool/build-aux/ltmain.sh (GNU Libtool 2.6.2, lines 4824-4825 and 11296)
 
 [[entry]]
 ext = "bmc"
@@ -1278,3 +1281,140 @@ safe = false
 note = "QuickBooks temporary file from a data rebuild; a leftover marks an interrupted rebuild of accounting data, and Intuit does not say it is disposable."
 # confidence: medium
 # evidence: https://www.file-extensions.org/extension/qbt https://www.solvusoft.com/en/file-extensions/file-extension-qbt/
+
+# --- Added after the hostile review of 30th November 2026 ---------------------
+
+[[entry]]
+ext = "swm"
+category = "temp"
+safe = false
+note = "Vim fourth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+# confidence: high
+# evidence: https://vimhelp.org/recover.txt.html
+
+[[entry]]
+ext = "swl"
+category = "temp"
+safe = false
+note = "Vim fifth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+# confidence: high
+# evidence: https://vimhelp.org/recover.txt.html
+
+[[entry]]
+ext = "swk"
+category = "temp"
+safe = false
+note = "Vim sixth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+# confidence: high
+# evidence: https://vimhelp.org/recover.txt.html
+
+[[entry]]
+ext = "swj"
+category = "temp"
+safe = false
+note = "Vim seventh swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+# confidence: high
+# evidence: https://vimhelp.org/recover.txt.html
+
+[[entry]]
+ext = "swi"
+category = "temp"
+safe = false
+note = "Vim eighth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+# confidence: high
+# evidence: https://vimhelp.org/recover.txt.html
+
+[[entry]]
+ext = "swh"
+category = "temp"
+safe = false
+note = "Vim ninth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+# confidence: high
+# evidence: https://vimhelp.org/recover.txt.html
+
+[[entry]]
+ext = "swg"
+category = "temp"
+safe = false
+note = "Vim tenth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+# confidence: high
+# evidence: https://vimhelp.org/recover.txt.html
+
+[[entry]]
+ext = "swf"
+category = "temp"
+safe = false
+note = "Vim eleventh swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+# confidence: high
+# evidence: https://vimhelp.org/recover.txt.html
+
+[[entry]]
+ext = "swe"
+category = "temp"
+safe = false
+note = "Vim twelfth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+# confidence: high
+# evidence: https://vimhelp.org/recover.txt.html
+
+[[entry]]
+ext = "swd"
+category = "temp"
+safe = false
+note = "Vim thirteenth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+# confidence: high
+# evidence: https://vimhelp.org/recover.txt.html
+
+[[entry]]
+ext = "swc"
+category = "temp"
+safe = false
+note = "Vim fourteenth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+# confidence: high
+# evidence: https://vimhelp.org/recover.txt.html
+
+[[entry]]
+ext = "swb"
+category = "temp"
+safe = false
+note = "Vim fifteenth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+# confidence: high
+# evidence: https://vimhelp.org/recover.txt.html
+
+[[entry]]
+ext = "swa"
+category = "temp"
+safe = false
+note = "Vim sixteenth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+# confidence: high
+# evidence: https://vimhelp.org/recover.txt.html
+
+[[entry]]
+ext = "kate-swp"
+category = "temp"
+safe = false
+note = "Kate (KDE) swap file .NAME.kate-swp holding unsaved edits for crash recovery; deleting it can lose work."
+# review: added on 30th November 2026 after the hostile review.
+# confidence: high
+# evidence: https://docs.kde.org/stable_kf6/en/kate/katepart/config-dialog.html ; https://unix.stackexchange.com/questions/69041/how-can-i-recover-after-kate-crashes
+
+[[entry]]
+ext = "icloud"
+category = "download"
+safe = false
+note = "iCloud Drive placeholder .NAME.icloud of a document not downloaded (macOS before Sonoma, iOS); deleting it deletes the document from iCloud on every device."
+# review: added on 30th November 2026 after the hostile review.
+# confidence: high
+# evidence: https://eclecticlight.co/2023/10/25/macos-sonoma-has-changed-icloud-drive-radically/ ; https://mjtsai.com/blog/2015/07/15/how-icloud-drive-deletes-your-files-without-warning

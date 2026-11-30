@@ -85,8 +85,8 @@ def test_copy_is_identical_to_the_repository() -> None:
 
 
 def test_meta() -> None:
-    """The file is a conformance file of schema 2, with enough cases of each kind."""
-    assert CONFORMANCE["meta"] == {"schema": 2, "kind": "conformance"}
+    """The file is a conformance file of schema 3, with enough cases of each kind."""
+    assert CONFORMANCE["meta"] == {"schema": 3, "kind": "conformance"}
     assert len(CONFORMANCE["name"]) >= 50
     assert len(CONFORMANCE["dirname"]) >= 10
     assert len(CONFORMANCE["file"]) >= 10
@@ -120,9 +120,14 @@ def test_files_classify_as_specified(case: dict[str, Any], tmp_path: Path) -> No
 
 @pytest.mark.parametrize("case", CONFORMANCE["tree"], ids=lambda case: case["description"])
 def test_trees_remove_as_specified(case: dict[str, Any], tmp_path: Path) -> None:
-    """Every tree is removed, or refused untouched, exactly as the file says."""
-    root = tmp_path / "t"
-    root.mkdir()
+    """Every tree is removed, or refused untouched, exactly as the file says.
+
+    The directory to remove is ``t`` in a fresh folder, or the case's
+    ``target`` (a relative path, "/"-separated), whose folders are created
+    first.
+    """
+    root = tmp_path.joinpath(*case.get("target", "t").split("/"))
+    root.mkdir(parents=True)
     build(root, case["entries"])
     if case["expect"] == "removed":
         outcome = remove_empty_dir(root, recursive=case["recursive"])
@@ -134,8 +139,10 @@ def test_trees_remove_as_specified(case: dict[str, Any], tmp_path: Path) -> None
         return
     with pytest.raises(ContainsNonJunkError) as caught:
         remove_empty_dir(root, recursive=case["recursive"])
-    # The entry is compared with "/" between components, whatever the platform.
-    entry = Path(caught.value.path).relative_to(root).as_posix()
+    # The entry is compared with "/" between components, whatever the platform;
+    # the directory to remove itself is the empty entry, as in the Rust harness.
+    relative = Path(caught.value.path).relative_to(root)
+    entry = "" if relative == Path() else relative.as_posix()
     assert (entry, caught.value.reason.value) == (case["entry"], case["reason"])
     for listed in case["entries"]:
         assert (root / listed.rstrip("/")).exists(), "a refused tree must be untouched"

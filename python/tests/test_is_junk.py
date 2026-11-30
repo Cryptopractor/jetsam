@@ -4,7 +4,8 @@
 #
 # Tests of is_junk_file, classify and classify_name: the cases of the brief,
 # mirrored from the Rust crate, and the edge cases of links, special files,
-# permissions, names and the order in which rules decide.
+# permissions, names, companions, describers, the paths of Windows and the
+# order in which rules decide.
 #
 # Authors: Chris Morrison
 #
@@ -24,11 +25,12 @@
 # along with this program.  If not, see https://www.gnu.org/licenses/.
 # ***************************************************************************
 
-"""Tests of junk_cleaner._is_junk."""
+"""Tests of junk_cleaner._is_junk and junk_cleaner._matching."""
 
 from __future__ import annotations
 
 import errno
+import ntpath
 import os
 import socket
 import stat
@@ -49,6 +51,7 @@ from junk_cleaner import (
     RuleKind,
     Verdict,
     _is_junk,
+    _matching,
     classify,
     classify_directory_name,
     classify_name,
@@ -66,12 +69,22 @@ def touch(directory: Path, name: str) -> Path:
     return path
 
 
+def case_insensitive(directory: Path) -> bool:
+    """Whether the volume holding ``directory`` finds a name in another case."""
+    probe = touch(directory, "CaseProbe")
+    try:
+        return (directory / "caseprobe").exists()
+    finally:
+        probe.unlink()
+
+
 # --- The brief ----------------------------------------------------------------
 
 
-def test_tmp_file_is_junk(tmp_path: Path) -> None:
-    """Brief: a .tmp file is junk."""
-    assert is_junk_file(touch(tmp_path, "report.tmp"))
+def test_temp_file_is_junk(tmp_path: Path) -> None:
+    """Brief: a .temp file is junk (unlike .tmp, the only copy of a document after a crash)."""
+    assert is_junk_file(touch(tmp_path, "report.temp"))
+    assert not is_junk_file(touch(tmp_path, "report.tmp"))
 
 
 def test_python_file_is_not_junk(tmp_path: Path) -> None:
@@ -93,7 +106,7 @@ def test_pdf_is_not_junk(tmp_path: Path) -> None:
 
 def test_missing_path_is_not_junk(tmp_path: Path) -> None:
     """Brief: a missing path is not junk; classify says why."""
-    path = tmp_path / "absent.tmp"
+    path = tmp_path / "absent.temp"
     assert not is_junk_file(path)
     with pytest.raises(PathNotFoundError) as caught:
         classify(path)
@@ -105,7 +118,7 @@ def test_missing_path_is_not_junk(tmp_path: Path) -> None:
 
 def test_directory_is_not_junk(tmp_path: Path) -> None:
     """Brief: a directory is not junk, even one named like junk."""
-    sub = tmp_path / "cache.tmp"
+    sub = tmp_path / "cache.temp"
     sub.mkdir()
     assert not is_junk_file(sub)
     with pytest.raises(NotAFileError) as caught:
@@ -114,7 +127,7 @@ def test_directory_is_not_junk(tmp_path: Path) -> None:
     assert str(caught.value) == f"not a regular file: '{sub}' is a directory"
 
 
-@pytest.mark.parametrize("name", ["upper.TMP", "mixed.Tmp", "lower.tmp"])
+@pytest.mark.parametrize("name", ["upper.TEMP", "mixed.Temp", "lower.temp"])
 def test_extension_case_is_ignored(tmp_path: Path, name: str) -> None:
     """Brief: extensions match regardless of case."""
     assert is_junk_file(touch(tmp_path, name))
@@ -127,8 +140,8 @@ def test_filename_case_matters(tmp_path: Path) -> None:
     """File names match case-sensitively (separate folders for case-insensitive disks)."""
     (tmp_path / "a").mkdir()
     (tmp_path / "b").mkdir()
-    assert is_junk_file(touch(tmp_path / "a", ".DS_Store"))
-    assert not is_junk_file(touch(tmp_path / "b", ".ds_store"))
+    assert is_junk_file(touch(tmp_path / "a", "Thumbs.db"))
+    assert not is_junk_file(touch(tmp_path / "b", "THUMBS.DB"))
 
 
 def test_unsafe_rules_are_not_junk(tmp_path: Path) -> None:
@@ -143,7 +156,7 @@ def test_unsafe_rules_are_not_junk(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("name", "junk"),
-    [(".tmp", False), (".cache.tmp", True), ("README", False), ("trailing.", False)],
+    [(".temp", False), (".cache.temp", True), ("README", False), ("trailing.", False)],
 )
 def test_dotfiles_and_extensionless_files(tmp_path: Path, name: str, *, junk: bool) -> None:
     """Dotfiles are junk only by name, pattern or a second dot; no extension, no junk."""
@@ -152,14 +165,14 @@ def test_dotfiles_and_extensionless_files(tmp_path: Path, name: str, *, junk: bo
 
 def test_path_through_a_file_does_not_exist(tmp_path: Path) -> None:
     """A path running through a file does not exist."""
-    file = touch(tmp_path, "plain.tmp")
+    file = touch(tmp_path, "plain.temp")
     with pytest.raises(PathNotFoundError):
-        classify(file / "child.tmp")
+        classify(file / "child.temp")
 
 
 def test_paths_of_every_type_are_accepted(tmp_path: Path) -> None:
     """Paths may be str, bytes or path-like objects."""
-    path = touch(tmp_path, "a.tmp")
+    path = touch(tmp_path, "a.temp")
     assert is_junk_file(str(path))
     assert is_junk_file(os.fsencode(path))
     assert is_junk_file(path)
@@ -168,23 +181,23 @@ def test_paths_of_every_type_are_accepted(tmp_path: Path) -> None:
 def test_nul_in_a_path_is_an_io_error(tmp_path: Path) -> None:
     """A path holding NUL cannot be asked about; it is an I/O error, not junk."""
     with pytest.raises(JunkCleanerIOError) as caught:
-        classify(str(tmp_path / "a\0b.tmp"))
+        classify(str(tmp_path / "a\0b.temp"))
     assert caught.value.errno == errno.EINVAL
-    assert not is_junk_file(str(tmp_path / "a\0b.tmp"))
+    assert not is_junk_file(str(tmp_path / "a\0b.temp"))
 
 
 @pytest.mark.skipif(not POSIX, reason="needs POSIX links, pipes and sockets")
 def test_links_and_special_files_are_never_junk(tmp_path: Path) -> None:
     """Links (live or dangling), pipes and sockets are never junk."""
-    target = touch(tmp_path, "target.tmp")
-    for name, destination in [("link.tmp", target), ("dangling.tmp", tmp_path / "nowhere")]:
+    target = touch(tmp_path, "target.temp")
+    for name, destination in [("link.temp", target), ("dangling.temp", tmp_path / "nowhere")]:
         link = tmp_path / name
         link.symlink_to(destination)
         assert not is_junk_file(link)
         with pytest.raises(NotAFileError) as caught:
             classify(link)
         assert caught.value.kind is FileKind.SYMLINK
-    fifo = tmp_path / "pipe.tmp"
+    fifo = tmp_path / "pipe.temp"
     os.mkfifo(fifo)
     with pytest.raises(NotAFileError) as caught:
         classify(fifo)
@@ -195,9 +208,9 @@ def test_links_and_special_files_are_never_junk(tmp_path: Path) -> None:
     os.chdir(tmp_path)
     try:
         with socket.socket(socket.AF_UNIX) as server:
-            server.bind("sock.tmp")
+            server.bind("sock.temp")
             with pytest.raises(NotAFileError) as caught:
-                classify(tmp_path / "sock.tmp")
+                classify(tmp_path / "sock.temp")
     finally:
         os.chdir(previous)
     assert caught.value.kind is FileKind.SOCKET
@@ -223,7 +236,7 @@ def test_permission_errors_are_reported(tmp_path: Path) -> None:
     """A file that cannot be examined is an I/O error, and not junk."""
     locked = tmp_path / "locked"
     locked.mkdir()
-    inside = touch(locked, "inside.tmp")
+    inside = touch(locked, "inside.temp")
     locked.chmod(0)
     try:
         with pytest.raises(JunkCleanerIOError) as caught:
@@ -240,7 +253,7 @@ def test_permission_errors_are_reported(tmp_path: Path) -> None:
 @pytest.mark.skipif(sys.platform != "linux", reason="macOS file systems reject such names")
 def test_non_utf8_names_are_classified(tmp_path: Path) -> None:
     """A name that is not valid UTF-8 is still classified by its bytes."""
-    junk = os.fsencode(tmp_path) + b"/\xff\xfe.tmp"
+    junk = os.fsencode(tmp_path) + b"/\xff\xfe.temp"
     other = os.fsencode(tmp_path) + b"/\xff\xfe.py"
     for path in (junk, other):
         with open(path, "wb"):
@@ -249,7 +262,7 @@ def test_non_utf8_names_are_classified(tmp_path: Path) -> None:
     assert not is_junk_file(other)
 
 
-# --- Unit tests of the pieces -----------------------------------------------------
+# --- Matching (junk_cleaner._matching) ----------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -269,7 +282,7 @@ def test_non_utf8_names_are_classified(tmp_path: Path) -> None:
 )
 def test_extensions_follow_the_last_dot(name: bytes, expected: bytes | None) -> None:
     """The extension is what follows the last dot, with the three exceptions."""
-    assert _is_junk._extension(name) == expected
+    assert _matching.extension(name) == expected
 
 
 @pytest.mark.parametrize(
@@ -301,23 +314,39 @@ def test_extensions_follow_the_last_dot(name: bytes, expected: bytes | None) -> 
 )
 def test_globs_match_whole_names(glob: str, name: str, *, expected: bool) -> None:
     """Pattern matching, with the same cases as the Rust crate."""
-    assert _is_junk._glob_matches(glob.encode(), name.encode()) is expected
+    assert _matching.glob_matches(glob.encode(), name.encode()) is expected
+
+
+# --- The order in which rules decide ----------------------------------------------
 
 
 def test_the_most_specific_rule_decides() -> None:
-    """Exact names outrank patterns; unsafe patterns outrank safe ones; extensions last."""
+    """An exact name outranks everything; an unsafe pattern or extension outranks safe ones."""
     rule = classify_name(".DS_Store").rule
     assert rule is not None
     assert rule.kind is RuleKind.FILENAME
-    verdict = classify_name("~$x.tmp")
+    verdict = classify_name("~$x.temp")
     assert verdict.verdict is Verdict.UNSAFE
     assert verdict.rule is not None
     assert verdict.rule.key == "~$*"
-    assert classify_name("x.tmp").is_junk
+    assert classify_name("x.temp").is_junk
     assert classify_name("x.py") == NameVerdict(Verdict.UNLISTED, None)
     assert classify_name(b"") == NameVerdict(Verdict.UNLISTED, None)
-    assert is_junk_name("x.TMP")
+    assert is_junk_name("x.TEMP")
     assert not is_junk_name("x.lock")
+    assert not is_junk_name("x.tmp")
+
+
+@pytest.mark.parametrize(
+    ("name", "key"),
+    [("._config.yml.swn", "swn"), ("._sync_ab12.db-wal", "._sync_*.db*"), ("._Cargo.lock", "lock")],
+)
+def test_unsafe_extensions_outrank_safe_patterns(name: str, key: str) -> None:
+    """Vim swap files and SQLite logs whose names start with "._" are never junk."""
+    verdict = classify_name(name)
+    assert verdict.verdict is Verdict.UNSAFE
+    assert verdict.rule is not None
+    assert verdict.rule.key == key
 
 
 def test_first_safe_pattern_decides() -> None:
@@ -338,41 +367,121 @@ def test_ties_between_safe_patterns_go_to_the_first(monkeypatch: pytest.MonkeyPa
     staged = tuple((rule.key.encode(), rule) for rule in (first, second))
     monkeypatch.setattr(_is_junk, "_PATTERNS", staged)
     assert classify_name("ab.x").rule is first
+    # A safe pattern outranks a safe extension.
+    assert classify_name("ab.temp").rule is first
 
 
-def fake_status(mode: int, attributes: int = 0) -> os.stat_result:
-    """A stat result with the given mode (and Windows attributes, when given)."""
+def test_companion_names() -> None:
+    """The companion pattern yields to unsafe rules, and needs a real name after its prefix."""
+    verdict = classify_name("._photo.jpg")
+    assert verdict.verdict is Verdict.COMPANION
+    assert verdict.rule is not None
+    assert verdict.rule.key == "._*"
+    assert not verdict.is_junk
+    assert classify_name("._notes.swp").verdict is Verdict.UNSAFE
+    for name in ["._", "._.", "._.."]:
+        assert classify_name(name).verdict is Verdict.UNLISTED, name
+    assert _is_junk._companion_target(verdict.rule, b"._a.b") == b"a.b"
+    assert _is_junk._companion_target(verdict.rule, b"x._a") is None
+
+
+def test_describer_names() -> None:
+    """Describers are conditional by name, as files and as directories."""
+    for verdict in [
+        classify_name(".DS_Store"),
+        classify_directory_name(".AppleDouble"),
+        classify_directory_name(b"@eaDir"),
+    ]:
+        assert verdict.verdict is Verdict.DESCRIBER
+        assert not verdict.is_junk
+        assert verdict.rule is not None
+        assert verdict.rule.describer
+    assert not is_junk_name(".DS_Store")
+
+
+def test_directory_names_are_classified() -> None:
+    """Directory names follow the directory rules only."""
+    assert classify_directory_name(".fseventsd").verdict is Verdict.UNSAFE
+    assert classify_directory_name(".Trashes").verdict is Verdict.UNSAFE
+    assert classify_directory_name(".DS_Store").verdict is Verdict.UNLISTED
+    assert classify_name("@eaDir").verdict is Verdict.UNLISTED
+
+
+def test_disposable_neighbours() -> None:
+    """What a companion or a describer may count as beside it."""
+    disposable = _is_junk._disposable_by_name
+    assert disposable(b"a.temp", FileKind.REGULAR_FILE)
+    assert disposable(b".DS_Store", FileKind.REGULAR_FILE)
+    assert disposable(b"@eaDir", FileKind.DIRECTORY)
+    assert not disposable(b"a.temp", FileKind.DIRECTORY)
+    assert not disposable(b"main.rs", FileKind.REGULAR_FILE)
+    assert not disposable(b"._x", FileKind.REGULAR_FILE)
+    assert not disposable(b"a.temp", FileKind.SYMLINK)
+
+
+def test_verdicts_report_their_rule() -> None:
+    """Verdicts report their rule and whether they are junk."""
+    junk = classify_name("a.temp")
+    assert junk.is_junk
+    assert junk.rule is not None
+    assert junk.rule.key == "temp"
+    not_junk = classify_name("Cargo.lock")
+    assert not not_junk.is_junk
+    assert not_junk.rule is not None
+    assert not_junk.rule.key == "lock"
+    assert not NameVerdict(Verdict.UNLISTED, None).is_junk
+
+
+# --- Kinds ------------------------------------------------------------------------
+
+
+def fake_status(mode: int, attributes: int = 0, tag: int | None = None) -> os.stat_result:
+    """A stat result with the given mode (and Windows attributes and reparse tag, when given)."""
     status = os.stat_result((mode, 0, 0, 0, 0, 0, 0, 0, 0, 0))
     if not attributes:
         return status
 
     class WindowsStatus:
-        """A stand-in for a Windows stat result with file attributes."""
+        """A stand-in for a Windows stat result with file attributes and a reparse tag."""
 
         st_mode = mode
         st_file_attributes = attributes
+        st_reparse_tag = tag
 
     return WindowsStatus()  # type: ignore[return-value]
 
 
+#: Reparse tags of the Windows SDK (the stat module defines them on Windows
+#: only): a symbolic link and a junction (name surrogates), and a
+#: cloud-files placeholder (not one).
+IO_REPARSE_TAG_SYMLINK = 0xA000_000C
+IO_REPARSE_TAG_MOUNT_POINT = 0xA000_0003
+IO_REPARSE_TAG_CLOUD_6 = 0x9000_601A
+
+
 @pytest.mark.parametrize(
-    ("mode", "attributes", "kind"),
+    ("mode", "attributes", "tag", "kind"),
     [
-        (stat.S_IFREG, 0, FileKind.REGULAR_FILE),
-        (stat.S_IFDIR, 0, FileKind.DIRECTORY),
-        (stat.S_IFLNK, 0, FileKind.SYMLINK),
-        (stat.S_IFIFO, 0, FileKind.FIFO),
-        (stat.S_IFSOCK, 0, FileKind.SOCKET),
-        (stat.S_IFCHR, 0, FileKind.CHAR_DEVICE),
-        (stat.S_IFBLK, 0, FileKind.BLOCK_DEVICE),
-        (0o160000, 0, FileKind.OTHER),  # S_IFWHT, a whiteout.
-        (stat.S_IFDIR, stat.FILE_ATTRIBUTE_REPARSE_POINT, FileKind.REPARSE_POINT),
-        (stat.S_IFLNK, stat.FILE_ATTRIBUTE_REPARSE_POINT, FileKind.SYMLINK),
+        (stat.S_IFREG, 0, None, FileKind.REGULAR_FILE),
+        (stat.S_IFDIR, 0, None, FileKind.DIRECTORY),
+        (stat.S_IFLNK, 0, None, FileKind.SYMLINK),
+        (stat.S_IFIFO, 0, None, FileKind.FIFO),
+        (stat.S_IFSOCK, 0, None, FileKind.SOCKET),
+        (stat.S_IFCHR, 0, None, FileKind.CHAR_DEVICE),
+        (stat.S_IFBLK, 0, None, FileKind.BLOCK_DEVICE),
+        (0o160000, 0, None, FileKind.OTHER),  # S_IFWHT, a whiteout.
+        # A junction: CPython reports a directory with the reparse attribute;
+        # the Rust standard library, and so both packages, a symbolic link.
+        (stat.S_IFDIR, stat.FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_MOUNT_POINT, "link"),
+        (stat.S_IFDIR, stat.FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_CLOUD_6, "reparse"),
+        (stat.S_IFREG, stat.FILE_ATTRIBUTE_REPARSE_POINT, None, "reparse"),
+        (stat.S_IFLNK, stat.FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_SYMLINK, "link"),
     ],
 )
-def test_kinds_are_read_from_modes(mode: int, attributes: int, kind: FileKind) -> None:
+def test_kinds_are_read_from_modes(mode: int, attributes: int, tag: int | None, kind: str) -> None:
     """Every kind, including those no test can create on this system."""
-    assert _is_junk._kind_of(fake_status(mode, attributes)) is kind
+    expected = {"link": FileKind.SYMLINK, "reparse": FileKind.REPARSE_POINT}.get(kind, kind)
+    assert _is_junk._kind_of(fake_status(mode, attributes, tag)) is expected
 
 
 def test_kinds_have_names() -> None:
@@ -390,7 +499,7 @@ def test_kinds_have_names() -> None:
     ]
 
 
-# --- Companions and directory names ------------------------------------------
+# --- Companions on disk -----------------------------------------------------------------
 
 
 def test_companions_resolve_against_their_files(tmp_path: Path) -> None:
@@ -428,7 +537,7 @@ def test_unreadable_neighbours_keep_companions(
 
 @pytest.mark.skipif(not POSIX, reason="needs POSIX links and pipes")
 def test_companions_of_special_files_are_kept(tmp_path: Path) -> None:
-    """Only a missing file, a junk file or a junk folder releases a companion."""
+    """Only a missing file, a junk file or a junk or describer folder releases a companion."""
     touch(tmp_path, "target.txt")
     (tmp_path / "link").symlink_to(tmp_path / "target.txt")
     os.mkfifo(tmp_path / "pipe")
@@ -438,10 +547,195 @@ def test_companions_of_special_files_are_kept(tmp_path: Path) -> None:
         assert is_junk_file(touch(tmp_path, f"._{name}")) is junk, name
 
 
-def test_directory_names_are_classified() -> None:
-    """Directory names follow the directory rules only."""
-    assert classify_directory_name("@eaDir").is_junk
-    assert classify_directory_name(b".AppleDouble").is_junk
-    assert classify_directory_name(".Trashes").verdict is Verdict.UNSAFE
-    assert classify_directory_name(".DS_Store").verdict is Verdict.UNLISTED
-    assert classify_name("@eaDir").verdict is Verdict.UNLISTED
+def test_companions_are_judged_by_the_stored_name(tmp_path: Path) -> None:
+    """The file a companion accompanies is judged by the name the volume stores.
+
+    On a case-insensitive volume "._desktop.ini" finds "Desktop.ini", which
+    the rules (case-sensitive) do not call junk, so the companion is kept;
+    likewise "._@eaDir" beside a folder "@EaDir". On a case-sensitive volume
+    nothing is found, and the orphaned companions are junk.
+    """
+    touch(tmp_path, "Desktop.ini")
+    (tmp_path / "@EaDir").mkdir()
+    expected = Verdict.COMPANION if case_insensitive(tmp_path) else Verdict.JUNK
+    assert classify(touch(tmp_path, "._desktop.ini")).verdict is expected
+    assert classify(touch(tmp_path, "._@eaDir")).verdict is expected
+    # Under its own stored name, the junk file releases its companion.
+    touch(tmp_path, "Thumbs.db")
+    assert classify(touch(tmp_path, "._Thumbs.db")).verdict is Verdict.JUNK
+
+
+def test_companions_are_kept_when_their_folder_cannot_be_listed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the stored name cannot be read back, the companion is kept (the safe outcome)."""
+    touch(tmp_path, "a.temp")
+    companion = touch(tmp_path, "._a.temp")
+    assert classify(companion).verdict is Verdict.JUNK
+
+    def listdir(_path: Any) -> list[bytes]:
+        """Refuse every listing, as a folder without read permission would."""
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(os, "listdir", listdir)
+    assert classify(companion).verdict is Verdict.COMPANION
+
+
+def test_companions_of_companions_and_describers(tmp_path: Path) -> None:
+    """A companion of a junk companion or of a junk describer is junk; of a kept one, kept."""
+    touch(tmp_path, ".DS_Store")
+    companion = touch(tmp_path, "._.DS_Store")
+    assert classify(companion).verdict is Verdict.JUNK
+    touch(tmp_path, "notes.txt")
+    assert classify(companion).verdict is Verdict.COMPANION
+
+
+# --- Describers on disk -----------------------------------------------------------------
+
+
+def test_describers_are_settled_by_their_folder(tmp_path: Path) -> None:
+    """A describer is junk alone or beside junk, and kept beside anything it may describe."""
+    store = touch(tmp_path, ".DS_Store")
+    assert is_junk_file(store), "alone, it describes nothing"
+    touch(tmp_path, "a.temp")
+    touch(tmp_path, "._gone.jpg")
+    (tmp_path / "@eaDir").mkdir()
+    assert is_junk_file(store), "beside junk only, it describes nothing worth keeping"
+    photo = touch(tmp_path, "photo.jpg")
+    assert classify(store).verdict is Verdict.DESCRIBER, "it may hold the photo's comment"
+    photo.unlink()
+    (tmp_path / "sub").mkdir()
+    assert not is_junk_file(store), "a subdirectory is described too"
+
+
+@pytest.mark.parametrize(
+    ("entries", "verdict"),
+    [
+        # A companion of the describer itself, of a junk file, of something gone.
+        (["._.DS_Store", "._a.temp", "a.temp", "._gone.txt"], Verdict.JUNK),
+        # A companion of a file that is not junk.
+        (["._a.txt", "a.txt"], Verdict.DESCRIBER),
+        # A companion of a junk file stored as a folder, which is not junk.
+        (["._a.temp", "a.temp/"], Verdict.DESCRIBER),
+        # A companion stored as a folder is not a companion, and is not junk.
+        (["._gone/"], Verdict.DESCRIBER),
+        # Another describer, and a describer folder.
+        ([".AppleDouble/", "@eaDir/"], Verdict.JUNK),
+    ],
+)
+def test_describer_neighbours(tmp_path: Path, entries: list[str], verdict: Verdict) -> None:
+    """Each kind of neighbour counts as the Rust crate counts it."""
+    for entry in entries:
+        if entry.endswith("/"):
+            (tmp_path / entry.rstrip("/")).mkdir()
+        else:
+            touch(tmp_path, entry)
+    assert classify(touch(tmp_path, ".DS_Store")).verdict is verdict
+
+
+def test_describers_are_kept_when_their_folder_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A folder that cannot be listed, or an entry that cannot be examined, keeps a describer.
+
+    An entry that vanishes between the listing and its examination no
+    longer counts.
+    """
+    store = touch(tmp_path, ".DS_Store")
+    real_listdir, real_lstat = os.listdir, os.lstat
+
+    def listdir(path: Any) -> list[Any]:
+        """List the folder, with one name that no longer exists."""
+        return [*real_listdir(path), b"vanished.py"]
+
+    monkeypatch.setattr(os, "listdir", listdir)
+    assert classify(store).verdict is Verdict.JUNK
+    refused = os.fsencode(tmp_path / "vanished.py")
+
+    def lstat(path: Any) -> os.stat_result:
+        """Refuse the examination of one entry, as an unreadable one would."""
+        if os.fsencode(path) == refused:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real_lstat(path)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    assert classify(store).verdict is Verdict.DESCRIBER
+
+
+# --- Windows --------------------------------------------------------------------------
+
+
+def test_files_are_judged_by_their_stored_name_on_windows(tmp_path: Path) -> None:
+    """On Windows the name judged is read back from the final path of the file.
+
+    Win32 strips trailing dots and spaces and resolves 8.3 short names, so
+    the name given may not be the name stored. The final path is asked of
+    os.path.realpath, which this test can call on any platform; a file that
+    cannot be resolved is judged by no name at all, and kept.
+    """
+    path = os.fsencode(touch(tmp_path, "a.temp"))
+    assert _is_junk._judged_name(path, "win32") == b"a.temp"
+    assert _is_junk._judged_name(path + b"-gone", "win32") is None
+    assert _is_junk._judged_name(b"a\0b", "win32") is None
+    assert _is_junk._judged_name(path, "darwin") == b"a.temp"
+
+
+def test_files_without_a_judged_name_are_not_junk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file whose stored name cannot be read is unlisted, never junk."""
+    path = touch(tmp_path, "a.temp")
+    monkeypatch.setattr(_is_junk, "_judged_name", lambda _path: None)
+    assert classify(path) == NameVerdict(Verdict.UNLISTED, None)
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        # Already verbatim, empty, or short and absolute: as they are.
+        ("", ""),
+        ("\\\\?\\C:\\" + "a" * 300, "\\\\?\\C:\\" + "a" * 300),
+        ("\\??\\C:\\x", "\\??\\C:\\x"),
+        ("C:", "C:"),
+        ("C:\\x", "C:\\x"),
+        ("C:/x", "C:/x"),
+        ("\\\\server\\share", "\\\\server\\share"),
+        ("//server/share", "//server/share"),
+        # Long: made absolute and verbatim, in each of its forms.
+        ("C:\\" + "a" * 300, "\\\\?\\C:\\" + "a" * 300),
+        ("\\\\.\\X\\" + "a" * 300, "\\\\?\\X\\" + "a" * 300),
+        ("\\\\server\\share\\" + "a" * 300, "\\\\?\\UNC\\server\\share\\" + "a" * 300),
+        ("//?/C:/" + "a" * 300, "\\\\?\\C:\\" + "a" * 300),
+        # 247 code units with the NUL: the last that may stay as they are;
+        # one more, and the prefix is needed.
+        ("C:\\" + "a" * 243, "C:\\" + "a" * 243),
+        ("C:\\" + "a" * 244, "\\\\?\\C:\\" + "a" * 244),
+    ],
+)
+def test_long_windows_paths_become_verbatim(path: str, expected: str) -> None:
+    """Paths get the form without a length limit, as the Rust standard library gives them."""
+    assert _is_junk._win32_long_path(path) == expected
+
+
+def test_relative_and_unusable_windows_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A relative path is made absolute first; a path that cannot be is left alone."""
+    # On a system that is not Windows, ntpath makes a path absolute against a
+    # POSIX working directory, which yields a form left as it is.
+    relative = "x\\y"
+    assert _is_junk._win32_long_path(relative) == ntpath.abspath(relative)
+
+    def refuse(_path: str) -> str:
+        """Fail as GetFullPathNameW fails on an impossible path."""
+        raise ValueError("embedded null character")
+
+    monkeypatch.setattr(ntpath, "abspath", refuse)
+    assert _is_junk._win32_long_path("a\0b") == "a\0b"
+
+
+def test_paths_are_handed_to_the_system_unchanged_except_on_windows() -> None:
+    """Only Windows paths are rewritten, whether given as str or as bytes."""
+    long_path = "C:\\" + "a" * 300
+    assert _is_junk._os_path(long_path, "darwin") == long_path
+    assert _is_junk._os_path(long_path, "win32") == "\\\\?\\" + long_path
+    assert _is_junk._os_path(long_path.encode(), "win32") == b"\\\\?\\" + long_path.encode()
+    assert _is_junk._os_path(b"/tmp/x", "linux") == b"/tmp/x"

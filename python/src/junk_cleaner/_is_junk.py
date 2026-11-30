@@ -27,37 +27,51 @@
 
 How a file name is decided (exactly as in the Rust crate ``jetsam``): the
 name is compared, as the bytes the operating system stores
-(``os.fsencode``), with the rules of the canonical data, most specific
-first:
+(``os.fsencode``), with the rules of the canonical data:
 
-1. an exact **file-name** rule;
-2. the **pattern** rules: if any matching pattern is not safe, it decides;
-   otherwise the first matching pattern in the data decides;
-3. the **extension** rule for the bytes after the last dot, compared
-   case-insensitively for ASCII letters only. A name has no extension when
-   it has no dot, when its only dot is its first character (``.profile``),
-   or when it ends with a dot.
+1. an exact **file-name** rule decides alone: it is the most specific rule
+   there is, and the data may not pair a safe exact name with an unsafe
+   rule that also matches it (the data is refused at import);
+2. otherwise, any **unsafe** rule that matches decides, whether it is a
+   pattern or the extension: a name is junk only if nothing that matches
+   it says otherwise (of several unsafe patterns, the first in the data;
+   an unsafe pattern before an unsafe extension);
+3. otherwise the first matching safe **pattern** in the data decides;
+4. otherwise a safe **extension** rule decides. The extension is the text
+   after the last dot, compared case-insensitively for ASCII letters only;
+   a name has no extension when it has no dot, when its only dot is its
+   first character (``.profile``), or when it ends with a dot.
 
 A safe rule makes the name junk, an unsafe rule makes it listed but not
-junk, and no rule leaves it unlisted. A safe *companion* pattern (the
-AppleDouble ``._NAME`` of macOS) makes the name a companion: junk only when
-the file it accompanies is gone or is junk itself, which the name alone
-cannot tell and :func:`classify` finds out by looking beside it.
+junk, and no rule leaves it unlisted. Two kinds of safe rule make junk
+conditional, which the name alone cannot settle:
 
-A directory name is decided by the exact directory-name rules alone.
+- a *companion* pattern (the AppleDouble ``._NAME`` of macOS) makes the name
+  a companion: junk only when the file it accompanies is gone or is junk
+  itself;
+- a *describer* (the ``.DS_Store`` of the Finder) makes the name a
+  describer: junk only when every other entry of its folder is gone or
+  junk, because it holds metadata, such as Finder comments, about those
+  entries.
+
+A directory name is decided by the exact directory-name rules alone; a
+directory can be a describer too (``.AppleDouble``, ``@eaDir``).
 
 On disk, only a **regular file** is ever junk; symbolic links are never
-followed.
+followed. :func:`classify` settles a companion by looking beside it for the
+file it accompanies, and a describer by listing its folder.
 """
 
 from __future__ import annotations
 
 import enum
 import errno
+import ntpath
 import os
 import stat
+import sys
 from dataclasses import dataclass
-from typing import Final, TypeAlias
+from typing import AnyStr, Final, TypeAlias
 
 from ._data import (
     Rule,
@@ -66,6 +80,7 @@ from ._data import (
     _find_filename_bytes,
     patterns,
 )
+from ._matching import extension, glob_matches
 from .exceptions import JunkCleanerIOError, NotAFileError, PathNotFoundError
 
 #: A path as the os module accepts it.
@@ -86,6 +101,15 @@ class Verdict(enum.StrEnum):
     :func:`classify`, which has looked, it means the file it accompanies is
     still there and is not junk.
     """
+    DESCRIBER = "describer"
+    """A describer: junk only if every other entry of its folder is gone or junk.
+
+    A describer, such as the ``.DS_Store`` of the Finder, holds metadata
+    about the other entries of its folder. From :func:`classify_name` or
+    :func:`classify_directory_name` this means "it depends"; from
+    :func:`classify`, which has looked, it means something it describes is
+    still there.
+    """
     UNLISTED = "unlisted"
     """The name matches no rule."""
 
@@ -95,13 +119,13 @@ class NameVerdict:
     """The verdict on a name, with the rule that decided it."""
 
     verdict: Verdict
-    """Junk, unsafe, companion or unlisted."""
+    """Junk, unsafe, companion, describer or unlisted."""
     rule: Rule | None
     """The deciding rule; None when the name is unlisted."""
 
     @property
     def is_junk(self) -> bool:
-        """Whether the verdict is junk (a companion is not, by name alone)."""
+        """Whether the verdict is junk (a companion or a describer is not, by name alone)."""
         return self.verdict is Verdict.JUNK
 
 
@@ -117,7 +141,7 @@ class FileKind(enum.StrEnum):
     DIRECTORY = "directory"
     """A directory."""
     SYMLINK = "symbolic link"
-    """A symbolic link."""
+    """A symbolic link, or on Windows any name-surrogate reparse point (a junction too)."""
     FIFO = "named pipe"
     """A named pipe (FIFO)."""
     SOCKET = "socket"
@@ -127,7 +151,7 @@ class FileKind(enum.StrEnum):
     BLOCK_DEVICE = "block device"
     """A block device."""
     REPARSE_POINT = "reparse point"
-    """A Windows reparse point that is not a symbolic link, such as a junction."""
+    """A Windows reparse point that is not a name surrogate, such as a cloud placeholder."""
     OTHER = "special file"
     """Anything else, such as a whiteout on a union mount."""
 
@@ -142,15 +166,30 @@ _KIND_TESTS: Final = (
     (stat.S_ISBLK, FileKind.BLOCK_DEVICE),
 )
 
+#: The bit of a Windows reparse tag that marks a name surrogate: a reparse
+#: point that stands for another name, as a symbolic link or a junction
+#: (``IsReparseTagNameSurrogate`` of the Windows SDK).
+_NAME_SURROGATE: Final = 0x2000_0000
+
 
 def _kind_of(status: os.stat_result) -> FileKind:
-    """The kind of the object that ``status`` (from ``os.lstat``) describes."""
+    """The kind of the object that ``status`` (from ``os.lstat``) describes.
+
+    The order is that of the Rust crate's ``FileKind::of``. On Windows, the
+    Rust standard library calls every name-surrogate reparse point (a
+    symbolic link, and also a junction) a symbolic link, while CPython sets
+    ``S_IFLNK`` for true symbolic links only and reports a junction as a
+    directory with the reparse-point attribute; the reparse tag is read
+    here so that both name a junction alike.
+    """
     # A link is a link before anything else: its target is never looked at.
     if stat.S_ISLNK(status.st_mode):
         return FileKind.SYMLINK
-    # st_file_attributes exists only on Windows (and may be None in a stat
-    # result built by hand, hence "or 0").
+    # st_file_attributes and st_reparse_tag exist only on Windows (and may
+    # be None in a stat result built by hand, hence "or 0").
     if (getattr(status, "st_file_attributes", 0) or 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        if (getattr(status, "st_reparse_tag", 0) or 0) & _NAME_SURROGATE:
+            return FileKind.SYMLINK
         return FileKind.REPARSE_POINT
     for test, kind in _KIND_TESTS:
         if test(status.st_mode):
@@ -158,52 +197,101 @@ def _kind_of(status: os.stat_result) -> FileKind:
     return FileKind.OTHER
 
 
-def _extension(name: bytes) -> bytes | None:
-    """The bytes after the last dot, unless the dot is first or last, or absent."""
-    dot = name.rfind(b".")
-    # rfind gives -1 for no dot; 0 is a hidden name; the last byte leaves an
-    # empty extension, which nothing lists.
-    if dot <= 0 or dot + 1 == len(name):
-        return None
-    return name[dot + 1 :]
+# --- Paths on Windows -----------------------------------------------------------
+
+#: The length, in UTF-16 code units with the terminating NUL, below which
+#: Windows accepts a path without the verbatim prefix (``MAX_PATH`` is 260,
+#: but some functions, such as CreateDirectoryW, allow only 248).
+_LEGACY_MAX_PATH: Final = 248
+#: The verbatim prefix, under which Windows takes a path as it is, up to
+#: about 32,767 characters, and its form in the NT object namespace.
+_VERBATIM: Final = "\\\\?\\"
+_NT_PREFIX: Final = "\\??\\"
 
 
-def _glob_matches(glob: bytes, name: bytes) -> bool:
-    """Whether ``name`` matches ``glob``, in which ``*`` stands for any run of bytes.
+def _win32_long_path(path: str) -> str:
+    r"""Give a Windows path the form in which no length limit applies.
 
-    The algorithm is the Rust crate's: the name must start with the part
-    before the first ``*`` and end with the part after the last (without
-    the two overlapping), and the pieces in between must occur in order,
-    each found at its leftmost position, which makes the greedy search
-    correct without backtracking.
+    This is ``get_long_path`` of the Rust standard library (with its
+    ``prefer_verbatim``), through which every file-system call of the Rust
+    crate passes on Windows. Without it, a path of 260 characters or more
+    fails with ``ERROR_PATH_NOT_FOUND`` or ``ERROR_FILENAME_EXCED_RANGE``
+    unless long paths are enabled in the registry, and CPython reports both
+    as :class:`FileNotFoundError`: an entry that exists would be taken for
+    one that has vanished.
+
+    A path that is already verbatim, or a short drive-absolute (``C:\x``)
+    or UNC (``\\server\share``) path, is left as it is. Any other path is
+    made absolute (``GetFullPathNameW``, through :func:`ntpath.abspath`) and
+    given the verbatim prefix (see :func:`_verbatim`).
     """
-    first = glob.find(b"*")
-    if first < 0:
-        return glob == name
-    last = glob.rfind(b"*")
-    prefix, suffix = glob[:first], glob[last + 1 :]
-    if (
-        len(name) < len(prefix) + len(suffix)
-        or not name.startswith(prefix)
-        or not name.endswith(suffix)
-    ):
-        return False
-    position, end = len(prefix), len(name) - len(suffix)
-    for piece in glob[first + 1 : last].split(b"*"):
-        if not piece:
-            continue
-        found = name.find(piece, position, end)
-        if found < 0:
-            return False
-        position = found + len(piece)
-    return True
+    if _short_enough(path):
+        return path
+    try:
+        absolute = ntpath.abspath(path)
+    except (OSError, ValueError):
+        # Nothing can be made of it here; the call that uses it will fail
+        # and say why.
+        return path
+    return _verbatim(absolute)
+
+
+def _short_enough(path: str) -> bool:
+    """Whether Windows takes ``path`` as it is: empty, verbatim, or short and absolute."""
+    if not path or path.startswith((_VERBATIM, _NT_PREFIX)):
+        return True
+    # Lone surrogates can occur in Windows names; each counts as one unit,
+    # and the terminating NUL as one more.
+    units = len(path.encode("utf-16-le", "surrogatepass")) // 2 + 1
+    separators = ("\\", "/")
+    # "X:" alone, or "X:" followed by a separator, where X is no separator.
+    drive_absolute = (
+        path[1:2] == ":" and path[:1] not in separators and path[2:3] in ("", *separators)
+    )
+    # Two separators: a UNC path or a device path.
+    two_separators = path[:1] in separators and path[1:2] in separators
+    return units < _LEGACY_MAX_PATH and (drive_absolute or two_separators)
+
+
+def _verbatim(absolute: str) -> str:
+    r"""Give an absolute Windows path the verbatim prefix that suits its form.
+
+    ``C:\x`` becomes ``\\?\C:\x``, ``\\.\x`` becomes ``\\?\x`` and
+    ``\\server\share`` becomes ``\\?\UNC\server\share``; a path that is
+    verbatim already, or of any other form, is left as it is.
+    """
+    if absolute[1:3] == ":\\":
+        return _VERBATIM + absolute
+    if absolute.startswith("\\\\.\\"):
+        return _VERBATIM + absolute[4:]
+    if absolute.startswith((_VERBATIM, _NT_PREFIX)) or not absolute.startswith("\\\\"):
+        return absolute
+    return _VERBATIM + "UNC\\" + absolute[2:]
+
+
+def _os_path(path: AnyStr, platform: str = sys.platform) -> AnyStr:
+    """The form of ``path`` to hand to the operating system.
+
+    On Windows, the form without a length limit (:func:`_win32_long_path`);
+    elsewhere the path as it is.
+    """
+    if platform != "win32":
+        return path
+    if isinstance(path, bytes):
+        # Windows file-system paths given as bytes are UTF-8 (PEP 529).
+        return os.fsencode(_win32_long_path(os.fsdecode(path)))
+    return _win32_long_path(path)
+
+
+# --- Names --------------------------------------------------------------------------
 
 
 def _companion_target(rule: Rule, name: bytes) -> bytes | None:
     """The name of the file that a companion called ``name`` accompanies.
 
     The companion pattern has the form ``PREFIX*``; the target is what
-    follows the prefix, unless that is empty, ``.`` or ``..``.
+    follows the prefix, unless that is empty, ``.`` or ``..`` (which name no
+    file).
     """
     prefix = rule.key.encode("utf-8")[:-1]
     # A name without the prefix accompanies nothing; the empty target says so.
@@ -215,7 +303,11 @@ def _of_rule(rule: Rule) -> NameVerdict:
     """The verdict that a rule gives on its own."""
     if not rule.safe:
         return NameVerdict(Verdict.UNSAFE, rule)
-    return NameVerdict(Verdict.COMPANION if rule.companion else Verdict.JUNK, rule)
+    if rule.companion:
+        return NameVerdict(Verdict.COMPANION, rule)
+    if rule.describer:
+        return NameVerdict(Verdict.DESCRIBER, rule)
+    return NameVerdict(Verdict.JUNK, rule)
 
 
 #: The patterns with their keys encoded, in the order of the data file.
@@ -224,29 +316,35 @@ _PATTERNS: Final = tuple((rule.key.encode("utf-8"), rule) for rule in patterns()
 
 def _classify_bytes(name: bytes) -> NameVerdict:
     """Classify a file name given as the bytes the operating system stores."""
-    # 1. An exact file name is the most specific rule there is.
+    # 1. An exact file name is the most specific rule there is, and the data
+    #    guarantees that no unsafe rule contradicts a safe one.
     rule = _find_filename_bytes(name)
     if rule is not None:
         return _of_rule(rule)
-    # 2. Patterns: any unsafe match decides at once; otherwise the first
-    #    safe match in the data's order decides.
+    # 2. Patterns: any unsafe match decides at once (fail closed); the first
+    #    safe match is kept until the extension has had its say.
     first_safe: Rule | None = None
     for glob, pattern in _PATTERNS:
-        if not _glob_matches(glob, name):
+        if not glob_matches(glob, name):
             continue
-        # A companion pattern matches only a name that names another file.
+        # A companion pattern matches only a name that names another file
+        # after its prefix: "._" alone accompanies nothing.
         if pattern.companion and _companion_target(pattern, name) is None:
             continue
         if not pattern.safe:
             return NameVerdict(Verdict.UNSAFE, pattern)
         # Keep the first safe match (a Rule is always truthy).
         first_safe = first_safe or pattern
-    if first_safe is not None:
-        return _of_rule(first_safe)
-    # 3. The extension, if the name has one and it is listed.
-    ext = _extension(name)
-    rule = None if ext is None else _find_extension_bytes(ext)
-    return _UNLISTED if rule is None else _of_rule(rule)
+    # 3. An unsafe extension outranks any safe pattern: a broad pattern such
+    #    as "._*" must not make junk of "._notes.md.swn", a Vim swap file
+    #    holding unsaved work, which the extension "swn" protects.
+    ext = extension(name)
+    ext_rule = None if ext is None else _find_extension_bytes(ext)
+    if ext_rule is not None and not ext_rule.safe:
+        return NameVerdict(Verdict.UNSAFE, ext_rule)
+    # 4. A safe pattern, then a safe extension.
+    decided = first_safe or ext_rule
+    return _UNLISTED if decided is None else _of_rule(decided)
 
 
 def _classify_directory_bytes(name: bytes) -> NameVerdict:
@@ -255,15 +353,36 @@ def _classify_directory_bytes(name: bytes) -> NameVerdict:
     return _UNLISTED if rule is None else _of_rule(rule)
 
 
+def _disposable_by_name(name: bytes, kind: FileKind) -> bool:
+    """Whether an entry may be left to a removal as far as its neighbours are concerned.
+
+    Judged by its stored name and kind alone: a regular file whose name is
+    junk or a describer, or a directory whose name is a junk directory or a
+    describer. Used to settle companions and describers, which depend on
+    what lies beside them.
+    """
+    if kind is FileKind.REGULAR_FILE:
+        verdict = _classify_bytes(name).verdict
+    elif kind is FileKind.DIRECTORY:
+        verdict = _classify_directory_bytes(name).verdict
+    else:
+        return False
+    return verdict in (Verdict.JUNK, Verdict.DESCRIBER)
+
+
 def classify_name(name: str | bytes) -> NameVerdict:
     """Classify a file name (the last component of a path) by the rules alone.
 
-    >>> classify_name("report.TMP").is_junk
+    >>> classify_name("report.TEMP").is_junk
     True
+    >>> classify_name("report.tmp").verdict
+    <Verdict.UNSAFE: 'unsafe'>
     >>> classify_name("Cargo.lock").verdict
     <Verdict.UNSAFE: 'unsafe'>
     >>> classify_name("._photo.jpg").verdict
     <Verdict.COMPANION: 'companion'>
+    >>> classify_name(".DS_Store").verdict
+    <Verdict.DESCRIBER: 'describer'>
     >>> classify_name("main.rs").verdict
     <Verdict.UNLISTED: 'unlisted'>
     """
@@ -273,11 +392,12 @@ def classify_name(name: str | bytes) -> NameVerdict:
 def classify_directory_name(name: str | bytes) -> NameVerdict:
     """Classify a directory name by the directory-name rules alone.
 
-    A junk directory is removed whole by :func:`remove_empty_dir`; an unsafe
-    one stops it.
+    A junk directory, or a describer directory whose folder holds nothing
+    else that must stay, is removed whole by :func:`remove_empty_dir`; an
+    unsafe one stops it.
 
-    >>> classify_directory_name("@eaDir").is_junk
-    True
+    >>> classify_directory_name("@eaDir").verdict
+    <Verdict.DESCRIBER: 'describer'>
     >>> classify_directory_name(".Trashes").verdict
     <Verdict.UNSAFE: 'unsafe'>
     """
@@ -285,8 +405,14 @@ def classify_directory_name(name: str | bytes) -> NameVerdict:
 
 
 def is_junk_name(name: str | bytes) -> bool:
-    """Whether a file with this name would be junk, by the rules alone."""
+    """Whether a file with this name would be junk, by the rules alone.
+
+    A companion or a describer is not junk by name alone.
+    """
     return classify_name(name).is_junk
+
+
+# --- Files on disk ------------------------------------------------------------------
 
 
 def _shown(path: PathArg) -> str:
@@ -294,41 +420,141 @@ def _shown(path: PathArg) -> str:
     return os.fsdecode(os.fspath(path))
 
 
-def _resolve_companion(path: PathArg, verdict: NameVerdict) -> NameVerdict:
-    """Resolve a companion by looking beside it for the file it accompanies.
+def _folder_of(path: bytes) -> bytes:
+    """The folder that holds ``path``: its parent, or the current directory for a bare name."""
+    return os.path.dirname(path) or b"."
 
-    The companion is junk if that file is gone, or is a junk regular file, or
-    is a junk directory; otherwise it is kept. Any other verdict is returned
-    as it is.
+
+def _listing(folder: bytes) -> list[tuple[bytes, FileKind]] | None:
+    """The entries of ``folder`` with their kinds, read without following links.
+
+    The names are the stored names (bytes). None if the folder, or any
+    entry still in it, cannot be read: callers then keep whatever they were
+    settling, which is the safe outcome.
     """
-    if verdict.verdict is not Verdict.COMPANION or verdict.rule is None:
-        return verdict
-    rule = verdict.rule
-    head, name = os.path.split(os.fsencode(os.fspath(path)))
-    # A Companion verdict always has a target; the empty fallback names the
-    # folder itself, which is never a junk directory, so the companion would
-    # be kept (the safe outcome).
-    own_name = _companion_target(rule, name) or b""
-    own = os.path.join(head, own_name)
     try:
-        status = os.lstat(own)
-    except (FileNotFoundError, NotADirectoryError):
-        return NameVerdict(Verdict.JUNK, rule)  # Gone: it describes nothing.
+        names = os.listdir(_os_path(folder))
     except OSError:
-        return verdict  # Present but unreadable: nothing can be known; keep it.
+        return None
+    entries: list[tuple[bytes, FileKind]] = []
+    for name in names:
+        try:
+            status = os.lstat(_os_path(os.path.join(folder, name)))
+        except FileNotFoundError:
+            continue  # Gone since the folder was read: it no longer counts.
+        except OSError:
+            return None
+        entries.append((name, _kind_of(status)))
+    return entries
+
+
+def _stored_exactly(folder: bytes, name: bytes) -> bool:
+    """Whether ``folder`` stores an entry named exactly ``name``.
+
+    A case-insensitive volume finds ``photo.JPG`` when asked for
+    ``photo.jpg``; the rules compare names exactly, so a verdict must rest
+    on the name the volume stores, never on the spelling that found it.
+    """
+    entries = _listing(folder)
+    return entries is not None and any(stored == name for stored, _kind in entries)
+
+
+def _resolve_companion(path: bytes, rule: Rule) -> NameVerdict:
+    """Settle a companion by looking beside it for the file it accompanies.
+
+    The companion is junk if that file is gone, or is a junk regular file
+    (its own companion or describer settled in turn), a junk directory or a
+    describer directory, stored under exactly the name the companion
+    implies. Anything else that is there keeps the companion, which would
+    otherwise lose that thing's metadata.
+    """
+    kept = NameVerdict(Verdict.COMPANION, rule)
+    head, name = os.path.split(path)
+    # A Companion verdict always has a target; the empty fallback names the
+    # folder itself, which is never junk, so the companion would be kept
+    # (the safe outcome).
+    target = _companion_target(rule, name) or b""
+    own = os.path.join(head, target)
+    try:
+        status = os.lstat(_os_path(own))
+    except (FileNotFoundError, NotADirectoryError):
+        return NameVerdict(Verdict.JUNK, rule)  # Gone: it describes nothing any more.
+    except OSError:
+        return kept  # Present but unreadable: nothing can be known; keep it.
     kind = _kind_of(status)
-    if kind is FileKind.REGULAR_FILE and is_junk_file(own):
+    if kind is FileKind.REGULAR_FILE:
+        disposable = is_junk_file(own)
+    else:
+        # The metadata of a junk or describer folder is no more worth keeping
+        # than the folder; anything else (a link, a pipe) keeps it.
+        disposable = _disposable_by_name(target, kind)
+    # The file found must be stored under exactly the name the companion
+    # implies: on a case-insensitive volume "._desktop.ini" finds
+    # "Desktop.ini", which the rules do not call junk.
+    if disposable and _stored_exactly(_folder_of(path), target):
         return NameVerdict(Verdict.JUNK, rule)
-    if kind is FileKind.DIRECTORY and _classify_directory_bytes(own_name).is_junk:
-        return NameVerdict(Verdict.JUNK, rule)
-    # Anything else that is there, and is not junk, keeps its companion.
-    return verdict
+    return kept
+
+
+def _resolve_describer(path: bytes, rule: Rule) -> NameVerdict:
+    """Settle a describer by listing its folder.
+
+    The describer is junk if every other entry is another describer, a junk
+    regular file, a junk directory, or a companion that accompanies this
+    describer, nothing, or something itself disposable. Anything else keeps
+    the describer, whose metadata (Finder comments, resource forks,
+    extended attributes) may exist nowhere else.
+    """
+    kept = NameVerdict(Verdict.DESCRIBER, rule)
+    entries = _listing(_folder_of(path))
+    if entries is None:
+        return kept
+    own = os.path.basename(path)
+    kinds = dict(entries)
+    for name, kind in entries:
+        if name == own:
+            continue
+        verdict = _classify_bytes(name)
+        if kind is FileKind.REGULAR_FILE and verdict.verdict is Verdict.COMPANION:
+            # A companion counts if what it accompanies is this describer, is
+            # gone, or is itself disposable.
+            target = None if verdict.rule is None else _companion_target(verdict.rule, name)
+            disposable = target is not None and (
+                target == own or target not in kinds or _disposable_by_name(target, kinds[target])
+            )
+        else:
+            disposable = _disposable_by_name(name, kind)
+        if not disposable:
+            return kept
+    return NameVerdict(Verdict.JUNK, rule)
+
+
+def _judged_name(path: bytes, platform: str = sys.platform) -> bytes | None:
+    """The name by which the file at ``path`` is to be judged: the name stored for it.
+
+    On Windows the path given may reach a file under another name: Win32
+    strips trailing dots and spaces from the last component, and resolves
+    8.3 short names (``INDEX~1.TMP`` for ``index.tmpl``). The stored name is
+    read back from the final path of the file (``GetFinalPathNameByHandleW``,
+    through :func:`os.path.realpath`), as the Rust crate reads it through
+    ``fs::canonicalize``; if it cannot be, None keeps the file (the safe
+    outcome). Elsewhere the name given is the name stored, as far as the
+    rules are concerned.
+    """
+    if platform == "win32":
+        try:
+            canonical = os.path.realpath(_os_path(path), strict=True)
+        except (OSError, ValueError):
+            return None
+        return os.path.basename(canonical)
+    return os.path.basename(path)
 
 
 def classify(path: PathArg) -> NameVerdict:
     """Classify the file at ``path``, without following symbolic links.
 
-    A companion is resolved by looking beside it for the file it accompanies.
+    A companion is settled by looking beside it for the file it
+    accompanies, and a describer by listing its folder.
 
     Raises:
         PathNotFoundError: Nothing exists at ``path``.
@@ -336,9 +562,10 @@ def classify(path: PathArg) -> NameVerdict:
         JunkCleanerIOError: The file system cannot be asked, for example for
             lack of permission.
     """
+    raw = os.fsencode(os.fspath(path))
     try:
         # os.lstat looks at the link itself, never at its target.
-        status = os.lstat(path)
+        status = os.lstat(_os_path(raw))
     except (FileNotFoundError, NotADirectoryError):
         raise PathNotFoundError(_shown(path)) from None
     except OSError as error:
@@ -348,8 +575,17 @@ def classify(path: PathArg) -> NameVerdict:
     kind = _kind_of(status)
     if kind is not FileKind.REGULAR_FILE:
         raise NotAFileError(_shown(path), kind)
-    verdict = classify_name(os.path.basename(os.fspath(path)))
-    return _resolve_companion(path, verdict)
+    name = _judged_name(raw)
+    if name is None:
+        return _UNLISTED
+    # Settling looks beside the file under the name it is judged by.
+    judged = os.path.join(os.path.dirname(raw), name)
+    verdict = _classify_bytes(name)
+    if verdict.verdict is Verdict.COMPANION and verdict.rule is not None:
+        return _resolve_companion(judged, verdict.rule)
+    if verdict.verdict is Verdict.DESCRIBER and verdict.rule is not None:
+        return _resolve_describer(judged, verdict.rule)
+    return verdict
 
 
 def is_junk_file(path: PathArg) -> bool:
@@ -358,8 +594,13 @@ def is_junk_file(path: PathArg) -> bool:
     A file is junk if it is a regular file (not a symbolic link, directory or
     special file) and its name is junk by the rules of the canonical data; a
     companion file is junk if the file it accompanies is gone or is junk
-    itself. A path that does not exist, cannot be examined, or names anything
-    but a regular file is not junk; :func:`classify` tells these cases apart.
+    itself, and a describer (``.DS_Store``) if every other entry of its
+    folder is gone or junk. A path that does not exist, cannot be examined,
+    or names anything but a regular file is not junk; :func:`classify` tells
+    these cases apart.
+
+    The name is judged as given; on a case-insensitive volume, give it as
+    the volume stores it (from a directory listing, for example).
     """
     try:
         return classify(path).is_junk

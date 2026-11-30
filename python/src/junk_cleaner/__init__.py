@@ -33,18 +33,21 @@ shared with the Rust crate ``jetsam``. Every rule says whether a match is
 Questions about names (no file system involved)::
 
     >>> from junk_cleaner import classify_name, classify_directory_name, is_junk_name
-    >>> is_junk_name("report.TMP")
+    >>> is_junk_name("report.TEMP")
     True
+    >>> is_junk_name("~WRD0001.tmp")  # After a crash, the only copy of a document.
+    False
     >>> classify_name("Cargo.lock").verdict.value
     'unsafe'
-    >>> classify_directory_name("@eaDir").is_junk
-    True
+    >>> classify_directory_name("@eaDir").verdict.value
+    'describer'
 
 Questions about files on disk: :func:`is_junk_file` (a yes or no) and
 :func:`classify` (the verdict and the rule, with errors for paths that do not
 exist or are not regular files). Only regular files are ever junk; symbolic
 links are never followed; a companion such as ``._photo.jpg`` is junk only
-once the file it accompanies is gone or is junk itself.
+once the file it accompanies is gone or is junk itself, and a describer such
+as ``.DS_Store`` only once nothing it describes is left beside it.
 
 Removal: :func:`remove_empty_dir` removes a directory (or, with
 ``recursive``, a tree) that holds nothing but junk, and :func:`check_removable`
@@ -94,15 +97,23 @@ from .exceptions import (
     JunkCleanerError,
     JunkCleanerIOError,
     NonJunkReason,
-    NotADirectoryError,  # The brief's name; it also subclasses the built-in.
     NotAFileError,
     PathNotFoundError,
+)
+from .exceptions import (
+    # The brief's name; it also subclasses the built-in, and is left out of
+    # __all__ so that "from junk_cleaner import *" never hides the built-in.
+    NotADirectoryError as NotADirectoryError,
 )
 
 #: The version of the package, the same as the Rust crate's (sync-data checks).
 __version__ = "0.2.0"
 
 #: The public interface; everything else is private and may change.
+#: NotADirectoryError is public too, imported by name; it is not listed here
+#: because a star import would then replace the built-in NotADirectoryError
+#: in the importing module, and its ``except NotADirectoryError`` would no
+#: longer catch the built-in that os, pathlib and open raise.
 __all__ = [
     "Category",
     "ContainsNonJunkError",
@@ -113,7 +124,6 @@ __all__ = [
     "JunkCleanerIOError",
     "NameVerdict",
     "NonJunkReason",
-    "NotADirectoryError",
     "NotAFileError",
     "PathNotFoundError",
     "RemoveOutcome",

@@ -28,11 +28,13 @@ from junk_cleaner import (
     remove_empty_dir,
 )
 
-is_junk_file("report.tmp")  # True if it is a regular file named like junk
+is_junk_file("report.temp")  # True if it is a regular file named like junk
+is_junk_file("~WRD0001.tmp")  # False: a .tmp file can be the only copy of a document
 classify_name("Cargo.lock").verdict  # Verdict.UNSAFE: listed, but never junk
 classify_name("Cargo.lock").rule.note  # why: Cargo.lock, yarn.lock... are source files
-classify_directory_name("@eaDir").verdict  # Verdict.JUNK: a junk folder, removed whole
+classify_directory_name("@eaDir").verdict  # Verdict.DESCRIBER: junk once it describes nothing
 classify("USB/._holiday.jpg").verdict  # Verdict.COMPANION while holiday.jpg is there
+classify("Photos/.DS_Store").verdict  # Verdict.DESCRIBER while a photo is beside it
 
 print(check_removable("Holiday", recursive=True))  # "2 directories, 3 files"; nothing removed
 
@@ -56,36 +58,50 @@ else:
 
 ## How a name is decided
 
-- A **regular file** is junk when its name matches a rule marked *safe*:
-  first the exact file names (`.DS_Store`, `Thumbs.db`, `.directory`), then
-  the patterns (`~$*`, `.thumbdata*`), then the extension after the last dot,
-  compared without regard to ASCII case (`tmp`, `crdownload`). Any matching
-  rule that is not safe wins: such a name is never junk.
+- A **regular file** is junk when its name matches a rule marked *safe*. An
+  exact file name (`Thumbs.db`, `.directory`) decides alone. Otherwise any
+  matching pattern or extension that is not safe wins, so such a name is
+  never junk; then the first matching safe pattern (`.thumbdata*`); then the
+  extension after the last dot, compared without regard to ASCII case
+  (`temp`, `crdownload`).
 - A **companion** such as `._holiday.jpg`, which macOS writes beside
   `holiday.jpg` on volumes without extended attributes, is junk only once
   the file it accompanies is gone, or is junk itself.
-- A **folder** is compared with the exact folder names: `@eaDir` (Synology
-  thumbnails) and `.AppleDouble` (Netatalk) are junk and are removed whole,
-  whatever they hold; `.Trashes`, `.Spotlight-V100`, `.fseventsd` and `.vol`
-  are listed as unsafe and stop any removal that meets them.
+- A **describer** holds metadata about the other entries of its folder: the
+  `.DS_Store` of the Finder (comments, for example), the `.AppleDouble`
+  folder of Netatalk and the `@eaDir` folder of a Synology NAS. It is junk
+  only once nothing it describes is left beside it.
+- A **folder** is compared with the exact folder names: `@eaDir` and
+  `.AppleDouble` are removed whole, whatever they hold, once nothing beside
+  them needs them; `.Trashes`, `.Spotlight-V100`, `.fseventsd` and `.vol`
+  are listed as unsafe and stop any removal that meets them, and a folder
+  inside one of them is never removed.
 - **Forms never cross**: a symbolic link, a pipe or a device is never junk,
   a folder named `.DS_Store` is not the junk file, and a file named `@eaDir`
   is not the junk folder.
 
-The data holds 150 extensions (34 safe), 18 file names (9 safe), 6 folder
-names (2 safe) and 11 patterns (3 safe). A rule is safe only if deleting a
+The data holds 165 extensions (30 safe), 21 file names (12 safe), 6 folder
+names (2 safe) and 12 patterns (2 safe). A rule is safe only if deleting a
 match can neither destroy data that exists nowhere else nor stop a program
 from working, under **every** common meaning of the name: `Cargo.lock`,
-SQLite `-wal` files, logs, backups and game saves are therefore never junk.
+SQLite `-wal` files, logs, backups, game saves and `.tmp` files (which Word,
+KeePass and others can leave as the only copy of a document) are therefore
+never junk.
 
 ## What it promises
 
-- **`remove_empty_dir` never removes anything that is not junk**, even if the
-  tree changes while it runs. It checks the whole tree first (so a refused
-  tree is left untouched, and the error names the first offending entry),
-  then removes, checking every entry again; on POSIX systems it works
-  through directory descriptors and never follows a symbolic link, so a
-  directory swapped for a link cannot redirect it.
+- **`remove_empty_dir` never removes anything that is not junk.** It checks
+  the whole tree first (so a refused tree is left untouched, and the error
+  names the first offending entry), then removes, checking every entry
+  again; companions and describers go last, each after a fresh look at what
+  they describe. On POSIX systems it works through directory descriptors and
+  never follows a symbolic link, so a directory swapped for a link cannot
+  redirect it, and a file system mounted in the tree is never entered.
+- On Windows, where Python offers no such descriptors, it works by path and
+  verifies before every listing and removal that each directory from the
+  target down is still the directory it opened; what remains open is the
+  instant between that verification and the operation, so a tree that
+  someone else may change during the removal is safe only on POSIX.
 - Without `recursive`, any ordinary subdirectory, even an empty one, blocks
   the removal; junk folders are removed whole either way.
 - A removal that is interrupted part-way (the tree changed, or the system
@@ -96,11 +112,13 @@ SQLite `-wal` files, logs, backups and game saves are therefore never junk.
 ## Exceptions
 
 All derive from `JunkCleanerError`: `PathNotFoundError` (also a
-`FileNotFoundError`), `NotADirectoryError` (also the built-in),
-`NotAFileError`, `ContainsNonJunkError` (`path`, `entry_name`, `reason`,
-`rule`, `kind`), `JunkCleanerIOError` (also an `OSError`),
+`FileNotFoundError`), `NotADirectoryError` (also the built-in; import it by
+name, as `from junk_cleaner import *` leaves it out so as not to hide the
+built-in), `NotAFileError`, `ContainsNonJunkError` (`path`, `entry_name`,
+`reason`, `rule`, `kind`), `JunkCleanerIOError` (also an `OSError`),
 `IncompleteRemovalError` (`removed`, with the cause as `__cause__`) and
-`DataError`.
+`DataError`. All of them survive `pickle`, so they cross the boundary of a
+`ProcessPoolExecutor`.
 
 ## More
 

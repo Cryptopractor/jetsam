@@ -28,7 +28,12 @@
 
 from __future__ import annotations
 
+import builtins
 import hashlib
+import os
+import shutil
+import subprocess
+import sys
 from importlib import resources
 from pathlib import Path
 
@@ -43,28 +48,33 @@ REPOSITORY_DATA = Path(__file__).resolve().parents[2] / "data"
 
 def extensions_file(entries: str = "") -> str:
     """Return a minimal, valid extensions file with the given entries appended."""
-    return f'[meta]\nschema = 2\nkind = "extensions"\n{entries}'
+    return f'[meta]\nschema = 3\nkind = "extensions"\n{entries}'
 
 
 def filenames_file(tables: str = "") -> str:
     """Return a minimal, valid filenames file with the given tables appended."""
-    return f'[meta]\nschema = 2\nkind = "filenames"\n{tables}'
+    return f'[meta]\nschema = 3\nkind = "filenames"\n{tables}'
 
 
-def entry(ext: str = "tmp", category: str = "temp", safe: str = "true", extra: str = "") -> str:
+def entry(ext: str = "temp", category: str = "temp", safe: str = "true", extra: str = "") -> str:
     """Return one [[entry]] table of an extensions file."""
     return f'[[entry]]\next = "{ext}"\ncategory = "{category}"\nsafe = {safe}\n{extra}'
 
 
-def name_table(table: str, name: str, extra: str = "") -> str:
+def name_table(
+    table: str, name: str, extra: str = "", *, safe: str = "true", describer: str = "false"
+) -> str:
     """Return one [[entry]] or [[directory]] table of a filenames file."""
-    return f'[[{table}]]\nname = "{name}"\ncategory = "cache"\nsafe = true\n{extra}'
+    return (
+        f'[[{table}]]\nname = "{name}"\ncategory = "cache"\nsafe = {safe}\n'
+        f"describer = {describer}\n{extra}"
+    )
 
 
-def pattern(glob: str, companion: str = "false", extra: str = "") -> str:
+def pattern(glob: str, companion: str = "false", extra: str = "", *, safe: str = "true") -> str:
     """Return one [[pattern]] table of a filenames file."""
     return (
-        f'[[pattern]]\nglob = "{glob}"\ncategory = "os-metadata"\nsafe = true\n'
+        f'[[pattern]]\nglob = "{glob}"\ncategory = "os-metadata"\nsafe = {safe}\n'
         f"companion = {companion}\n{extra}"
     )
 
@@ -76,6 +86,11 @@ def rejected(text: str, *, filenames: bool = False) -> str:
     with pytest.raises(DataError) as caught:
         parse(name, text)
     return str(caught.value)
+
+
+def record(key: str, kind: RuleKind, *, safe: bool) -> Rule:
+    """A rule built by hand, with a note when it is unsafe, as the schema demands."""
+    return Rule(kind, key, Category.TEMP, safe, None if safe else "Why.")
 
 
 # --- The shipped data -----------------------------------------------------------
@@ -93,7 +108,7 @@ def test_shipped_data_is_identical_to_the_repository(name: str) -> None:
 
 
 def test_tables_are_sorted_and_consistent() -> None:
-    """Tables are strictly sorted bytewise and hold only their own kind."""
+    """Tables are strictly sorted bytewise and hold only their own kind and flags."""
     for table, kind in [
         (_data.extensions(), RuleKind.EXTENSION),
         (_data.filenames(), RuleKind.FILENAME),
@@ -104,23 +119,28 @@ def test_tables_are_sorted_and_consistent() -> None:
         assert keys == sorted(keys)
         assert len(set(keys)) == len(keys)
         assert all(rule.kind is kind and not rule.companion for rule in table)
+    # Only exact names can be describers; only patterns can be companions.
+    assert not any(rule.describer for rule in _data.extensions())
     assert all(rule.kind is RuleKind.PATTERN for rule in _data.patterns())
+    assert not any(rule.describer for rule in _data.patterns())
     every = (*_data.extensions(), *_data.filenames(), *_data.directories(), *_data.patterns())
     for rule in every:
         assert rule.safe or rule.note, f"{rule} is unsafe without a note"
+        assert rule.safe or not (rule.companion or rule.describer), f"{rule} is unsafe"
 
 
 def test_extension_lookup_ignores_ascii_case() -> None:
-    """Every extension is found in lower and upper case."""
+    """Every extension is found in lower and upper case, as str and as bytes."""
     for rule in _data.extensions():
         assert _data.find_extension(rule.key) is rule
         assert _data.find_extension(rule.key.upper()) is rule
-    found = _data.find_extension("TmP")
+        assert _data.find_extension(rule.key.encode()) is rule
+    found = _data.find_extension("TeMp")
     assert found is not None
-    assert found.key == "tmp"
+    assert found.key == "temp"
 
 
-@pytest.mark.parametrize("ext", ["", "x" * 40, "rs", ".tmp", "loc\u212a"])
+@pytest.mark.parametrize("ext", ["", "x" * 40, "rs", ".temp", "loc\u212a"])
 def test_extension_lookup_rejects_non_matches(ext: str) -> None:
     """Empty, over-long, unlisted and non-ASCII look-alike extensions find nothing."""
     assert _data.find_extension(ext) is None
@@ -130,17 +150,36 @@ def test_exact_lookups_are_exact() -> None:
     """Exact names are found only with their exact case, and never across forms."""
     for rule in _data.filenames():
         assert _data.find_filename(rule.key) is rule
+        assert _data.find_filename(rule.key.encode()) is rule
     for rule in _data.directories():
         assert _data.find_directory(rule.key) is rule
+        assert _data.find_directory(rule.key.encode()) is rule
     for name in [".DS_STORE", "x.DS_Store", "", "@eaDir"]:
         assert _data.find_filename(name) is None
     for name in [".DS_Store", ".appledouble"]:
         assert _data.find_directory(name) is None
 
 
+def test_lookups_accept_names_that_are_not_utf8() -> None:
+    """A name os.listdir returns for bytes that are not UTF-8 finds no rule, and raises nothing.
+
+    On POSIX such a name comes back as a str holding surrogate escapes, which
+    a strict UTF-8 encoding refuses; the lookups encode as the file system
+    does (os.fsencode), as classify_name does.
+    """
+    for raw in [b"\xff.DS_Store", b"x\xff", b"\xfe"]:
+        name = os.fsdecode(raw)
+        assert _data.find_filename(name) is None
+        assert _data.find_directory(name) is None
+        assert _data.find_extension(name) is None
+        assert _data.find_filename(raw) is None
+
+
 def test_canonical_decisions_hold() -> None:
     """The decisions the design rests on hold, page 7 of the standards included."""
-    for ext, safe in {"tmp": True, "lock": False, "db-wal": False}.items():
+    # "tmp" can be the only copy of a document after a crash; "temp" has never
+    # been shown to be.
+    for ext, safe in {"tmp": False, "temp": True, "lock": False, "db-wal": False}.items():
         rule = _data.find_extension(ext)
         assert rule is not None
         assert rule.safe is safe
@@ -152,6 +191,17 @@ def test_canonical_decisions_hold() -> None:
         rule = _data.find_directory(name)
         assert rule is not None
         assert rule.safe is safe
+    # The describers, and a safe name that is not one.
+    for rule in [
+        _data.find_filename(".DS_Store"),
+        _data.find_directory(".AppleDouble"),
+        _data.find_directory("@eaDir"),
+    ]:
+        assert rule is not None
+        assert rule.describer
+    thumbs = _data.find_filename("Thumbs.db")
+    assert thumbs is not None
+    assert not thumbs.describer
     companion = next(rule for rule in _data.patterns() if rule.key == "._*")
     assert companion.safe
     assert companion.companion
@@ -159,7 +209,7 @@ def test_canonical_decisions_hold() -> None:
 
 def test_rules_describe_themselves() -> None:
     """Rules print as the Rust crate prints them."""
-    assert str(Rule(RuleKind.EXTENSION, "tmp", Category.TEMP, True, None)) == 'extension "tmp"'
+    assert str(Rule(RuleKind.EXTENSION, "temp", Category.TEMP, True, None)) == 'extension "temp"'
     escaped = Rule(RuleKind.FILENAME, 'a"b\\c', Category.TEMP, True, None)
     assert str(escaped) == 'file name "a\\"b\\\\c"'
     assert str(Rule(RuleKind.DIRECTORY, "@eaDir", Category.CACHE, True, None)) == (
@@ -189,10 +239,17 @@ def test_enumerations_use_the_data_vocabulary() -> None:
 
 
 def test_public_interface() -> None:
-    """The package exports the data interface and its version."""
+    """The package exports the data interface and its version, and hides no built-in."""
     assert junk_cleaner.__version__ == "0.2.0"
     assert junk_cleaner.find_directory is _data.find_directory
     assert set(junk_cleaner.__all__) <= set(dir(junk_cleaner))
+    # A star import must never replace a built-in name in the importing
+    # module; the package's NotADirectoryError stays importable by name.
+    assert not [name for name in junk_cleaner.__all__ if hasattr(builtins, name)]
+    assert issubclass(junk_cleaner.NotADirectoryError, builtins.NotADirectoryError)
+    namespace: dict[str, object] = {}
+    exec("from junk_cleaner import *", namespace)  # noqa: S102 - the star import under test
+    assert "NotADirectoryError" not in namespace
 
 
 # --- The schema -----------------------------------------------------------------
@@ -202,12 +259,13 @@ def test_valid_extensions_are_sorted() -> None:
     """A valid file parses, sorted bytewise, with its notes."""
     rules = _data.parse_extensions(
         "x.toml",
-        extensions_file(entry("tmp") + entry("bak", "backup", "false", 'note = "A backup."\n')),
+        extensions_file(entry("temp") + entry("bak", "backup", "false", 'note = "A backup."\n')),
     )
-    assert [rule.key for rule in rules] == ["bak", "tmp"]
+    assert [rule.key for rule in rules] == ["bak", "temp"]
     assert rules[0].note == "A backup."
     assert rules[0].safe is False
     assert rules[0].companion is False
+    assert rules[0].describer is False
 
 
 def test_empty_tables_are_valid() -> None:
@@ -225,42 +283,141 @@ def test_malformed_toml_is_rejected() -> None:
     ("text", "expected"),
     [
         ('[meta]\nschema = 1\nkind = "extensions"\n', "schema = 1 is not supported"),
-        ('[meta]\nschema = 3\nkind = "extensions"\n', "schema = 3 is not supported"),
+        ('[meta]\nschema = 2\nkind = "extensions"\n', "schema = 2 is not supported"),
+        ('[meta]\nschema = 4\nkind = "extensions"\n', "schema = 4 is not supported"),
         ('[meta]\nschema = true\nkind = "extensions"\n', "schema = True is not supported"),
-        ('[meta]\nschema = 2\nkind = "filenames"\n', "must hold kind = 'extensions'"),
-        ("[meta]\nschema = 2\n", "must hold exactly schema and kind"),
+        ('[meta]\nschema = 3\nkind = "filenames"\n', "must hold kind = 'extensions'"),
+        ("[meta]\nschema = 3\n", "must hold exactly schema and kind"),
         (entry(), "missing field `meta`"),
         ("meta = 1\n", "missing field `meta`"),
     ],
 )
 def test_meta_is_enforced(text: str, expected: str) -> None:
-    """The schema version (2 only) and the kind are enforced."""
-    assert expected in rejected(text)
+    """The schema version (3 only; the files of 0.1.0 and 0.2.0 are refused) and the kind."""
+    message = rejected(text)
+    assert expected in message
+    assert "understands schema 3 only" in message or "schema = " not in expected
 
 
-def test_safe_and_companion_are_required_and_boolean() -> None:
-    """Safe and companion have no default and must be booleans."""
-    no_safe = extensions_file('[[entry]]\next = "tmp"\ncategory = "temp"\n')
+def test_safe_and_flags_are_required_and_boolean() -> None:
+    """Safe, companion and describer have no default and must be booleans."""
+    no_safe = extensions_file('[[entry]]\next = "temp"\ncategory = "temp"\n')
     assert "missing field(s) ['safe']" in rejected(no_safe)
     assert "safe must be true or false" in rejected(extensions_file(entry(safe="1")))
     no_companion = filenames_file('[[pattern]]\nglob = "ab*"\ncategory = "temp"\nsafe = true\n')
     assert "missing field(s) ['companion']" in rejected(no_companion, filenames=True)
     bad = filenames_file(pattern("ab*", companion='"yes"'))
     assert "companion must be true or false" in rejected(bad, filenames=True)
+    # describer is required of exact names, files and directories alike.
+    for table in ["entry", "directory"]:
+        no_describer = filenames_file(f'[[{table}]]\nname = "a"\ncategory = "temp"\nsafe = true\n')
+        assert "missing field(s) ['describer']" in rejected(no_describer, filenames=True)
+        bad = filenames_file(name_table(table, "a", describer="1"))
+        assert "describer must be true or false" in rejected(bad, filenames=True)
+    tables = _data.parse_filenames(
+        "f.toml", filenames_file(name_table("entry", ".DS_Store", describer="true"))
+    )
+    assert tables.names[0].describer
+    assert not tables.names[0].companion
 
 
 def test_unknown_keys_and_tables_are_rejected() -> None:
     """Misspelt keys, misplaced keys and unknown tables are errors."""
     assert "unknown field(s) ['saef']" in rejected(extensions_file(entry(extra="saef = false\n")))
     assert "unknown table(s) ['extra']" in rejected(extensions_file("[extra]\nkey = 1\n"))
-    # A companion flag belongs to patterns only.
+    # A companion flag belongs to patterns only, a describer flag to exact names.
     misplaced = filenames_file(name_table("entry", "a", "companion = true\n"))
     assert "unknown field(s) ['companion']" in rejected(misplaced, filenames=True)
+    misplaced = filenames_file(pattern("ab*", extra="describer = false\n"))
+    assert "unknown field(s) ['describer']" in rejected(misplaced, filenames=True)
+    misplaced = extensions_file(entry(extra="describer = false\n"))
+    assert "unknown field(s) ['describer']" in rejected(misplaced)
     # A top-level key must come before the first [table] header of TOML.
     assert "must be an array of tables" in rejected("entry = 1\n" + extensions_file())
     assert "is not a table" in rejected("entry = [1]\n" + extensions_file())
     not_string = extensions_file('[[entry]]\next = 1\ncategory = "temp"\nsafe = true\n')
     assert "ext must be a string" in rejected(not_string)
+
+
+def test_conditional_rules_must_be_safe() -> None:
+    """A companion pattern and a describer must be safe: an unsafe one is never junk."""
+    assert _data._check_flags(safe=True, companion=True, describer=False) is None
+    assert _data._check_flags(safe=True, companion=False, describer=True) is None
+    assert _data._check_flags(safe=False, companion=False, describer=False) is None
+    message = rejected(
+        filenames_file(pattern("._*", companion="true", safe="false", extra='note = "Why."\n')),
+        filenames=True,
+    )
+    assert (
+        "a companion pattern must be safe; an unsafe one is never junk, "
+        "so drop the companion flag" in message
+    )
+    message = rejected(
+        filenames_file(
+            name_table("directory", "x", 'note = "Why."\n', safe="false", describer="true")
+        ),
+        filenames=True,
+    )
+    assert (
+        "a describer must be safe; an unsafe one is never junk, so drop the describer flag"
+        in message
+    )
+    # The flags are checked after the shared fields, as in the Rust crate.
+    message = rejected(
+        filenames_file(name_table("entry", "x", safe="false", describer="true")),
+        filenames=True,
+    )
+    assert "must explain why in its note" in message
+
+
+def test_shadowing_is_rejected() -> None:
+    """A safe exact name matched by an unsafe pattern or extension is refused.
+
+    A safe one beside them, or an unsafe exact name, is not; of a pattern
+    and an extension that both match, the pattern is reported.
+    """
+    extensions = (
+        record("lock", RuleKind.EXTENSION, safe=False),
+        record("temp", RuleKind.EXTENSION, safe=True),
+    )
+    patterns = (
+        record("~$*", RuleKind.PATTERN, safe=False),
+        record("._*", RuleKind.PATTERN, safe=True),
+    )
+
+    def shadowed(name: str, *, safe: bool = True) -> str | None:
+        """Run the check on one exact name and return the message, if any."""
+        names = (record(name, RuleKind.FILENAME, safe=safe),)
+        try:
+            _data.check_shadowing("f.toml", names, patterns, extensions)
+        except DataError as error:
+            return str(error)
+        return None
+
+    assert shadowed("x.LOCK") == (
+        'f.toml: [[entry]] "x.LOCK" is safe, but the unsafe extension "lock" also matches '
+        "it; an exact name decides alone, so it would silently override that rule: mark the "
+        "name unsafe, or remove it"
+    )
+    assert 'the unsafe pattern "~$*"' in (shadowed("~$x") or "")
+    assert 'the unsafe pattern "~$*"' in (shadowed("~$x.lock") or "")
+    for name in ["x.temp", "._x", "plain", ".lock", "x.unlisted"]:
+        assert shadowed(name) is None, name
+    assert shadowed("x.lock", safe=False) is None
+
+
+def test_parse_checks_both_files_together() -> None:
+    """parse() runs the check across tables, naming the files as the Rust crate does."""
+    filenames = filenames_file(name_table("entry", "Cargo.lock"))
+    extensions = extensions_file(entry("lock", "lock", "false", 'note = "Why."\n'))
+    with pytest.raises(DataError) as caught:
+        _data.parse(extensions, filenames)
+    assert str(caught.value).startswith('data/filenames.toml: [[entry]] "Cargo.lock" is safe')
+    with pytest.raises(DataError) as bad:
+        _data.parse("not toml = =", filenames)
+    assert str(bad.value).startswith("data/extensions.toml: ")
+    tables = _data.parse(extensions_file(entry()), filenames_file(name_table("entry", "a")))
+    assert [len(table) for table in tables] == [1, 1, 0, 0]
 
 
 @pytest.mark.parametrize(
@@ -280,7 +437,7 @@ def test_bad_extensions_are_rejected(ext: str, expected: str) -> None:
     assert expected in rejected(extensions_file(entry(ext)))
 
 
-@pytest.mark.parametrize("ext", ["tmp", "db-wal", "rsc_tmp", "m_p", "7z", "cache-3"])
+@pytest.mark.parametrize("ext", ["temp", "db-wal", "rsc_tmp", "m_p", "7z", "cache-3"])
 def test_good_extensions_are_accepted(ext: str) -> None:
     """Every well-formed extension is accepted."""
     assert _data._check_extension(ext) is None
@@ -386,10 +543,12 @@ def test_common_fields_accept_valid_values() -> None:
 
 def test_errors_locate_the_entry() -> None:
     """An error names the table, the position and the key."""
-    message = rejected(extensions_file(entry("tmp") + entry("BAK", "backup")))
+    message = rejected(extensions_file(entry("temp") + entry("BAK", "backup")))
     assert message.startswith('x.toml: [[entry]] number 2 ("BAK"): ')
     message = rejected(filenames_file(pattern("x")), filenames=True)
     assert message.startswith('f.toml: [[pattern]] number 1 ("x"): ')
+    message = rejected(filenames_file(name_table("entry", "..")), filenames=True)
+    assert message.startswith('f.toml: [[entry]] number 1 (".."): ')
     message = rejected(filenames_file(name_table("directory", "a/b")), filenames=True)
     assert message.startswith('f.toml: [[directory]] number 1 ("a/b"): ')
 
@@ -421,3 +580,107 @@ def test_filenames_parse_in_order() -> None:
     assert [rule.key for rule in tables.directories] == ["@eaDir", "b"]
     assert [rule.kind for rule in tables.directories] == [RuleKind.DIRECTORY] * 2
     assert [rule.key for rule in tables.patterns] == ["zz*", "aa*"]
+
+
+# --- What the parser of the Rust crate accepts ------------------------------------
+
+
+def test_a_byte_order_mark_is_accepted() -> None:
+    """A leading byte-order mark, which the Rust crate's parser accepts, is accepted."""
+    assert len(_data.parse_extensions("x.toml", "\ufeff" + extensions_file(entry()))) == 1
+    # Only at the start: anywhere else it is a character like any other.
+    assert rejected(extensions_file("\ufeff" + entry())).startswith("x.toml: ")
+
+
+def note_of(note: str) -> str | None:
+    """Parse an extension whose note is the TOML text ``note`` (with its quotes)."""
+    (rule,) = _data.parse_extensions("x.toml", extensions_file(entry(extra=f"note = {note}\n")))
+    return rule.note
+
+
+def test_toml_11_escapes_are_accepted() -> None:
+    """The TOML 1.1 escapes \\xHH and \\e read as the Rust crate reads them."""
+    assert note_of('"Caf\\xE9 and \\x41"') == "Café and A"
+    # \e is read too; the character it stands for is a control character,
+    # which the schema then refuses in a note, as the Rust crate does.
+    message = rejected(extensions_file(entry(extra='note = "An escape: \\e"\n')))
+    assert "contains a control character" in message
+    # In multi-line basic strings too, beside the other escapes of TOML 1.0.
+    assert note_of('"""Na\\xEFve \\u00e9 \\\\x41"""') == "Na\u00efve \u00e9 \\x41"
+    # Up to two quotes before the closing delimiter belong to the content.
+    assert note_of('"""Quoted \\xE9 """""') == 'Quoted \u00e9 ""'
+
+
+def test_toml_11_escapes_are_not_rewritten_where_they_are_not_escapes() -> None:
+    """Literal strings, comments, escaped backslashes and malformed escapes are left alone."""
+    assert note_of("'C:\\xAB'") == "C:\\xAB"
+    assert note_of("'''C:\\e and \"\\xAB\"'''") == 'C:\\e and "\\xAB"'
+    assert note_of('"Not an escape: \\\\xAB"  # A comment with \\xAB and a " quote.') == (
+        "Not an escape: \\xAB"
+    )
+    # A malformed \x escape is left for tomllib, which reports it.
+    assert rejected(extensions_file(entry(extra='note = "Bad \\xZZ"\n'))).startswith("x.toml: ")
+    assert rejected(extensions_file(entry(extra='note = "Short \\xA"\n'))).startswith("x.toml: ")
+
+
+def test_toml_scanning_reaches_the_end_of_open_strings() -> None:
+    """Strings left open, and a backslash at the very end, are copied for tomllib to report."""
+    rewrite = _data._toml_10_escapes
+    assert rewrite('a = "open\nb = 1 # \\x41') == 'a = "open\nb = 1 # \\x41'
+    assert rewrite('a = "\\xE9') == 'a = "\\u00E9'
+    assert rewrite('a = """\\e') == 'a = """\\u001B'
+    assert rewrite('a = "\\') == 'a = "\\'
+    assert rewrite("no backslash at all") == "no backslash at all"
+
+
+# --- Reading the shipped files ------------------------------------------------------
+
+
+def test_unreadable_data_is_a_data_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A data file that is missing or not UTF-8 raises DataError naming the file."""
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "extensions.toml").write_bytes(b"[meta]\n\xff")
+    # resources.files gives a Traversable; a Path is one, rooted at tmp_path.
+    monkeypatch.setattr(resources, "files", lambda _package: tmp_path)
+    with pytest.raises(DataError) as damaged:
+        _data._read("extensions.toml")
+    assert str(damaged.value).startswith("data/extensions.toml: 'utf-8' codec can't decode")
+    assert isinstance(damaged.value.__cause__, UnicodeDecodeError)
+    with pytest.raises(DataError) as missing:
+        _data._read("filenames.toml")
+    assert str(missing.value).startswith("data/filenames.toml: ")
+    assert isinstance(missing.value.__cause__, FileNotFoundError)
+
+
+def test_data_is_read_from_the_package_itself(tmp_path: Path) -> None:
+    """A copy of the package vendored under another name reads its own data files.
+
+    The copy runs in a fresh interpreter that can see no other
+    junk_cleaner, and its own data is made to differ, so that reading any
+    other installation's data would show.
+    """
+    assert _data._PACKAGE == "junk_cleaner"
+    vendor = tmp_path / "myapp" / "_vendor"
+    vendor.mkdir(parents=True)
+    for folder in (tmp_path / "myapp", vendor):
+        (folder / "__init__.py").write_text('"""A package of the test."""\n')
+    source = Path(junk_cleaner.__file__).parent
+    copy = vendor / "junk_cleaner"
+    shutil.copytree(source, copy, ignore=shutil.ignore_patterns("__pycache__"))
+    extensions = copy / "data" / "extensions.toml"
+    extensions.write_text(extensions.read_text("utf-8") + "\n# The vendored copy.\n", "utf-8")
+    script = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(tmp_path)!r})\n"
+        "import myapp._vendor.junk_cleaner as vendored\n"
+        "assert 'junk_cleaner' not in sys.modules\n"
+        "print(vendored._data._PACKAGE, len(vendored.extensions()))\n"
+    )
+    result = subprocess.run(  # noqa: S603 - the interpreter running these tests
+        [sys.executable, "-I", "-S", "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == ["myapp._vendor.junk_cleaner", str(len(_data.extensions()))]

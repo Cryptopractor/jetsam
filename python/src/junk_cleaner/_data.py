@@ -29,16 +29,28 @@ The data files ``extensions.toml`` and ``filenames.toml`` are shipped inside
 the package, in ``junk_cleaner/data``; ``scripts/sync-data`` copies them
 there from the ``data`` folder of the repository, which the Rust crate
 ``jetsam`` compiles in. They are parsed and validated once, at import, by
-the same rules as the Rust build script applies (schema version 2): every
-key is required unless stated otherwise, unknown keys are errors, ``safe``
-and ``companion`` have no default, and an entry marked ``safe = false``
-must say why in its ``note``. Invalid data raises
+the same rules as the Rust build script applies (schema version 3, in
+``src/schema.rs``): every key is required unless stated otherwise, unknown
+keys are errors, ``safe``, ``companion`` and ``describer`` have no default,
+and an entry marked ``safe = false`` must say why in its ``note``. Invalid
+data, and data that cannot be read at all, raises
 :class:`~junk_cleaner.exceptions.DataError`.
 
 There are four kinds of rule (see :class:`RuleKind`): extensions and exact
 names of regular files, exact names of directories, and patterns for the
-names of regular files, some of which are *companion* patterns (the
-AppleDouble ``._NAME`` of macOS).
+names of regular files. Two flags make a safe rule conditional:
+
+- a *companion* pattern (the AppleDouble ``._NAME`` of macOS) names files
+  that hold the metadata of the file named after the prefix;
+- a *describer* (an exact file or directory name, such as the ``.DS_Store``
+  of the Finder) holds metadata about the other entries of its folder.
+
+Beyond each table, two rules bind the data as a whole, as in the Rust
+crate: a companion pattern and a describer must be safe (an unsafe one is
+never junk, so the flag could only mislead), and a safe exact file name may
+not be matched by an unsafe pattern or an unsafe extension (an exact name
+decides alone, so such a pair would silently make junk of a name that
+another rule calls unsafe).
 
 The tables are ordered as in the Rust crate: extensions, file names and
 directory names bytewise by key, patterns in the order of the data file.
@@ -47,16 +59,19 @@ directory names bytewise by key, patterns in the order of the data file.
 from __future__ import annotations
 
 import enum
+import os
 import tomllib
 import unicodedata
 from dataclasses import dataclass
 from importlib import resources
 from typing import Any, Final, NamedTuple
 
+from ._matching import extension, glob_matches
 from .exceptions import DataError
 
-#: The only schema version this code understands (jetsam 0.1.0 used 1).
-SCHEMA_VERSION: Final = 2
+#: The only schema version this code understands (jetsam 0.1.0 used 1 and
+#: jetsam 0.2.0 used 2; both are refused).
+SCHEMA_VERSION: Final = 3
 #: The longest extension accepted, in bytes.
 MAX_EXTENSION_LEN: Final = 32
 #: The longest file name, directory name or pattern accepted, in bytes.
@@ -133,9 +148,14 @@ class Rule:
     """Why the rule exists and, for a rule that is not safe, why not."""
     companion: bool = False
     """Whether the rule is a companion pattern (False for every other kind)."""
+    describer: bool = False
+    """Whether the rule names a describer: a file or directory that holds metadata
+    about the other entries of its folder (the ``.DS_Store`` of the Finder), and so
+    is junk only once every other entry of its folder is gone or junk (always
+    False for extensions and patterns)."""
 
     def __str__(self) -> str:
-        """Describe the rule briefly, such as ``extension "tmp"``."""
+        """Describe the rule briefly, such as ``extension "temp"``."""
         word = {
             RuleKind.EXTENSION: "extension",
             RuleKind.FILENAME: "file name",
@@ -269,6 +289,23 @@ def _check_common(category: object, safe: object, note: object) -> str | None:  
     return None
 
 
+def _check_flags(*, safe: bool, companion: bool, describer: bool) -> str | None:
+    """Return why the flags that change what a match means are invalid, or None.
+
+    A companion or a describer is junk only under a condition, which means
+    nothing for a rule that is never junk, so both must be safe. The words
+    are those of ``check_flags`` in ``src/schema.rs``.
+    """
+    if companion and not safe:
+        return (
+            "a companion pattern must be safe; an unsafe one is never junk, "
+            "so drop the companion flag"
+        )
+    if describer and not safe:
+        return "a describer must be safe; an unsafe one is never junk, so drop the describer flag"
+    return None
+
+
 #: The key field of each kind of table.
 _KEYS: Final = {
     RuleKind.EXTENSION: "ext",
@@ -283,6 +320,15 @@ _CHECKS: Final = {
     RuleKind.DIRECTORY: _check_directory,
     RuleKind.PATTERN: _check_pattern,
 }
+#: The flag that each kind of rule must carry, beyond the key, the category
+#: and ``safe``: a pattern says whether it is a companion, an exact name
+#: whether it is a describer, and an extension carries neither.
+_FLAGS: Final = {
+    RuleKind.EXTENSION: frozenset[str](),
+    RuleKind.FILENAME: frozenset({"describer"}),
+    RuleKind.DIRECTORY: frozenset({"describer"}),
+    RuleKind.PATTERN: frozenset({"companion"}),
+}
 
 
 def _check_meta(file: str, document: dict[str, Any], kind: str) -> None:
@@ -293,12 +339,15 @@ def _check_meta(file: str, document: dict[str, Any], kind: str) -> None:
     if set(meta) != {"schema", "kind"}:
         raise DataError(f"{file}: [meta] must hold exactly schema and kind, not {sorted(meta)}")
     schema = meta["schema"]
+    # A newer (or older) schema is refused outright: reading it with these
+    # rules could silently misinterpret a key whose meaning has changed.
     # type() rather than isinstance(): True is an int to isinstance().
     if type(schema) is not int or schema != SCHEMA_VERSION:
         raise DataError(
             f"{file}: [meta] schema = {schema!r} is not supported; "
             f"this build understands schema {SCHEMA_VERSION} only"
         )
+    # The kind guards against the two files being swapped or misnamed.
     if meta["kind"] != kind:
         raise DataError(
             f"{file}: [meta] kind = {meta['kind']!r}, but this file must hold kind = {kind!r}"
@@ -308,10 +357,9 @@ def _check_meta(file: str, document: dict[str, Any], kind: str) -> None:
 def _parse_rule(place: str, kind: RuleKind, raw: dict[str, Any]) -> Rule:
     """Validate one rule as written; ``place`` locates it in error messages."""
     key_name = _KEYS[kind]
-    # A pattern must say whether it is a companion; no other rule may.
-    required = {key_name, "category", "safe"} | (
-        {"companion"} if kind is RuleKind.PATTERN else set()
-    )
+    # Every rule needs its key, a category and safe; a pattern must also say
+    # whether it is a companion, and an exact name whether it is a describer.
+    required = {key_name, "category", "safe"} | _FLAGS[kind]
     unknown = sorted(set(raw) - required - {"note"})
     if unknown:
         raise DataError(f"{place}: unknown field(s) {unknown}")
@@ -321,17 +369,32 @@ def _parse_rule(place: str, kind: RuleKind, raw: dict[str, Any]) -> Rule:
     key = raw[key_name]
     if not isinstance(key, str):
         raise DataError(f"{place}: {key_name} must be a string")
-    companion = raw.get("companion", False)
-    if not isinstance(companion, bool):
-        raise DataError(f"{place}: companion must be true or false, not {companion!r}")
+    # A flag that the kind does not carry is False (and was refused above
+    # as unknown if it was written).
+    flags = {flag: raw.get(flag, False) for flag in ("companion", "describer")}
+    for flag, value in flags.items():
+        if not isinstance(value, bool):
+            raise DataError(f"{place}: {flag} must be true or false, not {value!r}")
+    safe = raw["safe"]
+    # The checks run in the order of validate_record in src/schema.rs: the
+    # key (with the form of a companion), the shared fields, then the flags.
     problem = (
         _CHECKS[kind](key)
-        or (_check_companion(key) if companion else None)
-        or _check_common(raw["category"], raw["safe"], raw.get("note"))
+        or (_check_companion(key) if flags["companion"] else None)
+        or _check_common(raw["category"], safe, raw.get("note"))
+        or _check_flags(safe=safe, companion=flags["companion"], describer=flags["describer"])
     )
     if problem is not None:
         raise DataError(f"{place}: {problem}")
-    return Rule(kind, key, Category(raw["category"]), raw["safe"], raw.get("note"), companion)
+    return Rule(
+        kind,
+        key,
+        Category(raw["category"]),
+        safe,
+        raw.get("note"),
+        companion=flags["companion"],
+        describer=flags["describer"],
+    )
 
 
 def _parse_table(file: str, table: str, kind: RuleKind, raws: object) -> list[Rule]:
@@ -346,6 +409,8 @@ def _parse_table(file: str, table: str, kind: RuleKind, raws: object) -> list[Ru
             raise DataError(f"{file}: [[{table}]] number {index} is not a table")
         place = f"{file}: [[{table}]] number {index} ({_quote(str(raw.get(_KEYS[kind])))})"
         rule = _parse_rule(place, kind, raw)
+        # Two rules for one name could disagree, and which one won would
+        # depend on the order of the file.
         if rule.key in seen:
             raise DataError(f"{file}: [[{table}]] {_quote(rule.key)} occurs more than once")
         seen.add(rule.key)
@@ -353,8 +418,107 @@ def _parse_table(file: str, table: str, kind: RuleKind, raws: object) -> list[Ru
     return rules
 
 
+#: The hexadecimal digits, as a TOML ``\xHH`` escape admits them.
+_HEX_DIGITS: Final = frozenset("0123456789abcdefABCDEF")
+#: The number of hexadecimal digits of a TOML ``\xHH`` escape.
+_HEX_ESCAPE_DIGITS: Final = 2
+#: The longest run of quotes that can close a multi-line TOML string: the
+#: three of the delimiter and up to two that belong to the content.
+_MAX_CLOSING_QUOTES: Final = 5
+
+
+def _toml_10_escapes(text: str) -> str:
+    r"""Rewrite the escapes of TOML 1.1 that TOML 1.0 lacks into their TOML 1.0 forms.
+
+    The Rust crate parses the data with a TOML 1.1 parser; ``tomllib``
+    parses TOML 1.0 up to Python 3.14. TOML 1.1 adds two escapes to basic
+    strings, ``\xHH`` (the character U+00HH) and ``\e`` (U+001B, escape),
+    which TOML 1.0 refuses. Each is rewritten into the ``\uXXXX`` escape of
+    the same character, which both versions accept and read identically, so
+    that the package accepts the data the crate accepts.
+
+    Only basic strings (in double quotes, single or tripled) have escapes:
+    literal strings (in single quotes, single or tripled) and comments are
+    copied as they are, and an escape is always consumed whole, so
+    ``\\x41`` (an escaped backslash followed by ``x41``) stays as it is.
+    Anything malformed is left for ``tomllib`` to report.
+    """
+    # Text without a backslash has no escape to rewrite.
+    if "\\" not in text:
+        return text
+    output: list[str] = []
+    index, length = 0, len(text)
+    while index < length:
+        character = text[index]
+        if character == "#":
+            # A comment runs to the end of its line; quotes in it open nothing.
+            end = text.find("\n", index)
+            end = length if end < 0 else end
+            output.append(text[index:end])
+            index = end
+        elif character in "\"'":
+            index = _copy_string(text, index, output)
+        else:
+            output.append(character)
+            index += 1
+    return "".join(output)
+
+
+def _copy_string(text: str, start: int, output: list[str]) -> int:
+    """Copy the TOML string that opens at ``start`` to ``output``; return where it ends.
+
+    The escapes of TOML 1.1 in a basic string are rewritten on the way (see
+    :func:`_toml_10_escapes`). A string left open at the end of its line
+    (or of the text) is copied as far as it goes, for ``tomllib`` to report.
+    """
+    quote = text[start]
+    triple = text.startswith(quote * 3, start)
+    delimiter = quote * 3 if triple else quote
+    output.append(delimiter)
+    index, length = start + len(delimiter), len(text)
+    while index < length:
+        if quote == '"' and text[index] == "\\":
+            # An escape of a basic string, consumed whole.
+            following = text[index + 1 : index + 2]
+            digits = text[index + 2 : index + 4]
+            if (
+                following == "x"
+                and len(digits) == _HEX_ESCAPE_DIGITS
+                and set(digits) <= _HEX_DIGITS
+            ):
+                output.append("\\u00" + digits)
+                index += 4
+            elif following == "e":
+                output.append("\\u001B")
+                index += 2
+            else:
+                output.append(text[index : index + 2])
+                index += 2
+        elif text.startswith(delimiter, index):
+            # The closing delimiter. A multi-line string may end in up to two
+            # more quotes, which belong to its content: the run is taken whole.
+            end = index + len(delimiter)
+            while (
+                triple and end < length and end - index < _MAX_CLOSING_QUOTES and text[end] == quote
+            ):
+                end += 1
+            output.append(text[index:end])
+            return end
+        elif not triple and text[index] == "\n":
+            # A single-line string cannot span lines: it was left open.
+            return index
+        else:
+            output.append(text[index])
+            index += 1
+    return index
+
+
 def _parse(file: str, text: str, kind: str, tables: dict[str, RuleKind]) -> list[list[Rule]]:
     """Parse one data file and validate its tables."""
+    # The parser of the Rust crate accepts a byte-order mark at the start of
+    # a file, and the escapes of TOML 1.1; tomllib accepts neither, so both
+    # are brought into the form tomllib reads, which means the same.
+    text = _toml_10_escapes(text.removeprefix("﻿"))
     try:
         document = tomllib.loads(text)
     except tomllib.TOMLDecodeError as error:
@@ -406,43 +570,130 @@ def parse_filenames(file: str, text: str) -> FilenameTables:
     )
 
 
+def check_shadowing(
+    file: str,
+    names: tuple[Rule, ...],
+    patterns: tuple[Rule, ...],
+    extensions: tuple[Rule, ...],
+) -> None:
+    """Reject a safe exact file name that an unsafe pattern or an unsafe extension also matches.
+
+    An exact name decides on its own, so such a pair would make junk of a
+    name that another rule calls unsafe, and nothing at run time would show
+    it. The names are taken in the order given (bytewise, as
+    :func:`parse_filenames` returns them), the patterns in the order of the
+    data file; of a pattern and an extension that both match, the pattern
+    is reported. The words are those of ``check_shadowing`` in
+    ``src/schema.rs``.
+
+    Raises:
+        DataError: A safe exact name is shadowed.
+    """
+    # Extensions are listed in lower case and matched without regard to
+    # ASCII case, so the name's extension is folded before the lookup.
+    by_extension = {rule.key.encode("utf-8"): rule for rule in extensions}
+    for name in names:
+        if not name.safe:
+            continue
+        key = name.key.encode("utf-8")
+        pattern = next(
+            (rule for rule in patterns if not rule.safe and glob_matches(rule.key.encode(), key)),
+            None,
+        )
+        suffix = extension(key)
+        listed = None if suffix is None else by_extension.get(suffix.lower())
+        # The pattern is reported first, as the Rust crate reports it.
+        if pattern is not None:
+            what, rule = "pattern", pattern
+        elif listed is not None and not listed.safe:
+            what, rule = "extension", listed
+        else:
+            continue
+        raise DataError(
+            f"{file}: [[entry]] {_quote(name.key)} is safe, but the unsafe {what} "
+            f"{_quote(rule.key)} also matches it; an exact name decides alone, so it "
+            "would silently override that rule: mark the name unsafe, or remove it"
+        )
+
+
+class Tables(NamedTuple):
+    """The validated contents of both data files."""
+
+    extensions: tuple[Rule, ...]
+    """The extension rules, sorted bytewise by extension."""
+    filenames: tuple[Rule, ...]
+    """The exact file-name rules, sorted bytewise by name."""
+    directories: tuple[Rule, ...]
+    """The exact directory-name rules, sorted bytewise by name."""
+    patterns: tuple[Rule, ...]
+    """The pattern rules, in the order of the data file."""
+
+
+def parse(extensions_text: str, filenames_text: str) -> Tables:
+    """Parse and validate both data files, and the rules that bind them together.
+
+    The files are named in messages as the Rust crate names them
+    (``data/extensions.toml`` and ``data/filenames.toml``), which is also
+    where they lie inside the package.
+
+    Raises:
+        DataError: Either file, or the two together, break the schema.
+    """
+    extensions = parse_extensions("data/extensions.toml", extensions_text)
+    filenames = parse_filenames("data/filenames.toml", filenames_text)
+    check_shadowing("data/filenames.toml", filenames.names, filenames.patterns, extensions)
+    return Tables(extensions, filenames.names, filenames.directories, filenames.patterns)
+
+
 # --- The tables -----------------------------------------------------------------
+
+#: The package this module belongs to, from its own name: a copy vendored
+#: under another name (``myapp._vendor.junk_cleaner``) reads its own data,
+#: never that of another installation called ``junk_cleaner``.
+_PACKAGE: Final = __name__.rpartition(".")[0]
 
 
 def _read(name: str) -> str:
-    """Read a data file shipped in the package (works from wheels and zips too)."""
-    return resources.files("junk_cleaner").joinpath("data", name).read_text(encoding="utf-8")
+    """Read a data file shipped in the package (works from wheels and zips too).
+
+    Raises:
+        DataError: The file is missing, cannot be read, or is not UTF-8
+            (which TOML must be); the message names the file.
+    """
+    try:
+        return resources.files(_PACKAGE).joinpath("data", name).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise DataError(f"data/{name}: {error}") from error
 
 
-_EXTENSIONS: Final = parse_extensions("extensions.toml", _read("extensions.toml"))
-_FILENAME_TABLES: Final = parse_filenames("filenames.toml", _read("filenames.toml"))
+_TABLES: Final = parse(_read("extensions.toml"), _read("filenames.toml"))
 # Dictionaries keyed by encoded bytes: names are matched as the bytes the
 # operating system stores, exactly as the Rust crate matches them.
-_EXTENSION_INDEX: Final = {rule.key.encode("ascii"): rule for rule in _EXTENSIONS}
-_FILENAME_INDEX: Final = {rule.key.encode("utf-8"): rule for rule in _FILENAME_TABLES.names}
-_DIRECTORY_INDEX: Final = {rule.key.encode("utf-8"): rule for rule in _FILENAME_TABLES.directories}
+_EXTENSION_INDEX: Final = {rule.key.encode("ascii"): rule for rule in _TABLES.extensions}
+_FILENAME_INDEX: Final = {rule.key.encode("utf-8"): rule for rule in _TABLES.filenames}
+_DIRECTORY_INDEX: Final = {rule.key.encode("utf-8"): rule for rule in _TABLES.directories}
 #: The longest listed extension, in bytes; longer extensions cannot match.
 _LONGEST_EXTENSION: Final = max((len(key) for key in _EXTENSION_INDEX), default=0)
 
 
 def extensions() -> tuple[Rule, ...]:
     """Every extension rule, sorted bytewise by extension."""
-    return _EXTENSIONS
+    return _TABLES.extensions
 
 
 def filenames() -> tuple[Rule, ...]:
     """Every exact file-name rule, sorted bytewise by name."""
-    return _FILENAME_TABLES.names
+    return _TABLES.filenames
 
 
 def directories() -> tuple[Rule, ...]:
     """Every exact directory-name rule, sorted bytewise by name."""
-    return _FILENAME_TABLES.directories
+    return _TABLES.directories
 
 
 def patterns() -> tuple[Rule, ...]:
     """Every pattern rule, in the order of the data file (which breaks ties)."""
-    return _FILENAME_TABLES.patterns
+    return _TABLES.patterns
 
 
 def _find_extension_bytes(ext: bytes) -> Rule | None:
@@ -454,15 +705,20 @@ def _find_extension_bytes(ext: bytes) -> Rule | None:
     return _EXTENSION_INDEX.get(ext.lower())
 
 
-def find_extension(ext: str) -> Rule | None:
+def find_extension(ext: str | bytes) -> Rule | None:
     """Look up the rule for an extension, without its dot, ignoring ASCII case.
 
-    >>> find_extension("TMP").key
-    'tmp'
+    The extension is taken as the operating system stores it
+    (``os.fsencode``), as :func:`~junk_cleaner.classify_name` takes a name,
+    so a name that :func:`os.listdir` returns for bytes that are not UTF-8
+    simply finds no rule.
+
+    >>> find_extension("TEMP").key
+    'temp'
     >>> find_extension("rs") is None
     True
     """
-    return _find_extension_bytes(ext.encode("utf-8"))
+    return _find_extension_bytes(os.fsencode(ext))
 
 
 def _find_filename_bytes(name: bytes) -> Rule | None:
@@ -470,15 +726,17 @@ def _find_filename_bytes(name: bytes) -> Rule | None:
     return _FILENAME_INDEX.get(name)
 
 
-def find_filename(name: str) -> Rule | None:
+def find_filename(name: str | bytes) -> Rule | None:
     """Look up the rule for an exact, case-sensitive file name.
 
-    >>> find_filename(".DS_Store") is not None
+    The name is taken as the operating system stores it (``os.fsencode``).
+
+    >>> find_filename(".DS_Store").describer
     True
     >>> find_filename(".ds_store") is None
     True
     """
-    return _find_filename_bytes(name.encode("utf-8"))
+    return _find_filename_bytes(os.fsencode(name))
 
 
 def _find_directory_bytes(name: bytes) -> Rule | None:
@@ -486,12 +744,14 @@ def _find_directory_bytes(name: bytes) -> Rule | None:
     return _DIRECTORY_INDEX.get(name)
 
 
-def find_directory(name: str) -> Rule | None:
+def find_directory(name: str | bytes) -> Rule | None:
     """Look up the rule for an exact, case-sensitive directory name.
+
+    The name is taken as the operating system stores it (``os.fsencode``).
 
     >>> find_directory("@eaDir").safe
     True
     >>> find_directory("@eadir") is None
     True
     """
-    return _find_directory_bytes(name.encode("utf-8"))
+    return _find_directory_bytes(os.fsencode(name))
