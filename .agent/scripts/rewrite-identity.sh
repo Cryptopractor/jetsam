@@ -43,12 +43,20 @@
 #      follow the remote once the rewrite is pushed); a secret key that can
 #      sign, with a valid user ID holding the new address (hosts such as
 #      GitHub verify a signature only when the signer's key holds the
-#      committer's address).
+#      committer's address). The messages of the branch's commits and of
+#      its annotated tags are searched for the old address (in any letter
+#      case): a message is kept byte for byte, so an address in it (in a
+#      Signed-off-by or Co-Authored-By trailer, say) would survive the
+#      rewrite. Each commit and tag that holds it is listed, and the run
+#      stops there, before anything is written, unless --keep-in-messages
+#      says to rewrite the identities anyway and leave the messages as they
+#      are.
 #   1. Commits: every commit of the branch, oldest first, is recreated with
 #      git commit-tree from its own tree, its rewritten parents, its message
 #      byte for byte, and its author and committer dates to the second with
 #      their time zones, the address (and name) replaced wherever it is the
-#      author's or the committer's, and signed. A commit that needs no change
+#      author's or the committer's (in any letter case, as mail systems
+#      compare addresses), and signed. A commit that needs no change
 #      and whose parents did not change is kept as it is, with its signature.
 #      A commit with a header the script cannot reproduce (an encoding, a
 #      merged tag) stops the run.
@@ -56,12 +64,21 @@
 #      annotated tag is recreated with its name, message and date, the tagger
 #      rewritten as above, and signed: its payload is signed by gpg exactly as
 #      git tag signs one, and written by git mktag, which checks its format.
-#      A lightweight tag is moved to the rewritten commit.
+#      Its message is everything after its header up to the signature git
+#      appended to it, which begins at the LAST line that begins with a
+#      signature marker (OpenPGP, X.509 or SSH), as git itself reads it: an
+#      earlier marker is part of the message, quoted. A lightweight tag is
+#      moved to the rewritten commit.
 #   3. Verification, before any ref moves: each new commit has the old
 #      commit's tree, message and dates, the expected identities and parents,
-#      and a good signature; each new tag has the old tag's message, the
-#      expected target, and a good signature; and the old address appears
-#      nowhere in the rewritten history.
+#      and a good signature; each new tag has the old tag's message (checked
+#      first against git's own reading of the old tag, %(contents) without
+#      %(contents:signature), so that the extraction cannot pass a loss of
+#      its own), the expected object, type, name and tagger, and a good
+#      signature; the old address, in any letter case, is no author,
+#      committer or tagger of the rewritten history; and it is in no message
+#      of it, unless --keep-in-messages allowed it to remain in the messages
+#      that step 0 listed, which the log then names again.
 #   4. Backup: every ref and object is written to a bundle in the .trash
 #      folder of the project, .trash/<repository>-history.bundle.<YYYYMMDD
 #      THHMMSS>, and the bundle is verified. "git clone <bundle>" brings the
@@ -83,13 +100,17 @@
 #   script finds nothing left to rewrite, writes no backup and moves no ref:
 #   it is idempotent.
 #
-#   A verbose log is written to .agent/logs/ when the repository has an
-#   .agent folder (ignored by git there), and inside the git folder otherwise.
+#   Information goes to standard output and warnings and errors to standard
+#   error, each line stamped in ISO 8601 and naming the script. A verbose log
+#   is written to .agent/logs/ when the repository has an .agent folder
+#   (ignored by git there), and inside the git folder otherwise; it is
+#   appended to, never truncated.
 #
 # Exit status:
 #   0  done, or nothing to do, or (with --dry-run) the plan was reported
 #   1  usage error
-#   2  failure; no ref was changed
+#   2  failure, or the old address is in a message (without
+#      --keep-in-messages); no ref was changed
 # -----------------------------------------------------------------------------
 
 set -eu
@@ -105,7 +126,7 @@ then
 fi
 
 script_name='rewrite-identity.sh'
-script_version='1.0.0'
+script_version='1.1.0'
 
 # The temporary folder of the run, removed when the run ends.
 work=''
@@ -116,25 +137,31 @@ log_file=''
 usage() {
     cat <<EOF
 Usage: ${script_name} --from ADDRESS --to ADDRESS [--name NAME] [--key KEY]
-                           [--branch BRANCH] [--dry-run]
+                           [--branch BRANCH] [--keep-in-messages] [--dry-run]
 
-Replace the email address of --from with that of --to wherever it is an
-author, committer or tagger in the history of the branch and its tags,
-re-sign every commit and tag that changes, and change nothing else.
+Replace the email address of --from (in any letter case) with that of --to
+wherever it is an author, committer or tagger in the history of the branch
+and its tags, re-sign every commit and tag that changes, and change nothing
+else.
+Messages are kept byte for byte: if the old address is in one (a trailer
+such as Signed-off-by, say), the run lists it and stops before writing
+anything, unless --keep-in-messages is given.
 
 Options:
-  --from ADDRESS   The address to replace (required).
-  --to ADDRESS     The address to put in its place (required).
-  --name NAME      Also replace the name beside the old address with NAME.
-  --key KEY        The OpenPGP key to sign with (default: user.signingkey);
-                   it must hold a valid user ID with the new address.
-  --branch BRANCH  The branch to rewrite; it must be checked out (default:
-                   the branch checked out).
-  -n, --dry-run    Change nothing; report what would be rewritten.
-  -h, --help       Show this help, the version and the licence, and exit.
-  -v, --version    Show the version and the licence, and exit.
+  --from ADDRESS      The address to replace (required).
+  --to ADDRESS        The address to put in its place (required).
+  --name NAME         Also replace the name beside the old address with NAME.
+  --key KEY           The OpenPGP key to sign with (default: user.signingkey);
+                      it must hold a valid user ID with the new address.
+  --branch BRANCH     The branch to rewrite; it must be checked out (default:
+                      the branch checked out).
+  --keep-in-messages  Rewrite the identities even though the old address is
+                      in a commit or tag message, where it then remains.
+  -n, --dry-run       Change nothing; report what would be rewritten.
+  -h, --help          Show this help, the version and the licence, and exit.
+  -v, --version       Show the version and the licence, and exit.
 
-Exit status: 0 done, 1 usage error, 2 failure.
+Exit status: 0 done, 1 usage error, 2 failure (no ref was changed).
 EOF
 }
 
@@ -149,20 +176,37 @@ There is NO WARRANTY, to the extent permitted by law.
 EOF
 }
 
-# log MESSAGE: print a progress line, stamped in ISO 8601, to standard error
-# and, once it is open, to the log file.
-log() {
+# emit STREAM MESSAGE: print MESSAGE, stamped in ISO 8601 and naming the
+# script, to standard output (STREAM out) or standard error (STREAM err), and
+# to the log file once it is open.
+emit() {
     stamp="$(date '+%Y-%m-%dT%H:%M:%S' || true)"
-    printf '%s %s\n' "${stamp}" "$*" >&2
+    line="${stamp} ${script_name}: $2"
+    if [ "$1" = 'err' ]
+    then
+        printf '%s\n' "${line}" >&2
+    else
+        printf '%s\n' "${line}"
+    fi
     if [ -n "${log_file}" ]
     then
-        printf '%s %s\n' "${stamp}" "$*" >> "${log_file}"
+        printf '%s\n' "${line}" >> "${log_file}"
     fi
 }
 
-# fail MESSAGE: report a failure and stop with status 2.
+# log MESSAGE: report information or progress (standard output).
+log() {
+    emit out "$*"
+}
+
+# warn MESSAGE: report a warning (standard error).
+warn() {
+    emit err "warning: $*"
+}
+
+# fail MESSAGE: report a failure (standard error) and stop with status 2.
 fail() {
-    log "error: $*"
+    emit err "error: $*"
     exit 2
 }
 
@@ -195,13 +239,19 @@ check_address() {
     esac
 }
 
+# fold_case TEXT: print TEXT with its ASCII capitals made small, for comparing
+# addresses as mail systems do, without regard to letter case.
+fold_case() {
+    printf '%s' "$1" | LC_ALL=C tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz'
+}
+
 # map_identity NAME EMAIL: set mapped_name and mapped_email to the identity
-# that NAME <EMAIL> becomes: rewritten if EMAIL is the old address, unchanged
-# otherwise.
+# that NAME <EMAIL> becomes: rewritten if EMAIL is the old address in any
+# letter case, unchanged otherwise.
 map_identity() {
     mapped_name="$1"
     mapped_email="$2"
-    if [ "$2" = "${from}" ]
+    if [ "$(fold_case "$2")" = "${from_folded}" ]
     then
         mapped_email="${to}"
         if [ -n "${new_name}" ]
@@ -219,11 +269,53 @@ commit_message() {
     sed '1,/^$/d' "${work}/raw" > "$2"
 }
 
-# tag_message OBJECT FILE: write the message of an annotated tag to FILE:
-# all that follows its header, without the signature git appends to it.
+# signature_line FILE: print the number of the last line of FILE that begins
+# with one of the markers that start a signature git appends to a tag
+# (OpenPGP, X.509 and SSH), or 0 if none does. git splits a tag at the last
+# such line (parse_signed_buffer in gpg-interface.c, which matches each
+# marker as a prefix of the line), so an earlier one, quoted in the message,
+# belongs to the message. LC_ALL=C makes awk read bytes, not characters.
+signature_line() {
+    LC_ALL=C awk '
+        index($0, "-----BEGIN PGP SIGNATURE-----") == 1 ||
+        index($0, "-----BEGIN PGP MESSAGE-----") == 1 ||
+        index($0, "-----BEGIN SIGNED MESSAGE-----") == 1 ||
+        index($0, "-----BEGIN SSH SIGNATURE-----") == 1 { last = NR }
+        END { print last + 0 }' "$1"
+}
+
+# tag_message OBJECT FILE: write the message of an annotated tag to FILE,
+# byte for byte: all that follows its header, up to the signature git
+# appended to it, if any (see signature_line). sed keeps a missing final line
+# break missing, so a message that lacks one is copied as it is.
 tag_message() {
     git cat-file tag "$1" > "${work}/raw"
-    sed -e '1,/^$/d' -e '/^-----BEGIN PGP SIGNATURE-----$/,$d' "${work}/raw" > "$2"
+    signature_at="$(signature_line "${work}/raw")"
+    if [ "${signature_at}" -gt 0 ]
+    then
+        sed -e "${signature_at},\$d" -e '1,/^$/d' "${work}/raw" > "$2"
+    else
+        sed '1,/^$/d' "${work}/raw" > "$2"
+    fi
+}
+
+# git_tag_message TAG FILE: write the message of the annotated tag that
+# refs/tags/TAG points at, as git itself reads it: %(contents) without
+# %(contents:signature). It is an independent reading against which
+# tag_message is checked, so that a message the extraction cut short cannot
+# pass the verification (each output of for-each-ref ends with a line break
+# of its own, which the subtraction cancels).
+git_tag_message() {
+    git for-each-ref --format='%(contents)' "refs/tags/$1" > "${work}/contents"
+    git for-each-ref --format='%(contents:signature)' "refs/tags/$1" > "${work}/signature"
+    contents_size="$(wc -c < "${work}/contents" | tr -d ' ')"
+    signature_size="$(wc -c < "${work}/signature" | tr -d ' ')"
+    if [ "${contents_size}" -lt 1 ] || [ "${signature_size}" -lt 1 ] || [ "${signature_size}" -gt "${contents_size}" ]
+    then
+        fail "verification: git's reading of tag $1 is not what was expected"
+    fi
+    dd if="${work}/contents" of="$2" bs=1 count="$((contents_size - signature_size))" 2>> "${log_file}" \
+        || fail "verification: cannot read the message of tag $1 as git reads it"
 }
 
 # --- Options -----------------------------------------------------------------
@@ -235,6 +327,7 @@ key=''
 key_given=0
 branch=''
 dry_run=0
+keep_in_messages=0
 
 while [ "$#" -gt 0 ]
 do
@@ -258,6 +351,7 @@ do
         --name=*) new_name="${1#--name=}"; shift ;;
         --key=*) key="${1#--key=}"; key_given=1; shift ;;
         --branch=*) branch="${1#--branch=}"; shift ;;
+        --keep-in-messages) keep_in_messages=1; shift ;;
         -n | --dry-run) dry_run=1; shift ;;
         -h | --help) usage; printf '\n'; version; exit 0 ;;
         -v | --version) version; exit 0 ;;
@@ -281,7 +375,9 @@ then
 fi
 check_address --from "${from}"
 check_address --to "${to}"
-if [ "${from}" = "${to}" ] && [ -z "${new_name}" ]
+# The old address as map_identity compares it.
+from_folded="$(fold_case "${from}")"
+if [ "${from_folded}" = "$(fold_case "${to}")" ] && [ -z "${new_name}" ]
 then
     usage_error "--from and --to are the same address, and no --name is given"
 fi
@@ -319,8 +415,9 @@ then
 else
     log_file="${git_dir}/rewrite-identity.${stamp_now}.log"
 fi
-: > "${log_file}"
-log "${script_name} ${script_version}: in ${top}"
+# Appended to, never truncated, so that a run in the same second keeps its log.
+: >> "${log_file}"
+log "version ${script_version}: in ${top}"
 if [ "${dry_run}" -eq 1 ]
 then
     log "dry run: nothing will be changed"
@@ -360,7 +457,9 @@ do
         continue
     fi
     git log --format='%ae%n%ce' "${ref}" > "${work}/identities"
-    if grep -F -x -q -e "${from}" "${work}/identities"
+    # In any letter case: an address that differs only in case is the same
+    # mailbox to every mail system in use.
+    if grep -F -x -i -q -e "${from}" "${work}/identities"
     then
         fail "${ref} also holds the old address; rewrite or remove it first"
     fi
@@ -401,6 +500,47 @@ git rev-list --reverse --topo-order "refs/heads/${branch}" > "${work}/commits"
 commit_count="$(wc -l < "${work}/commits" | tr -d ' ')"
 git for-each-ref --format='%(refname:strip=2) %(objecttype) %(objectname)' refs/tags > "${work}/tags"
 log "${commit_count} commits in the history of ${branch}; $(wc -l < "${work}/tags" | tr -d ' ') tags in the repository"
+
+# The messages. The rewrite keeps every message byte for byte, so an old
+# address inside one (a Signed-off-by or Co-Authored-By trailer, say) would
+# survive it. Commit messages are searched by git itself (a fixed string, in
+# any letter case); the messages of the annotated tags of the history are
+# read as tag_message reads them. Each hit is listed before anything is
+# written, and the run stops unless --keep-in-messages allows it.
+git log --fixed-strings --regexp-ignore-case --grep="${from}" --format='commit %H' "refs/heads/${branch}" > "${work}/in-messages"
+git for-each-ref --merged="refs/heads/${branch}" --format='%(objecttype) %(objectname) %(refname:strip=2)' refs/tags > "${work}/history-tags"
+while IFS=' ' read -r scan_type scan_object scan_name
+do
+    if [ "${scan_type}" = 'tag' ]
+    then
+        tag_message "${scan_object}" "${work}/scan"
+        if grep -F -i -q -e "${from}" "${work}/scan"
+        then
+            printf 'tag %s\n' "${scan_name}" >> "${work}/in-messages"
+        fi
+    fi
+done < "${work}/history-tags"
+in_messages="$(wc -l < "${work}/in-messages" | tr -d ' ')"
+if [ "${in_messages}" -gt 0 ]
+then
+    while IFS= read -r where
+    do
+        warn "the old address is in the message of ${where}"
+    done < "${work}/in-messages"
+    if [ "${in_messages}" -eq 1 ]
+    then
+        messages_phrase='1 message'
+    else
+        messages_phrase="${in_messages} messages"
+    fi
+    if [ "${keep_in_messages}" -eq 0 ]
+    then
+        fail "the old address is in ${messages_phrase} (listed above), which this script keeps byte for byte, so it would remain published there; nothing was written. Pass --keep-in-messages to rewrite the identities and leave the messages as they are"
+    fi
+    warn "--keep-in-messages: the old address will remain in ${messages_phrase}"
+else
+    log "messages: the old address is in no commit or tag message"
+fi
 
 # --- Step 1: commits -----------------------------------------------------------
 
@@ -619,28 +759,96 @@ verify_commits() {
 verify_tags() {
     while IFS=' ' read -r tag_name tag_object new_tag new_target
     do
+        # The extraction first, against git's own reading of the old tag
+        # (its ref still points at it): a message cut short would otherwise
+        # be cut the same way in both tags and pass.
         tag_message "${tag_object}" "${work}/old-message"
+        git_tag_message "${tag_name}" "${work}/git-message"
+        cmp -s "${work}/old-message" "${work}/git-message" \
+            || fail "verification: the message of tag ${tag_name} was not read as git reads it"
         tag_message "${new_tag}" "${work}/new-message"
         cmp -s "${work}/old-message" "${work}/new-message" \
             || fail "verification: tag ${tag_name} has another message"
+        # The header of the new tag, line for line: object, type, name, and
+        # the tagger as map_identity makes it, with the old date.
+        git for-each-ref --format='%(taggername)%0a%(taggeremail:trim)%0a%(taggerdate:raw)' "refs/tags/${tag_name}" > "${work}/identity"
+        {
+            IFS= read -r t_name; IFS= read -r t_email; IFS= read -r t_date
+        } < "${work}/identity"
+        map_identity "${t_name}" "${t_email}"
         git cat-file tag "${new_tag}" > "${work}/raw"
-        [ "$(sed -n '1s/^object //p' "${work}/raw")" = "${new_target}" ] \
-            || fail "verification: tag ${tag_name} does not point at ${new_target}"
+        sed '/^$/q' "${work}/raw" > "${work}/header"
+        printf 'object %s\ntype commit\ntag %s\ntagger %s <%s> %s\n\n' \
+            "${new_target}" "${tag_name}" "${mapped_name}" "${mapped_email}" "${t_date}" > "${work}/expected-header"
+        cmp -s "${work}/header" "${work}/expected-header" \
+            || fail "verification: tag ${tag_name} does not have the expected object, type, name and tagger"
         git verify-tag "${new_tag}" >> "${log_file}" 2>&1 \
             || fail "verification: the signature of tag ${tag_name} does not verify"
     done < "${work}/tag-pairs"
+}
+
+# verify_taggers: check that no annotated tag of the rewritten history,
+# recreated or left as it was, has the old address (in any letter case) as
+# its tagger.
+verify_taggers() {
+    while IFS=' ' read -r tag_name tag_type tag_object
+    do
+        if [ "${tag_type}" != 'tag' ]
+        then
+            continue
+        fi
+        target="$(git rev-parse --verify --quiet "${tag_object}^{commit}" || true)"
+        if [ -z "${target}" ] || [ ! -f "${work}/map/${target}" ]
+        then
+            continue
+        fi
+        # The object the tag will point at: the recreated one, if any.
+        final="$(awk -v name="${tag_name}" '$1 == name { print $3; exit }' "${work}/tag-pairs")"
+        if [ -z "${final}" ]
+        then
+            final="${tag_object}"
+        fi
+        git cat-file tag "${final}" > "${work}/raw"
+        sed -n -e '/^$/q' -e 's/^tagger .*<\(.*\)> [0-9]* [-+][0-9]*$/\1/p' "${work}/raw" > "${work}/tagger"
+        if grep -F -x -i -q -e "${from}" "${work}/tagger"
+        then
+            fail "verification: tag ${tag_name} still has the old address as its tagger"
+        fi
+    done < "${work}/tags"
+}
+
+# verify_messages: check that the rewritten history holds the old address in
+# exactly as many commit messages as step 0 found (none, unless
+# --keep-in-messages allowed them), and name them again; the tag messages are
+# compared one by one in verify_tags.
+verify_messages() {
+    git log --fixed-strings --regexp-ignore-case --grep="${from}" --format='commit %H' "${new_head}" > "${work}/in-new-messages"
+    before="$(grep -c '^commit ' "${work}/in-messages" || true)"
+    after="$(wc -l < "${work}/in-new-messages" | tr -d ' ')"
+    if [ "${after}" != "${before}" ]
+    then
+        fail "verification: the old address is in ${after} commit messages of the rewritten history, against ${before} before"
+    fi
+    while IFS= read -r where
+    do
+        warn "the old address remains, as --keep-in-messages allowed, in the message of ${where}"
+    done < "${work}/in-new-messages"
 }
 
 if [ "${changed}" -eq 1 ]
 then
     verify_commits
     verify_tags
+    # No author or committer of the rewritten history holds the old address,
+    # in any letter case.
     git log --format='%ae%n%ce' "${new_head}" > "${work}/identities"
-    if grep -F -x -q -e "${from}" "${work}/identities"
+    if grep -F -x -i -q -e "${from}" "${work}/identities"
     then
-        fail "verification: the old address is still in the rewritten history"
+        fail "verification: the old address (in some letter case) is still an author or committer in the rewritten history"
     fi
-    log "verified: trees, messages, dates, identities, parents and signatures"
+    verify_taggers
+    verify_messages
+    log "verified: trees, messages, dates, identities, taggers, parents and signatures"
 fi
 
 # --- Step 4: backup --------------------------------------------------------------
@@ -707,7 +915,8 @@ then
         printf '\n'
     } > "${work}/push"
     log "to publish the rewrite (each lease checks that the remote still holds the old value):"
-    cat "${work}/push" >&2
+    # The command itself, unstamped, so that it can be copied as it is.
+    cat "${work}/push"
     cat "${work}/push" >> "${log_file}"
 fi
 log "done; log: ${log_file}"
