@@ -77,14 +77,25 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(removed) => {
-            let verb = if arguments.dry_run { "would remove" } else { "removed" };
+            let verb = if arguments.dry_run {
+                "would remove"
+            } else {
+                "removed"
+            };
             println!("{verb} {}", cli::outcome(removed, grouping));
             ExitCode::from(exit::POSITIVE)
         }
         Err(error) => {
             let status = cli::exit_code(&error);
-            let label = if status == exit::NEGATIVE { "not removed" } else { "error" };
-            eprintln!("remove-empty-dir: {label}: {}", cli::render_error(&error, grouping));
+            let label = if status == exit::NEGATIVE {
+                "not removed"
+            } else {
+                "error"
+            };
+            eprintln!(
+                "remove-empty-dir: {label}: {}",
+                cli::render_error(&error, grouping)
+            );
             ExitCode::from(status)
         }
     }

@@ -29,7 +29,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use jetsam::{FileKind, JetsamError, NonJunkReason, RemoveOutcome, check_removable, remove_empty_dir};
+use jetsam::{
+    FileKind, JetsamError, NonJunkReason, RemoveOutcome, check_removable, remove_empty_dir,
+};
 use tempfile::TempDir;
 
 /// A temporary directory holding an empty directory `t`, which the tests
@@ -68,7 +70,12 @@ fn empty_directory_is_removed() {
 fn tmp_files_only_is_removed() {
     let (_guard, root) = fresh();
     files(&root, &["a.tmp", "b.TMP", "c.tmp"]);
-    assert_eq!(remove_empty_dir(&root, false).expect("removed").files_removed, 3);
+    assert_eq!(
+        remove_empty_dir(&root, false)
+            .expect("removed")
+            .files_removed,
+        3
+    );
     assert!(!root.exists());
 }
 
@@ -107,7 +114,10 @@ fn nested_non_junk_removes_nothing() {
     files(&root, &["x.tmp", "a/.DS_Store", "a/b/notes.txt"]);
     assert!(matches!(
         remove_empty_dir(&root, true),
-        Err(JetsamError::ContainsNonJunk { reason: NonJunkReason::Unlisted, .. })
+        Err(JetsamError::ContainsNonJunk {
+            reason: NonJunkReason::Unlisted,
+            ..
+        })
     ));
     for name in ["x.tmp", "a/.DS_Store", "a/b/notes.txt"] {
         assert!(root.join(name).exists(), "{name} must survive");
@@ -121,7 +131,10 @@ fn subdirectory_blocks_flat_removal() {
     fs::create_dir(root.join("sub")).expect("create a subdirectory");
     assert!(matches!(
         remove_empty_dir(&root, false),
-        Err(JetsamError::ContainsNonJunk { reason: NonJunkReason::Subdirectory, .. })
+        Err(JetsamError::ContainsNonJunk {
+            reason: NonJunkReason::Subdirectory,
+            ..
+        })
     ));
     assert!(root.join("sub").exists());
 }
@@ -131,7 +144,9 @@ fn subdirectory_blocks_flat_removal() {
 fn missing_path_is_not_found() {
     let (_guard, root) = fresh();
     let missing = root.join("absent");
-    assert!(matches!(remove_empty_dir(&missing, true), Err(JetsamError::NotFound(path)) if path == missing));
+    assert!(
+        matches!(remove_empty_dir(&missing, true), Err(JetsamError::NotFound(path)) if path == missing)
+    );
 }
 
 /// Brief: a file is `NotADirectory`.
@@ -141,7 +156,10 @@ fn file_is_not_a_directory() {
     files(&root, &["a.tmp"]);
     assert!(matches!(
         remove_empty_dir(root.join("a.tmp"), false),
-        Err(JetsamError::NotADirectory { kind: FileKind::RegularFile, .. })
+        Err(JetsamError::NotADirectory {
+            kind: FileKind::RegularFile,
+            ..
+        })
     ));
 }
 
@@ -169,7 +187,10 @@ fn check_changes_nothing() {
     let outcome = check_removable(&root, true).expect("removable");
     assert_eq!(outcome.to_string(), "2 directories, 2 files");
     assert!(root.join("a/y.tmp").exists());
-    assert!(matches!(check_removable(&root, false), Err(JetsamError::ContainsNonJunk { .. })));
+    assert!(matches!(
+        check_removable(&root, false),
+        Err(JetsamError::ContainsNonJunk { .. })
+    ));
 }
 
 /// Outcomes describe themselves with correct plurals.
@@ -203,7 +224,10 @@ mod unix {
         symlink(&root, &link).expect("create a link");
         assert!(matches!(
             remove_empty_dir(&link, true),
-            Err(JetsamError::NotADirectory { kind: FileKind::Symlink, .. })
+            Err(JetsamError::NotADirectory {
+                kind: FileKind::Symlink,
+                ..
+            })
         ));
         assert!(root.exists() && link.exists());
     }

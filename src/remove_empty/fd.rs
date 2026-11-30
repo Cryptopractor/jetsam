@@ -84,7 +84,11 @@ fn meta_of(stat: &Stat) -> Meta {
     // The width and signedness of dev_t differ between systems; devices
     // are only ever compared for equality, which any injective conversion
     // preserves.
-    #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast, clippy::useless_conversion)]
+    #[allow(
+        clippy::cast_sign_loss,
+        clippy::unnecessary_cast,
+        clippy::useless_conversion
+    )]
     let device = stat.st_dev as u64;
     Meta {
         kind,
@@ -112,7 +116,11 @@ impl Backend for FdBackend {
     }
 
     fn stat_at(&self, dir: &OwnedFd, name: &OsStr) -> io::Result<Meta> {
-        Ok(meta_of(&rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?))
+        Ok(meta_of(&rustix::fs::statat(
+            dir,
+            name,
+            AtFlags::SYMLINK_NOFOLLOW,
+        )?))
     }
 
     fn stat_dir(&self, dir: &OwnedFd) -> io::Result<Meta> {

@@ -95,8 +95,8 @@ struct Conformance {
 
 /// Reads and parses the conformance file.
 fn load() -> Conformance {
-    let conformance: Conformance =
-        toml::from_str(include_str!("../data/conformance.toml")).expect("the conformance file parses");
+    let conformance: Conformance = toml::from_str(include_str!("../data/conformance.toml"))
+        .expect("the conformance file parses");
     assert_eq!(conformance.meta.schema, 1);
     assert_eq!(conformance.meta.kind, "conformance");
     conformance
@@ -121,16 +121,26 @@ fn describe(verdict: NameVerdict) -> (&'static str, Option<String>, Option<Strin
 #[test]
 fn names_classify_as_specified() {
     let conformance = load();
-    assert!(conformance.name.len() >= 40, "the name cases are unexpectedly few");
+    assert!(
+        conformance.name.len() >= 40,
+        "the name cases are unexpectedly few"
+    );
     let mut failures = Vec::new();
     for case in &conformance.name {
         let actual = describe(classify_name(&case.name));
         let expected = (case.verdict.as_str(), case.rule.clone(), case.key.clone());
         if actual != expected {
-            failures.push(format!("{:?}: expected {expected:?}, got {actual:?}", case.name));
+            failures.push(format!(
+                "{:?}: expected {expected:?}, got {actual:?}",
+                case.name
+            ));
         }
     }
-    assert!(failures.is_empty(), "conformance failures:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "conformance failures:\n{}",
+        failures.join("\n")
+    );
 }
 
 /// The name of a reason in the vocabulary of the conformance file.
@@ -166,8 +176,15 @@ fn run_tree_case(case: &TreeCase) -> Option<String> {
         ),
         Err(JetsamError::ContainsNonJunk { path, reason }) => {
             let relative = path.strip_prefix(&root).expect("inside the tree");
-            let entry: Vec<_> = relative.components().map(|c| c.as_os_str().to_string_lossy()).collect();
-            format!("contains-non-junk {} {}", entry.join("/"), reason_name(*reason))
+            let entry: Vec<_> = relative
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect();
+            format!(
+                "contains-non-junk {} {}",
+                entry.join("/"),
+                reason_name(*reason)
+            )
         }
         Err(other) => format!("error {other}"),
     };
@@ -188,12 +205,20 @@ fn run_tree_case(case: &TreeCase) -> Option<String> {
         .entries
         .iter()
         .all(|entry| root.join(Path::new(entry.trim_end_matches('/'))).exists());
-    let consistent = if result.is_ok() { !root.exists() } else { intact };
+    let consistent = if result.is_ok() {
+        !root.exists()
+    } else {
+        intact
+    };
     (actual != expected || !consistent).then(|| {
         format!(
             "{}: expected {expected:?}, got {actual:?}{}",
             case.description,
-            if consistent { "" } else { " (the tree was not left as promised)" }
+            if consistent {
+                ""
+            } else {
+                " (the tree was not left as promised)"
+            }
         )
     })
 }
@@ -203,7 +228,14 @@ fn run_tree_case(case: &TreeCase) -> Option<String> {
 #[test]
 fn trees_remove_as_specified() {
     let conformance = load();
-    assert!(conformance.tree.len() >= 12, "the tree cases are unexpectedly few");
+    assert!(
+        conformance.tree.len() >= 12,
+        "the tree cases are unexpectedly few"
+    );
     let failures: Vec<_> = conformance.tree.iter().filter_map(run_tree_case).collect();
-    assert!(failures.is_empty(), "conformance failures:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "conformance failures:\n{}",
+        failures.join("\n")
+    );
 }

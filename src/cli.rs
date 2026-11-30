@@ -146,10 +146,12 @@ impl Grouping {
                 indian: false,
                 minimum_leading: 2,
             },
-            ("en", "IN") | ("hi" | "bn" | "ta" | "te" | "mr" | "gu" | "kn" | "ml" | "pa", _) => Self {
-                indian: true,
-                ..Self::COMMA
-            },
+            ("en", "IN") | ("hi" | "bn" | "ta" | "te" | "mr" | "gu" | "kn" | "ml" | "pa", _) => {
+                Self {
+                    indian: true,
+                    ..Self::COMMA
+                }
+            }
             ("fr", _) => plain(NARROW_NO_BREAK_SPACE),
             (
                 "de" | "nl" | "it" | "da" | "id" | "tr" | "el" | "ro" | "sl" | "hr" | "sr" | "bs"
@@ -202,7 +204,12 @@ pub fn count(number: usize, singular: &str, plural: &str, grouping: Grouping) ->
 pub fn outcome(removed: RemoveOutcome, grouping: Grouping) -> String {
     format!(
         "{}, {}",
-        count(removed.directories_removed, "directory", "directories", grouping),
+        count(
+            removed.directories_removed,
+            "directory",
+            "directories",
+            grouping
+        ),
         count(removed.files_removed, "file", "files", grouping)
     )
 }
@@ -235,7 +242,11 @@ pub fn explain(verdict: NameVerdict) -> String {
     match verdict.rule() {
         None => "no rule matches this name".to_owned(),
         Some(rule) => {
-            let safety = if rule.safe { "safe to delete" } else { "not safe to delete" };
+            let safety = if rule.safe {
+                "safe to delete"
+            } else {
+                "not safe to delete"
+            };
             match rule.note {
                 Some(note) => format!("{rule}, {}, {safety}: {note}", rule.category),
                 None => format!("{rule}, {}, {safety}", rule.category),
@@ -279,7 +290,11 @@ mod tests {
             ("xx_YY", 1_234, "1,234"),
         ];
         for (locale, number, expected) in cases {
-            assert_eq!(Grouping::for_locale(locale).format(number), expected, "{locale}");
+            assert_eq!(
+                Grouping::for_locale(locale).format(number),
+                expected,
+                "{locale}"
+            );
         }
     }
 
@@ -287,11 +302,22 @@ mod tests {
     #[test]
     fn grouping_boundaries() {
         let comma = Grouping::COMMA;
-        for (number, expected) in [(0, "0"), (999, "999"), (1_000, "1,000"), (999_999, "999,999"), (1_000_000, "1,000,000")] {
+        for (number, expected) in [
+            (0, "0"),
+            (999, "999"),
+            (1_000, "1,000"),
+            (999_999, "999,999"),
+            (1_000_000, "1,000,000"),
+        ] {
             assert_eq!(comma.format(number), expected);
         }
         let indian = Grouping::for_locale("en_IN");
-        for (number, expected) in [(999, "999"), (1_000, "1,000"), (100_000, "1,00,000"), (1_000_000_000, "1,00,00,00,000")] {
+        for (number, expected) in [
+            (999, "999"),
+            (1_000, "1,000"),
+            (100_000, "1,00,000"),
+            (1_000_000_000, "1,00,00,00,000"),
+        ] {
             assert_eq!(indian.format(number), expected);
         }
     }
@@ -351,7 +377,10 @@ mod tests {
             "removal stopped after removing 0 directories, 1,500 files: found non-junk entry 't/a.py': its name matches no junk rule"
         );
         assert_eq!(exit_code(&stopped), exit::INCOMPLETE);
-        assert_eq!(exit_code(&JetsamError::NotFound(PathBuf::from("y"))), exit::ERROR);
+        assert_eq!(
+            exit_code(&JetsamError::NotFound(PathBuf::from("y"))),
+            exit::ERROR
+        );
     }
 
     /// Verdicts explain themselves, with and without notes.
@@ -359,13 +388,22 @@ mod tests {
     fn verdicts_are_explained() {
         assert_eq!(explain(NameVerdict::Unlisted), "no rule matches this name");
         let junk = explain(classify_name("a.tmp"));
-        assert!(junk.starts_with("extension \"tmp\", temp, safe to delete: "), "{junk}");
+        assert!(
+            junk.starts_with("extension \"tmp\", temp, safe to delete: "),
+            "{junk}"
+        );
         let unsafe_rule = explain(classify_name("Cargo.lock"));
-        assert!(unsafe_rule.starts_with("extension \"lock\", lock, not safe to delete: "), "{unsafe_rule}");
+        assert!(
+            unsafe_rule.starts_with("extension \"lock\", lock, not safe to delete: "),
+            "{unsafe_rule}"
+        );
         let mut rule = *classify_name("a.tmp").rule().expect("a rule");
         rule.note = None;
         let leaked: &'static crate::data::Rule = Box::leak(Box::new(rule));
-        assert_eq!(explain(NameVerdict::Junk(leaked)), "extension \"tmp\", temp, safe to delete");
+        assert_eq!(
+            explain(NameVerdict::Junk(leaked)),
+            "extension \"tmp\", temp, safe to delete"
+        );
     }
 
     /// The version text carries the licence and the disclaimer.

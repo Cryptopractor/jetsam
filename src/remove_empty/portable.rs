@@ -54,7 +54,11 @@ fn meta_of(metadata: &fs::Metadata) -> Meta {
     #[cfg(unix)]
     let (device, owner, sticky) = {
         use std::os::unix::fs::MetadataExt;
-        (Some(metadata.dev()), Some(metadata.uid()), metadata.mode() & 0o1000 != 0)
+        (
+            Some(metadata.dev()),
+            Some(metadata.uid()),
+            metadata.mode() & 0o1000 != 0,
+        )
     };
     #[cfg(not(unix))]
     let (device, owner, sticky) = (None, None, false);

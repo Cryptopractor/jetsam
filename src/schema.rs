@@ -289,7 +289,9 @@ fn check_name_characters(what: &str, text: &str) -> Result<(), String> {
 pub(crate) fn check_filename(name: &str) -> Result<(), String> {
     check_name_characters("file name", name)?;
     if name == "." || name == ".." {
-        return Err(format!("file name {name:?} names a directory link, not a file"));
+        return Err(format!(
+            "file name {name:?} names a directory link, not a file"
+        ));
     }
     Ok(())
 }
@@ -303,7 +305,10 @@ pub(crate) fn check_pattern(glob: &str) -> Result<(), String> {
             "pattern {glob:?} has no '*'; an exact name belongs in an [[entry]] table"
         ));
     }
-    if let Some(bad) = glob.chars().find(|character| matches!(character, '?' | '[' | ']')) {
+    if let Some(bad) = glob
+        .chars()
+        .find(|character| matches!(character, '?' | '[' | ']'))
+    {
         return Err(format!(
             "pattern {glob:?} contains {bad:?}, which is reserved for a later schema"
         ));
@@ -393,8 +398,16 @@ fn validate_record(
     raw: Record,
     check_key: fn(&str) -> Result<(), String>,
 ) -> Result<Record, SchemaError> {
-    let place =
-        |message: String| error(file, format!("[[{table}]] number {} ({:?}): {message}", index + 1, raw.key));
+    let place = |message: String| {
+        error(
+            file,
+            format!(
+                "[[{table}]] number {} ({:?}): {message}",
+                index + 1,
+                raw.key
+            ),
+        )
+    };
     check_key(&raw.key).map_err(place)?;
     check_common(&raw.category, raw.safe, raw.note.as_deref()).map_err(place)?;
     Ok(raw)
@@ -485,7 +498,11 @@ fn render_table(output: &mut String, name: &str, kind: &str, doc: &str, records:
     use std::fmt::Write as _;
     // Writing to a String cannot fail, so the results are ignored.
     let _ = writeln!(output, "/// {doc}");
-    let _ = writeln!(output, "pub(crate) static {name}: [Rule; {}] = [", records.len());
+    let _ = writeln!(
+        output,
+        "pub(crate) static {name}: [Rule; {}] = [",
+        records.len()
+    );
     for record in records {
         let note = record
             .note
@@ -541,7 +558,10 @@ pub(crate) fn render(tables: &Tables) -> String {
     {
         use std::fmt::Write as _;
         // Writing to a String cannot fail.
-        let _ = writeln!(output, "pub(crate) const LONGEST_EXTENSION: usize = {longest};");
+        let _ = writeln!(
+            output,
+            "pub(crate) const LONGEST_EXTENSION: usize = {longest};"
+        );
     }
     output
 }
@@ -616,14 +636,21 @@ mod tests {
     /// The schema version and the kind of the file are both enforced.
     #[test]
     fn meta_is_enforced() {
-        let wrong_schema = parse_extensions("x.toml", "[meta]\nschema = 2\nkind = \"extensions\"\n")
-            .expect_err("rejected")
-            .to_string();
-        assert!(wrong_schema.contains("schema = 2 is not supported"), "{wrong_schema}");
+        let wrong_schema =
+            parse_extensions("x.toml", "[meta]\nschema = 2\nkind = \"extensions\"\n")
+                .expect_err("rejected")
+                .to_string();
+        assert!(
+            wrong_schema.contains("schema = 2 is not supported"),
+            "{wrong_schema}"
+        );
         let wrong_kind = parse_extensions("x.toml", "[meta]\nschema = 1\nkind = \"filenames\"\n")
             .expect_err("rejected")
             .to_string();
-        assert!(wrong_kind.contains("must hold kind = \"extensions\""), "{wrong_kind}");
+        assert!(
+            wrong_kind.contains("must hold kind = \"extensions\""),
+            "{wrong_kind}"
+        );
         let missing = parse_extensions(
             "x.toml",
             "[[entry]]\next = \"tmp\"\ncategory = \"temp\"\nsafe = true\n",
@@ -723,15 +750,42 @@ mod tests {
         for category in CATEGORIES {
             assert_eq!(check_common(category, true, None), Ok(()));
         }
-        assert!(check_common("junk", true, None).expect_err("rejected").contains("not one of"));
-        assert!(check_common("temp", false, None).expect_err("rejected").contains("must explain why"));
+        assert!(
+            check_common("junk", true, None)
+                .expect_err("rejected")
+                .contains("not one of")
+        );
+        assert!(
+            check_common("temp", false, None)
+                .expect_err("rejected")
+                .contains("must explain why")
+        );
         assert_eq!(check_common("temp", false, Some("Why.")), Ok(()));
-        assert!(check_common("temp", true, Some("  ")).expect_err("rejected").contains("empty"));
-        assert!(check_common("temp", true, Some(" x")).expect_err("rejected").contains("white space"));
-        assert!(check_common("temp", true, Some("a\tb")).expect_err("rejected").contains("control"));
+        assert!(
+            check_common("temp", true, Some("  "))
+                .expect_err("rejected")
+                .contains("empty")
+        );
+        assert!(
+            check_common("temp", true, Some(" x"))
+                .expect_err("rejected")
+                .contains("white space")
+        );
+        assert!(
+            check_common("temp", true, Some("a\tb"))
+                .expect_err("rejected")
+                .contains("control")
+        );
         let long = "x".repeat(MAX_NOTE_LEN + 1);
-        assert!(check_common("temp", true, Some(&long)).expect_err("rejected").contains("longer"));
-        assert_eq!(check_common("temp", true, Some(&"x".repeat(MAX_NOTE_LEN))), Ok(()));
+        assert!(
+            check_common("temp", true, Some(&long))
+                .expect_err("rejected")
+                .contains("longer")
+        );
+        assert_eq!(
+            check_common("temp", true, Some(&"x".repeat(MAX_NOTE_LEN))),
+            Ok(())
+        );
     }
 
     /// An error names the table, the position and the key of the entry.
@@ -741,10 +795,18 @@ mod tests {
             "[[entry]]\next = \"tmp\"\ncategory = \"temp\"\nsafe = true\n\
              [[entry]]\next = \"BAK\"\ncategory = \"backup\"\nsafe = true\n",
         );
-        assert!(message.starts_with("x.toml: [[entry]] number 2 (\"BAK\"): "), "{message}");
-        let message = filenames_error("[[pattern]]\nglob = \"x\"\ncategory = \"lock\"\nsafe = true\n");
-        assert!(message.starts_with("f.toml: [[pattern]] number 1 (\"x\"): "), "{message}");
-        let message = filenames_error("[[entry]]\nname = \"..\"\ncategory = \"lock\"\nsafe = true\n");
+        assert!(
+            message.starts_with("x.toml: [[entry]] number 2 (\"BAK\"): "),
+            "{message}"
+        );
+        let message =
+            filenames_error("[[pattern]]\nglob = \"x\"\ncategory = \"lock\"\nsafe = true\n");
+        assert!(
+            message.starts_with("f.toml: [[pattern]] number 1 (\"x\"): "),
+            "{message}"
+        );
+        let message =
+            filenames_error("[[entry]]\nname = \"..\"\ncategory = \"lock\"\nsafe = true\n");
         assert!(message.contains("[[entry]] number 1"), "{message}");
     }
 
@@ -756,10 +818,16 @@ mod tests {
         assert!(message.contains("occurs more than once"), "{message}");
         let entry = "[[entry]]\nname = \"a\"\ncategory = \"temp\"\nsafe = true\n";
         let message = filenames_error(&format!("{entry}{entry}"));
-        assert!(message.contains("[[entry]] \"a\" occurs more than once"), "{message}");
+        assert!(
+            message.contains("[[entry]] \"a\" occurs more than once"),
+            "{message}"
+        );
         let pattern = "[[pattern]]\nglob = \"ab*\"\ncategory = \"temp\"\nsafe = true\n";
         let message = filenames_error(&format!("{pattern}{pattern}"));
-        assert!(message.contains("[[pattern]] \"ab*\" occurs more than once"), "{message}");
+        assert!(
+            message.contains("[[pattern]] \"ab*\" occurs more than once"),
+            "{message}"
+        );
     }
 
     /// Names are sorted bytewise and patterns keep their file order.
@@ -784,10 +852,22 @@ mod tests {
     /// Every category maps to its enum variant.
     #[test]
     fn categories_map_to_variants() {
-        let variants: Vec<_> = CATEGORIES.iter().map(|category| category_variant(category)).collect();
+        let variants: Vec<_> = CATEGORIES
+            .iter()
+            .map(|category| category_variant(category))
+            .collect();
         assert_eq!(
             variants,
-            ["Temp", "Backup", "Cache", "Lock", "Crash", "OsMetadata", "Download", "BuildArtifact"]
+            [
+                "Temp",
+                "Backup",
+                "Cache",
+                "Lock",
+                "Crash",
+                "OsMetadata",
+                "Download",
+                "BuildArtifact"
+            ]
         );
     }
 

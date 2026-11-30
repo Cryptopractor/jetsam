@@ -212,7 +212,10 @@ pub(crate) fn glob_matches(glob: &[u8], name: &[u8]) -> bool {
         // one simply means the exact name.
         return glob == name;
     };
-    let last_star = glob.iter().rposition(|&byte| byte == b'*').unwrap_or(first_star);
+    let last_star = glob
+        .iter()
+        .rposition(|&byte| byte == b'*')
+        .unwrap_or(first_star);
     let prefix = &glob[..first_star];
     let suffix = &glob[last_star + 1..];
     if name.len() < prefix.len() + suffix.len()
@@ -227,7 +230,10 @@ pub(crate) fn glob_matches(glob: &[u8], name: &[u8]) -> bool {
         &[][..]
     };
     let mut rest = &name[prefix.len()..name.len() - suffix.len()];
-    for piece in middle.split(|&byte| byte == b'*').filter(|piece| !piece.is_empty()) {
+    for piece in middle
+        .split(|&byte| byte == b'*')
+        .filter(|piece| !piece.is_empty())
+    {
         match rest.windows(piece.len()).position(|window| window == piece) {
             Some(start) => rest = &rest[start + piece.len()..],
             None => return false,
@@ -353,7 +359,12 @@ mod tests {
             (b"\xff\xfe.tmp", Some(b"tmp")),
         ];
         for (name, expected) in cases {
-            assert_eq!(extension(name), expected, "{:?}", String::from_utf8_lossy(name));
+            assert_eq!(
+                extension(name),
+                expected,
+                "{:?}",
+                String::from_utf8_lossy(name)
+            );
         }
     }
 
@@ -406,7 +417,10 @@ mod tests {
         // "~$x.tmp" matches the unsafe Office owner pattern, which outranks
         // the safe extension "tmp".
         let verdict = classify_name("~$x.tmp");
-        assert!(matches!(verdict, NameVerdict::Unsafe(rule) if rule.key == "~$*"), "{verdict:?}");
+        assert!(
+            matches!(verdict, NameVerdict::Unsafe(rule) if rule.key == "~$*"),
+            "{verdict:?}"
+        );
         // A plain temporary file is decided by its extension.
         assert!(matches!(classify_name("x.tmp"), NameVerdict::Junk(rule) if rule.key == "tmp"));
         assert_eq!(classify_name("x.py"), NameVerdict::Unlisted);

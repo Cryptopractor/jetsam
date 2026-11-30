@@ -150,11 +150,19 @@ mod tests {
         let dir = meta(FileKind::Directory, 501);
         let mut entry = meta(FileKind::RegularFile, 501);
         entry.immutable = true;
-        assert!(removal_blocker(&dir, &entry, Some(0)).expect("blocked").contains("read-only"));
+        assert!(
+            removal_blocker(&dir, &entry, Some(0))
+                .expect("blocked")
+                .contains("read-only")
+        );
         let mut locked = dir;
         locked.immutable = true;
         let entry = meta(FileKind::RegularFile, 501);
-        assert!(removal_blocker(&locked, &entry, Some(501)).expect("blocked").contains("directory"));
+        assert!(
+            removal_blocker(&locked, &entry, Some(501))
+                .expect("blocked")
+                .contains("directory")
+        );
     }
 
     /// In a sticky directory, only the superuser, the directory's owner and
@@ -164,12 +172,28 @@ mod tests {
         let mut dir = meta(FileKind::Directory, 0);
         dir.sticky = true;
         let entry = meta(FileKind::RegularFile, 502);
-        assert!(removal_blocker(&dir, &entry, Some(501)).expect("blocked").contains("sticky"));
-        assert_eq!(removal_blocker(&dir, &entry, Some(502)), None, "the entry's owner");
-        assert_eq!(removal_blocker(&dir, &entry, Some(0)), None, "the superuser");
+        assert!(
+            removal_blocker(&dir, &entry, Some(501))
+                .expect("blocked")
+                .contains("sticky")
+        );
+        assert_eq!(
+            removal_blocker(&dir, &entry, Some(502)),
+            None,
+            "the entry's owner"
+        );
+        assert_eq!(
+            removal_blocker(&dir, &entry, Some(0)),
+            None,
+            "the superuser"
+        );
         let mut own_dir = dir;
         own_dir.owner = Some(501);
-        assert_eq!(removal_blocker(&own_dir, &entry, Some(501)), None, "the directory's owner");
+        assert_eq!(
+            removal_blocker(&own_dir, &entry, Some(501)),
+            None,
+            "the directory's owner"
+        );
         // Without owners (Windows), the sticky rule cannot apply.
         assert_eq!(removal_blocker(&dir, &entry, None), None);
     }

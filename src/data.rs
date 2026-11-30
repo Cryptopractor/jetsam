@@ -296,10 +296,22 @@ mod tests {
             assert_eq!(category.as_str().parse::<Category>(), Ok(category));
             assert_eq!(category.to_string(), category.as_str());
         }
-        let names: Vec<_> = Category::ALL.iter().map(|category| category.as_str()).collect();
+        let names: Vec<_> = Category::ALL
+            .iter()
+            .map(|category| category.as_str())
+            .collect();
         assert_eq!(
             names,
-            ["temp", "backup", "cache", "lock", "crash", "os-metadata", "download", "build-artifact"]
+            [
+                "temp",
+                "backup",
+                "cache",
+                "lock",
+                "crash",
+                "os-metadata",
+                "download",
+                "build-artifact"
+            ]
         );
     }
 
@@ -341,7 +353,9 @@ mod tests {
         ] {
             assert_ne!(table.len(), 0, "the {kind} table is empty");
             assert!(
-                table.windows(2).all(|pair| pair[0].key.as_bytes() < pair[1].key.as_bytes()),
+                table
+                    .windows(2)
+                    .all(|pair| pair[0].key.as_bytes() < pair[1].key.as_bytes()),
                 "{kind} table is not strictly sorted"
             );
             assert!(table.iter().all(|rule| rule.kind == kind));
@@ -349,7 +363,10 @@ mod tests {
         assert!(patterns().iter().all(|rule| rule.kind == RuleKind::Pattern));
         // Every rule that is not safe says why.
         for rule in extensions().iter().chain(filenames()).chain(patterns()) {
-            assert!(rule.safe || rule.note.is_some(), "{rule} is unsafe without a note");
+            assert!(
+                rule.safe || rule.note.is_some(),
+                "{rule} is unsafe without a note"
+            );
         }
     }
 
@@ -369,7 +386,10 @@ mod tests {
     #[test]
     fn extension_lookup_rejects_non_matches() {
         assert_eq!(find_extension(""), None);
-        assert_eq!(find_extension(&"x".repeat(generated::LONGEST_EXTENSION + 1)), None);
+        assert_eq!(
+            find_extension(&"x".repeat(generated::LONGEST_EXTENSION + 1)),
+            None
+        );
         assert_eq!(find_extension("rs"), None);
         assert_eq!(find_extension(".tmp"), None);
         assert_eq!(find_extension("loc\u{212A}"), None);

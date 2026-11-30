@@ -56,7 +56,11 @@ fn junk_file_is_true() {
     let (_guard, root) = fresh();
     let file = root.join("a.tmp");
     fs::write(&file, b"").expect("create a file");
-    program("is-junk-file").arg(&file).assert().code(0).stdout("true\n");
+    program("is-junk-file")
+        .arg(&file)
+        .assert()
+        .code(0)
+        .stdout("true\n");
 }
 
 /// Brief: a file that is not junk prints false and exits with 1.
@@ -65,7 +69,11 @@ fn other_file_is_false() {
     let (_guard, root) = fresh();
     let file = root.join("main.py");
     fs::write(&file, b"").expect("create a file");
-    program("is-junk-file").arg(&file).assert().code(1).stdout("false\n");
+    program("is-junk-file")
+        .arg(&file)
+        .assert()
+        .code(1)
+        .stdout("false\n");
 }
 
 /// Brief: a missing path is an error with status 2.
@@ -77,18 +85,19 @@ fn missing_file_is_an_error() {
         .assert()
         .code(2)
         .stdout("")
-        .stderr(predicate::str::starts_with("is-junk-file: error: path does not exist: "));
+        .stderr(predicate::str::starts_with(
+            "is-junk-file: error: path does not exist: ",
+        ));
 }
 
 /// Brief: a directory is an error with status 2.
 #[test]
 fn directory_is_an_error() {
     let (_guard, root) = fresh();
-    program("is-junk-file")
-        .arg(&root)
-        .assert()
-        .code(2)
-        .stderr(predicate::str::contains("not a regular file").and(predicate::str::contains("is a directory")));
+    program("is-junk-file").arg(&root).assert().code(2).stderr(
+        predicate::str::contains("not a regular file")
+            .and(predicate::str::contains("is a directory")),
+    );
 }
 
 /// --explain names the rule, its category, its safety and its note.
@@ -97,13 +106,25 @@ fn explain_names_the_rule() {
     let (_guard, root) = fresh();
     for (name, status, second_line) in [
         ("a.tmp", 0, "extension \"tmp\", temp, safe to delete: "),
-        ("Cargo.lock", 1, "extension \"lock\", lock, not safe to delete: "),
-        (".DS_Store", 0, "file name \".DS_Store\", os-metadata, safe to delete: "),
+        (
+            "Cargo.lock",
+            1,
+            "extension \"lock\", lock, not safe to delete: ",
+        ),
+        (
+            ".DS_Store",
+            0,
+            "file name \".DS_Store\", os-metadata, safe to delete: ",
+        ),
         ("notes.txt", 1, "no rule matches this name"),
     ] {
         let file = root.join(name);
         fs::write(&file, b"").expect("create a file");
-        let output = program("is-junk-file").arg("--explain").arg(&file).output().expect("run");
+        let output = program("is-junk-file")
+            .arg("--explain")
+            .arg(&file)
+            .output()
+            .expect("run");
         assert_eq!(output.status.code(), Some(status), "{name}");
         let text = String::from_utf8(output.stdout).expect("UTF-8 output");
         let lines: Vec<_> = text.lines().collect();
@@ -117,15 +138,11 @@ fn explain_names_the_rule() {
 fn version_prints_the_licence() {
     for name in ["is-junk-file", "remove-empty-dir"] {
         for flag in ["-v", "--version"] {
-            program(name)
-                .arg(flag)
-                .assert()
-                .code(0)
-                .stdout(
-                    predicate::str::starts_with(format!("{name} {}", env!("CARGO_PKG_VERSION")))
-                        .and(predicate::str::contains("GNU GPL version 3 or later"))
-                        .and(predicate::str::contains("There is NO WARRANTY")),
-                );
+            program(name).arg(flag).assert().code(0).stdout(
+                predicate::str::starts_with(format!("{name} {}", env!("CARGO_PKG_VERSION")))
+                    .and(predicate::str::contains("GNU GPL version 3 or later"))
+                    .and(predicate::str::contains("There is NO WARRANTY")),
+            );
         }
     }
 }
@@ -135,15 +152,11 @@ fn version_prints_the_licence() {
 fn help_prints_usage_and_licence() {
     for name in ["is-junk-file", "remove-empty-dir"] {
         for flag in ["-h", "--help"] {
-            program(name)
-                .arg(flag)
-                .assert()
-                .code(0)
-                .stdout(
-                    predicate::str::contains("Usage:")
-                        .and(predicate::str::contains("-v, --version"))
-                        .and(predicate::str::contains("Licence GPLv3+")),
-                );
+            program(name).arg(flag).assert().code(0).stdout(
+                predicate::str::contains("Usage:")
+                    .and(predicate::str::contains("-v, --version"))
+                    .and(predicate::str::contains("Licence GPLv3+")),
+            );
         }
     }
 }
@@ -152,7 +165,11 @@ fn help_prints_usage_and_licence() {
 #[test]
 fn usage_errors_exit_with_two() {
     program("is-junk-file").assert().code(2);
-    program("remove-empty-dir").arg("--bogus").arg("x").assert().code(2);
+    program("remove-empty-dir")
+        .arg("--bogus")
+        .arg("x")
+        .assert()
+        .code(2);
 }
 
 /// Brief: an empty directory is removed with status 0.
@@ -179,7 +196,10 @@ fn non_junk_is_refused() {
         .assert()
         .code(1)
         .stdout("")
-        .stderr(predicate::str::starts_with("remove-empty-dir: not removed: found non-junk entry").and(predicate::str::contains("keep.txt")));
+        .stderr(
+            predicate::str::starts_with("remove-empty-dir: not removed: found non-junk entry")
+                .and(predicate::str::contains("keep.txt")),
+        );
     assert!(root.join("a.tmp").exists());
 }
 

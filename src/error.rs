@@ -78,9 +78,8 @@ impl fmt::Display for NonJunkReason {
             Self::Subdirectory => {
                 formatter.write_str("it is a subdirectory, and the removal is not recursive")
             }
-            Self::MountPoint => formatter.write_str(
-                "it is the mount point of another file system, which is never crossed",
-            ),
+            Self::MountPoint => formatter
+                .write_str("it is the mount point of another file system, which is never crossed"),
         }
     }
 }
@@ -162,7 +161,10 @@ mod tests {
     /// Every reason explains itself in words.
     #[test]
     fn reasons_explain_themselves() {
-        assert_eq!(NonJunkReason::Unlisted.to_string(), "its name matches no junk rule");
+        assert_eq!(
+            NonJunkReason::Unlisted.to_string(),
+            "its name matches no junk rule"
+        );
         let lock = find_extension("lock").expect("listed");
         let text = NonJunkReason::Unsafe(lock).to_string();
         assert!(
@@ -242,7 +244,10 @@ mod tests {
             },
             source: Box::new(JetsamError::NotFound(PathBuf::from("x"))),
         };
-        assert_eq!(stopped.to_string(), "removal stopped after removing 1 directory, 2 files");
+        assert_eq!(
+            stopped.to_string(),
+            "removal stopped after removing 1 directory, 2 files"
+        );
         let source = std::error::Error::source(&stopped).expect("a source");
         assert_eq!(source.to_string(), "path does not exist: 'x'");
     }

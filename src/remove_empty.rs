@@ -69,8 +69,16 @@ impl RemoveOutcome {
 impl fmt::Display for RemoveOutcome {
     /// Describes the counts in words, such as `1 directory, 3 files`.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let directories = if self.directories_removed == 1 { "directory" } else { "directories" };
-        let files = if self.files_removed == 1 { "file" } else { "files" };
+        let directories = if self.directories_removed == 1 {
+            "directory"
+        } else {
+            "directories"
+        };
+        let files = if self.files_removed == 1 {
+            "file"
+        } else {
+            "files"
+        };
         write!(
             formatter,
             "{} {directories}, {} {files}",

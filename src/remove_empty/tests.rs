@@ -42,10 +42,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-#[cfg(unix)]
-use super::fd::FdBackend;
 use super::RemoveOutcome;
 use super::backend::{Backend, Meta};
+#[cfg(unix)]
+use super::fd::FdBackend;
 use super::portable::PortableBackend;
 use super::walk::{MAX_RELISTS, run};
 use crate::error::{JetsamError, NonJunkReason};
@@ -235,7 +235,10 @@ both_backends!(
 /// A directory of junk is removed, and the files are counted.
 fn junk_only<B: Backend>(backend: B) {
     let (_guard, root) = tree(&["a.tmp", ".DS_Store", "Thumbs.db"]);
-    assert_eq!(counts(run(&backend, &root, false, true).expect("removed")), (1, 3));
+    assert_eq!(
+        counts(run(&backend, &root, false, true).expect("removed")),
+        (1, 3)
+    );
     assert!(!root.exists());
 }
 both_backends!(
@@ -246,7 +249,10 @@ both_backends!(
 /// Checking counts what would be removed and changes nothing.
 fn check_only<B: Backend>(backend: B) {
     let (_guard, root) = tree(&["a/", "a/x.tmp", "b.tmp"]);
-    assert_eq!(counts(run(&backend, &root, true, false).expect("checked")), (2, 2));
+    assert_eq!(
+        counts(run(&backend, &root, true, false).expect("checked")),
+        (2, 2)
+    );
     assert!(root.join("a/x.tmp").exists() && root.join("b.tmp").exists());
 }
 both_backends!(
@@ -259,7 +265,10 @@ both_backends!(
 fn refusals<B: Backend>(backend: B) {
     let (_guard, root) = tree(&["a.tmp", "keep.py"]);
     match run(&backend, &root, false, true) {
-        Err(JetsamError::ContainsNonJunk { path, reason: NonJunkReason::Unlisted }) => {
+        Err(JetsamError::ContainsNonJunk {
+            path,
+            reason: NonJunkReason::Unlisted,
+        }) => {
             assert_eq!(path, root.join("keep.py"));
         }
         other => panic!("unexpected {other:?}"),
@@ -281,7 +290,10 @@ fn subdirectories<B: Backend>(backend: B) {
     let (_guard, root) = tree(&["empty/"]);
     assert!(matches!(
         run(&backend, &root, false, true),
-        Err(JetsamError::ContainsNonJunk { reason: NonJunkReason::Subdirectory, .. })
+        Err(JetsamError::ContainsNonJunk {
+            reason: NonJunkReason::Subdirectory,
+            ..
+        })
     ));
     assert!(root.join("empty").exists());
 }
@@ -293,7 +305,10 @@ both_backends!(
 /// A nested tree of junk is removed entirely.
 fn nested<B: Backend>(backend: B) {
     let (_guard, root) = tree(&["a/", "a/b/", "a/b/x.tmp", "a/.DS_Store", "c.tmp", "d/"]);
-    assert_eq!(counts(run(&backend, &root, true, true).expect("removed")), (4, 3));
+    assert_eq!(
+        counts(run(&backend, &root, true, true).expect("removed")),
+        (4, 3)
+    );
     assert!(!root.exists());
 }
 both_backends!(
@@ -306,7 +321,9 @@ both_backends!(
 fn deep_refusal<B: Backend>(backend: B) {
     let (_guard, root) = tree(&["a/", "a/z.py", "a/y.tmp", "b.py", ".DS_Store"]);
     match run(&backend, &root, true, true) {
-        Err(JetsamError::ContainsNonJunk { path, .. }) => assert_eq!(path, root.join("a").join("z.py")),
+        Err(JetsamError::ContainsNonJunk { path, .. }) => {
+            assert_eq!(path, root.join("a").join("z.py"))
+        }
         other => panic!("unexpected {other:?}"),
     }
     assert!(root.join(".DS_Store").exists() && root.join("a/y.tmp").exists());
@@ -321,9 +338,15 @@ fn bad_targets<B: Backend>(backend: B) {
     let (_guard, root) = tree(&["file.tmp"]);
     assert!(matches!(
         run(&backend, &root.join("file.tmp"), false, true),
-        Err(JetsamError::NotADirectory { kind: FileKind::RegularFile, .. })
+        Err(JetsamError::NotADirectory {
+            kind: FileKind::RegularFile,
+            ..
+        })
     ));
-    assert!(matches!(run(&backend, &root.join("missing"), false, true), Err(JetsamError::NotFound(_))));
+    assert!(matches!(
+        run(&backend, &root.join("missing"), false, true),
+        Err(JetsamError::NotFound(_))
+    ));
     assert!(matches!(
         run(&backend, &root.join("missing").join("deeper"), false, true),
         Err(JetsamError::NotFound(_))
@@ -359,7 +382,10 @@ fn deep_tree<B: Backend>(backend: B) {
         fs::create_dir(&path).expect("create a level");
         fs::write(path.join("x.tmp"), b"").expect("create a file");
     }
-    assert_eq!(counts(run(&backend, &root, true, true).expect("removed")), (65, 64));
+    assert_eq!(
+        counts(run(&backend, &root, true, true).expect("removed")),
+        (65, 64)
+    );
 }
 both_backends!(
     /// A deep tree is removed level by level.
@@ -379,7 +405,10 @@ fn vanishing<B: Backend>(backend: B) {
         }
         None
     });
-    assert_eq!(counts(run(&backend, &root, true, true).expect("removed")), (1, 1));
+    assert_eq!(
+        counts(run(&backend, &root, true, true).expect("removed")),
+        (1, 1)
+    );
 }
 both_backends!(
     /// Entries that vanish are skipped.
@@ -400,7 +429,10 @@ fn removed_meanwhile<B: Backend>(backend: B) {
         }
         None
     });
-    assert_eq!(counts(run(&backend, &root, false, true).expect("finished")), (0, 1));
+    assert_eq!(
+        counts(run(&backend, &root, false, true).expect("finished")),
+        (0, 1)
+    );
 }
 both_backends!(
     /// Removals by someone else are tolerated.
@@ -421,7 +453,10 @@ fn appearing<B: Backend>(backend: B) {
         }
         None
     });
-    assert_eq!(counts(run(&racing, &root, false, true).expect("removed")), (1, 2));
+    assert_eq!(
+        counts(run(&racing, &root, false, true).expect("removed")),
+        (1, 2)
+    );
 
     // A file that is not junk appears after junk was removed.
     let (_guard, root) = tree(&["a.tmp"]);
@@ -450,7 +485,10 @@ fn appearing<B: Backend>(backend: B) {
         }
         None
     });
-    assert!(matches!(run(&racing, &root, false, true), Err(JetsamError::ContainsNonJunk { .. })));
+    assert!(matches!(
+        run(&racing, &root, false, true),
+        Err(JetsamError::ContainsNonJunk { .. })
+    ));
 }
 both_backends!(
     /// Newcomers are removed if junk and stop the removal if not.
@@ -473,7 +511,9 @@ fn stubborn<B: Backend>(backend: B) {
     match run(&backend, &root, false, true) {
         Err(JetsamError::Incomplete { removed, source }) => {
             assert_eq!(counts(removed), (0, 1));
-            assert!(matches!(*source, JetsamError::Io { ref source, .. } if source.kind() == io::ErrorKind::DirectoryNotEmpty));
+            assert!(
+                matches!(*source, JetsamError::Io { ref source, .. } if source.kind() == io::ErrorKind::DirectoryNotEmpty)
+            );
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -491,7 +531,10 @@ fn stubborn<B: Backend>(backend: B) {
         }
         _ => None,
     });
-    assert!(matches!(run(&backend, &root, false, true), Err(JetsamError::Io { .. })));
+    assert!(matches!(
+        run(&backend, &root, false, true),
+        Err(JetsamError::Io { .. })
+    ));
 }
 both_backends!(
     /// Persistently non-empty directories are given up.
@@ -505,7 +548,13 @@ both_backends!(
 fn failures<B: Backend + Copy>(backend: B) {
     /// Injects `kind` into the `nth` (from 1) call of `target` on `name`
     /// (any name when empty).
-    fn inject<B: Backend>(backend: B, target: Op, wanted: &'static str, nth: usize, kind: io::ErrorKind) -> Faulty<B> {
+    fn inject<B: Backend>(
+        backend: B,
+        target: Op,
+        wanted: &'static str,
+        nth: usize,
+        kind: io::ErrorKind,
+    ) -> Faulty<B> {
         let mut seen = 0;
         Faulty::new(backend).on(move |op, name| {
             if op == target && (wanted.is_empty() || name == wanted) {
@@ -542,7 +591,10 @@ fn failures<B: Backend + Copy>(backend: B) {
             }
             other => panic!("{op:?} {name:?} #{nth}: unexpected {other:?}"),
         }
-        assert!(root.join("sub/b.tmp").exists(), "{op:?}: nothing may be removed");
+        assert!(
+            root.join("sub/b.tmp").exists(),
+            "{op:?}: nothing may be removed"
+        );
     }
 
     // The parent, the target and phase 2's reopening of the target.
@@ -556,19 +608,39 @@ fn failures<B: Backend + Copy>(backend: B) {
     ] {
         let (_guard, root) = tree(&["a.tmp"]);
         let result = run(&inject(backend, op, name, nth, denied), &root, false, true);
-        assert!(matches!(result, Err(JetsamError::Io { .. })), "{op:?} #{nth}: {result:?}");
+        assert!(
+            matches!(result, Err(JetsamError::Io { .. })),
+            "{op:?} #{nth}: {result:?}"
+        );
         assert!(root.join("a.tmp").exists());
     }
     let (_guard, root) = tree(&["a.tmp"]);
-    let result = run(&inject(backend, Op::OpenDirAt, "t", 2, io::ErrorKind::NotFound), &root, false, true);
-    assert!(matches!(result, Err(JetsamError::NotFound(_))), "{result:?}");
+    let result = run(
+        &inject(backend, Op::OpenDirAt, "t", 2, io::ErrorKind::NotFound),
+        &root,
+        false,
+        true,
+    );
+    assert!(
+        matches!(result, Err(JetsamError::NotFound(_))),
+        "{result:?}"
+    );
 
     // Phase 2 failures before anything is removed are plain errors...
     let (_guard, root) = tree(&["a.tmp", "b.tmp"]);
-    let result = run(&inject(backend, Op::Unlink, "a.tmp", 1, denied), &root, false, true);
+    let result = run(
+        &inject(backend, Op::Unlink, "a.tmp", 1, denied),
+        &root,
+        false,
+        true,
+    );
     assert!(matches!(result, Err(JetsamError::Io { .. })), "{result:?}");
     // ...and after, incomplete removals.
-    for (op, name) in [(Op::Unlink, "b.tmp"), (Op::Rmdir, "t"), (Op::StatAt, "b.tmp")] {
+    for (op, name) in [
+        (Op::Unlink, "b.tmp"),
+        (Op::Rmdir, "t"),
+        (Op::StatAt, "b.tmp"),
+    ] {
         let (_guard, root) = tree(&["a.tmp", "b.tmp"]);
         let nth = if op == Op::StatAt { 2 } else { 1 };
         match run(&inject(backend, op, name, nth, denied), &root, false, true) {
@@ -580,7 +652,10 @@ fn failures<B: Backend + Copy>(backend: B) {
     for (op, name, nth) in [(Op::OpenDirAt, "sub", 2), (Op::List, "", 4)] {
         let (_guard, root) = tree(&["a.tmp", "sub/", "sub/b.tmp"]);
         let result = run(&inject(backend, op, name, nth, denied), &root, true, true);
-        assert!(matches!(result, Err(JetsamError::Incomplete { .. })), "{op:?}: {result:?}");
+        assert!(
+            matches!(result, Err(JetsamError::Incomplete { .. })),
+            "{op:?}: {result:?}"
+        );
     }
 }
 both_backends!(
@@ -592,7 +667,12 @@ both_backends!(
 /// sticky directories and unusual kinds.
 fn staged_metadata<B: Backend + Copy>(backend: B) {
     /// Alters the metadata of `wanted` returned by `target` with `change`.
-    fn alter<B: Backend>(backend: B, target: Op, wanted: &'static str, change: fn(&mut Meta)) -> Faulty<B> {
+    fn alter<B: Backend>(
+        backend: B,
+        target: Op,
+        wanted: &'static str,
+        change: fn(&mut Meta),
+    ) -> Faulty<B> {
         Faulty::new(backend).meta(move |op, name, mut meta| {
             if op == target && name == wanted {
                 change(&mut meta);
@@ -603,23 +683,68 @@ fn staged_metadata<B: Backend + Copy>(backend: B) {
 
     // A subdirectory on another device is a mount point, never crossed.
     let (_guard, root) = tree(&["sub/"]);
-    let result = run(&alter(backend, Op::StatAt, "sub", |meta| meta.device = Some(u64::MAX)), &root, true, true);
-    assert!(matches!(result, Err(JetsamError::ContainsNonJunk { reason: NonJunkReason::MountPoint, .. })));
+    let result = run(
+        &alter(backend, Op::StatAt, "sub", |meta| {
+            meta.device = Some(u64::MAX)
+        }),
+        &root,
+        true,
+        true,
+    );
+    assert!(matches!(
+        result,
+        Err(JetsamError::ContainsNonJunk {
+            reason: NonJunkReason::MountPoint,
+            ..
+        })
+    ));
 
     // The target itself on another device than its parent is refused.
     let (_guard, root) = tree(&[]);
-    let result = run(&alter(backend, Op::StatAt, "t", |meta| meta.device = Some(u64::MAX)), &root, true, true);
-    assert!(matches!(&result, Err(JetsamError::Io { source, .. }) if source.kind() == io::ErrorKind::ResourceBusy), "{result:?}");
+    let result = run(
+        &alter(backend, Op::StatAt, "t", |meta| {
+            meta.device = Some(u64::MAX)
+        }),
+        &root,
+        true,
+        true,
+    );
+    assert!(
+        matches!(&result, Err(JetsamError::Io { source, .. }) if source.kind() == io::ErrorKind::ResourceBusy),
+        "{result:?}"
+    );
 
     // Unusual kinds are never junk.
     let (_guard, root) = tree(&["odd.tmp"]);
-    let result = run(&alter(backend, Op::StatAt, "odd.tmp", |meta| meta.kind = FileKind::Other), &root, true, true);
-    assert!(matches!(result, Err(JetsamError::ContainsNonJunk { reason: NonJunkReason::NotRegular(FileKind::Other), .. })));
+    let result = run(
+        &alter(backend, Op::StatAt, "odd.tmp", |meta| {
+            meta.kind = FileKind::Other
+        }),
+        &root,
+        true,
+        true,
+    );
+    assert!(matches!(
+        result,
+        Err(JetsamError::ContainsNonJunk {
+            reason: NonJunkReason::NotRegular(FileKind::Other),
+            ..
+        })
+    ));
 
     // Flags on a file, on a subdirectory, and on the target block removal.
-    for (name, spec) in [("a.tmp", &["a.tmp"][..]), ("sub", &["sub/"][..]), ("t", &[][..])] {
+    for (name, spec) in [
+        ("a.tmp", &["a.tmp"][..]),
+        ("sub", &["sub/"][..]),
+        ("t", &[][..]),
+    ] {
         let (_guard, root) = tree(spec);
-        let result = run(&alter(backend, Op::StatAt, name, |meta| meta.immutable = true), &root, true, true);
+        let result = run(
+            &alter(backend, Op::StatAt, name, |meta| meta.immutable = true),
+            &root,
+            true,
+            true,
+        );
         assert!(
             matches!(&result, Err(JetsamError::Io { source, .. }) if source.kind() == io::ErrorKind::PermissionDenied),
             "{name}: {result:?}"
@@ -681,12 +806,18 @@ mod unix {
         let (_guard, root) = tree(&["real/", "link.tmp -> real"]);
         assert!(matches!(
             run(&backend, &root, true, true),
-            Err(JetsamError::ContainsNonJunk { reason: NonJunkReason::NotRegular(FileKind::Symlink), .. })
+            Err(JetsamError::ContainsNonJunk {
+                reason: NonJunkReason::NotRegular(FileKind::Symlink),
+                ..
+            })
         ));
         let (_guard, root) = tree(&["real/", "alias -> real"]);
         assert!(matches!(
             run(&backend, &root.join("alias"), true, true),
-            Err(JetsamError::NotADirectory { kind: FileKind::Symlink, .. })
+            Err(JetsamError::NotADirectory {
+                kind: FileKind::Symlink,
+                ..
+            })
         ));
         assert!(root.join("real").exists());
     }
@@ -698,17 +829,27 @@ mod unix {
     /// A named pipe or a socket blocks the removal.
     fn pipes<B: Backend>(backend: B) {
         let (_guard, root) = tree(&[]);
-        let status = Command::new("mkfifo").arg(root.join("p.tmp")).status().expect("run mkfifo");
+        let status = Command::new("mkfifo")
+            .arg(root.join("p.tmp"))
+            .status()
+            .expect("run mkfifo");
         assert!(status.success());
         assert!(matches!(
             run(&backend, &root, false, true),
-            Err(JetsamError::ContainsNonJunk { reason: NonJunkReason::NotRegular(FileKind::Fifo), .. })
+            Err(JetsamError::ContainsNonJunk {
+                reason: NonJunkReason::NotRegular(FileKind::Fifo),
+                ..
+            })
         ));
         let (_guard, root) = tree(&[]);
-        let _listener = std::os::unix::net::UnixListener::bind(root.join("s.tmp")).expect("bind a socket");
+        let _listener =
+            std::os::unix::net::UnixListener::bind(root.join("s.tmp")).expect("bind a socket");
         assert!(matches!(
             run(&backend, &root, false, true),
-            Err(JetsamError::ContainsNonJunk { reason: NonJunkReason::NotRegular(FileKind::Socket), .. })
+            Err(JetsamError::ContainsNonJunk {
+                reason: NonJunkReason::NotRegular(FileKind::Socket),
+                ..
+            })
         ));
     }
     both_backends!(
@@ -720,14 +861,20 @@ mod unix {
     /// (creating a device needs the superuser), straight from /dev.
     fn devices<B: Backend>(backend: B) {
         let dev = backend.open_dir(Path::new("/dev")).expect("open /dev");
-        let null = backend.stat_at(&dev, OsStr::new("null")).expect("stat /dev/null");
+        let null = backend
+            .stat_at(&dev, OsStr::new("null"))
+            .expect("stat /dev/null");
         assert_eq!(null.kind, FileKind::CharDevice);
-        let block = backend.list(&dev).expect("list /dev").into_iter().find_map(|name| {
-            backend
-                .stat_at(&dev, &name)
-                .ok()
-                .filter(|meta| meta.kind == FileKind::BlockDevice)
-        });
+        let block = backend
+            .list(&dev)
+            .expect("list /dev")
+            .into_iter()
+            .find_map(|name| {
+                backend
+                    .stat_at(&dev, &name)
+                    .ok()
+                    .filter(|meta| meta.kind == FileKind::BlockDevice)
+            });
         // Some containers have no block device at all.
         if let Some(meta) = block {
             assert_eq!(meta.kind, FileKind::BlockDevice);
@@ -756,7 +903,10 @@ mod unix {
             matches!(&fd, Err(JetsamError::Io { path, source }) if path == &sub && source.kind() == io::ErrorKind::PermissionDenied),
             "{fd:?}"
         );
-        assert!(matches!(portable, Err(JetsamError::Incomplete { .. })), "{portable:?}");
+        assert!(
+            matches!(portable, Err(JetsamError::Incomplete { .. })),
+            "{portable:?}"
+        );
         assert!(root.join("sub/b.tmp").exists());
     }
 
@@ -768,7 +918,12 @@ mod unix {
         let (_guard, root) = tree(&["a.tmp", "b.tmp"]);
         let locked = root.join("b.tmp");
         let flag = |value: &str| {
-            Command::new("chflags").arg(value).arg(&locked).status().expect("run chflags").success()
+            Command::new("chflags")
+                .arg(value)
+                .arg(&locked)
+                .status()
+                .expect("run chflags")
+                .success()
         };
         assert!(flag("uchg"));
         let fd = run(&FdBackend, &root, false, true);

@@ -94,7 +94,10 @@ fn directory_is_not_junk() {
     assert!(!is_junk_file(dir.path()));
     assert!(matches!(
         classify(&sub),
-        Err(JetsamError::NotAFile { kind: FileKind::Directory, .. })
+        Err(JetsamError::NotAFile {
+            kind: FileKind::Directory,
+            ..
+        })
     ));
 }
 
@@ -145,7 +148,10 @@ fn dotfiles_and_extensionless_files() {
 fn path_through_a_file_does_not_exist() {
     let dir = scratch();
     let file = touch(dir.path(), "plain.tmp");
-    assert!(matches!(classify(file.join("child.tmp")), Err(JetsamError::NotFound(_))));
+    assert!(matches!(
+        classify(file.join("child.tmp")),
+        Err(JetsamError::NotFound(_))
+    ));
 }
 
 #[cfg(unix)]
@@ -169,21 +175,30 @@ mod unix {
         assert!(!is_junk_file(&link));
         assert!(matches!(
             classify(&link),
-            Err(JetsamError::NotAFile { kind: FileKind::Symlink, .. })
+            Err(JetsamError::NotAFile {
+                kind: FileKind::Symlink,
+                ..
+            })
         ));
         let dangling = dir.path().join("dangling.tmp");
         symlink(dir.path().join("nowhere"), &dangling).expect("create a dangling link");
         assert!(!is_junk_file(&dangling));
         assert!(matches!(
             classify(&dangling),
-            Err(JetsamError::NotAFile { kind: FileKind::Symlink, .. })
+            Err(JetsamError::NotAFile {
+                kind: FileKind::Symlink,
+                ..
+            })
         ));
         // A link to a directory is a link, not a directory.
         let dir_link = dir.path().join("dir-link");
         symlink(dir.path(), &dir_link).expect("create a directory link");
         assert!(matches!(
             classify(&dir_link),
-            Err(JetsamError::NotAFile { kind: FileKind::Symlink, .. })
+            Err(JetsamError::NotAFile {
+                kind: FileKind::Symlink,
+                ..
+            })
         ));
     }
 
@@ -192,18 +207,27 @@ mod unix {
     fn special_files_are_never_junk() {
         let dir = scratch();
         let fifo = dir.path().join("pipe.tmp");
-        let status = Command::new("mkfifo").arg(&fifo).status().expect("run mkfifo");
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
         assert!(status.success());
         assert!(!is_junk_file(&fifo));
         assert!(matches!(
             classify(&fifo),
-            Err(JetsamError::NotAFile { kind: FileKind::Fifo, .. })
+            Err(JetsamError::NotAFile {
+                kind: FileKind::Fifo,
+                ..
+            })
         ));
         let socket = dir.path().join("sock.tmp");
         let _listener = UnixListener::bind(&socket).expect("bind a socket");
         assert!(matches!(
             classify(&socket),
-            Err(JetsamError::NotAFile { kind: FileKind::Socket, .. })
+            Err(JetsamError::NotAFile {
+                kind: FileKind::Socket,
+                ..
+            })
         ));
     }
 
@@ -212,7 +236,10 @@ mod unix {
     fn devices_are_never_junk() {
         assert!(matches!(
             classify("/dev/null"),
-            Err(JetsamError::NotAFile { kind: FileKind::CharDevice, .. })
+            Err(JetsamError::NotAFile {
+                kind: FileKind::CharDevice,
+                ..
+            })
         ));
         // Any block device will do; skip quietly where /dev has none.
         let block = fs::read_dir("/dev")
@@ -221,12 +248,16 @@ mod unix {
             .map(|entry| entry.path())
             .find(|path| {
                 use std::os::unix::fs::FileTypeExt;
-                fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_block_device())
+                fs::symlink_metadata(path)
+                    .is_ok_and(|metadata| metadata.file_type().is_block_device())
             });
         if let Some(block) = block {
             assert!(matches!(
                 classify(&block),
-                Err(JetsamError::NotAFile { kind: FileKind::BlockDevice, .. })
+                Err(JetsamError::NotAFile {
+                    kind: FileKind::BlockDevice,
+                    ..
+                })
             ));
         }
     }

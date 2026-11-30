@@ -313,10 +313,12 @@ impl<B: Backend> Walk<'_, B> {
             // Removed by someone else meanwhile: nothing to do.
             Err(cause) if cause.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(cause) if is_not_empty(&cause) && frame.relists < MAX_RELISTS => {
-                frame.entries = self.list_sorted(&frame.dir).map_err(|source| JetsamError::Io {
-                    path: self.shown(&frame.relative),
-                    source,
-                })?;
+                frame.entries = self
+                    .list_sorted(&frame.dir)
+                    .map_err(|source| JetsamError::Io {
+                        path: self.shown(&frame.relative),
+                        source,
+                    })?;
                 frame.next = 0;
                 frame.relists += 1;
                 Ok(Some(frame))
@@ -389,16 +391,22 @@ impl<B: Backend> Walk<'_, B> {
 /// Opens the parent of the target, and reads the metadata of the parent
 /// and of the target, refusing a target that is not a directory or that is
 /// a mount point.
-fn open_target<B: Backend>(backend: &B, path: &Path, target: &Target) -> Result<(B::Dir, Meta, Meta)> {
-    let parent = backend.open_dir(&target.parent).map_err(|cause| match cause.kind() {
-        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
-            JetsamError::NotFound(path.to_path_buf())
-        }
-        _ => JetsamError::Io {
-            path: target.parent.clone(),
-            source: cause,
-        },
-    })?;
+fn open_target<B: Backend>(
+    backend: &B,
+    path: &Path,
+    target: &Target,
+) -> Result<(B::Dir, Meta, Meta)> {
+    let parent = backend
+        .open_dir(&target.parent)
+        .map_err(|cause| match cause.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+                JetsamError::NotFound(path.to_path_buf())
+            }
+            _ => JetsamError::Io {
+                path: target.parent.clone(),
+                source: cause,
+            },
+        })?;
     let parent_meta = backend.stat_dir(&parent).map_err(|cause| JetsamError::Io {
         path: target.parent.clone(),
         source: cause,
@@ -425,7 +433,12 @@ fn open_target<B: Backend>(backend: &B, path: &Path, target: &Target) -> Result<
 }
 
 /// Opens the target directory itself, never following a symbolic link.
-fn open_root<B: Backend>(backend: &B, path: &Path, parent: &B::Dir, target: &Target) -> Result<B::Dir> {
+fn open_root<B: Backend>(
+    backend: &B,
+    path: &Path,
+    parent: &B::Dir,
+    target: &Target,
+) -> Result<B::Dir> {
     backend
         .open_dir_at(parent, &target.name)
         .map_err(|cause| match cause.kind() {
@@ -438,7 +451,12 @@ fn open_root<B: Backend>(backend: &B, path: &Path, parent: &B::Dir, target: &Tar
 }
 
 /// Checks the tree at `path` and, if `remove` is set, removes it.
-pub(crate) fn run<B: Backend>(backend: &B, path: &Path, recursive: bool, remove: bool) -> Result<RemoveOutcome> {
+pub(crate) fn run<B: Backend>(
+    backend: &B,
+    path: &Path,
+    recursive: bool,
+    remove: bool,
+) -> Result<RemoveOutcome> {
     let target = resolve(path)?;
     let (parent, parent_meta, root_meta) = open_target(backend, path, &target)?;
     let walk = Walk {
@@ -486,12 +504,24 @@ mod tests {
     #[test]
     fn normal_paths_split() {
         let target = resolve(Path::new("a/b")).expect("splits");
-        assert_eq!(target, Target { parent: PathBuf::from("a"), name: OsString::from("b") });
+        assert_eq!(
+            target,
+            Target {
+                parent: PathBuf::from("a"),
+                name: OsString::from("b")
+            }
+        );
         let target = resolve(Path::new("b")).expect("splits");
         assert_eq!(target.parent, PathBuf::from("."));
         // Trailing separators and interior "." components are ignored.
         let target = resolve(Path::new("a/./b/")).expect("splits");
-        assert_eq!(target, Target { parent: PathBuf::from("a"), name: OsString::from("b") });
+        assert_eq!(
+            target,
+            Target {
+                parent: PathBuf::from("a"),
+                name: OsString::from("b")
+            }
+        );
         let target = resolve(Path::new("/b")).expect("splits");
         assert_eq!(target.parent, PathBuf::from("/"));
     }
@@ -499,7 +529,10 @@ mod tests {
     /// The empty path does not exist; the root cannot be removed.
     #[test]
     fn empty_and_root_paths_are_refused() {
-        assert!(matches!(resolve(Path::new("")), Err(JetsamError::NotFound(_))));
+        assert!(matches!(
+            resolve(Path::new("")),
+            Err(JetsamError::NotFound(_))
+        ));
         let refused = resolve(Path::new("/")).expect_err("the root is refused");
         assert!(
             matches!(&refused, JetsamError::Io { source, .. } if source.kind() == io::ErrorKind::InvalidInput),
@@ -525,9 +558,13 @@ mod tests {
     /// Both spellings of "not empty" are recognised, and nothing else is.
     #[test]
     fn not_empty_errors_are_recognised() {
-        assert!(is_not_empty(&io::Error::from(io::ErrorKind::DirectoryNotEmpty)));
+        assert!(is_not_empty(&io::Error::from(
+            io::ErrorKind::DirectoryNotEmpty
+        )));
         assert!(is_not_empty(&io::Error::from(io::ErrorKind::AlreadyExists)));
-        assert!(!is_not_empty(&io::Error::from(io::ErrorKind::PermissionDenied)));
+        assert!(!is_not_empty(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
     }
 
     /// Devices differ only when both are known and unequal.
