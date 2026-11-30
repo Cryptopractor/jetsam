@@ -85,6 +85,19 @@ from junk_cleaner._remove_empty import (
 )
 
 POSIX = os.name == "posix"
+
+#: Whether this process runs as the superuser (never on Windows, which has no
+#: user numbers). A test of sys.platform, which mypy follows: checking as
+#: Windows, it does not look at os.geteuid, which Windows lacks.
+SUPERUSER = sys.platform != "win32" and os.geteuid() == 0
+
+#: The read-only flag of statvfs. Windows has none, and the test that reads
+#: it needs the descriptor backend, which Windows lacks too; assigned in two
+#: arms of a test that mypy follows, so that it checks each platform's.
+if sys.platform == "win32":
+    ST_RDONLY = 0
+else:
+    ST_RDONLY = os.ST_RDONLY
 WINDOWS = sys.platform == "win32"
 #: Every backend of this platform: the path backend everywhere, and the
 #: handle-based backend of POSIX systems (descriptors) or of Windows.
@@ -101,6 +114,29 @@ ELSEWHERE = 2**63
 def backend(request: pytest.FixtureRequest) -> Any:
     """Each backend in turn."""
     return request.param
+
+
+# --- POSIX objects, in a form that mypy checks on every platform ------------------
+#
+# The tests that make these are skipped where they cannot run; the tests of
+# sys.platform below are ones that mypy follows, so that checking as Windows
+# it sees only the skip, and checking as POSIX only the call.
+
+
+def make_fifo(path: Path) -> None:
+    """Make a named pipe at ``path`` (POSIX only, as the tests that call it are)."""
+    if sys.platform == "win32":
+        pytest.skip("named pipes are POSIX")
+    else:
+        os.mkfifo(path)
+
+
+def unix_socket() -> socket.socket:
+    """A new Unix-domain socket (POSIX only, as the tests that call it are)."""
+    if sys.platform == "win32":
+        pytest.skip("Unix-domain sockets are POSIX")
+    else:
+        return socket.socket(socket.AF_UNIX)
 
 
 def tree(base: Path, spec: list[str], name: str = "t") -> Path:
@@ -768,7 +804,7 @@ def test_links_pipes_and_sockets(backend: Any, tmp_path: Path) -> None:
     assert not_directory.value.kind is FileKind.SYMLINK
     assert (linked / "real").exists()
     piped = tree(tmp_path / "p", [])
-    os.mkfifo(piped / "p.temp")
+    make_fifo(piped / "p.temp")
     with pytest.raises(ContainsNonJunkError) as fifo:
         _run(backend, piped, False, remove=True)
     assert fifo.value.kind is FileKind.FIFO
@@ -776,7 +812,7 @@ def test_links_pipes_and_sockets(backend: Any, tmp_path: Path) -> None:
     previous = Path.cwd()
     os.chdir(socketed)
     try:
-        with socket.socket(socket.AF_UNIX) as server:
+        with unix_socket() as server:
             server.bind("s.temp")
             with pytest.raises(ContainsNonJunkError) as sock:
                 _run(backend, socketed, False, remove=True)
@@ -800,7 +836,7 @@ def test_devices_are_recognised(backend: Any) -> None:
 
 
 @pytest.mark.skipif(
-    not POSIX or os.geteuid() == 0 or not _remove_empty._USE_FD,
+    not POSIX or SUPERUSER or not _remove_empty._USE_FD,
     reason="needs an ordinary POSIX user",
 )
 def test_unwritable_subdirectories(tmp_path: Path) -> None:
@@ -1325,7 +1361,7 @@ def test_read_only_file_systems_are_reported_as_such(
     """
     root = tree(tmp_path, ["a.temp"])
     monkeypatch.setattr(os, "access", lambda *_args, **_kwargs: False)
-    for flags, expected in [(os.ST_RDONLY, errno.EROFS), (0, errno.EACCES)]:
+    for flags, expected in [(ST_RDONLY, errno.EROFS), (0, errno.EACCES)]:
         monkeypatch.setattr(os, "fstatvfs", lambda _fd, flags=flags: SimpleNamespace(f_flag=flags))
         with pytest.raises(JunkCleanerIOError) as caught:
             check_removable(root)

@@ -153,10 +153,12 @@ lint-rust:
 	$(CARGO) clippy $(LOCKED) --all-targets --all-features -- -D warnings
 	$(CARGO) clippy $(LOCKED) --lib --no-default-features -- -D warnings
 
-## lint-python     Ruff and mypy in strict mode.
+## lint-python     Ruff, and mypy in strict mode as each platform (the ctypes code is Windows').
 lint-python:
 	cd python && $(PYTHON) -m ruff check .
 	cd python && $(PYTHON) -m mypy
+	cd python && $(PYTHON) -m mypy --platform linux
+	cd python && $(PYTHON) -m mypy --platform win32
 
 ## fmt             Format both code bases.
 fmt:

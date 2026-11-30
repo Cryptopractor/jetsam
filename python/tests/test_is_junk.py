@@ -61,6 +61,34 @@ from junk_cleaner import (
 
 POSIX = os.name == "posix"
 
+#: Whether this process runs as the superuser (never on Windows, which has no
+#: user numbers). A test of sys.platform, which mypy follows: checking as
+#: Windows, it does not look at os.geteuid, which Windows lacks.
+SUPERUSER = sys.platform != "win32" and os.geteuid() == 0
+
+
+# --- POSIX objects, in a form that mypy checks on every platform ------------------
+#
+# The tests that make these are skipped where they cannot run; the tests of
+# sys.platform below are ones that mypy follows, so that checking as Windows
+# it sees only the skip, and checking as POSIX only the call.
+
+
+def make_fifo(path: Path) -> None:
+    """Make a named pipe at ``path`` (POSIX only, as the tests that call it are)."""
+    if sys.platform == "win32":
+        pytest.skip("named pipes are POSIX")
+    else:
+        os.mkfifo(path)
+
+
+def unix_socket() -> socket.socket:
+    """A new Unix-domain socket (POSIX only, as the tests that call it are)."""
+    if sys.platform == "win32":
+        pytest.skip("Unix-domain sockets are POSIX")
+    else:
+        return socket.socket(socket.AF_UNIX)
+
 
 def touch(directory: Path, name: str) -> Path:
     """Create an empty regular file and return its path."""
@@ -198,7 +226,7 @@ def test_links_and_special_files_are_never_junk(tmp_path: Path) -> None:
             classify(link)
         assert caught.value.kind is FileKind.SYMLINK
     fifo = tmp_path / "pipe.temp"
-    os.mkfifo(fifo)
+    make_fifo(fifo)
     with pytest.raises(NotAFileError) as caught:
         classify(fifo)
     assert caught.value.kind is FileKind.FIFO
@@ -207,7 +235,7 @@ def test_links_and_special_files_are_never_junk(tmp_path: Path) -> None:
     previous = Path.cwd()
     os.chdir(tmp_path)
     try:
-        with socket.socket(socket.AF_UNIX) as server:
+        with unix_socket() as server:
             server.bind("sock.temp")
             with pytest.raises(NotAFileError) as caught:
                 classify(tmp_path / "sock.temp")
@@ -231,7 +259,7 @@ def test_devices_are_never_junk() -> None:
         assert caught.value.kind is FileKind.BLOCK_DEVICE
 
 
-@pytest.mark.skipif(not POSIX or os.geteuid() == 0, reason="needs an ordinary POSIX user")
+@pytest.mark.skipif(not POSIX or SUPERUSER, reason="needs an ordinary POSIX user")
 def test_permission_errors_are_reported(tmp_path: Path) -> None:
     """A file that cannot be examined is an I/O error, and not junk."""
     locked = tmp_path / "locked"
@@ -540,7 +568,7 @@ def test_companions_of_special_files_are_kept(tmp_path: Path) -> None:
     """Only a missing file, a junk file or a junk or describer folder releases a companion."""
     touch(tmp_path, "target.txt")
     (tmp_path / "link").symlink_to(tmp_path / "target.txt")
-    os.mkfifo(tmp_path / "pipe")
+    make_fifo(tmp_path / "pipe")
     (tmp_path / "@eaDir").mkdir()
     (tmp_path / "Photos").mkdir()
     for name, junk in [("link", False), ("pipe", False), ("@eaDir", True), ("Photos", False)]:

@@ -364,23 +364,42 @@ def _mount_id(
     return None
 
 
+#: Why the descriptor backend refuses to run on Windows (it is never chosen
+#: there: see :func:`_default_backend`).
+_NO_DESCRIPTORS: Final = "Windows has no directory descriptors; FdBackend is for POSIX systems"
+
+
 class FdBackend:
     """The POSIX backend: directory descriptors and the ``dir_fd`` functions."""
 
     def open_dir(self, path: str) -> int:
         """Open a directory by path."""
-        # Only the parent of the target is opened by path, following links as a
-        # path through a linked folder should. O_DIRECTORY makes the open fail if a
-        # file was swapped in; Python opens descriptors non-inheritable (PEP 446).
-        return os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        # The test of sys.platform is one that mypy follows: checking as
+        # Windows, it leaves the POSIX calls unchecked, and the raise below
+        # (Windows has no directory descriptors; the handle backend serves
+        # it, and this backend is never chosen there) is all it sees.
+        if sys.platform != "win32":
+            # Only the parent of the target is opened by path, following links as
+            # a path through a linked folder should. O_DIRECTORY makes the open
+            # fail if a file was swapped in; Python opens descriptors
+            # non-inheritable (PEP 446).
+            return os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        raise OSError(errno.ENOSYS, _NO_DESCRIPTORS, path)  # pragma: windows only
 
     def open_dir_at(self, directory: int, name: str) -> int:
         """Open a subdirectory, refusing a symbolic link."""
-        # O_NOFOLLOW makes a symbolic link fail (ELOOP) instead of being followed,
-        # and dir_fd resolves the name inside the open directory: a directory swapped
-        # for a link mid-removal cannot redirect the removal outside the tree.
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        return os.open(name, flags, dir_fd=directory)
+        # The test of sys.platform is one that mypy follows: checking as
+        # Windows, it leaves the POSIX calls unchecked, and the raise below
+        # (Windows has no directory descriptors; the handle backend serves
+        # it, and this backend is never chosen there) is all it sees.
+        if sys.platform != "win32":
+            # O_NOFOLLOW makes a symbolic link fail (ELOOP) instead of being
+            # followed, and dir_fd resolves the name inside the open directory: a
+            # directory swapped for a link mid-removal cannot redirect the removal
+            # outside the tree.
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            return os.open(name, flags, dir_fd=directory)
+        raise OSError(errno.ENOSYS, _NO_DESCRIPTORS, name)  # pragma: windows only
 
     def stat_at(self, directory: int, name: str) -> Meta:
         """Read the metadata of an entry without following it."""
@@ -437,8 +456,15 @@ class FdBackend:
             raise _denied()
 
     def effective_uid(self) -> int | None:
-        """The effective user of this process."""
-        return os.geteuid()
+        """The effective user of this process (none on Windows, as the handle backend says)."""
+        # Assigned in two arms, so that mypy, checking as Windows (which has
+        # no os.geteuid), sees only the first and, checking as POSIX, only
+        # the second.
+        if sys.platform == "win32":  # pragma: windows only
+            user = None
+        else:  # pragma: not windows
+            user = os.geteuid()
+        return user
 
     def close(self, directory: int) -> None:
         """Close a directory descriptor."""
@@ -448,7 +474,9 @@ class FdBackend:
 def _read_only(directory: int) -> bool:
     """Whether the file system holding the open ``directory`` is mounted read-only."""
     try:
-        return bool(os.fstatvfs(directory).f_flag & os.ST_RDONLY)
+        # Windows has no statvfs (and never reaches this); written as a test
+        # of the platform that mypy follows, so that it checks the rest as POSIX.
+        return sys.platform != "win32" and bool(os.fstatvfs(directory).f_flag & os.ST_RDONLY)
     except OSError:
         return False
 
@@ -709,20 +737,23 @@ def _canonical(directory: str, platform: str = sys.platform) -> str:
         OSError: The directory cannot be reached or opened.
         ValueError: The path holds a NUL character.
     """
-    if platform != "darwin":
-        return os.path.realpath(directory, strict=True)
-    # Imported here: fcntl does not exist on Windows. O_EVTONLY opens for
-    # event notification only, which needs no permission to read the
-    # directory, only to search the path, as realpath needs.
-    import fcntl  # noqa: PLC0415
+    # The test of sys.platform changes nothing at run time (on Windows the
+    # platform is not "darwin" either); it tells mypy, checking as Windows,
+    # that the block (fcntl, O_DIRECTORY) is never reached there.
+    if sys.platform != "win32" and platform == "darwin":
+        # Imported here: fcntl does not exist on Windows. O_EVTONLY opens for
+        # event notification only, which needs no permission to read the
+        # directory, only to search the path, as realpath needs.
+        import fcntl  # noqa: PLC0415
 
-    flags = getattr(os, "O_EVTONLY", os.O_RDONLY) | os.O_DIRECTORY
-    descriptor = os.open(directory, flags)
-    try:
-        stored = fcntl.fcntl(descriptor, _F_GETPATH, bytes(_MAXPATHLEN))
-    finally:
-        os.close(descriptor)
-    return os.fsdecode(stored.split(b"\0", 1)[0])
+        flags = getattr(os, "O_EVTONLY", os.O_RDONLY) | os.O_DIRECTORY
+        descriptor = os.open(directory, flags)
+        try:
+            stored = fcntl.fcntl(descriptor, _F_GETPATH, bytes(_MAXPATHLEN))
+        finally:
+            os.close(descriptor)
+        return os.fsdecode(stored.split(b"\0", 1)[0])
+    return os.path.realpath(directory, strict=True)
 
 
 def _unsafe_directory_named(name: bytes) -> Rule | None:
