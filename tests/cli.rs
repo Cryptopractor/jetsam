@@ -63,7 +63,7 @@ fn fresh() -> (TempDir, PathBuf) {
 #[test]
 fn junk_file_is_true() {
     let (_guard, root) = fresh();
-    let file = root.join("a.tmp");
+    let file = root.join("a.temp");
     fs::write(&file, b"").expect("create a file");
     // "true" on standard output and status 0: the two signals a script
     // can test, by reading the output or by `if is-junk-file ...`.
@@ -94,7 +94,7 @@ fn missing_file_is_an_error() {
     let (_guard, root) = fresh();
     program("is-junk-file")
         // Nothing on standard output: a missing path has no verdict.
-        .arg(root.join("absent.tmp"))
+        .arg(root.join("absent.temp"))
         .assert()
         .code(2)
         .stdout("")
@@ -122,16 +122,18 @@ fn explain_names_the_rule() {
     // by exact name, and unlisted. Each prints the verdict, then one line of
     // explanation.
     for (name, status, second_line) in [
-        ("a.tmp", 0, "extension \"tmp\", temp, safe to delete: "),
+        ("a.temp", 0, "extension \"temp\", temp, safe to delete: "),
         (
             "Cargo.lock",
             1,
             "extension \"lock\", lock, not safe to delete: ",
         ),
+        // A describer: the folder already holds Cargo.lock, which is not
+        // junk, so the .DS_Store that may describe it is kept.
         (
             ".DS_Store",
-            0,
-            "file name \".DS_Store\", os-metadata, safe to delete: ",
+            1,
+            "file name \".DS_Store\", os-metadata, kept while its folder holds something it describes that is not junk: ",
         ),
         ("notes.txt", 1, "no rule matches this name"),
     ] {
@@ -240,9 +242,9 @@ fn empty_directory_is_removed() {
 #[test]
 fn non_junk_is_refused() {
     let (_guard, root) = fresh();
-    fs::write(root.join("a.tmp"), b"").expect("create a file");
+    fs::write(root.join("a.temp"), b"").expect("create a file");
     // One junk file and one that is not: the refusal must name keep.txt
-    // and leave a.tmp where it was.
+    // and leave a.temp where it was.
     fs::write(root.join("keep.txt"), b"").expect("create a file");
     program("remove-empty-dir")
         .arg(&root)
@@ -254,7 +256,7 @@ fn non_junk_is_refused() {
                 .and(predicate::str::contains("keep.txt")),
         );
     // Nothing was removed, not even the junk.
-    assert!(root.join("a.tmp").exists());
+    assert!(root.join("a.temp").exists());
 }
 
 /// A missing directory and a file are errors with status 2.
@@ -268,7 +270,7 @@ fn bad_targets_exit_with_two() {
         .assert()
         .code(2)
         .stderr(predicate::str::contains("path does not exist"));
-    let file = root.join("a.tmp");
+    let file = root.join("a.temp");
     fs::write(&file, b"").expect("create a file");
     program("remove-empty-dir")
         .arg(&file)
@@ -302,7 +304,7 @@ fn recursion_is_optional() {
 #[test]
 fn dry_run_removes_nothing() {
     let (_guard, root) = fresh();
-    fs::write(root.join("a.tmp"), b"").expect("create a file");
+    fs::write(root.join("a.temp"), b"").expect("create a file");
     program("remove-empty-dir")
         // The dry run reports the same counts a removal would, then the junk
         // is checked to be still there.
@@ -311,7 +313,7 @@ fn dry_run_removes_nothing() {
         .assert()
         .code(0)
         .stdout("would remove 1 directory, 1 file\n");
-    assert!(root.join("a.tmp").exists());
+    assert!(root.join("a.temp").exists());
 }
 
 /// Counts use the thousand separator of the locale.
@@ -324,7 +326,7 @@ fn counts_follow_the_locale() {
         let (_guard, root) = fresh();
         // 1,234 empty junk files: the smallest count that shows a separator.
         for index in 0..1_234 {
-            fs::write(root.join(format!("{index}.tmp")), b"").expect("create a file");
+            fs::write(root.join(format!("{index}.temp")), b"").expect("create a file");
         }
         program("remove-empty-dir")
             .env("LC_ALL", locale)

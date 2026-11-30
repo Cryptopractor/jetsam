@@ -27,11 +27,16 @@
 //! The portable backend: paths and the standard library.
 //!
 //! Every entry is examined without following symbolic links and checked
-//! again just before it is removed, so the invariant that nothing but junk
-//! is removed holds here too. What paths cannot give is the guarantee of
-//! the Unix backend against a directory *above* an entry being replaced by
-//! a link between the check and the removal; Windows reparse points
-//! (junctions, links and placeholders) are never entered.
+//! again just before it is removed, and Windows reparse points (junctions,
+//! links and placeholders) are never entered. What paths cannot give is
+//! the guarantee of the Unix backend under concurrent change: every
+//! operation resolves its path afresh, so a directory of the tree replaced
+//! by a link or a junction *after* it was opened sends later operations
+//! through the link. Inside a junk directory, where every regular file is
+//! junk whatever its name, that would delete files outside the tree. The
+//! invariant therefore holds here only for a tree that nobody else changes
+//! during the removal, and this backend is never the one a platform with a
+//! handle-based backend uses.
 //!
 //! On Unix this backend is compiled for the tests, which run the same
 //! cases against it as against the Unix backend.
@@ -57,18 +62,19 @@ fn meta_of(metadata: &fs::Metadata) -> Meta {
     // mode bits, so mount points and sticky directories are detected exactly
     // as the descriptor backend detects them (S_ISVTX is 0o1000).
     #[cfg(unix)]
-    let (device, owner, sticky) = {
+    let (device, inode, owner, sticky) = {
         use std::os::unix::fs::MetadataExt;
         (
             Some(metadata.dev()),
+            Some(metadata.ino()),
             Some(metadata.uid()),
             metadata.mode() & 0o1000 != 0,
         )
     };
-    // Elsewhere none of the three is available from the standard library;
-    // None makes the device and sticky checks pass rather than guess.
+    // Elsewhere none of these is available from the stable standard
+    // library; None makes the checks that use them pass rather than guess.
     #[cfg(not(unix))]
-    let (device, owner, sticky) = (None, None, false);
+    let (device, inode, owner, sticky) = (None, None, None, false);
     #[cfg(target_os = "macos")]
     let immutable = {
         use std::os::macos::fs::MetadataExt;
@@ -76,9 +82,11 @@ fn meta_of(metadata: &fs::Metadata) -> Meta {
         const BLOCKING_FLAGS: u32 = 0x0000_0002 | 0x0000_0004 | 0x0002_0000 | 0x0004_0000;
         metadata.st_flags() & BLOCKING_FLAGS != 0
     };
-    // A read-only Windows file cannot be deleted.
+    // A read-only Windows file cannot be deleted, nor can a read-only
+    // folder (Explorer marks a folder customised with desktop.ini so).
     #[cfg(windows)]
-    let immutable = kind == FileKind::RegularFile && metadata.permissions().readonly();
+    let immutable = matches!(kind, FileKind::RegularFile | FileKind::Directory)
+        && metadata.permissions().readonly();
     // Linux keeps its immutable attribute out of stat, so it cannot be
     // predicted here; a refusal then surfaces when the removal is attempted.
     #[cfg(not(any(target_os = "macos", windows)))]
@@ -86,6 +94,9 @@ fn meta_of(metadata: &fs::Metadata) -> Meta {
     Meta {
         kind,
         device,
+        inode,
+        // Paths give no mount identity; devices are compared instead.
+        mount: None,
         owner,
         sticky,
         immutable,
@@ -151,6 +162,20 @@ impl Backend for PortableBackend {
         // The standard library has no portable way to ask; a refusal shows
         // up when the removal is attempted.
         Ok(())
+    }
+
+    fn check_deletable(&self, dir: &PathBuf, name: &OsStr) -> io::Result<()> {
+        // On macOS the question can be asked by path as well, relative to
+        // the current directory; elsewhere there is nothing more to ask.
+        #[cfg(target_vendor = "apple")]
+        {
+            super::fd::deletable(rustix::fs::CWD, dir.join(name).as_os_str())
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = (dir, name);
+            Ok(())
+        }
     }
 
     fn effective_uid(&self) -> Option<u32> {

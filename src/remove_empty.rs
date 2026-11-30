@@ -134,7 +134,7 @@ impl fmt::Display for RemoveOutcome {
 /// let tree = dir.path().join("leftovers");
 /// std::fs::create_dir(&tree)?;
 /// std::fs::write(tree.join(".DS_Store"), b"")?;
-/// std::fs::write(tree.join("draft.tmp"), b"")?;
+/// std::fs::write(tree.join("draft.temp"), b"")?;
 ///
 /// let outcome = jetsam::remove_empty_dir(&tree, false)?;
 /// assert_eq!(outcome.to_string(), "1 directory, 2 files");

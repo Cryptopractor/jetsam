@@ -44,6 +44,14 @@ pub(crate) struct Meta {
     pub(crate) kind: FileKind,
     /// The device (file system) that holds it, where the platform says.
     pub(crate) device: Option<u64>,
+    /// Its identity on that device (the inode on Unix), where the platform
+    /// says: a directory replaced between its status and its opening shows
+    /// up as another inode.
+    pub(crate) inode: Option<u64>,
+    /// The mount that holds it, where the platform says (the mount ID of
+    /// Linux, read from an open directory): a bind mount of the same file
+    /// system has the same device as its parent, but another mount.
+    pub(crate) mount: Option<u64>,
     /// The user that owns it, where the platform has owners.
     pub(crate) owner: Option<u32>,
     /// Whether it is a directory with the sticky bit, in which only the
@@ -90,6 +98,14 @@ pub(crate) trait Backend {
     /// process, where the platform can say beforehand.
     fn check_writable(&self, dir: &Self::Dir) -> io::Result<()>;
 
+    /// Fails with [`io::ErrorKind::PermissionDenied`] if the system would
+    /// refuse to delete the entry `name` of `dir`, where the platform can
+    /// say beforehand beyond what [`check_writable`](Self::check_writable)
+    /// and the flags tell (the access control lists of macOS, which can deny
+    /// the deletion of one entry, or of every entry of a directory). Never
+    /// follows a symbolic link in `name`.
+    fn check_deletable(&self, dir: &Self::Dir, name: &OsStr) -> io::Result<()>;
+
     /// The effective user of this process, where the platform has users.
     fn effective_uid(&self) -> Option<u32>;
 }
@@ -135,6 +151,8 @@ mod tests {
         Meta {
             kind,
             device: Some(1),
+            inode: Some(2),
+            mount: None,
             owner: Some(owner),
             sticky: false,
             immutable: false,

@@ -44,12 +44,13 @@ fn scratch() -> TempDir {
     tempfile::tempdir().expect("create a temporary directory")
 }
 
-/// Brief: a `.tmp` file is junk.
+/// Brief: a `.temp` file is junk.
 #[test]
-fn tmp_file_is_junk() {
+fn temp_file_is_junk() {
     let dir = scratch();
-    // The extension "tmp" is listed as safe.
-    assert!(is_junk_file(touch(dir.path(), "report.tmp")));
+    // The extension "temp" is listed as safe (unlike "tmp", which can hold
+    // the only copy of a document after a crash).
+    assert!(is_junk_file(touch(dir.path(), "report.temp")));
 }
 
 /// Brief: a `.py` file is not junk.
@@ -81,7 +82,7 @@ fn pdf_is_not_junk() {
 fn missing_path_is_not_junk() {
     let dir = scratch();
     // A junk name is not enough: nothing exists at the path.
-    let path = dir.path().join("absent.tmp");
+    let path = dir.path().join("absent.temp");
     assert!(!is_junk_file(&path));
     assert!(matches!(classify(&path), Err(JetsamError::NotFound(p)) if p == path));
     assert!(matches!(classify(""), Err(JetsamError::NotFound(_))));
@@ -92,7 +93,7 @@ fn missing_path_is_not_junk() {
 fn directory_is_not_junk() {
     let dir = scratch();
     // A directory named like junk is still a directory, never a junk file.
-    let sub = dir.path().join("cache.tmp");
+    let sub = dir.path().join("cache.temp");
     fs::create_dir(&sub).expect("create a directory");
     assert!(!is_junk_file(&sub));
     assert!(!is_junk_file(dir.path()));
@@ -110,7 +111,7 @@ fn directory_is_not_junk() {
 fn extension_case_is_ignored() {
     let dir = scratch();
     // Only ASCII letters are folded, which is all an extension can hold.
-    for name in ["upper.TMP", "mixed.Tmp", "lower.tmp"] {
+    for name in ["upper.TEMP", "mixed.Temp", "lower.temp"] {
         assert!(is_junk_file(touch(dir.path(), name)), "{name}");
     }
 }
@@ -143,10 +144,10 @@ fn unsafe_rules_are_not_junk() {
 #[test]
 fn dotfiles_and_extensionless_files() {
     let dir = scratch();
-    // ".tmp" has no extension (its only dot is its first character);
-    // ".cache.tmp" has "tmp"; "README" and "trailing." have none.
-    assert!(!is_junk_file(touch(dir.path(), ".tmp")));
-    assert!(is_junk_file(touch(dir.path(), ".cache.tmp")));
+    // ".temp" has no extension (its only dot is its first character);
+    // ".cache.temp" has "temp"; "README" and "trailing." have none.
+    assert!(!is_junk_file(touch(dir.path(), ".temp")));
+    assert!(is_junk_file(touch(dir.path(), ".cache.temp")));
     assert!(!is_junk_file(touch(dir.path(), "README")));
     assert!(!is_junk_file(touch(dir.path(), "trailing.")));
 }
@@ -156,9 +157,9 @@ fn dotfiles_and_extensionless_files() {
 fn path_through_a_file_does_not_exist() {
     let dir = scratch();
     // A file cannot have children: the path cannot exist.
-    let file = touch(dir.path(), "plain.tmp");
+    let file = touch(dir.path(), "plain.temp");
     assert!(matches!(
-        classify(file.join("child.tmp")),
+        classify(file.join("child.temp")),
         Err(JetsamError::NotFound(_))
     ));
 }
@@ -167,7 +168,10 @@ fn path_through_a_file_does_not_exist() {
 /// on disk is resolved against the file beside it.
 #[test]
 fn directories_and_companions() {
-    assert!(jetsam::classify_directory_name("@eaDir").is_junk());
+    assert!(matches!(
+        jetsam::classify_directory_name("@eaDir"),
+        NameVerdict::Describer(_)
+    ));
     assert!(!jetsam::classify_directory_name(".DS_Store").is_junk());
     let dir = scratch();
     let companion = touch(dir.path(), "._photo.jpg");
@@ -177,6 +181,30 @@ fn directories_and_companions() {
         !is_junk_file(&companion),
         "a companion of a kept file is kept"
     );
+}
+
+/// A describer on disk is junk alone or beside junk, and kept beside
+/// anything it may describe that is not junk.
+#[test]
+fn describers_are_settled_by_their_folder() {
+    let dir = scratch();
+    let store = touch(dir.path(), ".DS_Store");
+    assert!(is_junk_file(&store), "alone, it describes nothing");
+    touch(dir.path(), "a.temp");
+    touch(dir.path(), "._gone.jpg");
+    fs::create_dir(dir.path().join("@eaDir")).expect("create a describer folder");
+    assert!(
+        is_junk_file(&store),
+        "beside junk only, it describes nothing worth keeping"
+    );
+    let photo = touch(dir.path(), "photo.jpg");
+    assert!(
+        matches!(classify(&store), Ok(NameVerdict::Describer(_))),
+        "beside a photo, it may hold the photo's Finder comment"
+    );
+    fs::remove_file(&photo).expect("remove the photo");
+    fs::create_dir(dir.path().join("sub")).expect("create a subdirectory");
+    assert!(!is_junk_file(&store), "a subdirectory is described too");
 }
 
 #[cfg(unix)]
@@ -196,8 +224,8 @@ mod unix {
         let dir = scratch();
         // A link to junk, a dangling link and a link to a directory: all links,
         // none junk, none followed.
-        let target = touch(dir.path(), "target.tmp");
-        let link = dir.path().join("link.tmp");
+        let target = touch(dir.path(), "target.temp");
+        let link = dir.path().join("link.temp");
         symlink(&target, &link).expect("create a symbolic link");
         assert!(!is_junk_file(&link));
         assert!(matches!(
@@ -207,7 +235,7 @@ mod unix {
                 ..
             })
         ));
-        let dangling = dir.path().join("dangling.tmp");
+        let dangling = dir.path().join("dangling.temp");
         symlink(dir.path().join("nowhere"), &dangling).expect("create a dangling link");
         assert!(!is_junk_file(&dangling));
         assert!(matches!(
@@ -256,7 +284,7 @@ mod unix {
         let dir = scratch();
         // Special files carry junk names here on purpose: the name never decides
         // for anything that is not a regular file.
-        let fifo = dir.path().join("pipe.tmp");
+        let fifo = dir.path().join("pipe.temp");
         let status = Command::new("mkfifo")
             .arg(&fifo)
             .status()
@@ -270,7 +298,7 @@ mod unix {
                 ..
             })
         ));
-        let socket = dir.path().join("sock.tmp");
+        let socket = dir.path().join("sock.temp");
         let _listener = UnixListener::bind(&socket).expect("bind a socket");
         assert!(matches!(
             classify(&socket),
@@ -319,7 +347,7 @@ mod unix {
         let dir = scratch();
         let locked = dir.path().join("locked");
         fs::create_dir(&locked).expect("create a directory");
-        let inside = touch(&locked, "inside.tmp");
+        let inside = touch(&locked, "inside.temp");
         // Without search permission on its folder, the file cannot be examined.
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod 000");
         // The superuser ignores permissions; the assertion only holds for
@@ -345,7 +373,7 @@ mod unix {
         use std::os::unix::ffi::OsStrExt;
         let dir = scratch();
         // Bytes 0xFF 0xFE are not UTF-8; the extension is still found and matched.
-        let path = dir.path().join(OsStr::from_bytes(b"\xff\xfe.tmp"));
+        let path = dir.path().join(OsStr::from_bytes(b"\xff\xfe.temp"));
         fs::write(&path, b"").expect("create a file with a non-UTF-8 name");
         assert!(is_junk_file(&path));
         let path = dir.path().join(OsStr::from_bytes(b"\xff\xfe.py"));

@@ -24,45 +24,45 @@
 # along with this program.  If not, see https://www.gnu.org/licenses/.
 # ***************************************************************************
 #
-# Schema version 2. Four kinds of case:
+# Schema version 3. Four kinds of case:
 #
 # [[name]]     the classification of a FILE name by the rules alone:
 #                name     the file name
-#                verdict  junk | unsafe | companion | unlisted
+#                verdict  junk | unsafe | companion | describer | unlisted
 #                rule     extension | filename | pattern (absent when unlisted)
 #                key      the extension, name or pattern that decided (absent
 #                         when unlisted)
 # [[dirname]]  the classification of a DIRECTORY name by the rules alone,
 #              with the same keys (rule is "directory" when present)
-# [[file]]     the classification of a file on disk, for companions, whose
-#              verdict depends on the files beside them:
+# [[file]]     the classification of a file on disk, for companions and
+#              describers, whose verdicts depend on the entries beside them:
 #                description  what the case shows
 #                entries      the folder holding the file ("/" marks a folder)
 #                file         the file to classify
-#                verdict      junk | unsafe | companion | unlisted
+#                verdict      junk | unsafe | companion | describer | unlisted
 # [[tree]]     the removal of a directory tree (see below)
 
 [meta]
-schema = 2
+schema = 3
 kind = "conformance"
 
 # --- Extensions: matched case-insensitively after the last dot -------------
 
 [[name]]
 name = "report.tmp"
-verdict = "junk"
+verdict = "unsafe"
 rule = "extension"
 key = "tmp"
 
 [[name]]
 name = "REPORT.TMP"
-verdict = "junk"
+verdict = "unsafe"
 rule = "extension"
 key = "tmp"
 
 [[name]]
 name = "Report.Tmp"
-verdict = "junk"
+verdict = "unsafe"
 rule = "extension"
 key = "tmp"
 
@@ -92,13 +92,13 @@ key = "reapeaks"
 
 [[name]]
 name = "..tmp"
-verdict = "junk"
+verdict = "unsafe"
 rule = "extension"
 key = "tmp"
 
 [[name]]
 name = ".hidden.tmp"
-verdict = "junk"
+verdict = "unsafe"
 rule = "extension"
 key = "tmp"
 
@@ -177,7 +177,7 @@ verdict = "unlisted"
 
 [[name]]
 name = ".DS_Store"
-verdict = "junk"
+verdict = "describer"
 rule = "filename"
 key = ".DS_Store"
 
@@ -251,8 +251,8 @@ key = ".thumbdata*"
 [[name]]
 name = "imgcache.0"
 verdict = "junk"
-rule = "pattern"
-key = "imgcache.*"
+rule = "filename"
+key = "imgcache.0"
 
 [[name]]
 name = "~$Report.docx"
@@ -339,9 +339,9 @@ key = "._*"
 # The companion pattern outranks the unsafe extension "lock".
 [[name]]
 name = "._Cargo.lock"
-verdict = "companion"
-rule = "pattern"
-key = "._*"
+verdict = "unsafe"
+rule = "extension"
+key = "lock"
 
 # An unsafe pattern that also matches outranks the companion.
 [[name]]
@@ -373,13 +373,13 @@ verdict = "unlisted"
 
 [[dirname]]
 name = ".AppleDouble"
-verdict = "junk"
+verdict = "describer"
 rule = "directory"
 key = ".AppleDouble"
 
 [[dirname]]
 name = "@eaDir"
-verdict = "junk"
+verdict = "describer"
 rule = "directory"
 key = "@eaDir"
 
@@ -441,8 +441,8 @@ verdict = "companion"
 
 [[file]]
 description = "A companion of a junk file is junk."
-entries = ["._a.tmp", "a.tmp"]
-file = "._a.tmp"
+entries = ["._a.temp", "a.temp"]
+file = "._a.temp"
 verdict = "junk"
 
 [[file]]
@@ -470,26 +470,29 @@ file = "._._a.txt"
 verdict = "companion"
 
 [[file]]
-description = "An orphaned companion of a lock file is junk."
+description = "A companion of a lock file is never junk, orphaned or not: the unsafe extension decides."
 entries = ["._Cargo.lock"]
 file = "._Cargo.lock"
-verdict = "junk"
+verdict = "unsafe"
 
 [[file]]
-description = "The companion of a lock file that is still there is kept."
+description = "The companion of a lock file that is still there is not junk either."
 entries = ["._Cargo.lock", "Cargo.lock"]
 file = "._Cargo.lock"
-verdict = "companion"
+verdict = "unsafe"
 
 [[file]]
 description = "A plain junk file is unaffected."
-entries = ["a.tmp"]
-file = "a.tmp"
+entries = ["a.temp"]
+file = "a.temp"
 verdict = "junk"
 
 # [[tree]]  the removal of a directory tree built from "entries" (a name
 #           ending in "/" is a directory, any other an empty file):
 #             description  what the case shows
+#             target       optional: the path of the directory to remove,
+#                          relative to a fresh folder (default "t"); the
+#                          folders above it are created first
 #             entries      the tree, below the directory to remove
 #             recursive    whether the removal descends into subdirectories
 #             expect       removed | contains-non-junk
@@ -498,7 +501,8 @@ verdict = "junk"
 #             entry        when refused: the first offending entry, with "/"
 #                          between components (bytewise, depth-first order)
 #             reason       when refused: unlisted | unsafe | not-regular |
-#                          subdirectory | mount-point
+#                          subdirectory | mount-point | accompanies |
+#                          inside-unsafe
 
 [[tree]]
 description = "An empty directory is removed."
@@ -510,7 +514,7 @@ files = 0
 
 [[tree]]
 description = "A directory of junk files is removed."
-entries = [".DS_Store", "a.tmp", "Thumbs.db"]
+entries = [".DS_Store", "a.temp", "Thumbs.db"]
 recursive = false
 expect = "removed"
 directories = 1
@@ -518,7 +522,7 @@ files = 3
 
 [[tree]]
 description = "A file whose name matches no rule blocks the removal."
-entries = ["a.tmp", "keep.txt"]
+entries = ["a.temp", "keep.txt"]
 recursive = false
 expect = "contains-non-junk"
 entry = "keep.txt"
@@ -534,7 +538,7 @@ reason = "unsafe"
 
 [[tree]]
 description = "Without recursion, a subdirectory blocks the removal."
-entries = ["a.tmp", "sub/", "sub/b.tmp"]
+entries = ["a.temp", "sub/", "sub/b.temp"]
 recursive = false
 expect = "contains-non-junk"
 entry = "sub"
@@ -550,7 +554,7 @@ reason = "subdirectory"
 
 [[tree]]
 description = "A nested tree of junk is removed with recursion."
-entries = ["a/", "a/b/", "a/b/x.tmp", "a/.DS_Store", "c.tmp", "d/"]
+entries = ["a/", "a/b/", "a/b/x.temp", "a/.DS_Store", "c.temp", "d/"]
 recursive = true
 expect = "removed"
 directories = 4
@@ -566,7 +570,7 @@ files = 0
 
 [[tree]]
 description = "The first offending entry is found depth first, in bytewise order."
-entries = ["a/", "a/z.py", "a/y.tmp", "b.py"]
+entries = ["a/", "a/z.py", "a/y.temp", "b.py"]
 recursive = true
 expect = "contains-non-junk"
 entry = "a/z.py"
@@ -672,7 +676,7 @@ files = 2
 
 [[tree]]
 description = "A companion is removed with the junk file it accompanies."
-entries = ["._report.tmp", "report.tmp"]
+entries = ["._report.temp", "report.temp"]
 recursive = false
 expect = "removed"
 directories = 1
@@ -692,4 +696,246 @@ entries = ["__MACOSX/", "__MACOSX/._photo.jpg"]
 recursive = true
 expect = "removed"
 directories = 2
+files = 1
+
+# --- Added after the hostile review of 30th November 2026 -------------------
+#
+# The extension tmp became unsafe; temp stays safe. An unsafe extension now
+# outranks a safe pattern. Describers (.DS_Store, .AppleDouble, @eaDir) are
+# junk only once nothing they describe is left beside them.
+
+[[name]]
+name = "report.temp"
+verdict = "junk"
+rule = "extension"
+key = "temp"
+
+[[name]]
+name = "REPORT.TEMP"
+verdict = "junk"
+rule = "extension"
+key = "temp"
+
+[[name]]
+name = "~WRD0001.tmp"
+verdict = "unsafe"
+rule = "extension"
+key = "tmp"
+
+[[name]]
+name = "PPT1234.tmp"
+verdict = "unsafe"
+rule = "extension"
+key = "tmp"
+
+[[name]]
+name = "Passwords.kdbx.tmp"
+verdict = "unsafe"
+rule = "extension"
+key = "tmp"
+
+[[name]]
+name = "svn-commit.2.tmp"
+verdict = "unsafe"
+rule = "extension"
+key = "tmp"
+
+[[name]]
+name = "app.js.download"
+verdict = "unsafe"
+rule = "extension"
+key = "download"
+
+[[name]]
+name = "Holiday.glh"
+verdict = "unsafe"
+rule = "extension"
+key = "glh"
+
+[[name]]
+name = "libfoo.lai"
+verdict = "unsafe"
+rule = "extension"
+key = "lai"
+
+[[name]]
+name = "._config.yml.swn"
+verdict = "unsafe"
+rule = "extension"
+key = "swn"
+
+[[name]]
+name = "._todo.md.swm"
+verdict = "unsafe"
+rule = "extension"
+key = "swm"
+
+[[name]]
+name = ".index.md.kate-swp"
+verdict = "unsafe"
+rule = "extension"
+key = "kate-swp"
+
+[[name]]
+name = ".Notes.txt.icloud"
+verdict = "unsafe"
+rule = "extension"
+key = "icloud"
+
+[[name]]
+name = "._Notes.txt.icloud"
+verdict = "unsafe"
+rule = "extension"
+key = "icloud"
+
+[[name]]
+name = "._sync_0123abcd.db"
+verdict = "unsafe"
+rule = "pattern"
+key = "._sync_*.db*"
+
+[[name]]
+name = "._sync_0123abcd.db-wal"
+verdict = "unsafe"
+rule = "pattern"
+key = "._sync_*.db*"
+
+[[name]]
+name = ".__afs1A2B"
+verdict = "unsafe"
+rule = "pattern"
+key = ".__afs*"
+
+[[name]]
+name = "imgcache.idx"
+verdict = "junk"
+rule = "filename"
+key = "imgcache.idx"
+
+[[name]]
+name = "imgcache.js"
+verdict = "unlisted"
+
+[[name]]
+name = "imgcache.db-wal"
+verdict = "unsafe"
+rule = "extension"
+key = "db-wal"
+
+[[dirname]]
+name = ".trashes"
+verdict = "unlisted"
+
+[[file]]
+description = "A describer alone in its folder is junk."
+entries = [".DS_Store"]
+file = ".DS_Store"
+verdict = "junk"
+
+[[file]]
+description = "A describer beside a file that is not junk is kept."
+entries = [".DS_Store", "notes.txt"]
+file = ".DS_Store"
+verdict = "describer"
+
+[[file]]
+description = "A describer beside nothing but junk is junk."
+entries = [".DS_Store", "a.temp", "Thumbs.db", "._gone.txt"]
+file = ".DS_Store"
+verdict = "junk"
+
+[[file]]
+description = "A describer beside a subdirectory, which it describes, is kept."
+entries = [".DS_Store", "sub/"]
+file = ".DS_Store"
+verdict = "describer"
+
+[[file]]
+description = "A describer beside junk and describer folders is junk."
+entries = [".DS_Store", ".AppleDouble/", "@eaDir/"]
+file = ".DS_Store"
+verdict = "junk"
+
+[[file]]
+description = "A describer beside an unsafe file is kept."
+entries = [".DS_Store", "Cargo.lock"]
+file = ".DS_Store"
+verdict = "describer"
+
+[[file]]
+description = "A describer beside the companion of a junk file is junk."
+entries = [".DS_Store", "._a.temp", "a.temp"]
+file = ".DS_Store"
+verdict = "junk"
+
+[[file]]
+description = "The companion of a describer that is junk is junk."
+entries = [".DS_Store", "._.DS_Store"]
+file = "._.DS_Store"
+verdict = "junk"
+
+[[file]]
+description = "The companion of a describer that is kept is kept."
+entries = [".DS_Store", "._.DS_Store", "notes.txt"]
+file = "._.DS_Store"
+verdict = "companion"
+
+[[tree]]
+description = "A folder of describers and junk is removed whole."
+entries = [".DS_Store", ".AppleDouble/", ".AppleDouble/a.jpg", "@eaDir/", "@eaDir/a.jpg/", "@eaDir/a.jpg/SYNOPHOTO_THUMB_M.jpg", "a.temp"]
+recursive = false
+expect = "removed"
+directories = 4
+files = 4
+
+[[tree]]
+description = "A describer does not make junk of the file it describes."
+entries = [".DS_Store", "photo.jpg"]
+recursive = false
+expect = "contains-non-junk"
+entry = "photo.jpg"
+reason = "unlisted"
+
+[[tree]]
+description = "A .tmp file is no longer junk: it can be the only copy of a document after a crash."
+entries = ["~WRD0001.tmp"]
+recursive = false
+expect = "contains-non-junk"
+entry = "~WRD0001.tmp"
+reason = "unsafe"
+
+[[tree]]
+description = "An unsafe folder is refused as the target in any case, because a case-insensitive volume opens .Trashes for .trashes."
+target = ".trashes"
+entries = ["a.temp"]
+recursive = false
+expect = "contains-non-junk"
+entry = ""
+reason = "unsafe"
+
+[[tree]]
+description = "A folder inside an unsafe folder is refused as the target."
+target = ".Trashes/501"
+entries = ["a.temp"]
+recursive = false
+expect = "contains-non-junk"
+entry = ""
+reason = "inside-unsafe"
+
+[[tree]]
+description = "A describer folder named as the target is judged entry by entry."
+target = ".AppleDouble"
+entries = ["photo.jpg"]
+recursive = false
+expect = "contains-non-junk"
+entry = "photo.jpg"
+reason = "unlisted"
+
+[[tree]]
+description = "A describer folder named as the target, holding only junk, is removed."
+target = ".AppleDouble"
+entries = ["a.temp"]
+recursive = false
+expect = "removed"
+directories = 1
 files = 1

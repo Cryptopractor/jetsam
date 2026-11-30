@@ -29,10 +29,12 @@
 //!
 //! 1. **Check.** The whole tree is walked and nothing is changed. Every
 //!    entry must be junk:
-//!    - a regular file whose name is junk, or a companion (`._NAME`), which
-//!      is junk during a removal whatever happens to `NAME` (see below);
-//!    - a directory whose name is a junk directory (`.AppleDouble`,
-//!      `@eaDir`), which is entered and removed whole, whatever it holds;
+//!    - a regular file whose name is junk, or a companion (`._NAME`) or a
+//!      describer (`.DS_Store`), which are junk once everything else in
+//!      their directory is (see below);
+//!    - a directory whose name is a junk directory or a describer
+//!      (`.AppleDouble`, `@eaDir`), which is entered and removed whole,
+//!      whatever it holds;
 //!    - with `recursive`, any other directory, which is entered and judged
 //!      entry by entry; without it, such a directory is refused;
 //!
@@ -58,12 +60,28 @@
 //! gone. That is reported as [`JetsamError::Incomplete`], with the count of
 //! what was removed.
 //!
-//! # Companions during a removal
+//! # Companions and describers during a removal
 //!
-//! A companion `._NAME` in a directory being removed is always junk: either
-//! `NAME` is gone, or `NAME` is in the same directory, where it must itself
-//! pass the check or the whole removal is refused. Either way the companion
-//! describes nothing that will survive the removal.
+//! A companion `._NAME` holds the metadata of `NAME`, and a describer
+//! (`.DS_Store`, `.AppleDouble`, `@eaDir`) holds metadata about the other
+//! entries of its directory. In a tree that does not change, both are junk
+//! during a removal: whatever they describe is in the same directory, where
+//! it must itself pass the check or the whole removal is refused.
+//!
+//! A tree can change, though, so phase 2 takes the entries of each
+//! directory in three groups: ordinary entries first, then companions, then
+//! describers, and makes sure of each group as it goes:
+//!
+//! - just before a companion is unlinked, its `NAME` is looked for again;
+//!   if it is there and is not junk (it arrived after the check), the
+//!   companion stays and the removal stops
+//!   ([`NonJunkReason::Accompanies`]);
+//! - before the first describer is removed, the directory is listed again,
+//!   and anything that arrived meanwhile is dealt with first, so a
+//!   describer goes only when nothing it could describe is left.
+//!
+//! What remains is the instant between the last look and the removal
+//! itself, which no program can close on a live file system.
 //!
 //! # Junk directories
 //!
@@ -75,9 +93,10 @@
 //!
 //! # Order
 //!
-//! Entries are taken in the bytewise order of their names, depth first, so
-//! the first offending entry reported is the same every time, and the same
-//! as the Python package reports.
+//! The check takes entries in the bytewise order of their names, depth
+//! first, so the first offending entry reported is the same every time, and
+//! the same as the Python package reports. The removal keeps that order
+//! within each of its three groups.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -86,10 +105,47 @@ use std::path::{Component, Path, PathBuf};
 
 use super::RemoveOutcome;
 use super::backend::{Backend, Meta, removal_blocker};
+use crate::data::{self, Rule};
 use crate::error::{JetsamError, NonJunkReason, Result};
 use crate::is_junk::{
-    FileKind, NameVerdict, classify_bytes, classify_directory_bytes, lstat_error,
+    FileKind, NameVerdict, classify_bytes, classify_directory_bytes, companion_target,
+    disposable_by_name, lstat_error, name_from_bytes,
 };
+
+/// The group of an entry in the order of the removal: ordinary entries
+/// first, then companions, then describers (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    /// Anything that is neither a companion nor a describer.
+    Ordinary,
+    /// A companion file such as `._NAME`.
+    Companion,
+    /// A describer such as `.DS_Store` or `.AppleDouble`.
+    Describer,
+}
+
+/// The group of the entry `name`, by its name alone (as a file or as a
+/// directory, whichever it turns out to be).
+fn group(name: &[u8]) -> Group {
+    if matches!(classify_directory_bytes(name), NameVerdict::Describer(_)) {
+        return Group::Describer;
+    }
+    match classify_bytes(name) {
+        NameVerdict::Companion(_) => Group::Companion,
+        NameVerdict::Describer(_) => Group::Describer,
+        _ => Group::Ordinary,
+    }
+}
+
+/// The unsafe directory rule whose name equals `name` without regard to
+/// ASCII case. The rules compare names exactly, but a case-insensitive
+/// volume opens `.Trashes` when asked for `.trashes`, so the refusal of an
+/// unsafe target must fail closed on any spelling.
+fn unsafe_directory_named(name: &[u8]) -> Option<&'static Rule> {
+    data::directories()
+        .iter()
+        .find(|rule| !rule.safe && rule.key.as_bytes().eq_ignore_ascii_case(name))
+}
 
 /// How many times a directory that turns out not to be empty when it is
 /// removed is listed again before the removal gives up.
@@ -160,9 +216,28 @@ fn is_not_empty(error: &io::Error) -> bool {
     )
 }
 
-/// Whether two devices are known and differ.
+/// Whether two values are both known and differ.
 fn different_devices(first: Option<u64>, second: Option<u64>) -> bool {
     matches!((first, second), (Some(first), Some(second)) if first != second)
+}
+
+/// Whether `child` lies on another file system than `parent`: another
+/// device, or (a bind mount of the same file system) another mount.
+fn crosses(parent: &Meta, child: &Meta) -> bool {
+    different_devices(parent.device, child.device) || different_devices(parent.mount, child.mount)
+}
+
+/// Turns the answer of [`Backend::check_deletable`] about the entry shown as
+/// `path` into the error of a predicted refusal. Only a refusal counts: a
+/// system that cannot answer the question is not taken to refuse.
+fn deletion_denied(path: &Path, answer: io::Result<()>) -> Result<()> {
+    match answer {
+        Err(cause) if cause.kind() == io::ErrorKind::PermissionDenied => Err(blocked(
+            path.to_path_buf(),
+            "the system denies its deletion (an access control list, for example)",
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The error for an entry whose removal the check predicts will be refused.
@@ -192,6 +267,9 @@ struct Frame<D> {
     /// Whether it is (or lies inside) a junk directory, whose regular files
     /// and directories are junk whatever their names.
     junk: bool,
+    /// Whether the removal has made sure, by listing the directory again,
+    /// that only describers are left in it (see the module docs).
+    gated: bool,
 }
 
 /// Which phase a walk performs.
@@ -226,10 +304,16 @@ impl<B: Backend> Walk<'_, B> {
         }
     }
 
-    /// Lists a directory, sorting its names bytewise.
-    fn list_sorted(&self, dir: &B::Dir) -> io::Result<Vec<OsString>> {
+    /// Lists a directory in the order of `phase`: bytewise by name, and for
+    /// the removal of a directory that is not junk as a whole, in the three
+    /// groups of the module docs (bytewise within each).
+    fn list_ordered(&self, dir: &B::Dir, phase: Phase, junk: bool) -> io::Result<Vec<OsString>> {
         let mut names = self.backend.list(dir)?;
         names.sort_unstable_by(|left, right| left.as_encoded_bytes().cmp(right.as_encoded_bytes()));
+        if phase == Phase::Remove && !junk {
+            // A stable sort keeps the bytewise order within each group.
+            names.sort_by_key(|name| group(name.as_encoded_bytes()));
+        }
         Ok(names)
     }
 
@@ -295,10 +379,18 @@ impl<B: Backend> Walk<'_, B> {
         outcome: &mut RemoveOutcome,
     ) -> Result<()> {
         // Inside a junk directory every file is junk; elsewhere the name
-        // decides, and a companion counts as junk (see the module docs).
+        // decides, and companions and describers count as junk (see the
+        // module docs).
         if !frame.junk {
             let reason = match classify_bytes(name.as_encoded_bytes()) {
-                NameVerdict::Junk(_) | NameVerdict::Companion(_) => None,
+                // In the removal, a companion is looked at once more, just
+                // before it is unlinked.
+                NameVerdict::Companion(rule) if phase == Phase::Remove => {
+                    self.accompanied(frame, name, rule, relative)?
+                }
+                NameVerdict::Junk(_) | NameVerdict::Describer(_) | NameVerdict::Companion(_) => {
+                    None
+                }
                 NameVerdict::Unsafe(rule) => Some(NonJunkReason::Unsafe(rule)),
                 NameVerdict::Unlisted => Some(NonJunkReason::Unlisted),
             };
@@ -310,10 +402,15 @@ impl<B: Backend> Walk<'_, B> {
             }
         }
         if phase == Phase::Check {
-            // Predict the refusals that flags and sticky directories cause.
+            // Predict the refusals that flags, sticky directories and access
+            // control lists cause.
             if let Some(reason) = removal_blocker(&frame.meta, meta, self.euid) {
                 return Err(blocked(self.shown(relative), reason));
             }
+            deletion_denied(
+                &self.shown(relative),
+                self.backend.check_deletable(&frame.dir, name),
+            )?;
             outcome.files_removed += 1;
             return Ok(());
         }
@@ -331,8 +428,71 @@ impl<B: Backend> Walk<'_, B> {
         Ok(())
     }
 
+    /// Looks, just before the companion `name` is unlinked, for the file it
+    /// accompanies: if that file is there and is not junk, it arrived after
+    /// the check, and the companion, which holds its metadata, must stay.
+    fn accompanied(
+        &self,
+        frame: &Frame<B::Dir>,
+        name: &OsStr,
+        rule: &'static Rule,
+        relative: &Path,
+    ) -> Result<Option<NonJunkReason>> {
+        // classify_bytes only gives a Companion verdict to a name with a
+        // target, so the empty default never decides anything.
+        let target = companion_target(rule, name.as_encoded_bytes()).unwrap_or_default();
+        match self.backend.stat_at(&frame.dir, &name_from_bytes(target)) {
+            // Gone: the companion accompanies nothing.
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(cause) => Err(JetsamError::Io {
+                path: self.shown(relative),
+                source: cause,
+            }),
+            Ok(meta) => {
+                // A companion of a companion counts with the files that will
+                // go; anything else must be disposable by its own name.
+                let disposable = disposable_by_name(target, meta.kind)
+                    || (meta.kind == FileKind::RegularFile
+                        && matches!(classify_bytes(target), NameVerdict::Companion(_)));
+                Ok((!disposable).then_some(NonJunkReason::Accompanies(rule)))
+            }
+        }
+    }
+
+    /// Lists the directory of `frame` again before its first describer is
+    /// removed. If only describers are left, the frame is marked gated and
+    /// they go; if anything else arrived meanwhile, it is dealt with first
+    /// (a bounded number of times), and the describers wait for the next
+    /// look.
+    fn gate(&self, frame: &mut Frame<B::Dir>) -> Result<()> {
+        let shown = self.shown(&frame.relative);
+        let entries = self
+            .list_ordered(&frame.dir, Phase::Remove, false)
+            .map_err(|source| JetsamError::Io {
+                path: shown.clone(),
+                source,
+            })?;
+        if entries
+            .iter()
+            .all(|name| group(name.as_encoded_bytes()) == Group::Describer)
+        {
+            frame.gated = true;
+        } else if frame.relists >= MAX_RELISTS {
+            return Err(JetsamError::Io {
+                path: shown,
+                source: io::Error::other("entries kept arriving in it while it was being removed"),
+            });
+        } else {
+            frame.relists += 1;
+        }
+        frame.entries = entries;
+        frame.next = 0;
+        Ok(())
+    }
+
     /// Deals with a directory: refuses it, or opens it and returns its
-    /// frame, marked junk if it is (or lies inside) a junk directory.
+    /// frame, marked junk if it is (or lies inside) a junk directory or a
+    /// describer directory.
     fn visit_directory(
         &self,
         frame: &Frame<B::Dir>,
@@ -353,19 +513,20 @@ impl<B: Backend> Walk<'_, B> {
         // by a recursive removal.
         let junk = frame.junk
             || match classify_directory_bytes(name.as_encoded_bytes()) {
-                NameVerdict::Junk(_) => true,
+                NameVerdict::Junk(_) | NameVerdict::Describer(_) => true,
                 NameVerdict::Unsafe(rule) => return refuse(NonJunkReason::Unsafe(rule)),
                 _ if !self.recursive => return refuse(NonJunkReason::Subdirectory),
                 _ => false,
             };
         // Another file system is never entered, junk directory or not.
-        if different_devices(frame.meta.device, meta.device) {
+        if crosses(&frame.meta, &meta) {
             return refuse(NonJunkReason::MountPoint);
         }
-        if phase == Phase::Check
-            && let Some(reason) = removal_blocker(&frame.meta, &meta, self.euid)
-        {
-            return Err(blocked(shown, reason));
+        if phase == Phase::Check {
+            if let Some(reason) = removal_blocker(&frame.meta, &meta, self.euid) {
+                return Err(blocked(shown, reason));
+            }
+            deletion_denied(&shown, self.backend.check_deletable(&frame.dir, name))?;
         }
         let io_error = |source: io::Error| JetsamError::Io {
             path: shown.clone(),
@@ -376,7 +537,24 @@ impl<B: Backend> Walk<'_, B> {
             Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(cause) => return Err(io_error(cause)),
         };
-        let entries = self.list_sorted(&child).map_err(&io_error)?;
+        // The status read before opening may be stale: a file system
+        // mounted on the directory between the two is only seen in the
+        // status of what was actually opened, so the device is compared
+        // again, and that status is the one the frame keeps.
+        let opened = self.backend.stat_dir(&child).map_err(&io_error)?;
+        if crosses(&frame.meta, &opened) {
+            return refuse(NonJunkReason::MountPoint);
+        }
+        // Another directory than the one examined was opened: it was
+        // replaced in between, and is refused rather than judged by a name
+        // that no longer belongs to it.
+        if different_devices(meta.inode, opened.inode) {
+            return Err(io_error(io::Error::other(
+                "it was replaced while it was being examined",
+            )));
+        }
+        let meta = opened;
+        let entries = self.list_ordered(&child, phase, junk).map_err(&io_error)?;
         // A directory with entries to remove must let this process remove
         // them; an empty one needs only its parent to be writable.
         if phase == Phase::Check && !entries.is_empty() {
@@ -391,6 +569,7 @@ impl<B: Backend> Walk<'_, B> {
             next: 0,
             relists: 0,
             junk,
+            gated: false,
         }))
     }
 
@@ -414,13 +593,16 @@ impl<B: Backend> Walk<'_, B> {
             // let the loop deal with the newcomers like any other entry.
             Err(cause) if is_not_empty(&cause) && frame.relists < MAX_RELISTS => {
                 frame.entries = self
-                    .list_sorted(&frame.dir)
+                    .list_ordered(&frame.dir, Phase::Remove, frame.junk)
                     .map_err(|source| JetsamError::Io {
                         path: self.shown(&frame.relative),
                         source,
                     })?;
                 frame.next = 0;
                 frame.relists += 1;
+                // Newcomers may include describers, which must wait for a
+                // fresh look once the rest is dealt with.
+                frame.gated = false;
                 Ok(Some(frame))
             }
             Err(cause) => Err(JetsamError::Io {
@@ -445,7 +627,9 @@ impl<B: Backend> Walk<'_, B> {
             path: self.shown(Path::new("")),
             source,
         };
-        let entries = self.list_sorted(&root).map_err(&root_error)?;
+        let entries = self
+            .list_ordered(&root, phase, false)
+            .map_err(&root_error)?;
         if phase == Phase::Check && !entries.is_empty() {
             self.backend.check_writable(&root).map_err(&root_error)?;
         }
@@ -461,12 +645,26 @@ impl<B: Backend> Walk<'_, B> {
             next: 0,
             relists: 0,
             junk: false,
+            gated: false,
         }];
         // Each turn takes the deepest open directory and either deals with
         // its next entry or, when it has none left, removes it. An explicit
         // stack rather than recursion keeps a deep tree off the call stack.
         while let Some(mut frame) = stack.pop() {
             let step = if let Some(name) = frame.entries.get(frame.next).cloned() {
+                // Before the first describer of a directory is removed, the
+                // directory is listed again (see the module docs).
+                if phase == Phase::Remove
+                    && !frame.junk
+                    && !frame.gated
+                    && group(name.as_encoded_bytes()) == Group::Describer
+                {
+                    if let Err(error) = self.gate(&mut frame) {
+                        return Err(Self::interrupted(phase, error, outcome));
+                    }
+                    stack.push(frame);
+                    continue;
+                }
                 frame.next += 1;
                 let visited = self.visit(&frame, &name, phase, &mut outcome);
                 if visited.is_ok() {
@@ -534,11 +732,28 @@ fn open_target<B: Backend>(
         });
     }
     // A directory listed as unsafe (a volume's .Trashes) is never removed,
-    // even when it is the target itself.
-    if let NameVerdict::Unsafe(rule) = classify_directory_bytes(target.name.as_encoded_bytes()) {
+    // even when it is the target itself, however its name is spelled.
+    if let Some(rule) = unsafe_directory_named(target.name.as_encoded_bytes()) {
         return Err(JetsamError::ContainsNonJunk {
             path: path.to_path_buf(),
             reason: NonJunkReason::Unsafe(rule),
+        });
+    }
+    // Nor is anything inside one: the folders of a volume's Trash hold
+    // files that people may still restore. The parent's canonical path
+    // names every directory above the target, links resolved; if it cannot
+    // be had, the path as given is the best there is.
+    let ancestors = fs::canonicalize(&target.parent).unwrap_or_else(|_| target.parent.clone());
+    let enclosing = ancestors
+        .components()
+        .find_map(|component| match component {
+            Component::Normal(name) => unsafe_directory_named(name.as_encoded_bytes()),
+            _ => None,
+        });
+    if let Some(rule) = enclosing {
+        return Err(JetsamError::ContainsNonJunk {
+            path: path.to_path_buf(),
+            reason: NonJunkReason::InsideUnsafe(rule),
         });
     }
     // A target on another device than its parent is a mount point: rmdir
@@ -556,26 +771,40 @@ fn open_target<B: Backend>(
     Ok((parent, parent_meta, root_meta))
 }
 
-/// Opens the target directory itself, never following a symbolic link.
+/// Opens the target directory itself, never following a symbolic link,
+/// and reads the status of what was opened.
 ///
 /// Called once per phase: between the phases the target could have been
 /// replaced, and opening it again (still without following links) makes
 /// phase 2 work on whatever directory is there now, re-checking all of it.
+/// A file system mounted on the target (seen only in the status of what
+/// was opened) is refused before anything on it is touched: rmdir would
+/// fail (EBUSY) once its contents were gone.
 fn open_root<B: Backend>(
     backend: &B,
     path: &Path,
     parent: &B::Dir,
+    parent_meta: &Meta,
     target: &Target,
-) -> Result<B::Dir> {
-    backend
+) -> Result<(B::Dir, Meta)> {
+    let io_error = |source: io::Error| JetsamError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let root = backend
         .open_dir_at(parent, &target.name)
         .map_err(|cause| match cause.kind() {
             io::ErrorKind::NotFound => JetsamError::NotFound(path.to_path_buf()),
-            _ => JetsamError::Io {
-                path: path.to_path_buf(),
-                source: cause,
-            },
-        })
+            _ => io_error(cause),
+        })?;
+    let opened = backend.stat_dir(&root).map_err(io_error)?;
+    if crosses(parent_meta, &opened) {
+        return Err(io_error(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "it is the mount point of another file system",
+        )));
+    }
+    Ok((root, opened))
 }
 
 /// Checks the tree at `path` and, if `remove` is set, removes it.
@@ -607,21 +836,27 @@ pub(crate) fn run<B: Backend>(
     if let Some(reason) = removal_blocker(&parent_meta, &root_meta, walk.euid) {
         return Err(blocked(path.to_path_buf(), reason));
     }
-    let root = open_root(backend, path, &parent, &target)?;
-    let planned = walk.walk(&parent, root, root_meta, &target.name, Phase::Check)?;
+    deletion_denied(path, backend.check_deletable(&parent, &target.name))?;
+    let (root, opened) = open_root(backend, path, &parent, &parent_meta, &target)?;
+    // The directory opened must be the one examined: a directory put in its
+    // place in between is refused, not judged by a name that is not its own.
+    if different_devices(root_meta.inode, opened.inode) {
+        return Err(JetsamError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::other("it was replaced while it was being examined"),
+        });
+    }
+    let planned = walk.walk(&parent, root, opened, &target.name, Phase::Check)?;
     // check_removable stops here: the counts are what would be removed.
     if !remove {
         return Ok(planned);
     }
 
     // Phase 2: open the directory again (it must still be a directory and
-    // not a link) and remove, checking every entry again.
-    let root = open_root(backend, path, &parent, &target)?;
-    let root_meta = backend.stat_dir(&root).map_err(|cause| JetsamError::Io {
-        path: path.to_path_buf(),
-        source: cause,
-    })?;
-    walk.walk(&parent, root, root_meta, &target.name, Phase::Remove)
+    // not a link, on the parent's file system) and remove, checking every
+    // entry again; whatever directory is there now is checked as it goes.
+    let (root, opened) = open_root(backend, path, &parent, &parent_meta, &target)?;
+    walk.walk(&parent, root, opened, &target.name, Phase::Remove)
 }
 
 #[cfg(test)]

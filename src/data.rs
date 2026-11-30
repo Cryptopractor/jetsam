@@ -209,6 +209,11 @@ pub struct Rule {
     /// the file that a matching file accompanies (always `false` for rules
     /// that are not patterns).
     pub companion: bool,
+    /// Whether the rule names a describer: a file or directory that holds
+    /// metadata about the other entries of its folder (the `.DS_Store` of
+    /// the Finder), and so is junk only once every other entry of its folder
+    /// is gone or junk (always `false` for extensions and patterns).
+    pub describer: bool,
     /// Why the rule exists and, for a rule that is not safe, why not.
     pub note: Option<&'static str>,
 }
@@ -491,10 +496,17 @@ mod tests {
     /// The canonical decisions that the whole design rests on hold.
     #[test]
     fn canonical_decisions_hold() {
-        assert!(find_extension("tmp").expect("listed").safe);
+        // "tmp" can be the only copy of a document after a crash; "temp"
+        // has never been shown to be.
+        assert!(!find_extension("tmp").expect("listed").safe);
+        assert!(find_extension("temp").expect("listed").safe);
         assert!(!find_extension("lock").expect("listed").safe);
         assert!(!find_extension("db-wal").expect("listed").safe);
         assert!(find_filename(".DS_Store").expect("listed").safe);
+        assert!(find_filename(".DS_Store").expect("listed").describer);
+        assert!(find_directory(".AppleDouble").expect("listed").describer);
+        assert!(find_directory("@eaDir").expect("listed").describer);
+        assert!(!find_filename("Thumbs.db").expect("listed").describer);
         assert!(find_filename("Thumbs.db").expect("listed").safe);
         assert!(find_filename(".directory").expect("listed").safe);
         assert!(find_directory(".AppleDouble").expect("listed").safe);

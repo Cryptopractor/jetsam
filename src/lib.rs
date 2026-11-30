@@ -36,7 +36,9 @@
 //! ```
 //! use jetsam::{classify_name, is_junk_name, NameVerdict};
 //!
-//! assert!(is_junk_name("~download.tmp"));
+//! assert!(is_junk_name("setup.exe.crdownload"));
+//! // After a crash, a .tmp file can be the only copy of a Word document.
+//! assert!(!is_junk_name("~WRD0001.tmp"));
 //! assert!(is_junk_name("Thumbs.db"));
 //! // Lock files are listed, but never safe: Cargo.lock is not junk.
 //! assert!(matches!(classify_name("Cargo.lock"), NameVerdict::Unsafe(_)));
@@ -95,6 +97,7 @@ pub mod cli;
 pub mod data;
 mod error;
 mod is_junk;
+mod matching;
 mod remove_empty;
 
 /// The schema of the data files, shared with the build script; compiled

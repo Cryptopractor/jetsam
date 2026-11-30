@@ -277,6 +277,10 @@ pub fn explain(verdict: NameVerdict) -> String {
             rule,
             "kept while the file it accompanies is there and is not junk",
         ),
+        NameVerdict::Describer(rule) => (
+            rule,
+            "kept while its folder holds something it describes that is not junk",
+        ),
     };
     match rule.note {
         Some(note) => format!("{rule}, {}, {safety}: {note}", rule.category),
@@ -416,9 +420,9 @@ mod tests {
     #[test]
     fn verdicts_are_explained() {
         assert_eq!(explain(NameVerdict::Unlisted), "no rule matches this name");
-        let junk = explain(classify_name("a.tmp"));
+        let junk = explain(classify_name("a.temp"));
         assert!(
-            junk.starts_with("extension \"tmp\", temp, safe to delete: "),
+            junk.starts_with("extension \"temp\", temp, safe to delete: "),
             "{junk}"
         );
         let unsafe_rule = explain(classify_name("Cargo.lock"));
@@ -426,12 +430,19 @@ mod tests {
             unsafe_rule.starts_with("extension \"lock\", lock, not safe to delete: "),
             "{unsafe_rule}"
         );
-        let mut rule = *classify_name("a.tmp").rule().expect("a rule");
+        let mut rule = *classify_name("a.temp").rule().expect("a rule");
         rule.note = None;
         let leaked: &'static crate::data::Rule = Box::leak(Box::new(rule));
         assert_eq!(
             explain(NameVerdict::Junk(leaked)),
-            "extension \"tmp\", temp, safe to delete"
+            "extension \"temp\", temp, safe to delete"
+        );
+        let describer = explain(classify_name(".DS_Store"));
+        assert!(
+            describer.starts_with(
+                "file name \".DS_Store\", os-metadata, kept while its folder holds something it describes that is not junk: "
+            ),
+            "{describer}"
         );
     }
 

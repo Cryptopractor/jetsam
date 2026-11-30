@@ -83,6 +83,9 @@ struct FileCase {
 struct TreeCase {
     /// What the case shows.
     description: String,
+    /// The path of the directory to remove, relative to a fresh folder
+    /// ("t" when absent); the folders above it are created first.
+    target: Option<String>,
     /// The tree: names ending in "/" are directories, others empty files.
     entries: Vec<String>,
     /// Whether the removal is recursive.
@@ -119,7 +122,7 @@ struct Conformance {
 fn load() -> Conformance {
     let conformance: Conformance = toml::from_str(include_str!("../data/conformance.toml"))
         .expect("the conformance file parses");
-    assert_eq!(conformance.meta.schema, 2);
+    assert_eq!(conformance.meta.schema, 3);
     assert_eq!(conformance.meta.kind, "conformance");
     conformance
 }
@@ -130,7 +133,12 @@ fn verdict_name(verdict: NameVerdict) -> &'static str {
         NameVerdict::Junk(_) => "junk",
         NameVerdict::Unsafe(_) => "unsafe",
         NameVerdict::Companion(_) => "companion",
+        NameVerdict::Describer(_) => "describer",
         NameVerdict::Unlisted => "unlisted",
+        // NameVerdict may grow; a new verdict must be added to the
+        // conformance vocabulary before a case can expect it.
+        #[allow(unreachable_patterns)]
+        _ => "unknown",
     }
 }
 
@@ -243,6 +251,8 @@ fn reason_name(reason: NonJunkReason) -> &'static str {
         NonJunkReason::NotRegular(_) => "not-regular",
         NonJunkReason::Subdirectory => "subdirectory",
         NonJunkReason::MountPoint => "mount-point",
+        NonJunkReason::Accompanies(_) => "accompanies",
+        NonJunkReason::InsideUnsafe(_) => "inside-unsafe",
         // NonJunkReason is non-exhaustive; a new reason must be added to the
         // conformance vocabulary before a case can expect it.
         _ => "unknown",
@@ -252,8 +262,10 @@ fn reason_name(reason: NonJunkReason) -> &'static str {
 /// Runs one tree case, returning a description of any mismatch.
 fn run_tree_case(case: &TreeCase) -> Option<String> {
     let guard = tempfile::tempdir().expect("a temporary directory");
-    let root = guard.path().join("t");
-    fs::create_dir(&root).expect("create the tree root");
+    let root = guard
+        .path()
+        .join(Path::new(case.target.as_deref().unwrap_or("t")));
+    fs::create_dir_all(&root).expect("create the tree root");
     build(&root, &case.entries);
     let result = remove_empty_dir(&root, case.recursive);
     let actual = match &result {

@@ -66,12 +66,12 @@ fn empty_directory_is_removed() {
     assert!(!root.exists());
 }
 
-/// Brief: a directory holding only `.tmp` files is removed.
+/// Brief: a directory holding only `.temp` files is removed.
 #[test]
-fn tmp_files_only_is_removed() {
+fn temp_files_only_is_removed() {
     let (_guard, root) = fresh();
-    // Extensions match in any ASCII case: b.TMP is as much junk as a.tmp.
-    files(&root, &["a.tmp", "b.TMP", "c.tmp"]);
+    // Extensions match in any ASCII case: b.TEMP is as much junk as a.temp.
+    files(&root, &["a.temp", "b.TEMP", "c.temp"]);
     assert_eq!(
         remove_empty_dir(&root, false)
             .expect("removed")
@@ -87,7 +87,7 @@ fn python_file_blocks_removal() {
     let (_guard, root) = fresh();
     // One junk file beside the offender: the refusal must leave it in place,
     // because nothing is removed unless everything can be.
-    files(&root, &["a.tmp", "script.py"]);
+    files(&root, &["a.temp", "script.py"]);
     match remove_empty_dir(&root, false) {
         Err(JetsamError::ContainsNonJunk { path, reason }) => {
             assert_eq!(path, root.join("script.py"));
@@ -95,7 +95,7 @@ fn python_file_blocks_removal() {
         }
         other => panic!("unexpected {other:?}"),
     }
-    assert!(root.join("a.tmp").exists() && root.join("script.py").exists());
+    assert!(root.join("a.temp").exists() && root.join("script.py").exists());
 }
 
 /// Brief: a nested tree of junk is removed recursively.
@@ -104,7 +104,7 @@ fn nested_junk_is_removed_recursively() {
     let (_guard, root) = fresh();
     fs::create_dir_all(root.join("a/b")).expect("create directories");
     // Three levels, each with one junk file: three directories, three files.
-    files(&root, &["x.tmp", "a/.DS_Store", "a/b/Thumbs.db"]);
+    files(&root, &["x.temp", "a/.DS_Store", "a/b/Thumbs.db"]);
     let outcome = remove_empty_dir(&root, true).expect("removed");
     assert_eq!((outcome.directories_removed, outcome.files_removed), (3, 3));
     assert!(!root.exists());
@@ -117,8 +117,8 @@ fn nested_non_junk_removes_nothing() {
     let (_guard, root) = fresh();
     fs::create_dir_all(root.join("a/b")).expect("create directories");
     // The offender is two levels down. The whole tree is checked before
-    // anything is removed, so even x.tmp at the top must survive.
-    files(&root, &["x.tmp", "a/.DS_Store", "a/b/notes.txt"]);
+    // anything is removed, so even x.temp at the top must survive.
+    files(&root, &["x.temp", "a/.DS_Store", "a/b/notes.txt"]);
     assert!(matches!(
         remove_empty_dir(&root, true),
         Err(JetsamError::ContainsNonJunk {
@@ -126,7 +126,7 @@ fn nested_non_junk_removes_nothing() {
             ..
         })
     ));
-    for name in ["x.tmp", "a/.DS_Store", "a/b/notes.txt"] {
+    for name in ["x.temp", "a/.DS_Store", "a/b/notes.txt"] {
         assert!(root.join(name).exists(), "{name} must survive");
     }
 }
@@ -162,10 +162,10 @@ fn missing_path_is_not_found() {
 #[test]
 fn file_is_not_a_directory() {
     let (_guard, root) = fresh();
-    files(&root, &["a.tmp"]);
+    files(&root, &["a.temp"]);
     assert!(matches!(
         // A regular file, however junk its name, is not a directory to remove.
-        remove_empty_dir(root.join("a.tmp"), false),
+        remove_empty_dir(root.join("a.temp"), false),
         Err(JetsamError::NotADirectory {
             kind: FileKind::RegularFile,
             ..
@@ -194,12 +194,12 @@ fn unsafe_junk_blocks_removal() {
 fn check_changes_nothing() {
     let (_guard, root) = fresh();
     fs::create_dir(root.join("a")).expect("create a directory");
-    files(&root, &["x.tmp", "a/y.tmp"]);
+    files(&root, &["x.temp", "a/y.temp"]);
     // The counts are those a removal would report, and nothing changes; the
     // same tree without recursion is refused, because of the subdirectory.
     let outcome = check_removable(&root, true).expect("removable");
     assert_eq!(outcome.to_string(), "2 directories, 2 files");
-    assert!(root.join("a/y.tmp").exists());
+    assert!(root.join("a/y.temp").exists());
     assert!(matches!(
         check_removable(&root, false),
         Err(JetsamError::ContainsNonJunk { .. })
@@ -250,9 +250,9 @@ mod unix {
     #[test]
     fn link_inside_tree_blocks_removal() {
         let (guard, root) = fresh();
-        let outside = guard.path().join("outside.tmp");
+        let outside = guard.path().join("outside.temp");
         fs::write(&outside, b"").expect("create a file");
-        symlink(&outside, root.join("link.tmp")).expect("create a link");
+        symlink(&outside, root.join("link.temp")).expect("create a link");
         assert!(matches!(
             remove_empty_dir(&root, true),
             Err(JetsamError::ContainsNonJunk {

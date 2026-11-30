@@ -58,6 +58,13 @@ pub enum NonJunkReason {
     /// A directory on another file system, which a removal never enters
     /// (junk directory or not).
     MountPoint,
+    /// A companion (`._NAME`) whose file is there and is not junk: it
+    /// arrived after the tree was checked, and the companion holds its
+    /// metadata, so it stays.
+    Accompanies(&'static Rule),
+    /// The directory to remove lies inside a directory whose name a rule
+    /// lists as not safe (a volume's `.Trashes`).
+    InsideUnsafe(&'static Rule),
 }
 
 impl fmt::Display for NonJunkReason {
@@ -91,6 +98,20 @@ impl fmt::Display for NonJunkReason {
             }
             Self::MountPoint => formatter
                 .write_str("it is the mount point of another file system, which is never crossed"),
+            Self::Accompanies(rule) => write!(
+                formatter,
+                "{rule} makes it the companion of a file that is there and is not junk, whose metadata it holds"
+            ),
+            Self::InsideUnsafe(rule) => match rule.note {
+                Some(note) => write!(
+                    formatter,
+                    "it lies inside a directory that {rule} lists as not safe to delete: {note}"
+                ),
+                None => write!(
+                    formatter,
+                    "it lies inside a directory that {rule} lists as not safe to delete"
+                ),
+            },
         }
     }
 }

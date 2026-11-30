@@ -33,9 +33,9 @@
 //! The Python package enforces the same rules in `junk_cleaner._data`, and
 //! the two implementations are kept in step by the shared conformance tests.
 //!
-//! # Schema, version 2
+//! # Schema, version 3
 //!
-//! Both data files start with a `[meta]` table holding `schema = 2` and a
+//! Both data files start with a `[meta]` table holding `schema = 3` and a
 //! `kind` naming the file (`"extensions"` or `"filenames"`), so that a file
 //! of one kind can never be read as the other, and a file written for
 //! another version of the schema is refused rather than misread.
@@ -64,21 +64,37 @@
 //!   accompanies (the `AppleDouble` files `._NAME` of macOS are the
 //!   example), which decides whether the companion is junk.
 //!
-//! The other keys of every table are as for extensions.
+//! An `[[entry]]` and a `[[directory]]` also carry the required boolean
+//! `describer`: a describer holds metadata about the other entries of its
+//! folder (the `.DS_Store` of the Finder, the `.AppleDouble` folder of
+//! Netatalk), so it is junk only once every other entry of its folder is
+//! gone or junk. The other keys of every table are as for extensions.
+//!
+//! Beyond each table, two rules bind the data as a whole:
+//!
+//! - a companion pattern and a describer must be safe (an unsafe one is
+//!   never junk, so the flag could only mislead);
+//! - a safe exact file name may not be matched by an unsafe pattern or an
+//!   unsafe extension: an exact name decides alone, so such a pair would
+//!   silently make junk of a name that another rule calls unsafe.
 //!
 //! # Version history
 //!
 //! - **1** (jetsam 0.1.0): extensions, exact file names and patterns.
 //! - **2** (jetsam 0.2.0): adds `[[directory]]` tables and the required
 //!   `companion` key of patterns.
+//! - **3** (jetsam 0.3.0): adds the required `describer` key of exact file
+//!   names and directory names, and the checks across tables.
 
 use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::Deserialize;
 
+use crate::matching::{extension, glob_matches};
+
 /// The only schema version this code understands.
-pub(crate) const SCHEMA_VERSION: i64 = 2;
+pub(crate) const SCHEMA_VERSION: i64 = 3;
 
 /// The categories an entry may name, in the order of the documentation.
 pub(crate) const CATEGORIES: [&str; 8] = [
@@ -138,6 +154,10 @@ pub(crate) struct Record {
     /// Whether the rule is a companion pattern (always `false` for every
     /// other kind of rule).
     pub(crate) companion: bool,
+    /// Whether the rule names a describer, which holds metadata about the
+    /// other entries of its folder (always `false` for extensions and
+    /// patterns).
+    pub(crate) describer: bool,
     /// Why the rule exists, and, for an unsafe rule, why it is unsafe.
     pub(crate) note: Option<String>,
 }
@@ -191,6 +211,9 @@ struct RawName {
     category: String,
     /// Whether deletion is safe.
     safe: bool,
+    /// Whether the file or directory describes the other entries of its
+    /// folder. Required, like `safe`, because it changes what a match means.
+    describer: bool,
     /// The optional note.
     note: Option<String>,
 }
@@ -438,6 +461,7 @@ impl From<RawExtension> for Record {
             category: raw.category,
             safe: raw.safe,
             companion: false,
+            describer: false,
             note: raw.note,
         }
     }
@@ -450,6 +474,7 @@ impl From<RawName> for Record {
             category: raw.category,
             safe: raw.safe,
             companion: false,
+            describer: raw.describer,
             note: raw.note,
         }
     }
@@ -462,9 +487,28 @@ impl From<RawPattern> for Record {
             category: raw.category,
             safe: raw.safe,
             companion: raw.companion,
+            describer: false,
             note: raw.note,
         }
     }
+}
+
+/// Checks the flags that change what a match means: a companion or a
+/// describer is junk only under a condition, which means nothing for a rule
+/// that is never junk, so both must be safe.
+pub(crate) fn check_flags(safe: bool, companion: bool, describer: bool) -> Result<(), String> {
+    if companion && !safe {
+        return Err(
+            "a companion pattern must be safe; an unsafe one is never junk, so drop the companion flag".to_owned(),
+        );
+    }
+    if describer && !safe {
+        return Err(
+            "a describer must be safe; an unsafe one is never junk, so drop the describer flag"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 /// The check that the key of one kind of rule must pass.
@@ -517,6 +561,7 @@ fn validate_record(
     };
     check_key(&raw).map_err(place)?;
     check_common(&raw.category, raw.safe, raw.note.as_deref()).map_err(place)?;
+    check_flags(raw.safe, raw.companion, raw.describer).map_err(place)?;
     Ok(raw)
 }
 
@@ -596,10 +641,60 @@ pub(crate) fn parse_filenames(file: &str, text: &str) -> Result<FilenameTables, 
     })
 }
 
+/// Rejects a safe exact file name that an unsafe pattern or an unsafe
+/// extension also matches.
+///
+/// An exact name decides on its own, so such a pair would make junk of a
+/// name that another rule calls unsafe, and nothing at run time would show
+/// it. `extensions` must be sorted bytewise, as [`parse_extensions`]
+/// returns them.
+pub(crate) fn check_shadowing(
+    file: &str,
+    names: &[Record],
+    patterns: &[Record],
+    extensions: &[Record],
+) -> Result<(), SchemaError> {
+    for name in names.iter().filter(|record| record.safe) {
+        let bytes = name.key.as_bytes();
+        let pattern = patterns
+            .iter()
+            .find(|pattern| !pattern.safe && glob_matches(pattern.key.as_bytes(), bytes));
+        // Extensions are listed in lower case and matched without regard to
+        // ASCII case, so the name's extension is folded before the lookup.
+        let extension = extension(bytes).and_then(|ext| {
+            let folded = ext.to_ascii_lowercase();
+            extensions
+                .binary_search_by(|record| record.key.as_bytes().cmp(&folded))
+                .ok()
+                .map(|index| &extensions[index])
+                .filter(|record| !record.safe)
+        });
+        let shadowed = pattern
+            .map(|record| ("pattern", record))
+            .or_else(|| extension.map(|record| ("extension", record)));
+        if let Some((kind, record)) = shadowed {
+            return Err(error(
+                file,
+                format!(
+                    "[[entry]] {:?} is safe, but the unsafe {kind} {:?} also matches it; an exact name decides alone, so it would silently override that rule: mark the name unsafe, or remove it",
+                    name.key, record.key
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Parses and validates both data files.
 pub(crate) fn parse(extensions_text: &str, filenames_text: &str) -> Result<Tables, SchemaError> {
     let extensions = parse_extensions("data/extensions.toml", extensions_text)?;
     let filenames = parse_filenames("data/filenames.toml", filenames_text)?;
+    check_shadowing(
+        "data/filenames.toml",
+        &filenames.names,
+        &filenames.patterns,
+        &extensions,
+    )?;
     Ok(Tables {
         extensions,
         filenames: filenames.names,
@@ -642,11 +737,12 @@ fn render_table(output: &mut String, name: &str, kind: &str, doc: &str, records:
             .map_or_else(|| "None".to_owned(), |text| format!("Some({text:?})"));
         let _ = writeln!(
             output,
-            "    Rule {{ kind: RuleKind::{kind}, key: {:?}, category: Category::{}, safe: {}, companion: {}, note: {note} }},",
+            "    Rule {{ kind: RuleKind::{kind}, key: {:?}, category: Category::{}, safe: {}, companion: {}, describer: {}, note: {note} }},",
             record.key,
             category_variant(&record.category),
             record.safe,
             record.companion,
+            record.describer,
         );
     }
     let _ = writeln!(output, "];");
@@ -714,12 +810,12 @@ mod tests {
 
     /// A minimal, valid extensions file with the given entries appended.
     fn extensions_file(entries: &str) -> String {
-        format!("[meta]\nschema = 2\nkind = \"extensions\"\n{entries}")
+        format!("[meta]\nschema = 3\nkind = \"extensions\"\n{entries}")
     }
 
     /// A minimal, valid filenames file with the given tables appended.
     fn filenames_file(tables: &str) -> String {
-        format!("[meta]\nschema = 2\nkind = \"filenames\"\n{tables}")
+        format!("[meta]\nschema = 3\nkind = \"filenames\"\n{tables}")
     }
 
     /// Parses an extensions file and returns the error message, which the
@@ -789,10 +885,10 @@ mod tests {
     }
 
     /// The schema version and the kind of the file are both enforced; the
-    /// version 1 files of jetsam 0.1.0 are refused.
+    /// files of jetsam 0.1.0 and 0.2.0 (versions 1 and 2) are refused.
     #[test]
     fn meta_is_enforced() {
-        for schema in [1, 3] {
+        for schema in [1, 2, 4] {
             let text = format!("[meta]\nschema = {schema}\nkind = \"extensions\"\n");
             let message = parse_extensions("x.toml", &text)
                 .expect_err("rejected")
@@ -802,7 +898,7 @@ mod tests {
                 "{message}"
             );
         }
-        let wrong_kind = parse_extensions("x.toml", "[meta]\nschema = 2\nkind = \"filenames\"\n")
+        let wrong_kind = parse_extensions("x.toml", "[meta]\nschema = 3\nkind = \"filenames\"\n")
             .expect_err("rejected")
             .to_string();
         assert!(
@@ -833,6 +929,96 @@ mod tests {
         assert!(message.contains("companion"), "{message}");
     }
 
+    /// `describer` has no default: an exact name without it is refused, as a
+    /// file name and as a directory name.
+    #[test]
+    fn describer_is_required() {
+        for table in ["entry", "directory"] {
+            let message = filenames_error(&format!(
+                "[[{table}]]\nname = \"a\"\ncategory = \"temp\"\nsafe = true\n"
+            ));
+            assert!(message.contains("describer"), "{message}");
+        }
+        let tables = parse_filenames(
+            "f.toml",
+            &filenames_file(
+                "[[entry]]\nname = \".DS_Store\"\ncategory = \"os-metadata\"\nsafe = true\ndescriber = true\n",
+            ),
+        )
+        .expect("valid");
+        assert!(tables.names[0].describer);
+        assert!(!tables.names[0].companion);
+    }
+
+    /// A companion pattern and a describer must be safe: an unsafe one is
+    /// never junk, so its flag could only mislead.
+    #[test]
+    fn conditional_rules_must_be_safe() {
+        assert_eq!(check_flags(true, true, false), Ok(()));
+        assert_eq!(check_flags(true, false, true), Ok(()));
+        assert_eq!(check_flags(false, false, false), Ok(()));
+        let message = filenames_error(
+            "[[pattern]]\nglob = \"._*\"\ncategory = \"os-metadata\"\nsafe = false\ncompanion = true\nnote = \"Why.\"\n",
+        );
+        assert!(
+            message.contains("a companion pattern must be safe"),
+            "{message}"
+        );
+        let message = filenames_error(
+            "[[directory]]\nname = \"x\"\ncategory = \"cache\"\nsafe = false\ndescriber = true\nnote = \"Why.\"\n",
+        );
+        assert!(message.contains("a describer must be safe"), "{message}");
+    }
+
+    /// A safe exact file name that an unsafe pattern or an unsafe extension
+    /// also matches is refused; a safe one beside them, or an unsafe exact
+    /// name, is not.
+    #[test]
+    fn shadowing_is_rejected() {
+        let record = |key: &str, safe: bool| Record {
+            key: key.to_owned(),
+            category: "temp".to_owned(),
+            safe,
+            companion: false,
+            describer: false,
+            note: (!safe).then(|| "Why.".to_owned()),
+        };
+        let extensions = [record("lock", false), record("temp", true)];
+        let patterns = [record("~$*", false), record("._*", true)];
+        let message = check_shadowing("f.toml", &[record("x.LOCK", true)], &patterns, &extensions)
+            .expect_err("rejected")
+            .to_string();
+        assert!(
+            message.contains("the unsafe extension \"lock\""),
+            "{message}"
+        );
+        let message = check_shadowing("f.toml", &[record("~$x", true)], &patterns, &extensions)
+            .expect_err("rejected")
+            .to_string();
+        assert!(message.contains("the unsafe pattern \"~$*\""), "{message}");
+        for name in ["x.temp", "._x", "plain"] {
+            assert_eq!(
+                check_shadowing("f.toml", &[record(name, true)], &patterns, &extensions),
+                Ok(()),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            check_shadowing("f.toml", &[record("x.lock", false)], &patterns, &extensions),
+            Ok(())
+        );
+        // parse runs the check over both files.
+        let filenames = "[meta]\nschema = 3\nkind = \"filenames\"\n[[entry]]\nname = \"Cargo.lock\"\ncategory = \"lock\"\nsafe = true\ndescriber = false\n";
+        let extensions = "[meta]\nschema = 3\nkind = \"extensions\"\n[[entry]]\next = \"lock\"\ncategory = \"lock\"\nsafe = false\nnote = \"Why.\"\n";
+        let message = parse(extensions, filenames)
+            .expect_err("rejected")
+            .to_string();
+        assert!(
+            message.starts_with("data/filenames.toml: [[entry]] \"Cargo.lock\" is safe"),
+            "{message}"
+        );
+    }
+
     /// Unknown keys, such as a misspelt `safe`, are errors.
     #[test]
     fn unknown_keys_are_rejected() {
@@ -846,7 +1032,7 @@ mod tests {
         assert!(top.contains("extra"), "{top}");
         // A companion flag on an exact name is unknown there.
         let message = filenames_error(
-            "[[entry]]\nname = \"a\"\ncategory = \"temp\"\nsafe = true\ncompanion = true\n",
+            "[[entry]]\nname = \"a\"\ncategory = \"temp\"\nsafe = true\ndescriber = false\ncompanion = true\n",
         );
         assert!(message.contains("companion"), "{message}");
     }
@@ -1010,11 +1196,13 @@ mod tests {
             message.starts_with("f.toml: [[pattern]] number 1 (\"x\"): "),
             "{message}"
         );
-        let message =
-            filenames_error("[[entry]]\nname = \"..\"\ncategory = \"lock\"\nsafe = true\n");
+        let message = filenames_error(
+            "[[entry]]\nname = \"..\"\ncategory = \"lock\"\nsafe = true\ndescriber = false\n",
+        );
         assert!(message.contains("[[entry]] number 1"), "{message}");
-        let message =
-            filenames_error("[[directory]]\nname = \"a/b\"\ncategory = \"cache\"\nsafe = true\n");
+        let message = filenames_error(
+            "[[directory]]\nname = \"a/b\"\ncategory = \"cache\"\nsafe = true\ndescriber = false\n",
+        );
         assert!(message.contains("[[directory]] number 1"), "{message}");
     }
 
@@ -1025,7 +1213,9 @@ mod tests {
         let message = extensions_error(&format!("{entry}{entry}"));
         assert!(message.contains("occurs more than once"), "{message}");
         for table in ["entry", "directory"] {
-            let entry = format!("[[{table}]]\nname = \"a\"\ncategory = \"temp\"\nsafe = true\n");
+            let entry = format!(
+                "[[{table}]]\nname = \"a\"\ncategory = \"temp\"\nsafe = true\ndescriber = false\n"
+            );
             let message = filenames_error(&format!("{entry}{entry}"));
             assert!(
                 message.contains(&format!("[[{table}]] \"a\" occurs more than once")),
@@ -1046,10 +1236,10 @@ mod tests {
         let tables = parse_filenames(
             "f.toml",
             &filenames_file(
-                &("[[entry]]\nname = \"b\"\ncategory = \"cache\"\nsafe = true\n\
-                   [[entry]]\nname = \"B\"\ncategory = \"cache\"\nsafe = true\n\
-                   [[directory]]\nname = \"b\"\ncategory = \"cache\"\nsafe = true\n\
-                   [[directory]]\nname = \"@eaDir\"\ncategory = \"cache\"\nsafe = true\n"
+                &("[[entry]]\nname = \"b\"\ncategory = \"cache\"\nsafe = true\ndescriber = false\n\
+                   [[entry]]\nname = \"B\"\ncategory = \"cache\"\nsafe = true\ndescriber = false\n\
+                   [[directory]]\nname = \"b\"\ncategory = \"cache\"\nsafe = true\ndescriber = false\n\
+                   [[directory]]\nname = \"@eaDir\"\ncategory = \"cache\"\nsafe = true\ndescriber = false\n"
                     .to_owned()
                     + &pattern("zz*", false)
                     + &pattern("aa*", false)),

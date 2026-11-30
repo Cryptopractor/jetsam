@@ -70,6 +70,8 @@ enum Op {
     Rmdir,
     /// [`Backend::check_writable`].
     Writable,
+    /// [`Backend::check_deletable`].
+    Deletable,
 }
 
 /// Called before each operation with the operation and the name it
@@ -168,6 +170,11 @@ impl<B: Backend> Backend for Faulty<B> {
         self.inner.check_writable(dir)
     }
 
+    fn check_deletable(&self, dir: &B::Dir, name: &OsStr) -> io::Result<()> {
+        self.before(Op::Deletable, name)?;
+        self.inner.check_deletable(dir, name)
+    }
+
     fn effective_uid(&self) -> Option<u32> {
         self.inner.effective_uid()
     }
@@ -234,7 +241,7 @@ both_backends!(
 
 /// A directory of junk is removed, and the files are counted.
 fn junk_only<B: Backend>(backend: B) {
-    let (_guard, root) = tree(&["a.tmp", ".DS_Store", "Thumbs.db"]);
+    let (_guard, root) = tree(&["a.temp", ".DS_Store", "Thumbs.db"]);
     assert_eq!(
         counts(run(&backend, &root, false, true).expect("removed")),
         (1, 3)
@@ -248,12 +255,12 @@ both_backends!(
 
 /// Checking counts what would be removed and changes nothing.
 fn check_only<B: Backend>(backend: B) {
-    let (_guard, root) = tree(&["a/", "a/x.tmp", "b.tmp"]);
+    let (_guard, root) = tree(&["a/", "a/x.temp", "b.temp"]);
     assert_eq!(
         counts(run(&backend, &root, true, false).expect("checked")),
         (2, 2)
     );
-    assert!(root.join("a/x.tmp").exists() && root.join("b.tmp").exists());
+    assert!(root.join("a/x.temp").exists() && root.join("b.temp").exists());
 }
 both_backends!(
     /// A check changes nothing.
@@ -263,7 +270,7 @@ both_backends!(
 /// A file that is not junk, or junk that is not safe, blocks the removal
 /// and nothing is removed.
 fn refusals<B: Backend>(backend: B) {
-    let (_guard, root) = tree(&["a.tmp", "keep.py"]);
+    let (_guard, root) = tree(&["a.temp", "keep.py"]);
     match run(&backend, &root, false, true) {
         Err(JetsamError::ContainsNonJunk {
             path,
@@ -273,7 +280,7 @@ fn refusals<B: Backend>(backend: B) {
         }
         other => panic!("unexpected {other:?}"),
     }
-    assert!(root.join("a.tmp").exists(), "nothing may be removed");
+    assert!(root.join("a.temp").exists(), "nothing may be removed");
     let (_guard, root) = tree(&["Cargo.lock"]);
     assert!(matches!(
         run(&backend, &root, false, true),
@@ -304,7 +311,7 @@ both_backends!(
 
 /// A nested tree of junk is removed entirely.
 fn nested<B: Backend>(backend: B) {
-    let (_guard, root) = tree(&["a/", "a/b/", "a/b/x.tmp", "a/.DS_Store", "c.tmp", "d/"]);
+    let (_guard, root) = tree(&["a/", "a/b/", "a/b/x.temp", "a/.DS_Store", "c.temp", "d/"]);
     assert_eq!(
         counts(run(&backend, &root, true, true).expect("removed")),
         (4, 3)
@@ -319,14 +326,14 @@ both_backends!(
 /// The first offending entry is reported in bytewise, depth-first order,
 /// and nothing anywhere in the tree is removed.
 fn deep_refusal<B: Backend>(backend: B) {
-    let (_guard, root) = tree(&["a/", "a/z.py", "a/y.tmp", "b.py", ".DS_Store"]);
+    let (_guard, root) = tree(&["a/", "a/z.py", "a/y.temp", "b.py", ".DS_Store"]);
     match run(&backend, &root, true, true) {
         Err(JetsamError::ContainsNonJunk { path, .. }) => {
             assert_eq!(path, root.join("a").join("z.py"));
         }
         other => panic!("unexpected {other:?}"),
     }
-    assert!(root.join(".DS_Store").exists() && root.join("a/y.tmp").exists());
+    assert!(root.join(".DS_Store").exists() && root.join("a/y.temp").exists());
 }
 both_backends!(
     /// A deep refusal names the first offending entry and removes nothing.
@@ -335,9 +342,9 @@ both_backends!(
 
 /// The path must name a directory.
 fn bad_targets<B: Backend>(backend: B) {
-    let (_guard, root) = tree(&["file.tmp"]);
+    let (_guard, root) = tree(&["file.temp"]);
     assert!(matches!(
-        run(&backend, &root.join("file.tmp"), false, true),
+        run(&backend, &root.join("file.temp"), false, true),
         Err(JetsamError::NotADirectory {
             kind: FileKind::RegularFile,
             ..
@@ -352,7 +359,12 @@ fn bad_targets<B: Backend>(backend: B) {
         Err(JetsamError::NotFound(_))
     ));
     assert!(matches!(
-        run(&backend, &root.join("file.tmp").join("deeper"), false, true),
+        run(
+            &backend,
+            &root.join("file.temp").join("deeper"),
+            false,
+            true
+        ),
         Err(JetsamError::NotFound(_))
     ));
 }
@@ -363,7 +375,7 @@ both_backends!(
 
 /// A path ending in ".." removes the directory it names.
 fn dot_dot<B: Backend>(backend: B) {
-    let (_guard, root) = tree(&["x/", "x/a.tmp"]);
+    let (_guard, root) = tree(&["x/", "x/a.temp"]);
     let outcome = run(&backend, &root.join("x").join(".."), true, true).expect("removed");
     assert_eq!(counts(outcome), (2, 1));
     assert!(!root.exists());
@@ -382,7 +394,7 @@ fn deep_tree<B: Backend>(backend: B) {
     for _ in 0..64 {
         path.push("d");
         fs::create_dir(&path).expect("create a level");
-        fs::write(path.join("x.tmp"), b"").expect("create a file");
+        fs::write(path.join("x.temp"), b"").expect("create a file");
     }
     assert_eq!(
         counts(run(&backend, &root, true, true).expect("removed")),
@@ -396,12 +408,12 @@ both_backends!(
 
 /// Entries that vanish between listing and examination are skipped.
 fn vanishing<B: Backend>(backend: B) {
-    let (_guard, root) = tree(&["a.tmp", "gone.tmp", "sub/"]);
-    let (file, dir) = (root.join("gone.tmp"), root.join("sub"));
+    let (_guard, root) = tree(&["a.temp", "gone.temp", "sub/"]);
+    let (file, dir) = (root.join("gone.temp"), root.join("sub"));
     let backend = Faulty::new(backend).on(move |op, name| {
-        // Another process removes gone.tmp, and then sub, just before this
+        // Another process removes gone.temp, and then sub, just before this
         // process looks at them: both must be skipped, not reported.
-        if op == Op::StatAt && name == "gone.tmp" {
+        if op == Op::StatAt && name == "gone.temp" {
             let _ = fs::remove_file(&file);
         }
         if op == Op::OpenDirAt && name == "sub" {
@@ -422,12 +434,12 @@ both_backends!(
 /// Files and directories removed by someone else during the removal are
 /// not counted and do not stop it.
 fn removed_meanwhile<B: Backend>(backend: B) {
-    let (_guard, root) = tree(&["a.tmp", "b.tmp"]);
-    let (file, top) = (root.join("b.tmp"), root.clone());
+    let (_guard, root) = tree(&["a.temp", "b.temp"]);
+    let (file, top) = (root.join("b.temp"), root.clone());
     let backend = Faulty::new(backend).on(move |op, name| {
-        // Another process removes b.tmp, and then the target itself, just before
+        // Another process removes b.temp, and then the target itself, just before
         // this process does: neither is counted, and neither is an error.
-        if op == Op::Unlink && name == "b.tmp" {
+        if op == Op::Unlink && name == "b.temp" {
             let _ = fs::remove_file(&file);
         }
         if op == Op::Rmdir && name == "t" {
@@ -449,7 +461,7 @@ both_backends!(
 /// anything else that appears stops the removal.
 fn appearing<B: Backend>(backend: B) {
     // Junk appears: the directory is listed again and the newcomer removed.
-    let (_guard, root) = tree(&["a.tmp"]);
+    let (_guard, root) = tree(&["a.temp"]);
     let newcomer = root.join(".DS_Store");
     let mut staged = false;
     let racing = Faulty::new(backend).on(move |op, name| {
@@ -465,7 +477,7 @@ fn appearing<B: Backend>(backend: B) {
     );
 
     // A file that is not junk appears after junk was removed.
-    let (_guard, root) = tree(&["a.tmp"]);
+    let (_guard, root) = tree(&["a.temp"]);
     let newcomer = root.join("new.py");
     let racing = Faulty::new(racing.inner).on(move |op, name| {
         if op == Op::Rmdir && name == "t" {
@@ -504,7 +516,7 @@ both_backends!(
 /// A directory that stays not empty is given up after a bounded number of
 /// attempts; a failure to list it again is reported.
 fn stubborn<B: Backend>(backend: B) {
-    let (_guard, root) = tree(&["a.tmp"]);
+    let (_guard, root) = tree(&["a.temp"]);
     let attempts = std::rc::Rc::new(std::cell::Cell::new(0_usize));
     let counter = std::rc::Rc::clone(&attempts);
     let backend = Faulty::new(backend).on(move |op, _| {
@@ -584,7 +596,7 @@ fn failures<B: Backend + Copy>(backend: B) {
     // phase 1 is fixed: the parent is checked for writing, the target is
     // listed and checked, then its entries are taken in byte order.
     for (op, name, nth, expected) in [
-        (Op::StatAt, "a.tmp", 1, "a.tmp"),
+        (Op::StatAt, "a.temp", 1, "a.temp"),
         (Op::OpenDirAt, "sub", 1, "sub"),
         (Op::List, "", 2, "sub"),
         (Op::List, "", 1, ""),
@@ -594,7 +606,7 @@ fn failures<B: Backend + Copy>(backend: B) {
         (Op::Writable, "", 2, ""),
         (Op::Writable, "", 3, "sub"),
     ] {
-        let (_guard, root) = tree(&["a.tmp", "sub/", "sub/b.tmp"]);
+        let (_guard, root) = tree(&["a.temp", "sub/", "sub/b.temp"]);
         match run(&inject(backend, op, name, nth, denied), &root, true, true) {
             Err(JetsamError::Io { path, source }) => {
                 assert_eq!(source.kind(), denied);
@@ -608,7 +620,7 @@ fn failures<B: Backend + Copy>(backend: B) {
             other => panic!("{op:?} {name:?} #{nth}: unexpected {other:?}"),
         }
         assert!(
-            root.join("sub/b.tmp").exists(),
+            root.join("sub/b.temp").exists(),
             "{op:?}: nothing may be removed"
         );
     }
@@ -625,15 +637,15 @@ fn failures<B: Backend + Copy>(backend: B) {
         (Op::OpenDirAt, "t", 2),
         (Op::StatDir, "", 2),
     ] {
-        let (_guard, root) = tree(&["a.tmp"]);
+        let (_guard, root) = tree(&["a.temp"]);
         let result = run(&inject(backend, op, name, nth, denied), &root, false, true);
         assert!(
             matches!(result, Err(JetsamError::Io { .. })),
             "{op:?} #{nth}: {result:?}"
         );
-        assert!(root.join("a.tmp").exists());
+        assert!(root.join("a.temp").exists());
     }
-    let (_guard, root) = tree(&["a.tmp"]);
+    let (_guard, root) = tree(&["a.temp"]);
     let result = run(
         &inject(backend, Op::OpenDirAt, "t", 2, io::ErrorKind::NotFound),
         &root,
@@ -646,9 +658,9 @@ fn failures<B: Backend + Copy>(backend: B) {
     );
 
     // Phase 2 failures before anything is removed are plain errors...
-    let (_guard, root) = tree(&["a.tmp", "b.tmp"]);
+    let (_guard, root) = tree(&["a.temp", "b.temp"]);
     let result = run(
-        &inject(backend, Op::Unlink, "a.tmp", 1, denied),
+        &inject(backend, Op::Unlink, "a.temp", 1, denied),
         &root,
         false,
         true,
@@ -656,11 +668,11 @@ fn failures<B: Backend + Copy>(backend: B) {
     assert!(matches!(result, Err(JetsamError::Io { .. })), "{result:?}");
     // ...and after, incomplete removals.
     for (op, name) in [
-        (Op::Unlink, "b.tmp"),
+        (Op::Unlink, "b.temp"),
         (Op::Rmdir, "t"),
-        (Op::StatAt, "b.tmp"),
+        (Op::StatAt, "b.temp"),
     ] {
-        let (_guard, root) = tree(&["a.tmp", "b.tmp"]);
+        let (_guard, root) = tree(&["a.temp", "b.temp"]);
         let nth = if op == Op::StatAt { 2 } else { 1 };
         match run(&inject(backend, op, name, nth, denied), &root, false, true) {
             Err(JetsamError::Incomplete { removed, .. }) => assert!(removed.files_removed >= 1),
@@ -669,10 +681,10 @@ fn failures<B: Backend + Copy>(backend: B) {
     }
     // A subdirectory that fails to open or list in phase 2.
     // The second opening of sub, and the fourth listing (phase 1 lists the
-    // target and sub, phase 2 the target and then sub), fail after a.tmp,
+    // target and sub, phase 2 the target and then sub), fail after a.temp,
     // which sorts first, has already been removed: hence Incomplete.
     for (op, name, nth) in [(Op::OpenDirAt, "sub", 2), (Op::List, "", 4)] {
-        let (_guard, root) = tree(&["a.tmp", "sub/", "sub/b.tmp"]);
+        let (_guard, root) = tree(&["a.temp", "sub/", "sub/b.temp"]);
         let result = run(&inject(backend, op, name, nth, denied), &root, true, true);
         assert!(
             matches!(result, Err(JetsamError::Incomplete { .. })),
@@ -737,9 +749,9 @@ fn staged_metadata<B: Backend + Copy>(backend: B) {
     );
 
     // Unusual kinds are never junk.
-    let (_guard, root) = tree(&["odd.tmp"]);
+    let (_guard, root) = tree(&["odd.temp"]);
     let result = run(
-        &alter(backend, Op::StatAt, "odd.tmp", |meta| {
+        &alter(backend, Op::StatAt, "odd.temp", |meta| {
             meta.kind = FileKind::Other;
         }),
         &root,
@@ -756,7 +768,7 @@ fn staged_metadata<B: Backend + Copy>(backend: B) {
 
     // Flags on a file, on a subdirectory, and on the target block removal.
     for (name, spec) in [
-        ("a.tmp", &["a.tmp"][..]),
+        ("a.temp", &["a.temp"][..]),
         ("sub", &["sub/"][..]),
         ("t", &[][..]),
     ] {
@@ -776,23 +788,29 @@ fn staged_metadata<B: Backend + Copy>(backend: B) {
     // In a sticky directory owned by someone else, another user's file
     // cannot be removed (only when the backend knows users).
     if backend.effective_uid().is_some_and(|uid| uid != 0) {
-        let (_guard, root) = tree(&["a.tmp"]);
+        let (_guard, root) = tree(&["a.temp"]);
         // The target is staged as a sticky directory owned by one stranger, and
-        // a.tmp as owned by another: this process may not remove a.tmp, and the
+        // a.temp as owned by another: this process may not remove a.temp, and the
         // check must predict it. Staged, because only root can create files that
         // belong to other users.
-        let staged = Faulty::new(backend).meta(|op, name, mut meta| {
-            if op == Op::StatAt && name == "a.tmp" {
+        let mut stat_dirs = 0;
+        let staged = Faulty::new(backend).meta(move |op, name, mut meta| {
+            if op == Op::StatAt && name == "a.temp" {
                 meta.owner = Some(u32::MAX - 1);
             }
-            if op == Op::StatAt && name == "t" {
+            // The target's own status, read by name before it is opened and
+            // from the open directory after (the second stat_dir; the first
+            // is the parent's): its entries are judged against the latter.
+            let opened_target = op == Op::StatDir && {
+                stat_dirs += 1;
+                stat_dirs == 2
+            };
+            if (op == Op::StatAt && name == "t") || opened_target {
                 meta.owner = Some(u32::MAX - 2);
                 meta.sticky = true;
             }
             meta
         });
-        // The tree root is opened as "t" and its own metadata comes from
-        // stat_at on "t"; its entries are judged against that.
         let result = run(&staged, &root, false, false);
         assert!(
             matches!(&result, Err(JetsamError::Io { source, .. }) if source.kind() == io::ErrorKind::PermissionDenied),
@@ -808,10 +826,10 @@ both_backends!(
 /// Opening something that is not a directory fails, with or without
 /// following links, in both backends.
 fn opening_non_directories<B: Backend>(backend: B) {
-    let (_guard, root) = tree(&["file.tmp"]);
+    let (_guard, root) = tree(&["file.temp"]);
     let dir = backend.open_dir(&root).expect("open the tree");
-    assert!(backend.open_dir_at(&dir, OsStr::new("file.tmp")).is_err());
-    assert!(backend.open_dir(&root.join("file.tmp")).is_err());
+    assert!(backend.open_dir_at(&dir, OsStr::new("file.temp")).is_err());
+    assert!(backend.open_dir(&root.join("file.temp")).is_err());
 }
 both_backends!(
     /// Files cannot be opened as directories.
@@ -935,6 +953,238 @@ both_backends!(
     special_directories_as_targets => special_targets
 );
 
+/// Gives every status a device, as Unix does and the portable backend on
+/// Windows does not, and marks the `nth` status that `wanted` returns (1
+/// for the first) as on another device: a file system mounted there at
+/// that moment.
+fn mounted_at<B: Backend>(backend: B, wanted: Op, nth: usize) -> Faulty<B> {
+    let mut seen = 0;
+    Faulty::new(backend).meta(move |op, _, mut meta| {
+        meta.device = Some(meta.device.unwrap_or(1));
+        if op == wanted {
+            seen += 1;
+            if seen == nth {
+                meta.device = Some(u64::MAX);
+            }
+        }
+        meta
+    })
+}
+
+/// A companion whose file arrives after the check stays, with the file:
+/// the companion is looked at again just before it would be unlinked.
+fn companion_races<B: Backend + Copy>(backend: B) {
+    // The file arrives at the moment the removal looks for it: nothing has
+    // been removed, so the refusal is a plain one.
+    for (spec, removed) in [
+        (&["._photo.jpg"][..], (0, 0)),
+        (&["._photo.jpg", "a.temp"][..], (0, 1)),
+    ] {
+        let (_guard, root) = tree(spec);
+        let photo = root.join("photo.jpg");
+        let racing = Faulty::new(backend).on(move |op, name| {
+            if op == Op::StatAt && name == "photo.jpg" && !photo.exists() {
+                fs::write(&photo, b"").expect("the file arrives");
+            }
+            None
+        });
+        let result = run(&racing, &root, false, true);
+        let refusal = match result {
+            Err(JetsamError::Incomplete {
+                removed: done,
+                source,
+            }) => {
+                assert_eq!(counts(done), removed);
+                *source
+            }
+            Err(other) => {
+                assert_eq!(removed, (0, 0));
+                other
+            }
+            Ok(outcome) => panic!("removed {outcome}"),
+        };
+        assert!(
+            matches!(
+                &refusal,
+                JetsamError::ContainsNonJunk { path, reason: NonJunkReason::Accompanies(_) }
+                    if path.ends_with("._photo.jpg")
+            ),
+            "{refusal:?}"
+        );
+        assert!(root.join("._photo.jpg").exists(), "the companion stays");
+        assert!(root.join("photo.jpg").exists());
+    }
+    // Companions of junk, and of a describer, go once what they accompany
+    // has gone (ordinary entries are removed first).
+    for spec in [
+        &["._a.temp", "a.temp"][..],
+        &["._.DS_Store", ".DS_Store"][..],
+    ] {
+        let (_guard, root) = tree(spec);
+        assert_eq!(
+            counts(run(&backend, &root, false, true).expect("removed")),
+            (1, 2)
+        );
+    }
+}
+both_backends!(
+    /// Companions are looked at again just before they are removed.
+    companions_are_checked_again => companion_races
+);
+
+/// Describers go last, after the directory has been listed again: whatever
+/// arrived meanwhile is dealt with first, and a describer never goes while
+/// something it could describe is there.
+fn describer_gate<B: Backend + Copy>(backend: B) {
+    // A photo arrives once the junk is gone: the .DS_Store that may hold
+    // its Finder comment stays.
+    let (_guard, root) = tree(&[".DS_Store", "a.temp"]);
+    let photo = root.join("photo.jpg");
+    let racing = Faulty::new(backend).on(move |op, name| {
+        if op == Op::Unlink && name == "a.temp" {
+            fs::write(&photo, b"").expect("the photo arrives");
+        }
+        None
+    });
+    let result = run(&racing, &root, false, true);
+    assert!(
+        matches!(
+            &result,
+            Err(JetsamError::Incomplete { removed, source })
+                if counts(*removed) == (0, 1)
+                    && matches!(**source, JetsamError::ContainsNonJunk { reason: NonJunkReason::Unlisted, .. })
+        ),
+        "{result:?}"
+    );
+    assert!(root.join(".DS_Store").exists(), "the describer stays");
+
+    // Junk that arrives is removed first, then the describer.
+    let (_guard, root) = tree(&[".DS_Store", ".AppleDouble/", ".AppleDouble/a.jpg", "a.temp"]);
+    let newcomer = root.join("b.temp");
+    let racing = Faulty::new(backend).on(move |op, name| {
+        if op == Op::Unlink && name == "a.temp" {
+            fs::write(&newcomer, b"").expect("junk arrives");
+        }
+        None
+    });
+    assert_eq!(
+        counts(run(&racing, &root, false, true).expect("removed")),
+        (2, 4)
+    );
+
+    // Junk that keeps arriving exhausts the bounded relisting: the removal
+    // stops, and the describer stays.
+    let (_guard, root) = tree(&[".DS_Store", "n0.temp"]);
+    let folder = root.clone();
+    let mut next = 0;
+    let racing = Faulty::new(backend).on(move |op, name| {
+        if op == Op::Unlink && name.as_encoded_bytes().starts_with(b"n") {
+            next += 1;
+            fs::write(folder.join(format!("n{next}.temp")), b"").expect("junk arrives");
+        }
+        None
+    });
+    let result = run(&racing, &root, false, true);
+    assert!(
+        matches!(
+            &result,
+            Err(JetsamError::Incomplete { removed, source })
+                if counts(*removed) == (0, usize::from(MAX_RELISTS) + 1)
+                    && matches!(&**source, JetsamError::Io { source, .. } if source.to_string().contains("kept arriving"))
+        ),
+        "{result:?}"
+    );
+    assert!(root.join(".DS_Store").exists());
+}
+both_backends!(
+    /// Describers wait for a fresh look at their directory.
+    describers_go_last => describer_gate
+);
+
+/// A file system mounted on a subdirectory between its status and its
+/// opening, or on the target between the phases, is refused before
+/// anything on it is touched; so is a directory replaced between its
+/// status and its opening.
+fn late_mounts<B: Backend + Copy>(backend: B) {
+    // stat_dir is called for the parent (1), the target opened for phase 1
+    // (2), each subdirectory opened (3 on), and the target reopened for
+    // phase 2.
+    let (_guard, root) = tree(&["sub/", "sub/a.temp"]);
+    let result = run(&mounted_at(backend, Op::StatDir, 3), &root, true, true);
+    assert!(
+        matches!(
+            &result,
+            Err(JetsamError::ContainsNonJunk { path, reason: NonJunkReason::MountPoint })
+                if path.ends_with("sub")
+        ),
+        "{result:?}"
+    );
+    assert!(root.join("sub/a.temp").exists());
+
+    // The target, in either phase (2 and, without subdirectories, 3).
+    for nth in [2, 3] {
+        let (_guard, root) = tree(&["a.temp"]);
+        let result = run(&mounted_at(backend, Op::StatDir, nth), &root, false, true);
+        assert!(
+            matches!(&result, Err(JetsamError::Io { source, .. }) if source.kind() == io::ErrorKind::ResourceBusy),
+            "{nth}: {result:?}"
+        );
+        assert!(root.join("a.temp").exists());
+    }
+
+    // A subdirectory, and the target, whose status shows another inode
+    // than what is then opened: replaced in between. Platforms without
+    // inodes (Windows paths) cannot tell, and are not asked to.
+    if cfg!(unix) {
+        for (wanted, spec) in [("sub", &["sub/", "sub/a.temp"][..]), ("t", &["a.temp"][..])] {
+            let (_guard, root) = tree(spec);
+            let swapped = Faulty::new(backend).meta(move |op, name, mut meta| {
+                if op == Op::StatAt && name == wanted {
+                    meta.inode = meta.inode.map(|inode| inode ^ 1);
+                }
+                meta
+            });
+            let result = run(&swapped, &root, true, true);
+            assert!(
+                matches!(&result, Err(JetsamError::Io { source, .. }) if source.to_string().contains("replaced")),
+                "{wanted}: {result:?}"
+            );
+            assert!(root.join("a.temp").exists() || root.join("sub/a.temp").exists());
+        }
+    }
+}
+both_backends!(
+    /// Mounts that appear late, and directories replaced, are refused.
+    late_mounts_are_refused => late_mounts
+);
+
+/// An unsafe directory is refused as the target in any spelling of its
+/// name, and so is anything inside one.
+fn unsafe_targets<B: Backend + Copy>(backend: B) {
+    let guard = tempfile::tempdir().expect("a temporary directory");
+    for target in [".TRASHES", ".trashes", ".Trashes/501", ".fseventsd/x/y"] {
+        let root = guard.path().join(target);
+        fs::create_dir_all(&root).expect("create the target");
+        fs::write(root.join("a.temp"), b"").expect("create a junk file");
+        let result = run(&backend, &root, false, true);
+        let inside = target.contains('/');
+        assert!(
+            matches!(
+                &result,
+                Err(JetsamError::ContainsNonJunk { reason, .. })
+                    if matches!(reason, NonJunkReason::InsideUnsafe(_)) == inside
+                        && matches!(reason, NonJunkReason::Unsafe(_) | NonJunkReason::InsideUnsafe(_))
+            ),
+            "{target}: {result:?}"
+        );
+        assert!(root.join("a.temp").exists(), "{target}");
+    }
+}
+both_backends!(
+    /// Unsafe targets are refused in any spelling, and inside them too.
+    unsafe_targets_are_refused => unsafe_targets
+);
+
 #[cfg(unix)]
 mod unix {
     //! Scenarios that need real Unix links, special files and permissions.
@@ -946,7 +1196,7 @@ mod unix {
 
     /// Symbolic links are never junk, and a link is not a directory.
     fn links<B: Backend>(backend: B) {
-        let (_guard, root) = tree(&["real/", "link.tmp -> real"]);
+        let (_guard, root) = tree(&["real/", "link.temp -> real"]);
         assert!(matches!(
             run(&backend, &root, true, true),
             Err(JetsamError::ContainsNonJunk {
@@ -998,7 +1248,7 @@ mod unix {
     fn pipes<B: Backend>(backend: B) {
         let (_guard, root) = tree(&[]);
         let status = Command::new("mkfifo")
-            .arg(root.join("p.tmp"))
+            .arg(root.join("p.temp"))
             .status()
             .expect("run mkfifo");
         assert!(status.success());
@@ -1011,7 +1261,7 @@ mod unix {
         ));
         let (_guard, root) = tree(&[]);
         let _listener =
-            std::os::unix::net::UnixListener::bind(root.join("s.tmp")).expect("bind a socket");
+            std::os::unix::net::UnixListener::bind(root.join("s.temp")).expect("bind a socket");
         assert!(matches!(
             run(&backend, &root, false, true),
             Err(JetsamError::ContainsNonJunk {
@@ -1054,18 +1304,20 @@ mod unix {
     );
 
     /// A subdirectory this process may not modify: the Unix backend refuses
-    /// before removing anything; the portable backend cannot predict it and
+    /// before removing anything; the portable backend predicts it only on
+    /// macOS (by asking whether each entry may be deleted), and elsewhere
     /// stops part-way, reporting what it removed.
     #[test]
     fn unwritable_subdirectories() {
         if FdBackend.effective_uid() == Some(0) {
             return; // The superuser ignores permissions.
         }
-        let (_guard, root) = tree(&["a.tmp", "sub/", "sub/b.tmp"]);
+        let (_guard, root) = tree(&["a.temp", "sub/", "sub/b.temp"]);
         let sub = root.join("sub");
         // sub becomes read-only: its entries cannot be removed. The descriptor
         // backend asks the kernel beforehand (access) and refuses up front; the
-        // portable backend cannot ask, and finds out part-way.
+        // portable backend asks only on macOS (_DELETE_OK of each entry), and
+        // elsewhere finds out part-way.
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).expect("chmod 555");
         let fd = run(&FdBackend, &root, true, true);
         let portable = run(&PortableBackend, &root, true, true);
@@ -1074,11 +1326,19 @@ mod unix {
             matches!(&fd, Err(JetsamError::Io { path, source }) if path == &sub && source.kind() == io::ErrorKind::PermissionDenied),
             "{fd:?}"
         );
-        assert!(
-            matches!(portable, Err(JetsamError::Incomplete { .. })),
-            "{portable:?}"
-        );
-        assert!(root.join("sub/b.tmp").exists());
+        if cfg!(target_vendor = "apple") {
+            assert!(
+                matches!(&portable, Err(JetsamError::Io { path, source }) if path == &sub.join("b.temp") && source.kind() == io::ErrorKind::PermissionDenied),
+                "{portable:?}"
+            );
+            assert!(root.join("a.temp").exists(), "nothing removed");
+        } else {
+            assert!(
+                matches!(portable, Err(JetsamError::Incomplete { .. })),
+                "{portable:?}"
+            );
+        }
+        assert!(root.join("sub/b.temp").exists());
     }
 
     /// A file marked immutable with chflags is predicted to be refused, and
@@ -1086,8 +1346,8 @@ mod unix {
     #[cfg(target_os = "macos")]
     #[test]
     fn immutable_files_are_predicted() {
-        let (_guard, root) = tree(&["a.tmp", "b.tmp"]);
-        let locked = root.join("b.tmp");
+        let (_guard, root) = tree(&["a.temp", "b.temp"]);
+        let locked = root.join("b.temp");
         let flag = |value: &str| {
             Command::new("chflags")
                 .arg(value)
@@ -1096,8 +1356,8 @@ mod unix {
                 .expect("run chflags")
                 .success()
         };
-        // chflags uchg makes b.tmp immutable; both backends read the flag from
-        // stat on macOS and refuse before removing a.tmp. The flag is cleared
+        // chflags uchg makes b.temp immutable; both backends read the flag from
+        // stat on macOS and refuse before removing a.temp. The flag is cleared
         // again before any assertion can fail, so the tree can be cleaned up.
         assert!(flag("uchg"));
         let fd = run(&FdBackend, &root, false, true);
@@ -1109,6 +1369,43 @@ mod unix {
                 "{result:?}"
             );
         }
-        assert!(root.join("a.tmp").exists());
+        assert!(root.join("a.temp").exists());
+    }
+
+    /// An access control list that denies the deletion of a file, or of
+    /// every entry of its directory, is predicted to refuse the removal, and
+    /// nothing is removed. macOS puts such a list on ~/Desktop by default.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn access_control_lists_are_predicted() {
+        for (entry, rule) in [
+            ("b.temp", "everyone deny delete"),
+            ("sub", "everyone deny delete_child"),
+        ] {
+            let (_guard, root) = tree(&["a.temp", "b.temp", "sub/", "sub/c.temp"]);
+            let target = root.join(entry);
+            let acl = |action: &str| {
+                Command::new("chmod")
+                    .arg(action)
+                    .arg(rule)
+                    .arg(&target)
+                    .status()
+                    .expect("run chmod")
+                    .success()
+            };
+            // The list is removed again before any assertion can fail, so the
+            // tree can be cleaned up.
+            assert!(acl("+a"), "{entry}");
+            let fd = run(&FdBackend, &root, true, true);
+            let portable = run(&PortableBackend, &root, true, true);
+            assert!(acl("-a"), "{entry}");
+            for result in [fd, portable] {
+                assert!(
+                    matches!(&result, Err(JetsamError::Io { source, .. }) if source.kind() == io::ErrorKind::PermissionDenied),
+                    "{entry}: {result:?}"
+                );
+            }
+            assert!(root.join("a.temp").exists(), "{entry}: nothing removed");
+        }
     }
 }

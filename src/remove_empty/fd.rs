@@ -39,7 +39,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
+use rustix::fs::{Access, AtFlags, FileType, Mode, OFlags, Stat};
 
 use super::backend::{Backend, Meta};
 use crate::is_junk::FileKind;
@@ -96,15 +96,71 @@ fn meta_of(stat: &Stat) -> Meta {
         clippy::useless_conversion
     )]
     let device = stat.st_dev as u64;
+    // The width of ino_t differs between systems too, and inodes are only
+    // compared for equality as well.
+    #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+    let inode = stat.st_ino as u64;
     Meta {
         kind,
         device: Some(device),
+        inode: Some(inode),
+        // Read only from open directories (see mount_id).
+        mount: None,
         // The owner and the sticky bit decide who may remove an entry from a
         // sticky directory such as /tmp (see removal_blocker).
         owner: Some(stat.st_uid),
         sticky: Mode::from_raw_mode(stat.st_mode).contains(Mode::SVTX),
         immutable: immutable(stat),
     }
+}
+
+/// The mount ID of the open directory `dir` (Linux 5.8 and later), which
+/// tells a bind mount from its parent although both have the same device.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn mount_id(dir: &OwnedFd) -> Option<u64> {
+    use rustix::fs::StatxFlags;
+    // An empty path with EMPTY_PATH asks about the open directory itself.
+    let statx = rustix::fs::statx(dir, c"", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).ok()?;
+    // Older kernels leave MNT_ID out of the mask: the mount is then unknown,
+    // and only the device is compared.
+    StatxFlags::from_bits_retain(statx.stx_mask)
+        .contains(StatxFlags::MNT_ID)
+        .then_some(statx.stx_mnt_id)
+}
+
+/// Other systems have no mount ID; their mount points have devices of
+/// their own, which are compared instead.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn mount_id(_dir: &OwnedFd) -> Option<u64> {
+    None
+}
+
+/// Asks the kernel whether the entry `name` of `dir` may be deleted by this
+/// process, access control lists included: `_DELETE_OK` is the access mode
+/// of macOS for exactly that question, and `faccessat` answers it without
+/// following a symbolic link.
+#[cfg(target_vendor = "apple")]
+pub(crate) fn deletable<Fd: std::os::fd::AsFd>(dir: Fd, name: &OsStr) -> io::Result<()> {
+    /// `_DELETE_OK` of macOS `<sys/unistd.h>`.
+    const DELETE_OK: i32 = 0x1000;
+    Ok(rustix::fs::accessat(
+        dir,
+        name,
+        Access::from_bits_retain(DELETE_OK),
+        AtFlags::SYMLINK_NOFOLLOW,
+    )?)
+}
+
+/// Other Unix systems have no such question to ask; their refusals that
+/// stat cannot show (the immutable attribute of Linux) surface when the
+/// removal is attempted.
+#[cfg(not(target_vendor = "apple"))]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "the signature is that of the macOS function, which can fail"
+)]
+pub(crate) fn deletable<Fd: std::os::fd::AsFd>(_dir: Fd, _name: &OsStr) -> io::Result<()> {
+    Ok(())
 }
 
 impl Backend for FdBackend {
@@ -142,8 +198,10 @@ impl Backend for FdBackend {
 
     fn stat_dir(&self, dir: &OwnedFd) -> io::Result<Meta> {
         // The metadata of the very directory the handle holds, whatever has
-        // happened to its name since it was opened.
-        Ok(meta_of(&rustix::fs::fstat(dir)?))
+        // happened to its name since it was opened, with its mount.
+        let mut meta = meta_of(&rustix::fs::fstat(dir)?);
+        meta.mount = mount_id(dir);
+        Ok(meta)
     }
 
     fn list(&self, dir: &OwnedFd) -> io::Result<Vec<OsString>> {
@@ -184,9 +242,13 @@ impl Backend for FdBackend {
         Ok(rustix::fs::accessat(
             dir,
             ".",
-            rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+            Access::WRITE_OK | Access::EXEC_OK,
             AtFlags::empty(),
         )?)
+    }
+
+    fn check_deletable(&self, dir: &OwnedFd, name: &OsStr) -> io::Result<()> {
+        deletable(dir, name)
     }
 
     fn effective_uid(&self) -> Option<u32> {

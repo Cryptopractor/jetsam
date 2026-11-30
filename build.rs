@@ -31,6 +31,11 @@
 //! writes `$OUT_DIR/junk_data.rs`, which `src/data.rs` includes. Any defect
 //! in the data stops the build with a message naming the file and entry.
 
+/// The matching of names, shared with the library, which the schema's
+/// checks across tables use.
+#[path = "src/matching.rs"]
+mod matching;
+
 /// The schema module, shared with the library's unit tests.
 #[path = "src/schema.rs"]
 mod schema;
@@ -66,6 +71,7 @@ fn main() {
     println!("cargo::rerun-if-changed=data/extensions.toml");
     println!("cargo::rerun-if-changed=data/filenames.toml");
     println!("cargo::rerun-if-changed=src/schema.rs");
+    println!("cargo::rerun-if-changed=src/matching.rs");
 
     let manifest = cargo_dir("CARGO_MANIFEST_DIR");
     let tables = schema::parse(

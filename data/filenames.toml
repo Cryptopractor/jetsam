@@ -23,20 +23,27 @@
 # along with this program.  If not, see https://www.gnu.org/licenses/.
 # ***************************************************************************
 #
-# SCHEMA (version 2)
+# SCHEMA (version 3)
 #
-#   [meta]         schema = 2, kind = "filenames"
+#   [meta]         schema = 3, kind = "filenames"
 #   [[entry]]      the exact name of a REGULAR FILE, compared case-sensitively:
 #                    name       the whole file name
 #                    category   temp | backup | cache | lock | crash |
 #                               os-metadata | download | build-artifact
 #                    safe       true or false; required, there is no default
+#                    describer  true or false; required. A describer holds
+#                               metadata about the other entries of its
+#                               folder (Finder comments, resource forks),
+#                               so it is junk only once every other entry
+#                               of its folder is gone or junk; it must be
+#                               safe.
 #                    note       one line; required when safe = false
 #   [[directory]]  the exact name of a DIRECTORY, compared case-sensitively,
 #                  with the same keys as [[entry]]. A safe directory is junk
 #                  as a whole: a removal deletes it with everything in it,
-#                  because the system writes all of it. An unsafe directory
-#                  stops any removal that meets it.
+#                  because the system writes all of it (a describer only
+#                  once nothing it describes is left beside it). An unsafe
+#                  directory stops any removal that meets it.
 #   [[pattern]]    a pattern for the names of regular files, compared
 #                  case-sensitively with the whole name; "*" stands for any
 #                  run of characters, including none. "?", "[" and "]" are
@@ -47,12 +54,17 @@
 #                               name of the file that the companion
 #                               accompanies, and the companion is junk only
 #                               when that file is gone or is junk itself.
+#                               It must be safe.
+#
+#   Across tables: a safe [[entry]] may not be matched by an unsafe pattern
+#   or an unsafe extension, because an exact name decides alone.
 #
 # HOW A NAME IS DECIDED
 #
-#   A regular file: the exact file name first, then the patterns (when
-#   several match, any pattern marked unsafe wins; otherwise the first in
-#   this file wins), then the extension (data/extensions.toml). A directory:
+#   A regular file: the exact file name decides alone. Otherwise any
+#   unsafe pattern or unsafe extension (data/extensions.toml) that matches
+#   wins; otherwise the first safe pattern in this file; otherwise a safe
+#   extension. A directory:
 #   the exact directory name only. A name is never matched against a rule of
 #   another form: a file called @eaDir is not the junk folder @eaDir, and a
 #   symbolic link is never junk, whatever its name.
@@ -84,7 +96,7 @@
 #   the Rust crate fails on any schema error, naming the entry.
 
 [meta]
-schema = 2
+schema = 3
 kind = "filenames"
 
 # --- macOS: files ---------------------------------------------------------
@@ -93,18 +105,21 @@ kind = "filenames"
 name = ".DS_Store"
 category = "os-metadata"
 safe = true
-note = "macOS Finder view settings for a folder (icon positions, view mode); Finder recreates it, and only the custom layout is lost."
+describer = true
+note = "macOS Finder metadata about the entries of its folder: icon positions, view settings and Finder comments, which may exist nowhere else; junk once nothing it describes is left beside it."
 
 [[entry]]
 name = ".localized"
 category = "os-metadata"
 safe = true
+describer = false
 note = "Empty macOS marker that makes Finder show a folder's name in the user's language; deleting it only changes the name shown."
 
 [[entry]]
 name = ".VolumeIcon.icns"
 category = "os-metadata"
 safe = false
+describer = false
 note = "Custom icon of a volume, an image that a person chose and may hold nowhere else."
 
 # --- macOS: folders at the root of a volume -------------------------------
@@ -116,24 +131,28 @@ note = "Custom icon of a volume, an image that a person chose and may hold nowhe
 name = ".fseventsd"
 category = "os-metadata"
 safe = false
+describer = false
 note = "macOS file-system event log, a folder at the root of a volume; deleting it forces Spotlight, Time Machine and backup tools to rescan everything."
 
 [[directory]]
 name = ".Spotlight-V100"
 category = "os-metadata"
 safe = false
+describer = false
 note = "Spotlight index of a volume, a folder at its root managed by the system; it is removed with mdutil, not by deleting files."
 
 [[directory]]
 name = ".Trashes"
 category = "os-metadata"
 safe = false
+describer = false
 note = "Per-volume Trash folder of macOS; it holds files that people have moved to the Trash and may still restore."
 
 [[directory]]
 name = ".vol"
 category = "os-metadata"
 safe = false
+describer = false
 note = "Mount point of the macOS volfs pseudo file system at the root of the start-up volume; it is a system path, not junk."
 
 # --- Windows ----------------------------------------------------------------
@@ -142,30 +161,35 @@ note = "Mount point of the macOS volfs pseudo file system at the root of the sta
 name = "Thumbs.db"
 category = "os-metadata"
 safe = true
+describer = false
 note = "Windows Explorer thumbnail cache of a folder; Explorer rebuilds it when the folder is next viewed."
 
 [[entry]]
 name = "thumbs.db"
 category = "os-metadata"
 safe = true
+describer = false
 note = "Windows Explorer thumbnail cache, with its name lower-cased by a copy to or from a case-sensitive file system."
 
 [[entry]]
 name = "ehthumbs.db"
 category = "os-metadata"
 safe = true
+describer = false
 note = "Thumbnail cache of Windows Media Center for video files; it is rebuilt when needed."
 
 [[entry]]
 name = "ehthumbs_vista.db"
 category = "os-metadata"
 safe = true
+describer = false
 note = "Thumbnail cache of Windows Media Center on Windows Vista and later; it is rebuilt when needed."
 
 [[entry]]
 name = "desktop.ini"
 category = "os-metadata"
 safe = true
+describer = false
 note = "Windows Explorer folder customisation (icon, localised name, view); deleting it only resets how Explorer shows the folder."
 
 # --- Linux --------------------------------------------------------------------
@@ -174,25 +198,28 @@ note = "Windows Explorer folder customisation (icon, localised name, view); dele
 name = ".directory"
 category = "os-metadata"
 safe = true
+describer = false
 note = "View settings of a folder written by Dolphin, the file manager of KDE, which recreates it; it can also hold a custom folder icon chosen in Dolphin."
 
 # --- File servers and network storage ----------------------------------------
 #
-# Folders that a server writes beside the files it shares. Each is junk as
-# a whole, and is only ever removed with the folder that holds it, which by
-# then holds no file that it describes.
+# Folders that a server writes beside the files it shares. Each is a
+# describer: junk as a whole, but only once nothing it describes is left in
+# the folder that holds it.
 
 [[directory]]
 name = ".AppleDouble"
 category = "os-metadata"
 safe = true
-note = "Folder written by Netatalk, a file server for Macs, holding the resource forks and metadata of the files beside it; removed only with its folder."
+describer = true
+note = "Folder written by Netatalk, a file server for Macs, holding the resource forks and metadata of the files beside it, for classic Mac files their whole content; junk once nothing it describes is left beside it."
 
 [[directory]]
 name = "@eaDir"
 category = "cache"
 safe = true
-note = "Folder written by Synology DiskStation holding the thumbnails and indexes of the files beside it; DSM rebuilds it."
+describer = true
+note = "Folder written by Synology DiskStation beside shared files: thumbnails and indexes, which DSM rebuilds, but also their extended attributes and resource forks (@SynoEAStream), which it cannot; junk once nothing it describes is left."
 
 # --- Applications ---------------------------------------------------------------
 #
@@ -203,13 +230,40 @@ note = "Folder written by Synology DiskStation holding the thumbnails and indexe
 name = ".BridgeCacheT"
 category = "cache"
 safe = true
+describer = false
 note = "Adobe Bridge exported thumbnail cache of a folder; Bridge regenerates the thumbnails when it next browses the folder."
 
 [[entry]]
 name = ".BridgeCache"
 category = "cache"
 safe = false
+describer = false
 note = "Adobe Bridge exported folder cache; it can hold labels and ratings that are stored nowhere else."
+
+# --- Android Gallery image cache ---------------------------------------------
+#
+# Exact names: an open pattern would also match source files (imgcache.js).
+
+[[entry]]
+name = "imgcache.0"
+category = "cache"
+safe = true
+describer = false
+note = "Android Gallery (BlobCache) image cache file; the Gallery regenerates it."
+
+[[entry]]
+name = "imgcache.1"
+category = "cache"
+safe = true
+describer = false
+note = "Android Gallery (BlobCache) image cache file; the Gallery regenerates it."
+
+[[entry]]
+name = "imgcache.idx"
+category = "cache"
+safe = true
+describer = false
+note = "Android Gallery (BlobCache) image cache file; the Gallery regenerates it."
 
 # --- Vim swap files of unnamed buffers --------------------------------------
 
@@ -217,50 +271,59 @@ note = "Adobe Bridge exported folder cache; it can hold labels and ratings that 
 name = ".swp"
 category = "temp"
 safe = false
+describer = false
 note = "Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
 
 [[entry]]
 name = ".swo"
 category = "temp"
 safe = false
+describer = false
 note = "Second Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
 
 [[entry]]
 name = ".swn"
 category = "temp"
 safe = false
+describer = false
 note = "Third Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
 
 [[entry]]
 name = ".swm"
 category = "temp"
 safe = false
+describer = false
 note = "Fourth Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
 
 [[entry]]
 name = ".swl"
 category = "temp"
 safe = false
+describer = false
 note = "Fifth Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
 
 [[entry]]
 name = ".swk"
 category = "temp"
 safe = false
+describer = false
 note = "Sixth Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
 
 [[entry]]
 name = ".swh"
 category = "temp"
 safe = false
+describer = false
 note = "Ninth Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
 
 # --- Patterns ---------------------------------------------------------------
 #
-# The AppleDouble companion comes first. The next two make the extension
-# entries "thumbdata", "thumbdata3", "thumbdata4", "thumbdata5" and
-# "imgcache" effective: Android names these files .thumbdata3--1967290299
-# and imgcache.0, which have no such extension.
+# The AppleDouble companion comes first. The next makes the extension
+# entries "thumbdata", "thumbdata3", "thumbdata4" and "thumbdata5"
+# effective: Android names these files .thumbdata3--1967290299, which has
+# no such extension. (The exact names imgcache.0, imgcache.1 and
+# imgcache.idx do the same for "imgcache"; an open pattern imgcache.* once
+# stood here, and made junk of source files such as imgcache.js.)
 
 [[pattern]]
 glob = "._*"
@@ -277,11 +340,18 @@ companion = false
 note = "Android Gallery and media-provider thumbnail cache in DCIM/.thumbnails (.thumbdata3--<hash> and the like); Android rebuilds it."
 
 [[pattern]]
-glob = "imgcache.*"
-category = "cache"
-safe = true
+glob = "._sync_*.db*"
+category = "lock"
+safe = false
 companion = false
-note = "Android Gallery (BlobCache) image cache files imgcache.0, imgcache.1 and imgcache.idx; the Gallery regenerates them."
+note = "Sync journal of the ownCloud desktop client before 2.6 and of Nextcloud desktop (._sync_<hash>.db with -wal and -shm); deleting it loses sync state and committed transactions."
+
+[[pattern]]
+glob = ".__afs*"
+category = "temp"
+safe = false
+companion = false
+note = "AFS stand-in for a file deleted while still open (.__afsXXXX, the AFS counterpart of .nfs*); deleting it can break the program that has it open."
 
 [[pattern]]
 glob = ".nfs*"
