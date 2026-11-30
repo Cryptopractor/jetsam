@@ -97,11 +97,14 @@ never junk.
   they describe. On POSIX systems it works through directory descriptors and
   never follows a symbolic link, so a directory swapped for a link cannot
   redirect it, and a file system mounted in the tree is never entered.
-- On Windows, where Python offers no such descriptors, it works by path and
-  verifies before every listing and removal that each directory from the
-  target down is still the directory it opened; what remains open is the
-  instant between that verification and the operation, so a tree that
-  someone else may change during the removal is safe only on POSIX.
+- On Windows it works through directory handles, through ctypes (no
+  dependency): every entry is opened by its single name relative to its
+  folder's handle, never following a junction, a symbolic link or any other
+  reparse point, checked, and deleted through a handle to that very object
+  (with POSIX semantics where the file system has them), so a junk folder
+  swapped for a junction during the removal cannot send it outside the
+  tree. The path-based backend that Windows used before remains, for the
+  tests.
 - Without `recursive`, any ordinary subdirectory, even an empty one, blocks
   the removal; junk folders are removed whole either way.
 - A removal that is interrupted part-way (the tree changed, or the system

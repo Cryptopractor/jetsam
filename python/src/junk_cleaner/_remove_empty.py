@@ -44,10 +44,11 @@ step for step, and is written once for both backends. It has two phases:
    and anything else is refused: a file that is not junk, a directory listed
    as unsafe (``.Trashes``), a symbolic link, a special file, a mount point.
    The refusals that can be predicted are predicted here too: directories
-   this process may not modify, macOS flags, sticky directories, macOS
-   access control lists that deny a deletion, and Windows read-only files
-   and folders. If anything is refused, the error names the first offending
-   entry and nothing has been removed.
+   this process may not modify, macOS flags, sticky directories, access
+   control lists that deny a deletion (of macOS, and of Windows through the
+   handle backend), and Windows read-only files and folders. If anything is
+   refused, the error names the first offending entry and nothing has been
+   removed.
 2. **Remove.** The tree is walked again and every entry is checked again at
    the moment it is removed: only junk is unlinked, and directories are
    removed with ``rmdir``, which refuses a directory that is not empty. Junk
@@ -94,26 +95,35 @@ with the status read before opening (the inode: a directory replaced in
 between is refused rather than judged by a name that is no longer its own).
 The target is compared with its parent in each phase.
 
-Backends. On POSIX systems every operation works relative to an open
-directory descriptor (``dir_fd``) and never follows a symbolic link, so a
-directory replaced by a link during a removal cannot redirect it: the
-technique the Rust standard library adopted after CVE-2022-21658.
-Elsewhere (Windows, where ``os.supports_dir_fd`` is empty) a path-based
-backend is used, which cannot give that guarantee: every operation resolves
-its path afresh. As a stop-gap it verifies, before every listing and every
-unlink or rmdir, that each directory from the parent of the target down to
-the directory concerned is still the directory it opened (the same device
-and file ID, and, below the parent, a real directory, not a link, junction
-or other reparse point), and refuses otherwise. **What this does not
-close** is the instant between that verification and the operation it
-guards: a directory swapped for a junction in that instant still redirects
-that one operation, and inside a junk directory, where every regular file
-is junk whatever its name, that one operation could delete a file outside
-the tree. A handle-based backend (relative opens, ``FILE_OPEN_REPARSE_POINT``
-and deletion by handle) is what closes it; the Python standard library
-offers none on Windows. On a file system that reports no file IDs (zero
-for every file), the identity part of the verification cannot tell
-directories apart and only the test for links remains.
+Backends (see :mod:`junk_cleaner._backend`). On POSIX systems every
+operation works relative to an open directory descriptor (``dir_fd``) and
+never follows a symbolic link, so a directory replaced by a link during a
+removal cannot redirect it: the technique the Rust standard library adopted
+after CVE-2022-21658. On Windows the same is done through directory handles
+(:mod:`junk_cleaner._windows`, through ctypes, as the Rust crate does
+through cap-std): every entry is opened by its single name relative to the
+handle of its directory, never following a junction, a symbolic link or any
+other reparse point, checked, and deleted through a handle to that very
+object, so a junk directory swapped for a junction in mid-removal cannot
+send the removal outside the tree (finding C2 of the hostile review of 30th
+November 2026).
+
+A third, path-based backend (:class:`PathBackend`) is the tests' second
+backend on every platform, and the backend of any platform that has
+neither. It cannot give that guarantee: every operation resolves its path
+afresh. As a stop-gap it verifies, before every listing and every unlink or
+rmdir, that each directory from the parent of the target down to the
+directory concerned is still the directory it opened (the same device and
+file ID, and, below the parent, a real directory, not a link, junction or
+other reparse point), and refuses otherwise. **What this does not close**
+is the instant between that verification and the operation it guards: a
+directory swapped for a junction in that instant still redirects that one
+operation, and inside a junk directory, where every regular file is junk
+whatever its name, that one operation could delete a file outside the tree
+(the tests stage exactly that, as the control of the Windows backend's). On
+a file system that reports no file IDs (zero for every file), the identity
+part of the verification cannot tell directories apart and only the test
+for links remains.
 """
 
 from __future__ import annotations
@@ -125,8 +135,9 @@ import re
 import stat
 import sys
 from dataclasses import dataclass, field
-from typing import Any, Final, Generic, Protocol, TypeVar
+from typing import Any, Final, Generic
 
+from ._backend import Backend, D, Meta
 from ._data import Rule, directories
 from ._is_junk import (
     FileKind,
@@ -148,6 +159,11 @@ from .exceptions import (
     PathNotFoundError,
 )
 from .exceptions import NotADirectoryError as NotADirectory
+
+if sys.platform == "win32":  # pragma: windows only
+    # The system calls of the Windows backend exist on Windows alone; the
+    # backend itself is portable (it is tested everywhere against a model).
+    from ._windows import WindowsBackend, native
 
 #: How many times a directory found not empty at removal, or holding more
 #: than describers when its describers are due, is listed again.
@@ -190,30 +206,6 @@ class RemoveOutcome:
         return f"{self.directories_removed} {directories}, {self.files_removed} {files}"
 
 
-@dataclass(frozen=True, slots=True)
-class Meta:
-    """What the algorithm needs to know about an object, read without following links."""
-
-    kind: FileKind
-    """The kind of object."""
-    device: int | None
-    """The device (file system) that holds it, where the platform says."""
-    inode: int | None
-    """Its identity on that device, where the platform says: a directory replaced
-    between its status and its opening shows up as another inode."""
-    mount: int | None
-    """The mount that holds it, where the platform says (the mount ID of Linux,
-    read from an open directory): a bind mount of the same file system has the
-    same device as its parent, but another mount."""
-    owner: int | None
-    """The user that owns it, where the platform has owners."""
-    sticky: bool
-    """Whether it is a directory with the sticky bit (as ``/tmp``)."""
-    immutable: bool
-    """Whether it is marked so that it cannot be removed: the macOS immutable or
-    append-only flags, or the read-only attribute of a Windows file or folder."""
-
-
 def _meta_of(
     status: os.stat_result, platform: str = sys.platform, mount: int | None = None
 ) -> Meta:
@@ -233,9 +225,12 @@ def _meta_of(
         # Linux keeps its immutable attribute out of stat; a refusal then
         # surfaces when the removal is attempted.
         immutable = False
-    # Windows gives the Rust crate no device, inode or owner through its
-    # standard library; None makes the checks that use them pass rather
-    # than guess, and keeps both implementations giving the same answers.
+    # On Windows only the path backend reads a stat result, and the Rust
+    # crate's path backend gets no device, inode or owner from its standard
+    # library; None makes the checks that use them pass rather than guess,
+    # and keeps both implementations giving the same answers. (The handle
+    # backend of Windows reads the volume serial number and the file
+    # identifier from its handles; see junk_cleaner._windows.)
     return Meta(
         kind=kind,
         device=None if windows else status.st_dev,
@@ -316,52 +311,6 @@ def _crosses(parent: Meta, child: Meta) -> bool:
     Another device, or (a bind mount of the same file system) another mount.
     """
     return _differ(parent.device, child.device) or _differ(parent.mount, child.mount)
-
-
-D = TypeVar("D")
-
-
-class Backend(Protocol[D]):
-    """The file-system operations of the algorithm; names are never followed."""
-
-    def open_dir(self, path: str) -> D:
-        """Open a directory by path, following links (for the parent only)."""
-
-    def open_dir_at(self, directory: D, name: str) -> D:
-        """Open the directory ``name`` within ``directory``; fail if it is not one."""
-
-    def stat_at(self, directory: D, name: str) -> Meta:
-        """Read the metadata of ``name`` within ``directory``."""
-
-    def stat_dir(self, directory: D) -> Meta:
-        """Read the metadata of an open directory."""
-
-    def list(self, directory: D) -> list[str]:
-        """List the names in ``directory``, without ``.`` and ``..``."""
-
-    def unlink_at(self, directory: D, name: str) -> None:
-        """Remove the non-directory ``name`` within ``directory``."""
-
-    def rmdir_at(self, directory: D, name: str) -> None:
-        """Remove the empty directory ``name`` within ``directory``."""
-
-    def check_writable(self, directory: D) -> None:
-        """Raise if entries cannot be added to or removed from ``directory``."""
-
-    def check_deletable(self, directory: D, name: str) -> None:
-        """Raise PermissionError if the system would refuse to delete ``name``.
-
-        Only where the platform can say beforehand, beyond what
-        :meth:`check_writable` and the flags tell: the access control lists
-        of macOS, which can deny the deletion of one entry, or of every entry
-        of a directory. Never follows a symbolic link in ``name``.
-        """
-
-    def effective_uid(self) -> int | None:
-        """The effective user of this process, where the platform has users."""
-
-    def close(self, directory: D) -> None:
-        """Release an open directory."""
 
 
 #: Whether the platform offers every function the descriptor backend needs.
@@ -566,6 +515,11 @@ class PathBackend:
     to be still the one opened (see the module documentation for what this
     does and does not close). On Windows every path is given the verbatim
     form that has no length limit, as the Rust standard library gives it.
+
+    No platform that has directory handles uses it by default: POSIX systems
+    use :class:`FdBackend` and Windows the handle-based backend of
+    :mod:`junk_cleaner._windows`. It remains the tests' second backend
+    everywhere, as the path-based backend of the Rust crate does.
     """
 
     def open_dir(self, path: str) -> _PathDir:
@@ -644,8 +598,19 @@ class PathBackend:
 
 
 def _default_backend() -> Backend[Any]:
-    """The backend of this platform."""
-    return FdBackend() if _USE_FD else PathBackend()
+    """The backend of this platform.
+
+    Windows works through directory handles (:mod:`junk_cleaner._windows`);
+    a POSIX system with every ``dir_fd`` function through descriptors; any
+    other platform through paths. Each line of this function runs on one
+    kind of platform only, and is measured there (see ``exclude_also`` in
+    ``pyproject.toml``).
+    """
+    if sys.platform == "win32":  # pragma: windows only
+        backend: Backend[Any] = WindowsBackend(native())
+    else:  # pragma: not windows
+        backend = FdBackend() if _USE_FD else PathBackend()
+    return backend
 
 
 # --- Resolution of the target ----------------------------------------------------

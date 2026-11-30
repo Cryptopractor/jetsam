@@ -66,10 +66,10 @@ from junk_cleaner import (
     find_directory,
     remove_empty_dir,
 )
+from junk_cleaner._backend import Meta
 from junk_cleaner._remove_empty import (
     MAX_RELISTS,
     FdBackend,
-    Meta,
     PathBackend,
     _canonical,
     _deletion_denied,
@@ -86,7 +86,13 @@ from junk_cleaner._remove_empty import (
 
 POSIX = os.name == "posix"
 WINDOWS = sys.platform == "win32"
-BACKENDS = [PathBackend(), *([FdBackend()] if _remove_empty._USE_FD else [])]
+#: Every backend of this platform: the path backend everywhere, and the
+#: handle-based backend of POSIX systems (descriptors) or of Windows.
+BACKENDS: list[Any] = [PathBackend(), *([FdBackend()] if _remove_empty._USE_FD else [])]
+if sys.platform == "win32":
+    from junk_cleaner._windows import WindowsBackend, native
+
+    BACKENDS.append(WindowsBackend(native()))
 #: A device number no real file system has, for staged mount points.
 ELSEWHERE = 2**63
 
@@ -133,6 +139,21 @@ def link_directory(link: Path, target: Path) -> None:
         )
     else:
         link.symlink_to(target)
+
+
+def reports_inodes(backend: Any, directory: Path) -> bool:
+    """Whether ``backend`` reads an identity (an inode or a file identifier) for directories.
+
+    That is what lets the walk notice a directory replaced between its
+    examination and its opening, and recognise an unsafe directory by
+    identity; the path backend on Windows reads none, as the Rust crate's
+    does not, and is not asked to.
+    """
+    opened = backend.open_dir(str(directory))
+    try:
+        return backend.stat_dir(opened).inode is not None
+    finally:
+        backend.close(opened)
 
 
 class Faulty:
@@ -266,10 +287,10 @@ def mounted_at(inner: Any, nth: int, field: str = "device") -> Faulty:
 def on_another_device(inner: Any, wanted: str) -> Faulty:
     """Stage the entry ``wanted`` (as stat_at reads it) on another device: a mount point.
 
-    Every other status is given a device too, as POSIX systems give one and
-    the path backend on Windows does not: without one, nothing could differ
-    from the staged device (the Rust crate's tests stage it so, for the
-    same reason).
+    Every other status is given a device too, as POSIX systems and the
+    Windows handle backend give one and the path backend on Windows does
+    not: without one, nothing could differ from the staged device (the Rust
+    crate's tests stage it so, for the same reason).
     """
 
     def meta_hook(op: str, name: str, meta: Meta) -> Meta:
@@ -1068,12 +1089,17 @@ def test_bind_mounts_of_subdirectories_are_refused(backend: Any, tmp_path: Path)
     assert caught.value.reason is NonJunkReason.MOUNT_POINT
 
 
-@pytest.mark.skipif(not POSIX, reason="platforms without inodes cannot tell, and are not asked")
 @pytest.mark.parametrize(("wanted", "spec"), [("sub", ["sub/", "sub/a.temp"]), ("t", ["a.temp"])])
 def test_replaced_directories_are_refused(
     backend: Any, tmp_path: Path, wanted: str, spec: list[str]
 ) -> None:
-    """A directory whose status shows another inode than what is then opened is refused."""
+    """A directory whose status shows another inode than what is then opened is refused.
+
+    Every handle-based backend can tell (POSIX descriptors and Windows
+    handles both read an identity); the path backend on Windows cannot.
+    """
+    if not reports_inodes(backend, tmp_path):
+        pytest.skip("this backend reads no file identifiers here, and cannot tell")
     root = tree(tmp_path, spec)
     swapped = alter(
         backend,
@@ -1103,23 +1129,29 @@ def test_unsafe_targets_are_refused(backend: Any, tmp_path: Path, target: str) -
     assert (root / "a.temp").exists()
 
 
-@pytest.mark.skipif(not POSIX, reason="platforms without inodes cannot tell, and are not asked")
 def test_unsafe_directories_are_recognised_by_identity(backend: Any, tmp_path: Path) -> None:
     """A target that is, by identity, the directory an unsafe rule names is refused.
 
     Staged by giving ``t`` the identity of a real ``.Trashes`` beside it, as
     a case-insensitive volume (a long s in place of the s) or a Windows 8.3
-    name would. A ``$RECYCLE.BIN`` beside it, another directory, is passed over.
+    name would, as the backend itself reads that identity. A
+    ``$RECYCLE.BIN`` beside it, another directory, is passed over.
     """
+    if not reports_inodes(backend, tmp_path):
+        pytest.skip("this backend reads no file identifiers here, and cannot tell")
     root = tree(tmp_path, ["a.temp"])
     (tmp_path / ".Trashes").mkdir()
     (tmp_path / "$RECYCLE.BIN").mkdir()
-    trash = os.stat(tmp_path / ".Trashes")
+    parent = backend.open_dir(str(tmp_path))
+    try:
+        trash = backend.stat_at(parent, ".Trashes")
+    finally:
+        backend.close(parent)
     staged = alter(
         backend,
         "stat_at",
         "t",
-        lambda meta: dataclasses.replace(meta, device=trash.st_dev, inode=trash.st_ino),
+        lambda meta: dataclasses.replace(meta, device=trash.device, inode=trash.inode),
     )
     with pytest.raises(ContainsNonJunkError) as caught:
         _run(staged, root, False, remove=True)
@@ -1189,10 +1221,10 @@ def test_directories_swapped_for_links_are_never_followed(backend: Any, tmp_path
 
     The attack of the review: @eaDir, where every file is junk whatever its
     name, is renamed away just before its second file is unlinked, and a
-    link to a folder of the victim's put in its place. The descriptor
-    backend keeps working in the directory it opened; the path backend
-    verifies, before the unlink, that @eaDir is still the directory it
-    opened, and refuses.
+    link (a junction on Windows) to a folder of the victim's put in its
+    place. The handle-based backends keep working in the directory they
+    opened; the path backend verifies, before the unlink, that @eaDir is
+    still the directory it opened, and refuses.
     """
     root = tree(tmp_path, ["@eaDir/", "@eaDir/a.jpg", "@eaDir/thesis.docx"])
     victim = tree(tmp_path, ["thesis.docx"], name="victim")
