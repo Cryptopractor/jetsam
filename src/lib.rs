@@ -79,8 +79,9 @@
 //! # Guarantees
 //!
 //! A removal checks the whole tree before removing anything, then checks
-//! every entry again as it removes it, through directory handles on Unix so
-//! that it can never be redirected outside the tree. Nothing that is not
+//! every entry again as it removes it, through directory handles (on Unix
+//! and on Windows) so that it can never be redirected outside the tree by
+//! a directory swapped for a link or a junction. Nothing that is not
 //! junk is ever removed; a tree that does not change is removed all or
 //! nothing; a removal that the tree's changes stop part-way reports
 //! [`JetsamError::Incomplete`] with what it removed.

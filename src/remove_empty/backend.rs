@@ -26,9 +26,12 @@
 //! The file-system operations of the removal algorithm.
 //!
 //! The algorithm in [`super::walk`] is written once against [`Backend`].
-//! Two backends implement it: one works through open directory handles
-//! (Unix), the other through paths (everywhere else). The tests add a third
-//! that injects failures and races.
+//! Three backends implement it: two work through open directory handles,
+//! one for Unix (`fd`, the `*at` system calls) and one for Windows
+//! (`windows`, names opened relative to a handle, never following a
+//! reparse point); the third works through paths (`portable`, for the tests
+//! and any other platform). The tests add a fourth that injects failures
+//! and races.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -44,7 +47,8 @@ pub(crate) struct Meta {
     pub(crate) kind: FileKind,
     /// The device (file system) that holds it, where the platform says.
     pub(crate) device: Option<u64>,
-    /// Its identity on that device (the inode on Unix), where the platform
+    /// Its identity on that device (the inode on Unix, the file index on
+    /// Windows), where the platform
     /// says: a directory replaced between its status and its opening shows
     /// up as another inode.
     pub(crate) inode: Option<u64>,
