@@ -408,3 +408,862 @@ category = "temp"
 safe = false
 companion = false
 note = "Second Vim swap file of a buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
+
+# --- Candidates of the hostile review of 30th November 2026 --------------------
+#
+# Proposed by researchers who searched every common meaning of each name,
+# and verified independently; safe only where every verifier agreed. None
+# is a describer: the safe folders hold only what their programs rebuild.
+
+# Exact file names.
+
+[[entry]]
+name = "fp-info-cache"
+category = "cache"
+safe = true
+describer = false
+note = "KiCad footprint library cache in the project folder; KiCad says it need not be distributed or kept under version control, and rebuilds it."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://docs.kicad.org/8.0/en/kicad/kicad.html
+
+[[entry]]
+name = "pspbrwse.jbf"
+category = "cache"
+safe = true
+describer = false
+note = "Paint Shop Pro image-browser thumbnail cache written into each folder it browses; rebuilt on the next visit."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://techshelps.github.io/Paint%20Shop%20Pro/Customizing%20Paint%20Shop%20Pro/Browser_Preferences.htm ; https://fileinfo.com/extension/jbf ; https://www.file-extensions.org/extension/jbf
+
+[[entry]]
+name = "IconCache.db"
+category = "cache"
+safe = true
+describer = false
+note = "Windows Vista and 7 icon cache (left unused on later Windows); Explorer rebuilds it."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://www.howtogeek.com/232779/how-to-rebuild-a-broken-icon-cache-in-windows-10 ; https://support.microsoft.com/kb/958740 ; https://github.com/cereme/FirstSound
+
+[[entry]]
+name = "Desktop.ini"
+category = "os-metadata"
+safe = true
+describer = false
+note = "Windows Explorer folder customisation with the capitalised name that Microsoft's documentation uses; deleting it only resets how Explorer shows the folder."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://learn.microsoft.com/en-us/windows/win32/shell/how-to-customize-folders-with-desktop-ini ; https://raw.githubusercontent.com/github/gitignore/main/Global/Windows.gitignore ; https://github.com/riedyw/PoshFunctions/blob/HEAD/Functions/Set-Desktop.ini.ps1 ; https://github.com/salarcode/ASProxy/blob/HEAD/Desktop.ini
+
+[[entry]]
+name = "ZbThumbnail.info"
+category = "cache"
+safe = true
+describer = false
+note = "Canon ZoomBrowser EX thumbnail index written into photo folders; rebuilt when the folder is browsed again."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://file-extension.org/extensions/info ; https://www.nationalarchives.gov.uk/PRONOM/fmt/1496 ; http://fileformats.archiveteam.org/wiki/ZoomBrowser_Ex_thumbnail_cache ; https://www.cryer.co.uk/file-types/i/info.htm
+
+[[entry]]
+name = "thumbnails-digikam.db"
+category = "cache"
+safe = true
+describer = false
+note = "digiKam thumbnail database (SQLite) in the collection root; digiKam regenerates it."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://docs.digikam.org/en/setup_application/database_settings.html
+
+[[entry]]
+name = "AlbumArtSmall.jpg"
+category = "cache"
+safe = true
+describer = false
+note = "Windows Media Player small cover-art thumbnail in a music folder; regenerated from the tracks' tags."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://learn.microsoft.com/en-us/answers/questions/5871516/wmp12-legacy-temporarily-changes-album-art-in-albu ; https://community.mp3tag.de/t/tool-to-delete-folder-jpg-albumartsmall-jpg-desktop-ini/13061 ; https://forums.nextpvr.com/showthread.php?tid=26540 ; https://www.elevenforum.com/t/mp3-album-art-file-location.49424/
+
+[[entry]]
+name = ".BridgeSort"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Adobe Bridge manual sort order of a folder; deleting it only resets the order Bridge shows, as with .DS_Store."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://www.dpreview.com/forums/threads/bridge-sorting-question.3750586/ ; https://community.adobe.com/questions-558/can-i-backup-the-manual-sorting-order-of-a-folder-in-bridge-170427 ; https://community.adobe.com/questions-558/copy-sort-order-between-folder-170550 ; https://forum.daminion.net/topic/5261-how-to-get-bridgesort-sort-order-into-daminion-nifty-trick/
+
+[[entry]]
+name = ".dropbox"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Dropbox marker of the Dropbox folder and its shared folders; deleting it can make you leave or duplicate a shared folder."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://help.dropbox.com/installs/hidden-folder ; https://raw.githubusercontent.com/github/gitignore/main/Global/Dropbox.gitignore
+
+[[entry]]
+name = ".picasa.ini"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Picasa record of a folder's unsaved edits, stars, albums and face tags; not stored in the photos themselves."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://learn.microsoft.com/en-us/answers/questions/2663909/how-to-open-picasa-ini ; https://sites.google.com/site/picasaresources/picasa/where-does-picasa-store-its-data ; https://sites.google.com/site/picasaresources/picasa/how-picasa-works ; https://gist.github.com/fbuchinger/1073823
+
+[[entry]]
+name = "Picasa.ini"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Earlier name of Picasa's record of unsaved edits and stars in a folder."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://learn.microsoft.com/en-us/answers/questions/2663909/how-to-open-picasa-ini ; https://www.cursus-fotografie.nl/wijzigen-opslaan.php ; https://insignificancegalore.net/2009/05/in-process-of-consolidating-digital/
+
+[[entry]]
+name = "WMPInfo.xml"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Windows Media Player device partnership file on a USB stick or player; deleting it restarts automatic syncing."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://www.heise.de/ratgeber/Gieriger-Media-Player-324736.html ; https://jimcofer.com/2010/12/22/windows-media-player-and-usb-devices/ ; https://learn.microsoft.com/en-us/answers/questions/2528207/unable-to-transfer-pictures-from-camera-to-pc-erro ; https://superuser.com/questions/52141/stop-windows-media-player-showing-synchronization-dialogue-when-usb-device-plugge
+
+[[entry]]
+name = ".nomedia"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Android marker that hides a folder's media from galleries and players; deleting it exposes them."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://android.googlesource.com/platform/packages/providers/MediaProvider/+/refs/heads/main/src/com/android/providers/media/util/FileUtils.java ; https://kodi.wiki/view/Updating_or_removing_videos ; https://kodi.wiki/view/Update_Music_Library ; https://forum.kodi.tv/showthread.php?tid=235037
+
+[[entry]]
+name = ".swj"
+category = "temp"
+safe = false
+describer = false
+note = "Seventh Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://raw.githubusercontent.com/vim/vim/master/src/memline.c
+
+[[entry]]
+name = ".swi"
+category = "temp"
+safe = false
+describer = false
+note = "Eighth Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://raw.githubusercontent.com/vim/vim/master/src/memline.c ; https://raw.githubusercontent.com/vim/vim/master/src/fileio.c
+
+# Folders. The unsafe ones stop a removal that meets them: trash and
+# recycle folders, version stores, snapshots and recovery folders.
+
+[[directory]]
+name = ".stfolder"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Syncthing folder marker, often an empty folder; without it Syncthing stops synchronising the folder, and cleaners that delete empty folders cause this."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://docs.syncthing.net/users/faq.html ; https://forum.syncthing.net/t/often-folder-marker-missing-this-indicates-potential-data-loss-search-docs-forum-to-get-information-about-how-to-proceed/19835 ; https://raw.githubusercontent.com/syncthing/syncthing/main/lib/config/folderconfiguration.go ; https://github.com/syncthing/syncthing/blob/main/lib/config/folderconfiguration.go
+
+[[directory]]
+name = ".dropbox.cache"
+category = "cache"
+safe = false
+describer = false
+note = "Dropbox staging cache in the root of a Dropbox folder, emptied automatically every three days; Dropbox documents clearing it by hand."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://help.dropbox.com/delete-restore/cache-folder ; https://www.dropboxforum.com/t5/Delete-edit-and-organize/How-to-restore-files-from-quot-dropbox-cache-quot-gt-quot-old/td-p/739104 ; https://dropboxforum.com/t5/Delete-edit-and-organize/How-can-I-restore-files-using-the-Dropbox-cache-folder/td-p/804608 ; https://dropboxforum.com/discussions/101001014/recover-files-from-local-cache/664669/replies/665519
+
+[[directory]]
+name = ".@__thumb"
+category = "cache"
+safe = true
+describer = false
+note = "Folder of thumbnails that QNAP's Multimedia Console writes beside media files (s100, s800 and default images); the NAS regenerates them."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://www.qnap.com/en/how-to/faq/con_show.php?cid=3027 ; https://www.qnap.com/en/how-to/faq/con_show.php?cid=2187 ; https://emby.media/community/topic/103925-configuration-backup-fails ; https://community.qnap.com/t/what-is-this-thumb-that-has-been-placed-in-my-backups/1898
+
+[[directory]]
+name = ".thumbnails"
+category = "cache"
+safe = true
+describer = false
+note = "Thumbnail cache folder of Android's media provider (DCIM/.thumbnails) and of older freedesktop desktops (~/.thumbnails); rebuilt on demand."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://android.googlesource.com/platform/packages/providers/MediaProvider/+/refs/heads/main/src/com/android/providers/media/MediaProvider.java ; https://android.googlesource.com/platform/packages/providers/MediaProvider/+/refs/heads/main/src/com/android/providers/media/util/FileUtils.java ; https://specifications.freedesktop.org/thumbnail/latest/ ; https://forums.androidcentral.com/threads/why-so-many-thumbnails-in-storage-emulated-0-dcim-thumbnails.295301
+
+[[directory]]
+name = ".xvpics"
+category = "cache"
+safe = true
+describer = false
+note = "Thumbnail folder written by the xv image viewer and GIMP 1.x beside pictures; regenerable."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://lists.opensuse.org/archives/list/users@lists.opensuse.org/thread/IINFN3PQTLX3ATKAJNVSR4UL7TMOPIZU/ ; https://bugs.gentoo.org/97368 ; https://manpages.debian.org/wheezy/makexvpics/makexvpics.1.en.html ; https://space.physics.uiowa.edu/pi/docs/xv/visual-schnauzer-1.html
+
+[[directory]]
+name = ".sh_thumbnails"
+category = "cache"
+safe = true
+describer = false
+note = "Shared thumbnail repository of the freedesktop thumbnail specification beside the images it shows; regenerable."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://specifications.freedesktop.org/thumbnail/latest/shared.html ; https://github.com/jesjimher/genthumbs/blob/master/genthumbs.sh ; https://github.com/filcuc/thumbnailer ; https://unix.stackexchange.com/questions/679065/how-to-use-the-shared-thumbnail-repository
+
+[[directory]]
+name = ".TemporaryItems"
+category = "os-metadata"
+safe = false
+describer = false
+note = "macOS folder at the root of a volume where applications stage saves; it may hold an interrupted save, so it is kept."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://raw.githubusercontent.com/github/gitignore/main/Global/macOS.gitignore ; https://stackoverflow.com/questions/5326835/save-core-data-models-in-xcode-4 ; https://stackoverflow.com/questions/36634632/accessing-standard-directories-on-os-x-with-c ; https://docs.nasuni.com/docs/macos-best-practices
+
+[[directory]]
+name = ".DocumentRevisions-V100"
+category = "os-metadata"
+safe = false
+describer = false
+note = "macOS document version store at the root of a volume; deleting it destroys every saved previous version."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://eclecticlight.co/2025/09/08/managing-macos-versioning-and-the-documentrevisions-v100-folder/ ; https://apple.stackexchange.com/questions/313102/what-will-occur-if-the-documentrevisions-v100-folder-is-deleted ; https://discussions.apple.com/thread/6567708 ; https://raw.githubusercontent.com/github/gitignore/main/Global/macOS.gitignore
+
+[[directory]]
+name = "$Recycle.Bin"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Windows Recycle Bin of a volume; it holds deleted files that may still be restored."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://idfe.global/en/learn/cfx/627-recycle-bin-and-volume-shadow-copies ; https://learn.microsoft.com/en-us/answers/questions/2600724/how-do-i-overcome-recycle-bin-and-system-volume-in ; https://askleo.com/wheres-the-recycle-bin-on-my-usb-drive/ ; https://abelcheung.github.io/rifiuti2/technical/
+
+[[directory]]
+name = "$RECYCLE.BIN"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Windows Recycle Bin of a volume or share (upper-case spelling); it holds deleted files that may still be restored."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://raw.githubusercontent.com/github/gitignore/main/Global/Windows.gitignore ; https://learn.microsoft.com/en-us/answers/questions/1302972/robocopy-dummy-needs-your-help-with-error-code-5-r ; https://raw.githubusercontent.com/jellyfin/jellyfin/master/Emby.Server.Implementations/Library/IgnorePatterns.cs ; https://abelcheung.github.io/rifiuti2/technical/
+
+[[directory]]
+name = "RECYCLER"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Windows 2000 and XP Recycle Bin of a volume; it holds deleted files."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://idfe.global/en/learn/cfx/627-recycle-bin-and-volume-shadow-copies ; https://devblogs.microsoft.com/oldnewthing/20060131-00/?p=32453 ; https://abelcheung.github.io/rifiuti2/technical/ ; https://askleo.com/wheres-the-recycle-bin-on-my-usb-drive/
+
+[[directory]]
+name = "System Volume Information"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Windows folder of restore points and shadow copies at the root of a volume; deleting it destroys previous versions."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://www.thewindowsclub.com/system-volume-information-folder ; https://learn.microsoft.com/en-us/answers/questions/2660969/what-is-system-volume-information ; https://idfe.global/en/learn/cfx/627-recycle-bin-and-volume-shadow-copies ; https://learn.microsoft.com/en-us/windows-server/storage/data-deduplication/interop
+
+[[directory]]
+name = ".Trash-1000"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Linux desktop trash folder of user 1000 on a removable or secondary volume; it holds trashed files."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://specifications.freedesktop.org/trash/latest/ ; https://raw.githubusercontent.com/github/gitignore/main/Global/Linux.gitignore
+
+[[directory]]
+name = ".Trash"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Trash folder of macOS (~/.Trash) and of Linux desktops at a volume root; it holds trashed files."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://specifications.freedesktop.org/trash/latest/ ; https://eclecticlight.co/2026/11/10/dumpster-diving-how-the-trash-works/ ; https://docs.rs/trash-core/0.3.1/trash_core/macos/ ; https://developer.apple.com/library/archive/documentation/mac/Toolbox/Toolbox-460.html
+
+[[directory]]
+name = "#recycle"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Synology shared-folder recycle bin; it holds deleted files that may still be restored."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://kb.synology.com/en-ph/DSM/help/DSM/AdminCenter/file_share_recycle?version=6 ; https://www.synology.com/en-global/knowledgebase/DSM/help/DSM/AdminCenter/file_share_recycle ; https://docs.qnap.com/operating-system/qts/4.2.x/cat2/en-us/network_recycle_bin.htm ; https://www.samba.org/samba/docs/current/man-html/vfs_recycle.8.html
+
+[[directory]]
+name = "#snapshot"
+category = "backup"
+safe = false
+describer = false
+note = "Synology folder showing read-only snapshots of a shared folder; previous versions, not junk."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://kb.synology.com/en-us/DSM/help/SnapshotReplication/snapshots ; https://kb.synology.com/hu-hu/DSM/help/SnapshotReplication/snapshots?version=7 ; https://kb.synology.com/en-global/DSM/help/SnapshotReplication/snapshots?version=7
+
+[[directory]]
+name = "@Recycle"
+category = "os-metadata"
+safe = false
+describer = false
+note = "QNAP network recycle bin of a share; it holds deleted files that may still be restored."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://docs.qnap.com/operating-system/qts/4.2.x/cat2/en-us/network_recycle_bin.htm ; https://raw.githubusercontent.com/jellyfin/jellyfin/master/Emby.Server.Implementations/Library/IgnorePatterns.cs
+
+[[directory]]
+name = ".recycle"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Samba recycle bin of a share (vfs_recycle, used by TrueNAS and others); it holds deleted files."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://www.samba.org/samba/docs/current/man-html/vfs_recycle.8.html ; https://raw.githubusercontent.com/unraid/recycle.bin/master/recycle.bin.plg ; https://www.mankier.com/8/vfs_recycle
+
+[[directory]]
+name = ".SynologyWorkingDirectory"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Synology Drive Client working folder; its #SynoRecycle holds deleted files and versions."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://community.synology.com/enu/forum/1/post/139100 ; https://www.nas-forum.com/forum/forum/148-avant-lachat-choix-du-mat%C3%A9riel-et-mises-%C3%A0-niveau/page/21/ ; https://www.netzroot-it.de/software/synology-cloud-station-synologyworkingdirectory-hoher-speicherplatzverbauch-67 ; https://kb.synology.com/en-global/DSM/tutorial/Drive_SynologyWorkingDirectory_folder
+
+[[directory]]
+name = ".stversions"
+category = "backup"
+safe = false
+describer = false
+note = "Syncthing versioning folder of old and deleted copies of files; they may exist nowhere else."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://docs.syncthing.net/users/versioning.html ; https://docs.syncthing.net/users/faq.html
+
+[[directory]]
+name = ".debris"
+category = "backup"
+safe = false
+describer = false
+note = "MEGA sync rubbish folder holding data deleted or overwritten in the cloud, kept for restore."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://help.mega.io/installs-apps/desktop/restore-deleted-overwritten-data ; https://raw.githubusercontent.com/meganz/sdk/master/include/mega/posix/megafs.h ; https://raw.githubusercontent.com/meganz/sdk/master/src/sync.cpp ; https://lists.gnome.org/archives/evolution-list/2021-February/msg00115.html
+
+[[directory]]
+name = ".dropbox"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Dropbox settings and record folder; Dropbox strongly advises against deleting it."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://help.dropbox.com/installs/hidden-folder ; https://help.dropbox.com/installs/locate-dropbox-folder
+
+[[directory]]
+name = ".tmp.driveupload"
+category = "temp"
+safe = false
+describer = false
+note = "Google Drive upload staging folder; it can hold documents waiting to upload, so it is kept."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://techcommunity.microsoft.com/discussions/onedriveforbusiness/-tmp-driveupload/4174257/replies/4282038 ; https://www.windowsdigitals.com/word-excel-files-turn-into-tmp-files/ ; https://support.google.com/drive/thread/285958616/tmp-driveupload-folder-is-taking-up-too-much-space-is-it-safe-to-delete-it?hl=en ; https://github.com/nextcloud/desktop/issues/5083
+
+[[directory]]
+name = ".tmp.drivedownload"
+category = "download"
+safe = false
+describer = false
+note = "Google Drive download staging folder of undocumented contents; kept until its contents are known to be disposable."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://www.dropboxforum.com/discussions/101001013/tmp-drivedownload-error---unable-to-resolve-with-tech-support-escalation/286138 ; https://learn.microsoft.com/en-us/answers/questions/2841982/what-is-file-tmp-drivedownload-and-can-i-remove-it ; https://support.google.com/drive/thread/7308759/i-want-to-recover-driveupload-files-ie-convert-them-back-to-their-original-files-originals-gone?hl=en ; https://resource.dopus.com/t/say-what-1147813-driveupload-plus-some-20-others/35070
+
+[[directory]]
+name = ".picasaoriginals"
+category = "backup"
+safe = false
+describer = false
+note = "Picasa folder holding the unedited originals of photos whose edits were saved; the only copy of those originals."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://support.google.com/picasa/answer/156342?hl=en-001 ; https://en.wikipedia.org/wiki/Picasa ; https://sites.google.com/site/picasaresources/picasa/how-picasa-works ; https://sites.google.com/site/picasaresources/picasa/view-original-files
+
+[[directory]]
+name = "NKSC_PARAM"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Nikon NX Studio folder of image-adjustment sidecar files; deleting it loses every edit."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://nikonimglib.com/nxstdo/onlinehelp/en/save_80.html ; https://www.nikonimglib.com/ncnxd/onlinehelp/en/01_about_02.html ; https://nikonimglib.com/nvnxi/onlinehelp/en/nk142500.html
+
+[[directory]]
+name = "LOST.DIR"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Android folder of files recovered from storage after an unclean shutdown; they may be the only copies."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://android.stackexchange.com/questions/44959/how-to-prevent-android-from-creating-lost-dir-on-sd-card ; https://android.stackexchange.com/questions/127249/lost-dir-folder-appears-all-the-time-in-my-tablet ; https://android.googlesource.com/platform/system/vold/+/refs/heads/main/fs/Vfat.cpp ; https://android.googlesource.com/platform/external/fsck_msdos/+/refs/heads/main/dir.c
+
+[[directory]]
+name = ".AppleDesktop"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Netatalk desktop database of a share; without it, double-clicking documents fails."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://netatalk.io/docs/Special-Files-and-Folders ; https://raw.githubusercontent.com/Netatalk/netatalk/main/etc/afpd/desktop.c ; https://raw.githubusercontent.com/github/gitignore/main/Global/macOS.gitignore
+
+[[directory]]
+name = ".AppleDB"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Netatalk CNID database of a share; deleting it breaks aliases that refer to files by ID."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://netatalk.io/docs/Special-Files-and-Folders ; https://netatalk.io/manual/en/CNID ; https://netatalk.io/manual/en/afp.conf.5 ; https://raw.githubusercontent.com/Netatalk/netatalk/main/libatalk/util/netatalk_conf.c
+
+[[directory]]
+name = "Network Trash Folder"
+category = "os-metadata"
+safe = false
+describer = false
+note = "AFP share trash folder holding files that clients put in the Trash."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://netatalk.io/docs/Special-Files-and-Folders ; https://raw.githubusercontent.com/github/gitignore/main/Global/macOS.gitignore
+
+[[directory]]
+name = "Temporary Items"
+category = "temp"
+safe = false
+describer = false
+note = "AFP share folder for temporary items of applications; they may not work correctly without it."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://netatalk.io/docs/Special-Files-and-Folders ; https://techshelps.github.io/MSDN/KB/Source/word/q23482.htm ; https://www.macworld.com/article/672463/how-to-recover-unsaved-word-documents.html ; https://raw.githubusercontent.com/github/gitignore/main/Global/macOS.gitignore
+
+[[directory]]
+name = "__pycache__"
+category = "cache"
+safe = true
+describer = false
+note = "CPython bytecode cache (PEP 3147) of the modules beside it; Python ignores a .pyc in __pycache__ once its source is gone and rewrites it on the next import."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://peps.python.org/pep-3147/ ; https://raw.githubusercontent.com/github/gitignore/main/Python.gitignore ; https://raw.githubusercontent.com/renpy/renpy/master/renpy/common/00build.rpy ; https://raw.githubusercontent.com/renpy/renpy/master/launcher/game/distribute.rpy
+
+[[directory]]
+name = ".mypy_cache"
+category = "cache"
+safe = true
+describer = false
+note = "mypy incremental type-checking cache of a project; mypy rebuilds it on the next run."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://mypy.readthedocs.io/en/stable/command_line.html ; https://docs.astral.sh/ruff/settings/ ; https://bford.info/cachedir/spec.html
+
+[[directory]]
+name = ".pytest_cache"
+category = "cache"
+safe = true
+describer = false
+note = "pytest cache provider (last failures, node ids, plugin values); pytest --cache-clear discards it and the next run rebuilds it."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://docs.pytest.org/en/stable/how-to/cache.html ; https://docs.pytest.org/en/stable/reference/reference.html
+
+[[directory]]
+name = ".ruff_cache"
+category = "cache"
+safe = true
+describer = false
+note = "Ruff linter and formatter cache of a project; Ruff rebuilds it on the next run."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://docs.astral.sh/ruff/settings/ ; https://bford.info/cachedir/spec.html
+
+[[directory]]
+name = ".tox"
+category = "build-artifact"
+safe = true
+describer = false
+note = "tox work directory: generated virtual environments, package builds and per-run logs, which tox recreates (tox -r does so on purpose)."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://tox.wiki/en/latest/reference/config.html ; https://tox.wiki/en/4.0.0/faq.html ; https://tox.readthedocs.io/en/3.1.1/config.html ; https://mail.python.org/pipermail/pytest-commit/2015-May/007474.html
+
+[[directory]]
+name = ".nox"
+category = "build-artifact"
+safe = true
+describer = false
+note = "Nox virtual environments of a project's sessions; Nox recreates them on the next run."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://nox.thea.codes/en/stable/usage.html ; https://raw.githubusercontent.com/madjar/nox/master/nox/cache.py ; https://github.com/madjar/nox
+
+[[directory]]
+name = ".parcel-cache"
+category = "cache"
+safe = true
+describer = false
+note = "Parcel bundler build cache of a project; Parcel rebuilds it on the next build."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://parceljs.org/features/development/ ; https://parceljs.org/features/cli/
+
+[[directory]]
+name = ".svelte-kit"
+category = "build-artifact"
+safe = true
+describer = false
+note = "SvelteKit generated files; its documentation says they can be deleted at any time and are regenerated on the next dev or build."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://svelte.dev/docs/kit/project-structure ; https://developers.cloudflare.com/workers/wrangler/commands/pages/ ; https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/src/dev/get-local-persistence-path.ts
+
+[[directory]]
+name = ".nuxt"
+category = "build-artifact"
+safe = false
+describer = false
+note = "Nuxt generated development application; its documentation says the whole directory is re-created when nuxt dev runs."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://nuxt.com/docs/guide/directory-structure/nuxt ; https://nuxt.com/docs/2.x/directory-structure/nuxt ; https://nuxt.com/docs/2.x/getting-started/commands ; https://nuxt.com/docs/4.x/directory-structure/nuxt
+
+[[directory]]
+name = ".zig-cache"
+category = "cache"
+safe = true
+describer = false
+note = "Zig build cache (Zig 0.13 and later); Zig documents that it can be deleted at any time with no consequences."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://ziglang.org/learn/build-system/ ; https://ziglang.org/download/0.13.0/release-notes.html
+
+[[directory]]
+name = "zig-cache"
+category = "cache"
+safe = true
+describer = false
+note = "Zig build cache as named before Zig 0.13 renamed it .zig-cache; it can be deleted at any time."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://ziglang.org/download/0.13.0/release-notes.html ; https://ziglang.org/learn/build-system/ ; https://ziglang.org/download/0.8.0/release-notes.html
+
+[[directory]]
+name = ".ccls-cache"
+category = "cache"
+safe = true
+describer = false
+note = "Index cache of the ccls C and C++ language server; ccls re-indexes the project when it is missing."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://raw.githubusercontent.com/wiki/MaskRay/ccls/Customization.md ; https://raw.githubusercontent.com/wiki/MaskRay/ccls/FAQ.md
+
+[[directory]]
+name = "ipch"
+category = "cache"
+safe = true
+describer = false
+note = "Visual Studio C++ IntelliSense precompiled-header cache; Visual Studio recreates it when IntelliSense next parses the project."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://devblogs.microsoft.com/cppblog/troubleshooting-tips-for-intellisense-slowness/ ; https://learn.microsoft.com/en-us/visualstudio/ide/reference/options-text-editor-c-cpp-advanced ; https://raw.githubusercontent.com/microsoft/vscode-cpptools/main/Extension/package.nls.json
+
+[[directory]]
+name = "DerivedData"
+category = "build-artifact"
+safe = false
+describer = false
+note = "Xcode derived data: build products, indexes, module caches, build logs and package checkouts, all regenerated by the next build."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://developer.apple.com/forums/thread/49033 ; https://github.com/MarikenvdVelden/compendium ; https://rdrr.io/github/KWB-R/fakin.doc/f/02_best-practices.Rmd ; https://guides.lib.virginia.edu/RDM/file-management
+
+[[directory]]
+name = ".stack-work"
+category = "build-artifact"
+safe = false
+describer = false
+note = "Haskell Stack work directory of a project or package (build artefacts); stack clean --full deletes it and the next build recreates it."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://docs.haskellstack.org/en/stable/commands/clean_command/ ; https://docs.haskellstack.org/en/stable/topics/stack_work/ ; https://docs.haskellstack.org/en/stable/topics/docker_integration/ ; https://docs.haskellstack.org/en/stable/configure/yaml/non-project/
+
+[[directory]]
+name = "dist-newstyle"
+category = "build-artifact"
+safe = true
+describer = false
+note = "cabal-install build directory (build artefacts, temporary files, configuration cache); cabal clean removes the entire folder."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://cabal.readthedocs.io/en/stable/cabal-commands.html ; https://cabal.readthedocs.io/en/stable/cabal-project-description-file.html
+
+[[directory]]
+name = ".wdmc"
+category = "cache"
+safe = true
+describer = false
+note = "Thumbnails and transcoded copies that the WD My Cloud media server (wdmcserver) writes beside media files; regenerated by the NAS."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://community.wd.com/t/what-are-the-wdmc-folders/99295 ; https://community.wd.com/t/hidden-wdmc-directories-created-by-mcserver-and-photodbmerger-and-the-deletion-of-them/91860
+
+[[directory]]
+name = ".Trash-0"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Freedesktop per-user trash of a volume for root ($topdir/.Trash-$uid); holds trashed files that may still be restored."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://specifications.freedesktop.org/trash/latest/ ; https://raw.githubusercontent.com/github/gitignore/main/Global/Linux.gitignore
+
+[[directory]]
+name = "RECYCLED"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Recycle Bin of a FAT volume under Windows 95, 98 and Me; holds deleted files that may still be restored."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://devblogs.microsoft.com/oldnewthing/wp-json/wp/v2/posts/32453 ; https://abelcheung.github.io/rifiuti2/technical/ ; https://www.magnetforensics.com/blog/artifact-profile-recycle-bin ; https://www.kernel.org/doc/html/latest/filesystems/vfat.html
+
+[[directory]]
+name = "FOUND.000"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Folder in which CHKDSK places recovered file fragments (FILE0000.CHK); they may hold the only copy of lost data."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://www.howtogeek.com/282798/what-are-the-found000-folder-and-file0000chk-file-in-windows/
+
+[[directory]]
+name = "lost+found"
+category = "os-metadata"
+safe = false
+describer = false
+note = "Recovery folder of an ext2, ext3 or ext4 file system; e2fsck puts orphaned files there, and mklost+found preallocates it for recovery."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://man7.org/linux/man-pages/man8/mklost+found.8.html ; https://raw.githubusercontent.com/github/gitignore/main/Global/macOS.gitignore ; https://raw.githubusercontent.com/jellyfin/jellyfin/master/Emby.Server.Implementations/Library/IgnorePatterns.cs
+
+[[directory]]
+name = ".MobileBackups"
+category = "backup"
+safe = false
+describer = false
+note = "Time Machine local snapshots at the root of a startup volume (OS X Lion to macOS Sierra); backups of the volume's files."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://eclecticlight.co/2017/06/22/mobile-time-machine-and-its-transformation-in-high-sierra/ ; https://raw.githubusercontent.com/github/gitignore/main/Global/macOS.gitignore
+
+[[directory]]
+name = "Backups.backupdb"
+category = "backup"
+safe = false
+describer = false
+note = "Time Machine backup store on a backup disk; it holds every backup of the Mac."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://eclecticlight.co/2017/06/22/mobile-time-machine-and-its-transformation-in-high-sierra/ ; https://raw.githubusercontent.com/github/gitignore/main/Global/macOS.gitignore
+
+[[directory]]
+name = "@Recently-Snapshot"
+category = "backup"
+safe = false
+describer = false
+note = "QNAP snapshot folder of a shared folder, through which earlier versions of its files are browsed and restored."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://www.qnap.com/en/how-to/faq/con_show.php?cid=2343
+
+[[directory]]
+name = ".snapshot"
+category = "backup"
+safe = false
+describer = false
+note = "NetApp ONTAP snapshot directory, read-only earlier versions of the files of a volume."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://kb.netapp.com/on-prem/ontap/da/NAS/NAS-KBs/How_to_control_access_to_the_snapshot_directory_for_NFS_clients ; https://raw.githubusercontent.com/jellyfin/jellyfin/master/Emby.Server.Implementations/Library/IgnorePatterns.cs ; https://docs.netapp.com/us-en/ontap/data-protection/manage-local-snapshot-copies-concept.html
+
+[[directory]]
+name = ".snapshots"
+category = "backup"
+safe = false
+describer = false
+note = "Snapper snapshot directory of a Btrfs subvolume; holds the snapshots (backups) of that subvolume."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://manpages.debian.org/bookworm/snapper/snapper.8.en.html ; https://raw.githubusercontent.com/jellyfin/jellyfin/master/Emby.Server.Implementations/Library/IgnorePatterns.cs ; https://www.ibm.com/docs/en/storage-scale/5.2.0?topic=reference-mmsnapdir-command
+
+[[directory]]
+name = ".sync"
+category = "backup"
+safe = false
+describer = false
+note = "Resilio Sync service folder: the share's ID, ignore list, stored extended attributes and Archive of deleted or replaced files."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://www.resilio.com/documentation/content/reference-information/what_is_.sync_directory/ ; https://docs.resilio.com/content/reference-information/understanding_the_archive_folder/ ; https://cdn.jsdelivr.net/npm/@joplin/lib@3.5.1/services/synchronizer/migrations/2.ts ; https://cdn.jsdelivr.net/npm/@joplin/lib@3.5.1/services/synchronizer/syncInfoUtils.ts
+
+[[directory]]
+name = ".ipynb_checkpoints"
+category = "backup"
+safe = false
+describer = false
+note = "Jupyter checkpoints (NAME-checkpoint.EXT) used by Revert to Checkpoint; once the file is gone the checkpoint may be its only copy."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://raw.githubusercontent.com/jupyter-server/jupyter_server/main/jupyter_server/services/contents/filecheckpoints.py ; https://raw.githubusercontent.com/github/gitignore/main/Python.gitignore
+
+[[directory]]
+name = ".Rproj.user"
+category = "temp"
+safe = false
+describer = false
+note = "RStudio per-user project state, including auto-saved copies of open source documents that may hold unsaved work."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://docs.posit.co/ide/user/ide/guide/code/projects.html ; https://www.github.com/jmcphers/rsrecovr ; https://rdrr.io/github/jmcphers/rsrecovr/src/R/projects.R ; https://raw.githubusercontent.com/github/gitignore/main/R.gitignore
+
+[[directory]]
+name = "Windows.old"
+category = "backup"
+safe = false
+describer = false
+note = "Previous Windows installation kept after an upgrade, including old user folders from which Microsoft documents retrieving files."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://support.microsoft.com/en-us/help/17125/windows-8-restore-files-old-folder-upgrade ; https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/windows-setup-installation-process ; https://www.howtogeek.com/223821/what-is-the-windows.old-folder-and-how-do-you-delete-it
+
+# Patterns.
+
+[[pattern]]
+glob = "*.part-Frag*"
+category = "download"
+safe = true
+companion = false
+note = "yt-dlp and youtube-dl fragment of an unfinished download (NAME.part-Frag12); fragments are merged and deleted on completion, and can be fetched again."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://raw.githubusercontent.com/yt-dlp/yt-dlp/master/yt_dlp/downloader/fragment.py ; https://raw.githubusercontent.com/yt-dlp/yt-dlp/master/yt_dlp/downloader/common.py ; https://raw.githubusercontent.com/yt-dlp/yt-dlp/master/yt_dlp/downloader/external.py ; https://raw.githubusercontent.com/ytdl-org/youtube-dl/master/youtube_dl/downloader/fragment.py
+
+[[pattern]]
+glob = "*.conda_trash*"
+category = "temp"
+safe = true
+companion = false
+note = "File that conda could not delete and renamed (NAME.conda_trash, NAME.conda_trash_1 and so on); conda deletes files matching this pattern itself."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://raw.githubusercontent.com/conda/conda/main/conda/gateways/disk/delete.py ; https://raw.githubusercontent.com/conda/conda/main/conda/base/constants.py ; https://raw.githubusercontent.com/conda/conda/main/conda/plugins/package_extractors/conda.py ; https://raw.githubusercontent.com/conda/conda/main/conda/_private/shards/cache.py
+
+[[pattern]]
+glob = "*.!ut"
+category = "download"
+safe = true
+companion = false
+note = "uTorrent incomplete download (NAME.!ut, with Append .!ut to incomplete files); the suffix is removed on completion, and the data can be fetched again."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://fileinfo.com/extension/!ut ; https://www.file-extensions.org/extension/!ut ; https://filext.com/file-extension/!UT ; https://www.file-extensions.org/extension/%21ut
+
+[[pattern]]
+glob = "*.!qB"
+category = "download"
+safe = false
+companion = false
+note = "qBittorrent incomplete download (NAME.!qB, with Append .!qB extension to incomplete files); the suffix is removed on completion, and the data can be fetched again."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://raw.githubusercontent.com/qbittorrent/qBittorrent/master/src/base/bittorrent/common.h ; https://raw.githubusercontent.com/qbittorrent/qBittorrent/master/src/base/bittorrent/torrentimpl.cpp ; https://raw.githubusercontent.com/qbittorrent/qBittorrent/master/src/base/bittorrent/sessionimpl.cpp ; https://raw.githubusercontent.com/qbittorrent/qBittorrent/release-3.3.0/src/core/bittorrent/torrenthandle.cpp
+
+[[pattern]]
+glob = "*.!bt"
+category = "download"
+safe = true
+companion = false
+note = "BitTorrent (Windows) incomplete download (optional .!bt suffix, removed on completion); the data can be fetched again from the swarm."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://fileinfo.com/extension/!bt ; https://www.file-extensions.org/extension/%21bt
+
+[[pattern]]
+glob = "*.bc!"
+category = "download"
+safe = true
+companion = false
+note = "BitComet incomplete download (optional .bc! suffix, removed on completion); the data can be fetched again from the swarm."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://fileinfo.com/extension/bc! ; https://www.file-extensions.org/extension/bc%21 ; https://filext.com/file-extension/BC! ; https://cometforums.com/t/red-x-already-tried-faq-help/920
+
+[[pattern]]
+glob = "thumbcache_*.db"
+category = "cache"
+safe = true
+companion = false
+note = "Windows Explorer thumbnail cache databases (thumbcache_<size>.db, thumbcache_idx.db); Disk Cleanup deletes them and Windows recreates them."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://en.wikipedia.org/wiki/Windows_thumbnail_cache ; https://pureinfotech.com/clear-thumbnail-cache-windows-11/ ; https://www.howtogeek.com/232779/how-to-rebuild-a-broken-icon-cache-in-windows-10 ; https://thumbcacheviewer.github.io
+
+[[pattern]]
+glob = "iconcache_*.db"
+category = "cache"
+safe = true
+companion = false
+note = "Windows Explorer icon cache databases (iconcache_<size>.db); Windows rebuilds them, and deleting them is the usual fix for wrong icons."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://www.howtogeek.com/232779/how-to-rebuild-a-broken-icon-cache-in-windows-10 ; https://thumbcacheviewer.github.io
+
+[[pattern]]
+glob = ".goutputstream-*"
+category = "temp"
+safe = false
+companion = false
+note = "GLib temporary file of an atomic save (.goutputstream-XXXXXX), renamed into place on success; a leftover holds the contents of an interrupted save, which may exist nowhere else."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://gitlab.gnome.org/GNOME/glib/-/raw/main/gio/glocalfileoutputstream.c ; https://bugs.launchpad.net/glib/+bug/984785 ; https://launchpad.net/ubuntu/+source/lightdm/+bug/984785/comments/118 ; https://www.gimp-forum.net/Thread-Data-gimp-backups-goutputstream-XXXXXX-Files
+
+[[pattern]]
+glob = "*.!sync"
+category = "download"
+safe = true
+companion = false
+note = "Resilio Sync (BitTorrent Sync) incomplete transfer, renamed when complete; deleting it only makes Sync fetch the file again."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://forum.resilio.com/topic/20690-sync-files-what-are-they/ ; https://help.resilio.com/hc/en-us/articles/206217185-What-is-sync-folder-and-StreamsList-IgnoreList-and-Archive-inside ; https://help.resilio.com/hc/en-us/articles/205450355-My-files-don-t-sync ; https://www.resilio.com/documentation/content/reference-information/what_is_.sync_directory/
+
+[[pattern]]
+glob = "AlbumArt_{*}_Large.jpg"
+category = "cache"
+safe = true
+companion = false
+note = "Windows Media Player cover-art cache (AlbumArt_{GUID}_Large.jpg) in a music folder; regenerated."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://learn.microsoft.com/en-us/answers/questions/2557618/permanently-removing-the-alleged-album-art-from-wi ; https://community.mp3tag.de/t/tool-to-delete-folder-jpg-albumartsmall-jpg-desktop-ini/13061 ; https://answers.microsoft.com/en-us/windows/forum/all/how-to-add-and-delete-image-files-from-mp3-files/5cdf8ee3-f7b3-4020-8cd8-bf58393b7108 ; https://www.thewelltemperedcomputer.com/SW/WMP/AlbumArt.htm
+
+[[pattern]]
+glob = "AlbumArt_{*}_Small.jpg"
+category = "cache"
+safe = true
+companion = false
+note = "Windows Media Player small cover-art cache (AlbumArt_{GUID}_Small.jpg) in a music folder; regenerated."
+# review: added on 30th November 2026 from the hostile review, verified independently.
+# evidence: https://learn.microsoft.com/en-us/answers/questions/2557618/permanently-removing-the-alleged-album-art-from-wi ; https://learn.microsoft.com/en-us/answers/questions/5579015/wmp-legacy-problem ; https://www.winhelponline.com/blog/wmp-overwrite-album-art-folder-thumbnails-fix/
+
+[[pattern]]
+glob = ".trashed-*"
+category = "os-metadata"
+safe = false
+companion = false
+note = "Android MediaStore trash item (.trashed-<expiry>-NAME), a photo or video the user may still restore."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://android.googlesource.com/platform/packages/providers/MediaProvider/+/refs/heads/main/src/com/android/providers/media/util/FileUtils.java ; https://android.googlesource.com/platform/packages/providers/MediaProvider/+/refs/heads/android11-release/src/com/android/providers/media/util/FileUtils.java ; https://android.googlesource.com/platform/packages/providers/MediaProvider/+/refs/heads/android10-release/src/com/android/providers/media/MediaProvider.java
+
+[[pattern]]
+glob = ".pending-*"
+category = "temp"
+safe = false
+companion = false
+note = "Android MediaStore item still being written (.pending-<expiry>-NAME); it may be the only copy of a recording."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://android.googlesource.com/platform/packages/providers/MediaProvider/+/refs/heads/main/src/com/android/providers/media/util/FileUtils.java ; https://android.googlesource.com/platform/packages/providers/MediaProvider/+/refs/heads/android11-release/src/com/android/providers/media/util/FileUtils.java ; https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android10-release/core/java/android/provider/MediaStore.java ; https://forums.androidcentral.com/threads/pending-mp4-file.1062237/
+
+[[pattern]]
+glob = "*.*~"
+category = "backup"
+safe = false
+companion = false
+note = "Editor backup of a file's previous version (NAME~, written by Vim, Emacs, gedit and Kate); it may be the only copy of that version."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://gitlab.gnome.org/GNOME/glib/-/raw/main/gio/glocalfileoutputstream.c ; https://docs.kde.org/stable_kf6/en/kate/katepart/config-dialog.html ; https://raw.githubusercontent.com/github/gitignore/main/Global/Linux.gitignore ; https://raw.githubusercontent.com/github/gitignore/main/Global/Vim.gitignore
+
+[[pattern]]
+glob = "#*#"
+category = "temp"
+safe = false
+companion = false
+note = "Emacs auto-save file (#NAME#) holding unsaved edits for recovery; deleting it can lose work."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://www.gnu.org/software/emacs/manual/html_node/emacs/Auto-Save-Files.html ; https://raw.githubusercontent.com/github/gitignore/main/Global/Emacs.gitignore ; https://git.savannah.gnu.org/cgit/emacs.git/plain/lisp/files.el ; https://jedit.sourceforge.net/users-guide/saving.html
+
+[[pattern]]
+glob = "*___jb_tmp___"
+category = "temp"
+safe = false
+companion = false
+note = "JetBrains safe-write file holding new content; after a failed save it is the only copy of the changes."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://intellij-support.jetbrains.com/hc/en-us/community/posts/115000329604-Updated-to-2017-1-3-now-getting-Cannot-save-files-error ; https://github.com/JetBrains/intellij-community/blob/4ae084075943ed3a3c66d0bca4eca18bf726a77e/platform/util/src/com/intellij/util/io/SafeFileOutputStream.java ; https://raw.githubusercontent.com/JetBrains/intellij-community/4ae084075943ed3a3c66d0bca4eca18bf726a77e/platform/util/src/com/intellij/util/io/SafeFileOutputStream.java ; https://raw.githubusercontent.com/JetBrains/intellij-community/0e94e6c68f0f5481a2552c7b642ee7d0c7b05f22/platform/util/src/com/intellij/util/io/SafeFileOutputStream.java
+
+[[pattern]]
+glob = "*___jb_old___"
+category = "backup"
+safe = false
+companion = false
+note = "JetBrains safe-write copy of the original file; after a failed save it may be the only copy."
+# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+# evidence: https://github.com/JetBrains/intellij-community/blob/4ae084075943ed3a3c66d0bca4eca18bf726a77e/platform/util/src/com/intellij/util/io/SafeFileOutputStream.java ; https://raw.githubusercontent.com/JetBrains/intellij-community/4ae084075943ed3a3c66d0bca4eca18bf726a77e/platform/util/src/com/intellij/util/io/SafeFileOutputStream.java ; https://raw.githubusercontent.com/JetBrains/intellij-community/498d04f2294d66c110ae14209d771cf8b3818725/platform/util/src/com/intellij/util/io/SafeFileOutputStream.java ; https://raw.githubusercontent.com/JetBrains/intellij-community/0e94e6c68f0f5481a2552c7b642ee7d0c7b05f22/platform/platform-resources-en/src/messages/CommonBundle.properties
