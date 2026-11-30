@@ -39,49 +39,80 @@
 #     LICENSE                -> python/LICENSE
 #
 #   0. Before anything is changed, the options and the prerequisites are
-#      checked: python3 (3.11 or later, for tomllib), cargo, a SHA-512 tool,
-#      and the layout of the repository. The script refuses to run as root.
+#      checked: the layout of the repository; not root; the Python
+#      interpreter (3.11 or later, for tomllib); cargo and rustc, each at
+#      least the rust-version of Cargo.toml; cmp, mktemp, awk and a SHA-512
+#      tool. The interpreter is $PYTHON (python3 by default) and cargo is
+#      $CARGO (cargo by default); each is a command line split at blanks, as
+#      make splits it, so that CARGO='cargo +1.89' works as it does in the
+#      Makefile. The log is opened.
 #   1. The three canonical TOML files are parsed with Python's tomllib, so
 #      that a syntax error is reported plainly.
 #   2. The versions of the crate (Cargo.toml) and of the package
 #      (junk_cleaner.__version__) must be equal.
-#   3. The Rust crate is checked (cargo check), which runs its build script:
-#      the schema is validated exactly as a build of the crate validates it,
-#      before anything is copied, so data that fails is never propagated.
+#   3. The Rust crate is checked (cargo check --locked), which runs its build
+#      script: the schema is validated exactly as a build of the crate
+#      validates it, before anything is copied, so data that fails is never
+#      propagated. --locked forbids cargo to rewrite Cargo.lock, a tracked
+#      file: a stale lock file stops the run instead. A failure is reported
+#      by its cause as cargo states it: a stale lock file, a toolchain older
+#      than the crate, the build script rejecting the data, or anything else.
 #   4. Each copy is compared with its source by SHA-512. A copy that differs
-#      is replaced atomically (a temporary file in the same folder, then a
-#      rename). The copies are generated from data/, and git keeps their
-#      history, so the old copy is not kept elsewhere.
+#      is replaced atomically: the source is copied to a temporary file in
+#      the copy's folder and verified, the old copy is kept in the .trash
+#      folder of the repository as <name>.<YYYYMMDDTHHMMSS> (a hard link
+#      where the file system allows it, an exclusive copy otherwise; nothing
+#      in .trash is ever overwritten), and the temporary file is renamed over
+#      the copy, which is never missing. A copy edited by hand by mistake can
+#      therefore always be recovered, even if it was never committed.
 #   5. The Python package is imported from python/src, which validates the
 #      copies by the same schema, and the sizes of its tables are reported.
 #
-#   With --check nothing is changed: the run fails with status 3 if any copy
-#   is out of date. With --dry-run nothing is changed either: the run reports
-#   what it would copy and succeeds. (cargo may still update its build cache
-#   in target/, which is not part of the repository.)
+#   With --check nothing in the repository is changed: the run fails with
+#   status 3 if any copy is out of date. With --dry-run nothing is changed
+#   either: the run reports what it would copy and succeeds. In every mode,
+#   Cargo.lock is left as it is (--locked); cargo may still update its build
+#   cache in target/, and the log is written to .agent/logs/, both of which
+#   git ignores.
+#
+#   Information goes to standard output and warnings and errors to standard
+#   error, each line stamped in ISO 8601 and naming the script. Every line,
+#   and everything python and cargo print, also goes to a verbose log:
+#   .agent/logs/sync-data.<YYYYMMDDTHHMMSS>.log (or the temporary folder, in
+#   a copy of the repository without an .agent folder).
 #
 # Exit status:
 #   0  done: the copies are current and the data is valid
 #   1  usage error: an unknown option, or two that contradict each other
-#   2  failure: a prerequisite is missing, the data is invalid, the versions
-#      differ, or a step failed
+#   2  failure: a prerequisite is missing, the toolchain is too old, the data
+#      is invalid, the versions differ, Cargo.lock is out of date, or a step
+#      failed
 #   3  with --check only: a copy is out of date (nothing was changed)
 # -----------------------------------------------------------------------------
 
 set -eu
 # pipefail is part of POSIX.1-2024; the dash of older Debian releases lacks
-# it, so it is enabled where the shell supports it.
+# it, so it is enabled where the shell supports it. No pipeline below ends in
+# a command that stops reading early (such as head or grep -q), which pipefail
+# would turn into a false failure through SIGPIPE: such commands read files.
 # shellcheck disable=SC3040 # Guarded: enabled only where the shell has it.
 if (set -o pipefail) 2>/dev/null
 then
     set -o pipefail
 fi
+# $PYTHON and $CARGO are split into words on purpose (see step 0); no pattern
+# in them, or anywhere else, may be expanded against file names.
+set -f
 
 script_name='sync-data'
-script_version='1.1.0'
+script_version='2.0.0'
 
 # The temporary file of a copy in progress, removed if the run stops.
 temporary=''
+# The temporary folder of the run (the output of python and cargo).
+work=''
+# The verbose log of the run; empty until it is open.
+log_file=''
 
 # usage: print how to call the script.
 usage() {
@@ -89,13 +120,18 @@ usage() {
 Usage: ${script_name} [--check | --dry-run]
 
 Copy the canonical data in data/ (and the licence) into the Python package,
-and validate the data with the Rust build script and the Python package.
+and validate the data with the Rust build script and the Python package. An
+old copy that is replaced is kept in .trash.
 
 Options:
   --check        Change nothing; fail with status 3 if a copy is out of date.
   -n, --dry-run  Change nothing; report what would be copied.
   -h, --help     Show this help, the version and the licence, and exit.
   -v, --version  Show the version and the licence, and exit.
+
+Environment:
+  PYTHON         The Python interpreter, 3.11 or later (default: python3).
+  CARGO          The cargo command (default: cargo), for example 'cargo +1.89'.
 
 Exit status: 0 done, 1 usage error, 2 failure, 3 out of date (--check).
 EOF
@@ -112,29 +148,116 @@ There is NO WARRANTY, to the extent permitted by law.
 EOF
 }
 
-# log MESSAGE: print a progress line, stamped in ISO 8601, to standard error.
-log() {
+# emit STREAM MESSAGE: print MESSAGE, stamped in ISO 8601 and naming the
+# script, to standard output (STREAM out) or standard error (STREAM err), and
+# to the log once it is open.
+emit() {
     stamp="$(date '+%Y-%m-%dT%H:%M:%S' || true)"
-    printf '%s %s\n' "${stamp}" "$*" >&2
+    line="${stamp} ${script_name}: $2"
+    if [ "$1" = 'err' ]
+    then
+        printf '%s\n' "${line}" >&2
+    else
+        printf '%s\n' "${line}"
+    fi
+    if [ -n "${log_file}" ]
+    then
+        printf '%s\n' "${line}" >> "${log_file}"
+    fi
 }
 
-# fail MESSAGE: report a failure and stop with status 2.
+# log MESSAGE: report information or progress (standard output).
+log() {
+    emit out "$*"
+}
+
+# fail MESSAGE: report a failure (standard error) and stop with status 2.
 fail() {
-    log "error: $*"
+    emit err "error: $*"
     exit 2
 }
 
-# cleanup: remove the temporary file of an interrupted copy.
+# usage_error MESSAGE: report a mistake in the options and stop with status 1.
+usage_error() {
+    printf '%s: %s\n' "${script_name}" "$*" >&2
+    printf "Try '%s --help' for more information.\n" "${script_name}" >&2
+    exit 1
+}
+
+# cleanup: remove what this run created and did not finish: the temporary
+# file of an interrupted copy, and the temporary folder of the run.
 cleanup() {
     if [ -n "${temporary}" ] && [ -f "${temporary}" ]
     then
         rm -f -- "${temporary}"
+    fi
+    if [ -n "${work}" ] && [ -d "${work}" ]
+    then
+        rm -rf -- "${work}"
     fi
 }
 trap cleanup EXIT
 trap 'cleanup; exit 129' HUP
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
+
+# capture NAME COMMAND [ARGUMENT ...]: run COMMAND with its standard output
+# kept in ${work}/NAME.out (for the caller to read) and its standard error in
+# ${work}/NAME.err; show the error output on the terminal, copy both into the
+# log, and return the status of COMMAND.
+capture() {
+    capture_name="$1"
+    shift
+    capture_status=0
+    "$@" > "${work}/${capture_name}.out" 2> "${work}/${capture_name}.err" || capture_status=$?
+    cat -- "${work}/${capture_name}.err" >&2
+    if [ -n "${log_file}" ]
+    then
+        cat -- "${work}/${capture_name}.out" "${work}/${capture_name}.err" >> "${log_file}"
+    fi
+    return "${capture_status}"
+}
+
+# version_at_least ACTUAL REQUIRED: succeed if the dotted version ACTUAL is
+# at least REQUIRED, comparing up to three numbers (a missing one counts as
+# 0, and a suffix such as -nightly is ignored).
+version_at_least() {
+    awk -v actual="${1%%-*}" -v required="${2%%-*}" 'BEGIN {
+        n = split(actual, a, ".")
+        m = split(required, r, ".")
+        for (i = 1; i <= 3; i++) {
+            x = (i <= n) ? a[i] + 0 : 0
+            y = (i <= m) ? r[i] + 0 : 0
+            if (x > y) { exit 0 }
+            if (x < y) { exit 1 }
+        }
+        exit 0
+    }'
+}
+
+# toml_string FILE KEY: print the value of the first line KEY = "VALUE" in
+# FILE (awk reads the file itself and stops there: no pipeline to break).
+toml_string() {
+    awk -F '"' -v key="$2" '$1 == key " = " { print $2; exit }' "$1"
+}
+
+# keep_in_trash PATH WHAT: keep the current file PATH in the .trash folder of
+# the repository as <name>.<YYYYMMDDTHHMMSS>, without moving it: a hard link,
+# or an exclusive copy where the file system has no hard links. Nothing in
+# .trash is overwritten; an existing name stops the run.
+keep_in_trash() {
+    mkdir -p -- "${root}/.trash"
+    kept="${root}/.trash/$(basename -- "$1").${stamp_now}"
+    if [ -e "${kept}" ]
+    then
+        fail "${kept} exists already; nothing was overwritten"
+    fi
+    if ! ln -- "$1" "${kept}" 2>/dev/null
+    then
+        # noclobber makes the redirection refuse an existing file.
+        ( set -C; cat -- "$1" > "${kept}" ) || fail "cannot keep the old $2 in ${root}/.trash"
+    fi
+}
 
 # --- Options -----------------------------------------------------------------
 
@@ -145,38 +268,38 @@ do
         --check)
             if [ "${mode}" = 'dry-run' ]
             then
-                { printf '%s: --check and --dry-run contradict each other\n\n' "${script_name}"; usage; } >&2
-                exit 1
+                usage_error '--check and --dry-run contradict each other'
             fi
             mode='check'
             ;;
-        -n|--dry-run)
+        -n | --dry-run)
             if [ "${mode}" = 'check' ]
             then
-                { printf '%s: --check and --dry-run contradict each other\n\n' "${script_name}"; usage; } >&2
-                exit 1
+                usage_error '--check and --dry-run contradict each other'
             fi
             mode='dry-run'
             ;;
-        -h|--help)
+        -h | --help)
             usage
             printf '\n'
             version
             exit 0
             ;;
-        -v|--version)
+        -v | --version)
             version
             exit 0
             ;;
+        -*)
+            usage_error "unknown option: $1"
+            ;;
         *)
-            { printf '%s: unknown option: %s\n\n' "${script_name}" "$1"; usage; } >&2
-            exit 1
+            usage_error "unexpected argument: $1"
             ;;
     esac
     shift
 done
 
-# --- Prerequisites -----------------------------------------------------------
+# --- 0. Prerequisites, and the log -------------------------------------------
 
 user_id="$(id -u)"
 if [ "${user_id}" -eq 0 ]
@@ -196,18 +319,89 @@ do
     fi
 done
 
-for program in python3 cargo cmp mktemp
+# The log: .agent/logs (ignored by git) in the repository; the temporary
+# folder in a copy of the repository without an .agent folder.
+stamp_now="$(date '+%Y%m%dT%H%M%S')"
+if [ -d "${root}/.agent" ]
+then
+    mkdir -p -- "${root}/.agent/logs"
+    log_path="${root}/.agent/logs/${script_name}.${stamp_now}.log"
+else
+    log_path="${TMPDIR:-/tmp}/${script_name}.${stamp_now}.log"
+fi
+# Appended to, never truncated, so that a run in the same second keeps its log.
+: >> "${log_path}" || fail "cannot write the log ${log_path}"
+log_file="${log_path}"
+log "version ${script_version}: ${mode} in ${root}"
+log "log: ${log_file}"
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/${script_name}.XXXXXX")" || fail "cannot create a temporary folder"
+
+# The interpreter and cargo, as command lines (see step 0 of the summary).
+python="${PYTHON:-python3}"
+cargo="${CARGO:-cargo}"
+# shellcheck disable=SC2086 # Split on purpose, as make splits it.
+set -- ${python}
+[ "$#" -gt 0 ] || fail "PYTHON is empty"
+python_program="$1"
+# shellcheck disable=SC2086 # Split on purpose, as make splits it.
+set -- ${cargo}
+[ "$#" -gt 0 ] || fail "CARGO is empty"
+cargo_program="$1"
+# A rustup toolchain chosen for cargo ("cargo +1.89") applies to rustc too.
+toolchain=''
+case "${2:-}" in
+    +*) toolchain="$2" ;;
+    *) ;;
+esac
+rustc="${RUSTC:-rustc}"
+set --
+
+msrv="$(toml_string "${root}/Cargo.toml" rust-version)"
+[ -n "${msrv}" ] || fail "Cargo.toml has no rust-version"
+rust_hint="install Rust ${msrv} or later with rustup (https://rustup.rs) or MacPorts (port install rust); the cargo and rustc of Debian are older than ${msrv}"
+python_hint="install Python 3.11 or later (MacPorts: port install python312; Debian 12 or later: apt install python3), or pass PYTHON=/path/to/python3"
+
+for program in "${python_program}" "${cargo_program}" cmp mktemp awk grep
 do
     if ! command -v "${program}" >/dev/null 2>&1
     then
-        fail "${program} is required but not installed (MacPorts: port install python312 rust; Debian: apt install python3 cargo diffutils coreutils)"
+        case "${program}" in
+            "${python_program}") fail "${program} (PYTHON) is not installed: ${python_hint}" ;;
+            "${cargo_program}") fail "${program} (CARGO) is not installed: ${rust_hint}" ;;
+            *) fail "${program} is required but not installed (MacPorts: port install coreutils diffutils; Debian: apt install coreutils diffutils mawk)" ;;
+        esac
     fi
 done
-if ! python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 11))'
+
+# shellcheck disable=SC2086 # Split on purpose, as make splits it.
+if ! ${python} -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>> "${log_file}"
 then
-    found="$(python3 -V 2>&1 || true)"
-    fail "python3 must be version 3.11 or later (for tomllib); found ${found}"
+    # shellcheck disable=SC2086 # Split on purpose, as make splits it.
+    found="$(${python} -V 2>&1 || true)"
+    fail "${python} must be Python 3.11 or later (for tomllib); found ${found}: ${python_hint}"
 fi
+# shellcheck disable=SC2086 # Split on purpose, as make splits it.
+log "python: ${python} ($(${python} -V 2>&1 || true))"
+
+# The toolchain: cargo, and the rustc it would use, must both be at least the
+# crate's rust-version; an older one would fail in step 3 for no fault of the
+# data.
+# shellcheck disable=SC2086 # Split on purpose, as make splits it.
+cargo_version="$(${cargo} --version 2>> "${log_file}")" || fail "${cargo} --version failed: ${rust_hint}"
+cargo_number="$(printf '%s\n' "${cargo_version}" | awk '{ print $2 }')"
+# shellcheck disable=SC2086 # The toolchain option is empty or one word.
+rustc_version="$("${rustc}" ${toolchain} --version 2>> "${log_file}")" || fail "${rustc} ${toolchain} --version failed: ${rust_hint}"
+rustc_number="$(printf '%s\n' "${rustc_version}" | awk '{ print $2 }')"
+log "toolchain: ${cargo_version}; ${rustc_version}; the crate needs ${msrv} or later"
+for found in "cargo ${cargo_number}" "rustc ${rustc_number}"
+do
+    # shellcheck disable=SC2310 # The status is tested here on purpose.
+    if ! version_at_least "${found#* }" "${msrv}"
+    then
+        fail "${found} is older than the crate's rust-version ${msrv}: ${rust_hint}"
+    fi
+done
 
 # sha512 FILE: print the SHA-512 of FILE in hexadecimal, with whichever tool
 # the system has.
@@ -224,11 +418,10 @@ else
     fail "a SHA-512 tool is required (sha512sum, shasum or openssl)"
 fi
 
-log "${script_name} ${script_version}: ${mode} in ${root}"
-
 # --- 1. Syntax of the canonical data ---------------------------------------
 
-python3 -I -B - "${root}/data/extensions.toml" "${root}/data/filenames.toml" "${root}/data/conformance.toml" <<'EOF' || fail "the canonical data is not valid TOML"
+# shellcheck disable=SC2086,SC2310 # Split on purpose; the status is tested.
+capture toml ${python} -I -B - "${root}/data/extensions.toml" "${root}/data/filenames.toml" "${root}/data/conformance.toml" <<'EOF' || fail "the canonical data is not valid TOML (see the message above)"
 import sys
 import tomllib
 
@@ -243,8 +436,8 @@ log 'the canonical data parses as TOML'
 
 # --- 2. Versions ---------------------------------------------------------------
 
-crate_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' "${root}/Cargo.toml" | head -n 1)"
-package_version="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "${root}/python/src/junk_cleaner/__init__.py" | head -n 1)"
+crate_version="$(toml_string "${root}/Cargo.toml" version)"
+package_version="$(toml_string "${root}/python/src/junk_cleaner/__init__.py" __version__)"
 if [ -z "${crate_version}" ] || [ "${crate_version}" != "${package_version}" ]
 then
     fail "the versions differ: the crate is '${crate_version}', the Python package '${package_version}'"
@@ -253,9 +446,23 @@ log "the crate and the package are both version ${crate_version}"
 
 # --- 3. The Rust build script: no copy is made of data it rejects -----------
 
-if ! cargo check --quiet --lib --manifest-path "${root}/Cargo.toml"
+log 'checking the crate with cargo, which runs its build script on the data'
+# shellcheck disable=SC2086,SC2310 # Split on purpose; the status is tested.
+if ! capture cargo ${cargo} check --locked --quiet --lib --manifest-path "${root}/Cargo.toml"
 then
-    fail "the Rust build script rejected the data (see its message above)"
+    # Cargo states the cause; the message names it rather than guessing.
+    if grep -F -q -e '--locked was passed' "${work}/cargo.err"
+    then
+        fail "Cargo.lock is out of date with Cargo.toml, and ${script_name} never rewrites it: update it on purpose (cargo update --workspace), review the change, and run again"
+    elif grep -F -q -e 'requires rustc' "${work}/cargo.err"
+    then
+        fail "the Rust toolchain is older than the crate requires (see cargo's message above): ${rust_hint}"
+    elif grep -F -q -e 'failed to run custom build command for `jetsam' "${work}/cargo.err"
+    then
+        fail 'the Rust build script rejected the data (see its message above)'
+    else
+        fail 'cargo check failed, and not because of the data (see its message above): a toolchain, network or file system problem'
+    fi
 fi
 log 'the Rust build script accepts the data'
 
@@ -291,19 +498,40 @@ do
             log "out of date: ${target} differs from ${source}"
             ;;
         dry-run)
-            log "would copy: ${source} -> ${target}"
+            if [ -f "${target_path}" ]
+            then
+                log "would copy: ${source} -> ${target} (keeping the old copy in .trash)"
+            else
+                log "would copy: ${source} -> ${target}"
+            fi
             ;;
         sync)
+            # The new copy is made and verified beside the old one first.
             temporary="$(mktemp "$(dirname -- "${target_path}")/.${script_name}.XXXXXX")"
             cp -- "${root}/${source}" "${temporary}"
             chmod 644 "${temporary}"
+            if ! cmp -s -- "${root}/${source}" "${temporary}"
+            then
+                fail "the new copy of ${source} does not match it; ${target} was not changed"
+            fi
+            # The old copy is kept, then replaced in one rename.
+            kept=''
+            if [ -f "${target_path}" ]
+            then
+                keep_in_trash "${target_path}" "${target}"
+            fi
             mv -f -- "${temporary}" "${target_path}"
             temporary=''
             if ! cmp -s -- "${root}/${source}" "${target_path}"
             then
                 fail "the copy of ${source} to ${target} does not match after writing"
             fi
-            log "copied: ${source} -> ${target}"
+            if [ -n "${kept}" ]
+            then
+                log "copied: ${source} -> ${target} (the old copy is kept as ${kept#"${root}"/})"
+            else
+                log "copied: ${source} -> ${target}"
+            fi
             ;;
         *)
             fail "internal error: unknown mode '${mode}'"
@@ -322,12 +550,14 @@ if [ "${mode}" != 'sync' ] && [ "${stale}" -gt 0 ]
 then
     log 'the Python package was not validated: its copies are out of date'
 else
-    tables="$(python3 -I -B -c '
+    # shellcheck disable=SC2086,SC2310 # Split on purpose; the status is tested.
+    capture tables ${python} -I -B -c '
 import sys
 sys.path.insert(0, sys.argv[1])
 import junk_cleaner
 print(len(junk_cleaner.extensions()), "extensions,", len(junk_cleaner.filenames()), "file names,", len(junk_cleaner.directories()), "directory names,", len(junk_cleaner.patterns()), "patterns")
-' "${root}/python/src")" || fail "the Python package rejected the data (see its message above)"
+' "${root}/python/src" || fail "the Python package rejected the data (see its message above)"
+    tables="$(cat -- "${work}/tables.out")"
     log "the Python package accepts the data: ${tables}"
 fi
 
@@ -335,9 +565,9 @@ if [ "${stale}" -gt 0 ] && [ "${mode}" = 'check' ]
 then
     if [ "${stale}" -eq 1 ]
     then
-        log "1 copy is out of date; run ${script_name} to update it"
+        emit err "1 copy is out of date; run ${script_name} to update it"
     else
-        log "${stale} copies are out of date; run ${script_name} to update them"
+        emit err "${stale} copies are out of date; run ${script_name} to update them"
     fi
     exit 3
 fi
