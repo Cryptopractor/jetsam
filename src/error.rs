@@ -1,0 +1,225 @@
+/* ***************************************************************************
+ * jetsam — detect junk and temporary files by name, and remove directory
+ * trees that contain nothing else
+ *
+ * The error type of the crate, and the reasons an entry is not junk.
+ *
+ * Authors: Chris Morrison
+ *
+ * Copyright (C) 2026 Xanagobe Development Operations
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see https://www.gnu.org/licenses/.
+ * ************************************************************************* */
+
+//! The error type of the crate, and the reasons an entry is not junk.
+//!
+//! Following the Rust API guidelines, the message of an error does not
+//! repeat the message of its [`source`](std::error::Error::source): a
+//! program that reports errors should walk the chain of sources (the
+//! command-line programs of this crate do).
+
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+
+use thiserror::Error;
+
+use crate::data::Rule;
+use crate::is_junk::FileKind;
+
+/// Why an entry met during a removal is not junk, and so blocks it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum NonJunkReason {
+    /// A regular file whose name matches no rule.
+    Unlisted,
+    /// A regular file whose name matches a rule that is not safe.
+    Unsafe(&'static Rule),
+    /// Something other than a regular file or a directory, such as a
+    /// symbolic link, which is never junk whatever its name.
+    NotRegular(FileKind),
+    /// A directory, met by a removal that is not recursive.
+    Subdirectory,
+    /// A directory on another file system, which a removal never enters.
+    MountPoint,
+}
+
+impl fmt::Display for NonJunkReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unlisted => formatter.write_str("its name matches no junk rule"),
+            Self::Unsafe(rule) => {
+                write!(
+                    formatter,
+                    "{rule} lists it as {}, but not as safe to delete",
+                    rule.category
+                )?;
+                match rule.note {
+                    Some(note) => write!(formatter, ": {note}"),
+                    None => Ok(()),
+                }
+            }
+            Self::NotRegular(kind) => {
+                write!(formatter, "it is a {kind}, and only regular files are junk")
+            }
+            Self::Subdirectory => {
+                formatter.write_str("it is a subdirectory, and the removal is not recursive")
+            }
+            Self::MountPoint => formatter.write_str(
+                "it is the mount point of another file system, which is never crossed",
+            ),
+        }
+    }
+}
+
+/// An error of this crate.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum JetsamError {
+    /// An operating-system error on `path`; the cause is the source.
+    #[error("I/O error on '{}'", path.display())]
+    Io {
+        /// The path the operation concerned.
+        path: PathBuf,
+        /// The error of the operating system.
+        #[source]
+        source: io::Error,
+    },
+
+    /// The path does not exist.
+    #[error("path does not exist: '{}'", .0.display())]
+    NotFound(
+        /// The path given.
+        PathBuf,
+    ),
+
+    /// The path exists but is not a directory (a symbolic link to a
+    /// directory is not a directory: links are never followed).
+    #[error("not a directory: '{}' is a {kind}", path.display())]
+    NotADirectory {
+        /// The path given.
+        path: PathBuf,
+        /// What the path is instead.
+        kind: FileKind,
+    },
+
+    /// The path exists but is not a regular file.
+    #[error("not a regular file: '{}' is a {kind}", path.display())]
+    NotAFile {
+        /// The path given.
+        path: PathBuf,
+        /// What the path is instead.
+        kind: FileKind,
+    },
+
+    /// A directory tree holds an entry that is not junk, so it was not
+    /// removed.
+    #[error("found non-junk entry '{}': {reason}", path.display())]
+    ContainsNonJunk {
+        /// The entry, as the path given joined with the entry's path within
+        /// the tree.
+        path: PathBuf,
+        /// Why the entry is not junk.
+        reason: NonJunkReason,
+    },
+}
+
+/// The result type of this crate.
+pub type Result<T> = std::result::Result<T, JetsamError>;
+
+#[cfg(test)]
+mod tests {
+    //! Tests of the messages of errors and reasons.
+
+    use super::*;
+    use crate::data::{find_extension, find_filename};
+
+    /// Every reason explains itself in words.
+    #[test]
+    fn reasons_explain_themselves() {
+        assert_eq!(NonJunkReason::Unlisted.to_string(), "its name matches no junk rule");
+        let lock = find_extension("lock").expect("listed");
+        let text = NonJunkReason::Unsafe(lock).to_string();
+        assert!(
+            text.starts_with("extension \"lock\" lists it as lock, but not as safe to delete: "),
+            "{text}"
+        );
+        assert_eq!(
+            NonJunkReason::NotRegular(FileKind::Symlink).to_string(),
+            "it is a symbolic link, and only regular files are junk"
+        );
+        assert_eq!(
+            NonJunkReason::Subdirectory.to_string(),
+            "it is a subdirectory, and the removal is not recursive"
+        );
+        assert_eq!(
+            NonJunkReason::MountPoint.to_string(),
+            "it is the mount point of another file system, which is never crossed"
+        );
+    }
+
+    /// An unsafe rule without a note (which the schema forbids, but the
+    /// type allows) is explained without one.
+    #[test]
+    fn unsafe_reason_without_note() {
+        let mut rule = *find_filename(".DS_Store").expect("listed");
+        rule.safe = false;
+        rule.note = None;
+        let leaked: &'static Rule = Box::leak(Box::new(rule));
+        assert_eq!(
+            NonJunkReason::Unsafe(leaked).to_string(),
+            "file name \".DS_Store\" lists it as os-metadata, but not as safe to delete"
+        );
+    }
+
+    /// Errors name their path and, for I/O errors, keep the cause as the
+    /// source rather than repeating it.
+    #[test]
+    fn errors_name_their_paths() {
+        let failure = JetsamError::Io {
+            path: PathBuf::from("a/b"),
+            source: io::Error::from(io::ErrorKind::PermissionDenied),
+        };
+        assert_eq!(failure.to_string(), "I/O error on 'a/b'");
+        assert!(std::error::Error::source(&failure).is_some());
+        assert_eq!(
+            JetsamError::NotFound(PathBuf::from("x")).to_string(),
+            "path does not exist: 'x'"
+        );
+        assert_eq!(
+            JetsamError::NotADirectory {
+                path: PathBuf::from("l"),
+                kind: FileKind::Symlink
+            }
+            .to_string(),
+            "not a directory: 'l' is a symbolic link"
+        );
+        assert_eq!(
+            JetsamError::NotAFile {
+                path: PathBuf::from("d"),
+                kind: FileKind::Directory
+            }
+            .to_string(),
+            "not a regular file: 'd' is a directory"
+        );
+        assert_eq!(
+            JetsamError::ContainsNonJunk {
+                path: PathBuf::from("d/x.py"),
+                reason: NonJunkReason::Unlisted
+            }
+            .to_string(),
+            "found non-junk entry 'd/x.py': its name matches no junk rule"
+        );
+    }
+}

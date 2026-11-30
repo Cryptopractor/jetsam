@@ -27,12 +27,31 @@
 //! Detect junk and temporary files by name, and remove directory trees that
 //! contain nothing else.
 //!
-//! The crate is being assembled step by step; its public interface appears
-//! in the commits that follow the scaffold.
+//! The decision rests on one canonical, reviewed data source of junk
+//! extensions, exact file names and name patterns, shared with the Python
+//! package `junk-cleaner` (see [`data`]). Every rule says whether a match is
+//! *safe* to delete; a name that matches an unsafe rule is never junk.
+//!
+//! ```
+//! use jetsam::{classify_name, is_junk_name, NameVerdict};
+//!
+//! assert!(is_junk_name("~download.tmp"));
+//! assert!(is_junk_name("Thumbs.db"));
+//! // Lock files are listed, but never safe: Cargo.lock is not junk.
+//! assert!(matches!(classify_name("Cargo.lock"), NameVerdict::Unsafe(_)));
+//! ```
+//!
+//! [`is_junk_file`] asks the same question of a file on disk, where only a
+//! regular file can be junk and symbolic links are never followed.
 
 pub mod data;
+mod error;
+mod is_junk;
 
 /// The schema of the data files, shared with the build script; compiled
 /// into the library only for its tests.
 #[cfg(test)]
 mod schema;
+
+pub use error::{JetsamError, NonJunkReason, Result};
+pub use is_junk::{FileKind, NameVerdict, classify, classify_name, is_junk_file, is_junk_name};

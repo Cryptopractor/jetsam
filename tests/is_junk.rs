@@ -1,0 +1,272 @@
+/* ***************************************************************************
+ * jetsam — detect junk and temporary files by name, and remove directory
+ * trees that contain nothing else
+ *
+ * Integration tests of is_junk_file and classify on real files: the cases
+ * of the brief, and the edge cases of links, special files, permissions and
+ * names that are not valid UTF-8.
+ *
+ * Authors: Chris Morrison
+ *
+ * Copyright (C) 2026 Xanagobe Development Operations
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see https://www.gnu.org/licenses/.
+ * ************************************************************************* */
+
+//! Integration tests of [`jetsam::is_junk_file`] and [`jetsam::classify`].
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use jetsam::{FileKind, JetsamError, NameVerdict, classify, is_junk_file};
+use tempfile::TempDir;
+
+/// Creates an empty regular file called `name` in `dir`, returning its path.
+fn touch(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, b"").expect("create a test file");
+    path
+}
+
+/// A fresh temporary directory for one test.
+fn scratch() -> TempDir {
+    tempfile::tempdir().expect("create a temporary directory")
+}
+
+/// Brief: a `.tmp` file is junk.
+#[test]
+fn tmp_file_is_junk() {
+    let dir = scratch();
+    assert!(is_junk_file(touch(dir.path(), "report.tmp")));
+}
+
+/// Brief: a `.py` file is not junk.
+#[test]
+fn python_file_is_not_junk() {
+    let dir = scratch();
+    let path = touch(dir.path(), "script.py");
+    assert!(!is_junk_file(&path));
+    assert!(matches!(classify(&path), Ok(NameVerdict::Unlisted)));
+}
+
+/// Brief: `Thumbs.db` is junk.
+#[test]
+fn thumbs_db_is_junk() {
+    let dir = scratch();
+    assert!(is_junk_file(touch(dir.path(), "Thumbs.db")));
+}
+
+/// Brief: `report.pdf` is not junk.
+#[test]
+fn pdf_is_not_junk() {
+    let dir = scratch();
+    assert!(!is_junk_file(touch(dir.path(), "report.pdf")));
+}
+
+/// Brief: a path that does not exist is not junk, and classify says why.
+#[test]
+fn missing_path_is_not_junk() {
+    let dir = scratch();
+    let path = dir.path().join("absent.tmp");
+    assert!(!is_junk_file(&path));
+    assert!(matches!(classify(&path), Err(JetsamError::NotFound(p)) if p == path));
+    assert!(matches!(classify(""), Err(JetsamError::NotFound(_))));
+}
+
+/// Brief: a directory is not junk, even one named like junk.
+#[test]
+fn directory_is_not_junk() {
+    let dir = scratch();
+    let sub = dir.path().join("cache.tmp");
+    fs::create_dir(&sub).expect("create a directory");
+    assert!(!is_junk_file(&sub));
+    assert!(!is_junk_file(dir.path()));
+    assert!(matches!(
+        classify(&sub),
+        Err(JetsamError::NotAFile { kind: FileKind::Directory, .. })
+    ));
+}
+
+/// Brief: extensions match regardless of case.
+#[test]
+fn extension_case_is_ignored() {
+    let dir = scratch();
+    for name in ["upper.TMP", "mixed.Tmp", "lower.tmp"] {
+        assert!(is_junk_file(touch(dir.path(), name)), "{name}");
+    }
+}
+
+/// Edge case: file names match case-sensitively.
+#[test]
+fn filename_case_matters() {
+    let dir = scratch();
+    // On a case-insensitive file system the two names are one file, so the
+    // files live in separate directories.
+    let lower = scratch();
+    assert!(is_junk_file(touch(dir.path(), ".DS_Store")));
+    assert!(!is_junk_file(touch(lower.path(), ".ds_store")));
+}
+
+/// Edge case: a listed but unsafe extension is not junk, and classify names
+/// the rule.
+#[test]
+fn unsafe_rules_are_not_junk() {
+    let dir = scratch();
+    let path = touch(dir.path(), "Cargo.lock");
+    assert!(!is_junk_file(&path));
+    let verdict = classify(&path).expect("a regular file");
+    assert!(matches!(verdict, NameVerdict::Unsafe(rule) if rule.key == "lock"));
+}
+
+/// Edge case: dotfiles are only junk by an exact name, a pattern, or an
+/// extension after a second dot; files without an extension are not junk.
+#[test]
+fn dotfiles_and_extensionless_files() {
+    let dir = scratch();
+    assert!(!is_junk_file(touch(dir.path(), ".tmp")));
+    assert!(is_junk_file(touch(dir.path(), ".cache.tmp")));
+    assert!(!is_junk_file(touch(dir.path(), "README")));
+    assert!(!is_junk_file(touch(dir.path(), "trailing.")));
+}
+
+/// Edge case: a path that runs through a file does not exist.
+#[test]
+fn path_through_a_file_does_not_exist() {
+    let dir = scratch();
+    let file = touch(dir.path(), "plain.tmp");
+    assert!(matches!(classify(file.join("child.tmp")), Err(JetsamError::NotFound(_))));
+}
+
+#[cfg(unix)]
+mod unix {
+    //! Edge cases that need Unix file types and permissions.
+
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::net::UnixListener;
+    use std::process::Command;
+
+    use super::*;
+
+    /// A symbolic link is never junk, even named like junk and pointing at
+    /// junk, and even when it dangles.
+    #[test]
+    fn symlinks_are_never_junk() {
+        let dir = scratch();
+        let target = touch(dir.path(), "target.tmp");
+        let link = dir.path().join("link.tmp");
+        symlink(&target, &link).expect("create a symbolic link");
+        assert!(!is_junk_file(&link));
+        assert!(matches!(
+            classify(&link),
+            Err(JetsamError::NotAFile { kind: FileKind::Symlink, .. })
+        ));
+        let dangling = dir.path().join("dangling.tmp");
+        symlink(dir.path().join("nowhere"), &dangling).expect("create a dangling link");
+        assert!(!is_junk_file(&dangling));
+        assert!(matches!(
+            classify(&dangling),
+            Err(JetsamError::NotAFile { kind: FileKind::Symlink, .. })
+        ));
+        // A link to a directory is a link, not a directory.
+        let dir_link = dir.path().join("dir-link");
+        symlink(dir.path(), &dir_link).expect("create a directory link");
+        assert!(matches!(
+            classify(&dir_link),
+            Err(JetsamError::NotAFile { kind: FileKind::Symlink, .. })
+        ));
+    }
+
+    /// A named pipe and a socket are never junk, whatever their names.
+    #[test]
+    fn special_files_are_never_junk() {
+        let dir = scratch();
+        let fifo = dir.path().join("pipe.tmp");
+        let status = Command::new("mkfifo").arg(&fifo).status().expect("run mkfifo");
+        assert!(status.success());
+        assert!(!is_junk_file(&fifo));
+        assert!(matches!(
+            classify(&fifo),
+            Err(JetsamError::NotAFile { kind: FileKind::Fifo, .. })
+        ));
+        let socket = dir.path().join("sock.tmp");
+        let _listener = UnixListener::bind(&socket).expect("bind a socket");
+        assert!(matches!(
+            classify(&socket),
+            Err(JetsamError::NotAFile { kind: FileKind::Socket, .. })
+        ));
+    }
+
+    /// Device files are recognised as such.
+    #[test]
+    fn devices_are_never_junk() {
+        assert!(matches!(
+            classify("/dev/null"),
+            Err(JetsamError::NotAFile { kind: FileKind::CharDevice, .. })
+        ));
+        // Any block device will do; skip quietly where /dev has none.
+        let block = fs::read_dir("/dev")
+            .expect("read /dev")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| {
+                use std::os::unix::fs::FileTypeExt;
+                fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_block_device())
+            });
+        if let Some(block) = block {
+            assert!(matches!(
+                classify(&block),
+                Err(JetsamError::NotAFile { kind: FileKind::BlockDevice, .. })
+            ));
+        }
+    }
+
+    /// A file that cannot be examined for lack of permission is an I/O
+    /// error to classify, and not junk.
+    #[test]
+    fn permission_errors_are_reported() {
+        let dir = scratch();
+        let locked = dir.path().join("locked");
+        fs::create_dir(&locked).expect("create a directory");
+        let inside = touch(&locked, "inside.tmp");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        // The superuser ignores permissions; the assertion only holds for
+        // an ordinary user.
+        let restricted = fs::read_dir(&locked).is_err();
+        let result = classify(&inside);
+        let junk = is_junk_file(&inside);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        if restricted {
+            assert!(matches!(result, Err(JetsamError::Io { .. })), "{result:?}");
+            assert!(!junk, "an unexaminable file must not be junk");
+        }
+        // With permission restored, the same file is junk again.
+        assert!(is_junk_file(&inside));
+    }
+
+    /// A name that is not valid UTF-8 is still classified by its bytes.
+    /// (macOS file systems reject such names, so the test runs on Linux.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_utf8_names_are_classified() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = scratch();
+        let path = dir.path().join(OsStr::from_bytes(b"\xff\xfe.tmp"));
+        fs::write(&path, b"").expect("create a file with a non-UTF-8 name");
+        assert!(is_junk_file(&path));
+        let path = dir.path().join(OsStr::from_bytes(b"\xff\xfe.py"));
+        fs::write(&path, b"").expect("create a file with a non-UTF-8 name");
+        assert!(!is_junk_file(&path));
+    }
+}

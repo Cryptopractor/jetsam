@@ -49,6 +49,7 @@ include = [
 ]
 
 [dependencies]
+thiserror = "2.0.21"
 
 # The data files are parsed and validated at build time only; the library
 # itself carries static tables and depends on neither crate.
@@ -59,6 +60,7 @@ toml = "1.2.3"
 [dev-dependencies]
 # The unit tests of src/schema.rs compile the same module as the build script.
 serde = { version = "1.0.229", features = ["derive"] }
+tempfile = "3.27.0"
 toml = "1.2.3"
 
 [lints.rust]
