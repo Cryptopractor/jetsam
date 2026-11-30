@@ -160,15 +160,33 @@ def test_exact_lookups_are_exact() -> None:
         assert _data.find_directory(name) is None
 
 
-def test_lookups_accept_names_that_are_not_utf8() -> None:
-    """A name os.listdir returns for bytes that are not UTF-8 finds no rule, and raises nothing.
+def names_that_are_not_utf8() -> list[str]:
+    """Names a listing of this platform can return that a strict UTF-8 encoding refuses.
 
-    On POSIX such a name comes back as a str holding surrogate escapes, which
-    a strict UTF-8 encoding refuses; the lookups encode as the file system
-    does (os.fsencode), as classify_name does.
+    On POSIX a name is bytes, and os.listdir returns bytes that are not
+    UTF-8 as a str holding surrogate escapes (U+DC80 to U+DCFF). On Windows a
+    name is UTF-16, and os.listdir returns one that is not valid UTF-16 as a
+    str holding an unpaired surrogate, which os.fsencode keeps (PEP 529,
+    "surrogatepass"); bytes that are not UTF-8 cannot be decoded there at
+    all, and no Windows name is made of them.
     """
-    for raw in [b"\xff.DS_Store", b"x\xff", b"\xfe"]:
-        name = os.fsdecode(raw)
+    if sys.platform == "win32":
+        names = ["\ud800.DS_Store", "x\udfff", "\udc80"]
+    else:
+        names = [os.fsdecode(raw) for raw in [b"\xff.DS_Store", b"x\xff", b"\xfe"]]
+    return names
+
+
+def test_lookups_accept_names_that_are_not_utf8() -> None:
+    """A name a listing returns that is not valid in strict UTF-8 finds no rule, and raises nothing.
+
+    The lookups encode as the file system does (os.fsencode), as
+    classify_name does, both from the name as a str and as its bytes.
+    """
+    for name in names_that_are_not_utf8():
+        with pytest.raises(UnicodeEncodeError):
+            name.encode("utf-8")  # The case is not vacuous.
+        raw = os.fsencode(name)
         assert _data.find_filename(name) is None
         assert _data.find_directory(name) is None
         assert _data.find_extension(name) is None

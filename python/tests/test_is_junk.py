@@ -718,11 +718,18 @@ def test_long_windows_paths_become_verbatim(path: str, expected: str) -> None:
 
 
 def test_relative_and_unusable_windows_paths(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A relative path is made absolute first; a path that cannot be is left alone."""
-    # On a system that is not Windows, ntpath makes a path absolute against a
-    # POSIX working directory, which yields a form left as it is.
+    """A relative path is made absolute first; a path that cannot be is left alone.
+
+    Each platform's semantics: on Windows, ntpath makes the path absolute
+    against the working directory of a drive (C:\\...), which then gets the
+    verbatim prefix, as the Rust standard library's get_long_path gives it
+    with prefer_verbatim; elsewhere ntpath makes it absolute against a POSIX
+    working directory (\\Users\\...), a form that is left as it is.
+    """
     relative = "x\\y"
-    assert _is_junk._win32_long_path(relative) == ntpath.abspath(relative)
+    absolute = ntpath.abspath(relative)
+    expected = "\\\\?\\" + absolute if sys.platform == "win32" else absolute
+    assert _is_junk._win32_long_path(relative) == expected
 
     def refuse(_path: str) -> str:
         """Fail as GetFullPathNameW fails on an impossible path."""

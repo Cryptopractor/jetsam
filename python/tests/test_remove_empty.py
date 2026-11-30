@@ -85,6 +85,7 @@ from junk_cleaner._remove_empty import (
 )
 
 POSIX = os.name == "posix"
+WINDOWS = sys.platform == "win32"
 BACKENDS = [PathBackend(), *([FdBackend()] if _remove_empty._USE_FD else [])]
 #: A device number no real file system has, for staged mount points.
 ELSEWHERE = 2**63
@@ -114,6 +115,24 @@ def tree(base: Path, spec: list[str], name: str = "t") -> Path:
 def counts(outcome: RemoveOutcome) -> tuple[int, int]:
     """The counts as a pair."""
     return outcome.directories_removed, outcome.files_removed
+
+
+def link_directory(link: Path, target: Path) -> None:
+    """Make ``link`` lead to the directory ``target``: a symbolic link, or a junction on Windows.
+
+    A junction needs no privilege on Windows, where a symbolic link does
+    (developer mode or administrator rights), and it is the link with which
+    finding C2 of the hostile review attacked the removal there. Both are
+    name surrogates, which every backend calls a symbolic link.
+    """
+    if WINDOWS:
+        subprocess.run(  # noqa: S603
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],  # noqa: S607
+            check=True,
+            capture_output=True,
+        )
+    else:
+        link.symlink_to(target)
 
 
 class Faulty:
@@ -240,6 +259,25 @@ def mounted_at(inner: Any, nth: int, field: str = "device") -> Faulty:
         if field == "mount":
             return dataclasses.replace(meta, mount=ELSEWHERE)
         return dataclasses.replace(meta, device=ELSEWHERE)
+
+    return Faulty(inner, meta_hook=meta_hook)
+
+
+def on_another_device(inner: Any, wanted: str) -> Faulty:
+    """Stage the entry ``wanted`` (as stat_at reads it) on another device: a mount point.
+
+    Every other status is given a device too, as POSIX systems give one and
+    the path backend on Windows does not: without one, nothing could differ
+    from the staged device (the Rust crate's tests stage it so, for the
+    same reason).
+    """
+
+    def meta_hook(op: str, name: str, meta: Meta) -> Meta:
+        """Give the status a device, and move the chosen entry elsewhere."""
+        meta = dataclasses.replace(meta, device=1 if meta.device is None else meta.device)
+        if op == "stat_at" and name == wanted:
+            return dataclasses.replace(meta, device=ELSEWHERE)
+        return meta
 
     return Faulty(inner, meta_hook=meta_hook)
 
@@ -620,26 +658,12 @@ def test_staged_metadata(backend: Any, tmp_path: Path) -> None:
     """Mount points, unusual kinds, flags and sticky directories are honoured."""
     root = tree(tmp_path / "m", ["sub/"])
     with pytest.raises(ContainsNonJunkError) as caught:
-        _run(
-            alter(
-                backend, "stat_at", "sub", lambda meta: dataclasses.replace(meta, device=ELSEWHERE)
-            ),
-            root,
-            True,
-            remove=True,
-        )
+        _run(on_another_device(backend, "sub"), root, True, remove=True)
     assert caught.value.reason is NonJunkReason.MOUNT_POINT
 
     root = tree(tmp_path / "r", [])
     with pytest.raises(JunkCleanerIOError) as busy:
-        _run(
-            alter(
-                backend, "stat_at", "t", lambda meta: dataclasses.replace(meta, device=ELSEWHERE)
-            ),
-            root,
-            True,
-            remove=True,
-        )
+        _run(on_another_device(backend, "t"), root, True, remove=True)
     assert busy.value.errno == errno.EBUSY
 
     root = tree(tmp_path / "o", ["odd.temp"])
@@ -1174,10 +1198,14 @@ def test_directories_swapped_for_links_are_never_followed(backend: Any, tmp_path
     victim = tree(tmp_path, ["thesis.docx"], name="victim")
 
     def swap(op: str, name: str) -> OSError | None:
-        """Swap @eaDir for a link to the victim's folder just before thesis.docx goes."""
+        """Swap @eaDir for a link (a junction on Windows) to the victim's folder.
+
+        Just before thesis.docx goes. A symbolic link would need a privilege
+        on Windows, and the swap would then fail rather than be staged.
+        """
         if op == "unlink" and name == "thesis.docx" and not (root / "moved").exists():
             (root / "@eaDir").rename(root / "moved")
-            (root / "@eaDir").symlink_to(victim)
+            link_directory(root / "@eaDir", victim)
         return None
 
     with pytest.raises(IncompleteRemovalError) as caught:
@@ -1241,12 +1269,13 @@ def test_identities_are_verified(tmp_path: Path) -> None:
         with pytest.raises(OSError, match="is no longer the one that was opened") as caught:
             _verify_identity(wrong, follow=False)
         assert caught.value.errno is None
-    if POSIX:
-        link = tmp_path / "link"
-        link.symlink_to(directory)
-        _verify_identity(dataclasses.replace(identity, path=str(link)), follow=True)
-        with pytest.raises(OSError, match="swapped for a link"):
-            _verify_identity(dataclasses.replace(identity, path=str(link)), follow=False)
+    # A link (a junction on Windows) to the directory is the directory when
+    # followed, and a link otherwise.
+    link = tmp_path / "link"
+    link_directory(link, directory)
+    _verify_identity(dataclasses.replace(identity, path=str(link)), follow=True)
+    with pytest.raises(OSError, match="swapped for a link"):
+        _verify_identity(dataclasses.replace(identity, path=str(link)), follow=False)
 
 
 # --- The descriptor backend's questions to the system ---------------------------------
@@ -1310,15 +1339,24 @@ def test_mount_ids_of_real_directories(tmp_path: Path) -> None:
 # --- Resolution of targets ----------------------------------------------------------
 
 
-def test_paths_through_files_are_not_found(backend: Any, tmp_path: Path) -> None:
-    """'file/..' is not found on every Python version and platform, and nothing is removed.
+def test_paths_through_files_follow_each_platform(backend: Any, tmp_path: Path) -> None:
+    """'file/..' is not found on POSIX, on every Python version; on Windows it names the folder.
 
-    Python 3.11 and 3.12 drop the '..' by text, 3.13 and later refuse it,
-    and the C libraries differ too; asking the kernel first settles it.
+    Each platform's semantics, as the Rust crate states them. POSIX walks
+    the path and meets a file (ENOTDIR), so nothing is there, and nothing is
+    removed: Python 3.11 and 3.12 drop the '..' by text, 3.13 and later
+    refuse it, and the C libraries differ too, so the kernel is asked first.
+    Windows resolves '..' by text before it looks at anything, so
+    'inner\\a.temp\\..' names 'inner', which is removed with its junk.
     """
     root = tree(tmp_path, ["inner/", "inner/a.temp"])
+    through = str(root / "inner" / "a.temp" / "..")
+    if WINDOWS:
+        assert counts(_run(backend, through, True, remove=True)) == (1, 1)
+        assert not (root / "inner").exists()
+        return
     with pytest.raises(PathNotFoundError):
-        _run(backend, str(root / "inner" / "a.temp" / ".."), True, remove=True)
+        _run(backend, through, True, remove=True)
     assert (root / "inner" / "a.temp").exists()
 
 
@@ -1332,8 +1370,15 @@ def test_resolution_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     (tmp_path / "x" / "y").mkdir(parents=True)
     parent, name = _resolve(str(tmp_path / "x" / "y" / ".."))
     assert os.path.join(parent, name) == os.path.realpath(tmp_path / "x")
-    with pytest.raises(PathNotFoundError):
-        _resolve(str(tmp_path / "missing" / ".."))
+    # POSIX walks the path: nothing is there. Windows resolves ".." by text,
+    # so "missing\.." names the folder that holds "missing".
+    missing = str(tmp_path / "missing" / "..")
+    if WINDOWS:
+        parent, name = _resolve(missing)
+        assert os.path.join(parent, name) == os.path.realpath(tmp_path)
+    else:
+        with pytest.raises(PathNotFoundError):
+            _resolve(missing)
     with pytest.raises(JunkCleanerIOError):
         _resolve(str(tmp_path / "a\0b" / ".."))
     with pytest.raises(JunkCleanerIOError):
@@ -1368,7 +1413,7 @@ def test_canonical_paths_use_the_stored_names(tmp_path: Path) -> None:
     """
     real = tree(tmp_path, ["sub/"], name=".Trashes")
     link = tmp_path / "link"
-    link.symlink_to(real)
+    link_directory(link, real)
     assert _canonical(str(link / "sub" / ".."), "linux") == os.path.realpath(real)
     assert os.path.basename(_canonical(str(link / "sub" / ".."))) == ".Trashes"
     if sys.platform == "darwin" and (tmp_path / ".TRASHES").is_dir():
@@ -1653,11 +1698,8 @@ def test_junk_directories_are_removed_whole(backend: Any, tmp_path: Path) -> Non
 def test_junk_directories_stop_at_mount_points(backend: Any, tmp_path: Path, wanted: str) -> None:
     """A junk directory never crosses into another file system, at any depth."""
     root = tree(tmp_path, ["@eaDir/", "@eaDir/inner/", "@eaDir/inner/x"])
-    staged = alter(
-        backend, "stat_at", wanted, lambda meta: dataclasses.replace(meta, device=ELSEWHERE)
-    )
     with pytest.raises(ContainsNonJunkError) as caught:
-        _run(staged, root, True, remove=True)
+        _run(on_another_device(backend, wanted), root, True, remove=True)
     assert caught.value.reason is NonJunkReason.MOUNT_POINT
     assert (root / "@eaDir" / "inner" / "x").exists()
 
