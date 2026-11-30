@@ -51,6 +51,11 @@ include = [
 [dependencies]
 thiserror = "2.0.21"
 
+# Directory-handle system calls (openat, fstatat, unlinkat) for the removal
+# that cannot be redirected by a symbolic link; pure Rust on Linux.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs", "process"] }
+
 # The data files are parsed and validated at build time only; the library
 # itself carries static tables and depends on neither crate.
 [build-dependencies]

@@ -305,3 +305,112 @@ key = "~$*"
 [[name]]
 name = "~notes.txt"
 verdict = "unlisted"
+
+# [[tree]]  the removal of a directory tree built from "entries" (a name
+#           ending in "/" is a directory, any other an empty file):
+#             description  what the case shows
+#             entries      the tree, below the directory to remove
+#             recursive    whether the removal descends into subdirectories
+#             expect       removed | contains-non-junk
+#             directories  when removed: the directories removed
+#             files        when removed: the files removed
+#             entry        when refused: the first offending entry, with "/"
+#                          between components (bytewise, depth-first order)
+#             reason       when refused: unlisted | unsafe | not-regular |
+#                          subdirectory | mount-point
+
+[[tree]]
+description = "An empty directory is removed."
+entries = []
+recursive = false
+expect = "removed"
+directories = 1
+files = 0
+
+[[tree]]
+description = "A directory of junk files is removed."
+entries = [".DS_Store", "a.tmp", "Thumbs.db"]
+recursive = false
+expect = "removed"
+directories = 1
+files = 3
+
+[[tree]]
+description = "A file whose name matches no rule blocks the removal."
+entries = ["a.tmp", "keep.txt"]
+recursive = false
+expect = "contains-non-junk"
+entry = "keep.txt"
+reason = "unlisted"
+
+[[tree]]
+description = "A listed but unsafe file blocks the removal."
+entries = ["Cargo.lock"]
+recursive = false
+expect = "contains-non-junk"
+entry = "Cargo.lock"
+reason = "unsafe"
+
+[[tree]]
+description = "Without recursion, a subdirectory blocks the removal."
+entries = ["a.tmp", "sub/", "sub/b.tmp"]
+recursive = false
+expect = "contains-non-junk"
+entry = "sub"
+reason = "subdirectory"
+
+[[tree]]
+description = "Without recursion, even an empty subdirectory blocks the removal."
+entries = ["empty/"]
+recursive = false
+expect = "contains-non-junk"
+entry = "empty"
+reason = "subdirectory"
+
+[[tree]]
+description = "A nested tree of junk is removed with recursion."
+entries = ["a/", "a/b/", "a/b/x.tmp", "a/.DS_Store", "c.tmp", "d/"]
+recursive = true
+expect = "removed"
+directories = 4
+files = 3
+
+[[tree]]
+description = "Empty directories alone are removed with recursion."
+entries = ["a/", "a/b/", "c/"]
+recursive = true
+expect = "removed"
+directories = 4
+files = 0
+
+[[tree]]
+description = "The first offending entry is found depth first, in bytewise order."
+entries = ["a/", "a/z.py", "a/y.tmp", "b.py"]
+recursive = true
+expect = "contains-non-junk"
+entry = "a/z.py"
+reason = "unlisted"
+
+[[tree]]
+description = "Bytewise order puts upper case before lower case."
+entries = ["B.py", "a.py"]
+recursive = false
+expect = "contains-non-junk"
+entry = "B.py"
+reason = "unlisted"
+
+[[tree]]
+description = "An unsafe pattern deep in the tree blocks the removal."
+entries = ["x/", "x/.~lock.report.odt#"]
+recursive = true
+expect = "contains-non-junk"
+entry = "x/.~lock.report.odt#"
+reason = "unsafe"
+
+[[tree]]
+description = "Junk matched by a pattern is removed."
+entries = ["DCIM/", "DCIM/.thumbnails/", "DCIM/.thumbnails/.thumbdata3--1967290299"]
+recursive = true
+expect = "removed"
+directories = 3
+files = 1

@@ -47,6 +47,7 @@
 pub mod data;
 mod error;
 mod is_junk;
+mod remove_empty;
 
 /// The schema of the data files, shared with the build script; compiled
 /// into the library only for its tests.
@@ -55,3 +56,4 @@ mod schema;
 
 pub use error::{JetsamError, NonJunkReason, Result};
 pub use is_junk::{FileKind, NameVerdict, classify, classify_name, is_junk_file, is_junk_name};
+pub use remove_empty::{RemoveOutcome, check_removable, remove_empty_dir};

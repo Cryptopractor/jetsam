@@ -37,6 +37,7 @@ use thiserror::Error;
 
 use crate::data::Rule;
 use crate::is_junk::FileKind;
+use crate::remove_empty::RemoveOutcome;
 
 /// Why an entry met during a removal is not junk, and so blocks it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -59,17 +60,18 @@ impl fmt::Display for NonJunkReason {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unlisted => formatter.write_str("its name matches no junk rule"),
-            Self::Unsafe(rule) => {
-                write!(
+            Self::Unsafe(rule) => match rule.note {
+                Some(note) => write!(
+                    formatter,
+                    "{rule} lists it as {}, but not as safe to delete: {note}",
+                    rule.category
+                ),
+                None => write!(
                     formatter,
                     "{rule} lists it as {}, but not as safe to delete",
                     rule.category
-                )?;
-                match rule.note {
-                    Some(note) => write!(formatter, ": {note}"),
-                    None => Ok(()),
-                }
-            }
+                ),
+            },
             Self::NotRegular(kind) => {
                 write!(formatter, "it is a {kind}, and only regular files are junk")
             }
@@ -132,6 +134,18 @@ pub enum JetsamError {
         path: PathBuf,
         /// Why the entry is not junk.
         reason: NonJunkReason,
+    },
+
+    /// A removal began and stopped before it finished, because the tree
+    /// changed or the system refused an operation that could not be
+    /// predicted. Only junk was removed; the source says why it stopped.
+    #[error("removal stopped after removing {removed}")]
+    Incomplete {
+        /// What had been removed when the removal stopped.
+        removed: RemoveOutcome,
+        /// Why the removal stopped.
+        #[source]
+        source: Box<JetsamError>,
     },
 }
 
@@ -221,5 +235,15 @@ mod tests {
             .to_string(),
             "found non-junk entry 'd/x.py': its name matches no junk rule"
         );
+        let stopped = JetsamError::Incomplete {
+            removed: RemoveOutcome {
+                directories_removed: 1,
+                files_removed: 2,
+            },
+            source: Box::new(JetsamError::NotFound(PathBuf::from("x"))),
+        };
+        assert_eq!(stopped.to_string(), "removal stopped after removing 1 directory, 2 files");
+        let source = std::error::Error::source(&stopped).expect("a source");
+        assert_eq!(source.to_string(), "path does not exist: 'x'");
     }
 }
