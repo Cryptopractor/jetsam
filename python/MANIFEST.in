@@ -1,0 +1,29 @@
+# ***************************************************************************
+# junk-cleaner — detect junk and temporary files by name, and remove directory
+# trees that contain nothing else
+#
+# The files of the source distribution beyond those setuptools finds itself:
+# the tests and the conformance cases they read, so that the tests can be run
+# from an unpacked sdist.
+#
+# Authors: Chris Morrison
+#
+# Copyright (C) 2026 Xanagobe Development Operations
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see https://www.gnu.org/licenses/.
+# ***************************************************************************
+
+include LICENSE README.md
+recursive-include tests *.py
+include tests/conformance.toml

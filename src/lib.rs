@@ -25,12 +25,13 @@
 //! # jetsam
 //!
 //! Detect junk and temporary files by name, and remove directory trees that
-//! contain nothing else.
+//! contain nothing else — without ever deleting anything that is not junk.
 //!
 //! The decision rests on one canonical, reviewed data source of junk
 //! extensions, exact file names and name patterns, shared with the Python
 //! package `junk-cleaner` (see [`data`]). Every rule says whether a match is
-//! *safe* to delete; a name that matches an unsafe rule is never junk.
+//! *safe* to delete, under every common meaning of the name; a name that
+//! matches an unsafe rule is never junk.
 //!
 //! ```
 //! use jetsam::{classify_name, is_junk_name, NameVerdict};
@@ -41,8 +42,52 @@
 //! assert!(matches!(classify_name("Cargo.lock"), NameVerdict::Unsafe(_)));
 //! ```
 //!
-//! [`is_junk_file`] asks the same question of a file on disk, where only a
-//! regular file can be junk and symbolic links are never followed.
+//! # Files and trees
+//!
+//! [`is_junk_file`] asks the question of a file on disk, where only a regular
+//! file can be junk and symbolic links are never followed; [`classify`] says
+//! why. [`remove_empty_dir`] removes a directory, or with `recursive` a whole
+//! tree, when everything in it is junk, and [`check_removable`] reports what
+//! it would remove without changing anything:
+//!
+//! ```
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use jetsam::{JetsamError, NonJunkReason};
+//!
+//! let scratch = tempfile::tempdir()?;
+//! let tree = scratch.path().join("Holiday");
+//! std::fs::create_dir_all(tree.join("raw"))?;
+//! std::fs::write(tree.join(".DS_Store"), b"")?;
+//! std::fs::write(tree.join("raw").join("Thumbs.db"), b"")?;
+//!
+//! // Without recursion the subdirectory blocks the removal; nothing is removed.
+//! let refused = jetsam::remove_empty_dir(&tree, false).unwrap_err();
+//! assert!(matches!(
+//!     refused,
+//!     JetsamError::ContainsNonJunk { reason: NonJunkReason::Subdirectory, .. }
+//! ));
+//!
+//! assert_eq!(jetsam::check_removable(&tree, true)?.to_string(), "2 directories, 2 files");
+//! jetsam::remove_empty_dir(&tree, true)?;
+//! assert!(!tree.exists());
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Guarantees
+//!
+//! A removal checks the whole tree before removing anything, then checks
+//! every entry again as it removes it, through directory handles on Unix so
+//! that it can never be redirected outside the tree. Nothing that is not
+//! junk is ever removed; a tree that does not change is removed all or
+//! nothing; a removal that the tree's changes stop part-way reports
+//! [`JetsamError::Incomplete`] with what it removed.
+//!
+//! # Features
+//!
+//! - `cli` (default): the programs `is-junk-file` and `remove-empty-dir`.
+//!   Without it (`default-features = false`) the crate does not depend on
+//!   `clap`.
 
 #[cfg(feature = "cli")]
 #[doc(hidden)]
