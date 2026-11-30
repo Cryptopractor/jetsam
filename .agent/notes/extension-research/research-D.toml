@@ -1,0 +1,137 @@
+# research-D.toml - the extensions added after the hostile review of 30th
+# November 2026, which are not on the canonical list of the brief.
+#
+# The review found file names that the extensions of the brief did not
+# guard: the later swap files of Vim (.swm down to .swa, written when the
+# earlier ones exist, and the only record of unsaved edits after a crash),
+# the swap files of Kate, and the iCloud Drive placeholders of documents not
+# downloaded. All of them are unsafe; they are listed so that a "safe"
+# pattern such as ._* can never make junk of them.
+#
+# The format is that of research-A.toml to research-C.toml: one [[entry]]
+# table per extension, followed by its "# evidence:" and "# confidence:"
+# lines. The heading below is printed above these entries in
+# data/extensions.toml; the decision to add each one is recorded in
+# decisions.toml.
+
+heading = "Added after the hostile review of 30th November 2026"
+
+[[entry]]
+ext = "swm"
+category = "temp"
+safe = false
+note = "Vim fourth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# evidence: https://vimhelp.org/recover.txt.html
+# confidence: high
+
+[[entry]]
+ext = "swl"
+category = "temp"
+safe = false
+note = "Vim fifth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# evidence: https://vimhelp.org/recover.txt.html
+# confidence: high
+
+[[entry]]
+ext = "swk"
+category = "temp"
+safe = false
+note = "Vim sixth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# evidence: https://vimhelp.org/recover.txt.html
+# confidence: high
+
+[[entry]]
+ext = "swj"
+category = "temp"
+safe = false
+note = "Vim seventh swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# evidence: https://vimhelp.org/recover.txt.html
+# confidence: high
+
+[[entry]]
+ext = "swi"
+category = "temp"
+safe = false
+note = "Vim eighth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# evidence: https://vimhelp.org/recover.txt.html
+# confidence: high
+
+[[entry]]
+ext = "swh"
+category = "temp"
+safe = false
+note = "Vim ninth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# evidence: https://vimhelp.org/recover.txt.html
+# confidence: high
+
+[[entry]]
+ext = "swg"
+category = "temp"
+safe = false
+note = "Vim tenth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# evidence: https://vimhelp.org/recover.txt.html
+# confidence: high
+
+[[entry]]
+ext = "swf"
+category = "temp"
+safe = false
+note = "Vim eleventh swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# evidence: https://vimhelp.org/recover.txt.html
+# confidence: high
+
+[[entry]]
+ext = "swe"
+category = "temp"
+safe = false
+note = "Vim twelfth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# evidence: https://vimhelp.org/recover.txt.html
+# confidence: high
+
+[[entry]]
+ext = "swd"
+category = "temp"
+safe = false
+note = "Vim thirteenth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# evidence: https://vimhelp.org/recover.txt.html
+# confidence: high
+
+[[entry]]
+ext = "swc"
+category = "temp"
+safe = false
+note = "Vim fourteenth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# evidence: https://vimhelp.org/recover.txt.html
+# confidence: high
+
+[[entry]]
+ext = "swb"
+category = "temp"
+safe = false
+note = "Vim fifteenth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# evidence: https://vimhelp.org/recover.txt.html
+# confidence: high
+
+[[entry]]
+ext = "swa"
+category = "temp"
+safe = false
+note = "Vim sixteenth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# evidence: https://vimhelp.org/recover.txt.html
+# confidence: high
+
+[[entry]]
+ext = "kate-swp"
+category = "temp"
+safe = false
+note = "Kate (KDE) swap file .NAME.kate-swp holding unsaved edits for crash recovery; deleting it can lose work."
+# evidence: https://docs.kde.org/stable_kf6/en/kate/katepart/config-dialog.html ; https://unix.stackexchange.com/questions/69041/how-can-i-recover-after-kate-crashes
+# confidence: high
+
+[[entry]]
+ext = "icloud"
+category = "download"
+safe = false
+note = "iCloud Drive placeholder .NAME.icloud of a document not downloaded (macOS before Sonoma, iOS); deleting it deletes the document from iCloud on every device."
+# evidence: https://eclecticlight.co/2023/10/25/macos-sonoma-has-changed-icloud-drive-radically/ ; https://mjtsai.com/blog/2015/07/15/how-icloud-drive-deletes-your-files-without-warning
+# confidence: high

@@ -1,0 +1,69 @@
+# ***************************************************************************
+# jetsam — detect junk and temporary files by name, and remove directory trees
+# that contain nothing else
+#
+# Canonical data: junk file extensions, shared by the Rust crate jetsam and
+# the Python package junk-cleaner.
+#
+# Authors: Chris Morrison
+#
+# Copyright (C) 2026 Xanagobe Development Operations
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see https://www.gnu.org/licenses/.
+# ***************************************************************************
+#
+# SCHEMA (version 3)
+#
+#   [meta]     schema = 3, kind = "extensions"
+#   [[entry]]  ext       the extension without its dot: 1 to 32 characters
+#                        from a-z, 0-9, "-" and "_", starting with a letter
+#                        or digit; matched case-insensitively (ASCII) with
+#                        the text after the last dot of a file name
+#              category  temp | backup | cache | lock | crash | os-metadata |
+#                        download | build-artifact (the meaning that put the
+#                        extension on the list)
+#              safe      true or false; required, there is no default
+#              note      one line; required when safe = false
+#
+# WHAT "safe" MEANS
+#
+#   safe = true only if deleting a file of this kind, at a time when the
+#   program that created it is not running, can neither destroy data that
+#   exists nowhere else nor stop any program from working, and no widely
+#   used program gives the same extension to files that would fail that
+#   test. Detection is by name alone, so the worst common meaning of an
+#   extension decides. Unsafe extensions stay listed, with the reason in the
+#   note, so that a classification can explain itself.
+#
+# PROVENANCE
+#
+#   The 150 extensions are the canonical list of the project brief, which
+#   matches the "Temporary files" category of file-extensions.org. Every
+#   extension was researched for its junk meaning and for every other common
+#   meaning; the evidence and the confidence of each finding are recorded in
+#   the comments below, and the full research, with the decisions taken in
+#   review, is kept in .agent/notes/extension-research of the repository.
+#   An extension whose real files carry a different name (a dotfile prefix
+#   or an exact name) is also covered by a rule in data/filenames.toml, as
+#   its note says.
+#
+# CONTRIBUTING
+#
+#   Add or change an entry, then run scripts/sync-data to copy the data into
+#   the Python package and validate it with both implementations. The build
+#   of the Rust crate fails on any schema error, naming the entry.
+
+[meta]
+schema = 3
+kind = "extensions"

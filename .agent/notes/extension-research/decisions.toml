@@ -1,0 +1,211 @@
+# ***************************************************************************
+# jetsam — detect junk and temporary files by name, and remove directory trees
+# that contain nothing else
+#
+# Research notes: the decisions taken in review on the extension research,
+# which .agent/scripts/assemble-extensions.py applies when it assembles
+# data/extensions.toml.
+#
+# Authors: Chris Morrison
+#
+# Copyright (C) 2026 Xanagobe Development Operations
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see https://www.gnu.org/licenses/.
+# ***************************************************************************
+#
+# FORMAT
+#
+#   [meta]        kind = "extension-decisions", schema = 1
+#   [[decision]]  ext         the researched extension decided on (required)
+#                 review      why, on one line (required); the review of the
+#                             last decision about an extension is printed as
+#                             its "# review:" line in data/extensions.toml
+#                 category    replace the researched value (each optional)
+#                 safe
+#                 note
+#                 evidence
+#                 confidence
+#
+#   Decisions apply in the order of this file, so a later decision about an
+#   extension overrides an earlier one: the file keeps the whole history of
+#   the review, and the data shows its outcome.
+#
+# HISTORY
+#
+#   1. The first review (jetsam 0.1.0): where the research departed from the
+#      safety policy, or where a note had to point to the rule that matches
+#      the real files. Until version 2.0.0 of the assembler these decisions
+#      were the table OVERRIDES inside the script.
+#   2. The hostile review of 30th November 2026: tmp, download, glh and lai
+#      became unsafe (changed by hand in data/extensions.toml by commit
+#      d1dd51e, and carried here).
+#   3. The extensions added after the hostile review (researched in
+#      research-D.toml).
+
+[meta]
+kind = "extension-decisions"
+schema = 1
+
+# --- 1. The first review ------------------------------------------------------
+
+[[decision]]
+ext = "tmp"
+safe = true
+note = "Generic temporary file written by many programs; delete it only when no program that may still use it is running (Word can recover a lost document from a leftover .tmp file)."
+review = "safe = true by the project's policy, which names temporary files as safe; the research proposed false because of Word's recovery use, now stated in the note."
+
+[[decision]]
+ext = "temp"
+safe = true
+note = "Generic temporary file; delete it only when no program that may still use it is running (Acrobat keeps autosave recovery data in .temp files while it runs)."
+review = "safe = true by the project's policy, which names temporary files as safe; the research proposed false because of Acrobat's autosave use, now stated in the note."
+
+[[decision]]
+ext = "rsc_tmp"
+safe = false
+note = "Temporary file of unidentified programs; with no known creator its safety cannot be established, and malware is reported to use the name."
+review = "safe = false: the research marked it safe with low confidence and an unknown creator, which the policy treats as doubt."
+
+[[decision]]
+ext = "fuse_hidden"
+safe = false
+note = "FUSE stand-in (.fuse_hidden<hex>) for a file deleted while still open; deleting it can break the program that holds it. Real files match the pattern .fuse_hidden*."
+review = "safe = false, consistent with the pattern .fuse_hidden* and with .nfs*: a live stand-in and a leftover cannot be told apart by name."
+
+[[decision]]
+ext = "thumbdata"
+note = "Android Gallery thumbnail cache, rebuilt automatically; real files are dotfiles such as .thumbdata3--1967290299, matched by the pattern .thumbdata*."
+review = "note points to the pattern that matches the real files."
+
+[[decision]]
+ext = "thumbdata3"
+note = "Android media thumbnail cache in DCIM/.thumbnails, rebuilt automatically; real files are named .thumbdata3--<hash> and match the pattern .thumbdata*."
+review = "note points to the pattern that matches the real files."
+
+[[decision]]
+ext = "thumbdata4"
+note = "Android media thumbnail cache in DCIM/.thumbnails, rebuilt automatically; real files are named .thumbdata4--<hash> and match the pattern .thumbdata*."
+review = "note points to the pattern that matches the real files."
+
+[[decision]]
+ext = "thumbdata5"
+note = "Android gallery thumbnail database in DCIM/.thumbnails, rebuilt automatically; real files are named .thumbdata5--<hash> and match the pattern .thumbdata*."
+review = "note points to the pattern that matches the real files."
+
+[[decision]]
+ext = "imgcache"
+note = "Android Gallery (BlobCache) image cache, regenerated automatically; real files are imgcache.0, imgcache.1 and imgcache.idx, matched by the pattern imgcache.*."
+review = "note points to the pattern that matches the real files."
+
+[[decision]]
+ext = "bridgecachet"
+note = "Adobe Bridge exported thumbnail cache, regenerated when Bridge next browses the folder; the real file is named exactly .BridgeCacheT (see the file-name rules)."
+review = "note points to the exact-name rule that matches the real file."
+
+[[decision]]
+ext = "bridgecache"
+note = "Adobe Bridge exported folder cache that can hold labels and ratings stored nowhere else; the real file is named exactly .BridgeCache (see the file-name rules)."
+review = "note points to the exact-name rule that matches the real file."
+
+# --- 2. The hostile review of 30th November 2026: downgrades ------------------
+
+[[decision]]
+ext = "tmp"
+safe = false
+note = "Temporary file of many programs, and after a crash or power cut often the only copy of the work: Word (~wrd####.tmp), PowerPoint (PPT####.tmp), Acrobat autosave, KeePass (Database.kdbx.tmp) and Subversion (svn-commit.tmp) leave data in .tmp files."
+evidence = "https://mskb.pkisolutions.com/kb/211632 ; https://learn.microsoft.com/en-us/office/troubleshoot/powerpoint/damaged-presentation ; https://sources.debian.org/src/keepass2/2.57%2Bdfsg-3/KeePassLib/Serialization/FileTransactionEx.cs ; https://raw.githubusercontent.com/apache/subversion/1.14.x/subversion/libsvn_subr/cmdline.c"
+review = "downgraded on 30th November 2026 after the hostile review proved that deleting a match can lose data that exists nowhere else."
+
+[[decision]]
+ext = "download"
+safe = false
+note = "Safari and P2P partial download, but Chrome and Edge also rename the scripts of a page saved as 'Webpage, Complete' to NAME.js.download: complete, permanent parts of the saved page."
+evidence = "https://codereview.chromium.org/2060923002 ; https://chromium.googlesource.com/chromium/src/+/refs/heads/main/chrome/browser/download/chrome_download_manager_delegate.cc ; https://fileinfo.com/extension/download"
+review = "downgraded on 30th November 2026 after the hostile review proved that deleting a match can lose data that exists nowhere else."
+
+[[decision]]
+ext = "glh"
+safe = false
+note = "Gallery Lock for Android (over 10 million installs) hides a video by renaming it to .glh and moving it, so the file is the video itself; also an obsolete Wise Installer working file."
+evidence = "https://stackpointer.io/software/how-to-recover-media-files-from-gallery-lock-pro/228/ ; https://doi.org/10.12816/0026463 ; https://www.file-extensions.org/extension/glh"
+review = "downgraded on 30th November 2026 after the hostile review proved that deleting a match can lose data that exists nowhere else."
+
+[[decision]]
+ext = "lai"
+safe = false
+note = "GNU Libtool build intermediate (.libs/libfoo.lai, installed as libfoo.la); deleting it makes make install fail part-way, leaving a half-installed library until make clean."
+evidence = "https://www.file-extensions.org/extension/lai ; file:///opt/local/share/libtool/build-aux/ltmain.sh (GNU Libtool 2.6.2, lines 4824-4825 and 11296)"
+review = "downgraded on 30th November 2026 after the hostile review proved that deleting a match can lose data that exists nowhere else."
+
+# --- 3. Added after the hostile review ----------------------------------------
+
+[[decision]]
+ext = "swm"
+review = "added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore."
+
+[[decision]]
+ext = "swl"
+review = "added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore."
+
+[[decision]]
+ext = "swk"
+review = "added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore."
+
+[[decision]]
+ext = "swj"
+review = "added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore."
+
+[[decision]]
+ext = "swi"
+review = "added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore."
+
+[[decision]]
+ext = "swh"
+review = "added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore."
+
+[[decision]]
+ext = "swg"
+review = "added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore."
+
+[[decision]]
+ext = "swf"
+review = "added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore."
+
+[[decision]]
+ext = "swe"
+review = "added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore."
+
+[[decision]]
+ext = "swd"
+review = "added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore."
+
+[[decision]]
+ext = "swc"
+review = "added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore."
+
+[[decision]]
+ext = "swb"
+review = "added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore."
+
+[[decision]]
+ext = "swa"
+review = "added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore."
+
+[[decision]]
+ext = "kate-swp"
+review = "added on 30th November 2026 after the hostile review."
+
+[[decision]]
+ext = "icloud"
+review = "added on 30th November 2026 after the hostile review."
