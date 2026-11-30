@@ -76,7 +76,7 @@ note = "Vim tenth swap file, used when the earlier ones exist (.swp, .swo, .swn 
 ext = "swf"
 category = "temp"
 safe = false
-note = "Vim eleventh swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+note = "Vim eleventh swap file, holding unsaved edits for crash recovery; also the Adobe Flash movie format (Shockwave Flash), a person's own content. Deleting either can lose work."
 # evidence: https://vimhelp.org/recover.txt.html
 # confidence: high
 
@@ -100,7 +100,7 @@ note = "Vim thirteenth swap file, used when the earlier ones exist (.swp, .swo, 
 ext = "swc"
 category = "temp"
 safe = false
-note = "Vim fourteenth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
+note = "Vim fourteenth swap file, holding unsaved edits for crash recovery; also the compiled component library of Adobe Flash and Flex. Deleting either can lose work."
 # evidence: https://vimhelp.org/recover.txt.html
 # confidence: high
 

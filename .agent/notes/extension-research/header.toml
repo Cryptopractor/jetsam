@@ -60,9 +60,12 @@
 #
 # CONTRIBUTING
 #
-#   Add or change an entry, then run scripts/sync-data to copy the data into
-#   the Python package and validate it with both implementations. The build
-#   of the Rust crate fails on any schema error, naming the entry.
+#   Record the change in .agent/notes/extension-research (a [[decision]] in
+#   decisions.toml, or an entry in a research file for a new extension), run
+#   .agent/scripts/assemble-extensions.py, which rebuilds this file from the
+#   notes, then scripts/sync-data to copy the data into the Python package
+#   and validate it with both implementations. The build of the Rust crate
+#   fails on any schema error, naming the entry.
 
 [meta]
 schema = 3

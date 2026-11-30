@@ -209,3 +209,341 @@ review = "added on 30th November 2026 after the hostile review."
 [[decision]]
 ext = "icloud"
 review = "added on 30th November 2026 after the hostile review."
+
+# The pattern imgcache.* was replaced by exact file names after the hostile
+# review (it matched source files such as imgcache.js).
+
+[[decision]]
+ext = "imgcache"
+review = "note updated on 30th November 2026: the pattern imgcache.* gave way to the exact names imgcache.0, imgcache.1 and imgcache.idx."
+note = "Android Gallery (BlobCache) image cache, regenerated automatically; the real files are imgcache.0, imgcache.1 and imgcache.idx, which are listed as exact file names."
+
+# The candidates of the hostile review (research-E.toml).
+
+[[decision]]
+ext = "opdownload"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "fdmdownload"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "aria2"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "ytdl"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "incomplete"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "conda_trash"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "lastupdated"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "tsbuildinfo"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "fdb_latexmk"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "dblite"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "xcuserstate"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "identcache"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "ipch"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "ilk"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "iobj"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "lastbuildstate"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "gch"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "xdv"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "pek"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "sfap0"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "sfvp0"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "dxvk-cache"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "cache-2"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "cache-4"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "cache-5"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "cache-6"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "cache-7"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "cache-8"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "cache-9"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "asd"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "cache"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "o"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "obj"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "pch"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "idb"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "sdf"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "ncb"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "pyc"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "ldb"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "db-journal"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "sqlite-journal"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "sqlite-wal"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "sqlite-shm"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "save"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "autosave"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "asv"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "orig"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "rej"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "rpmsave"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "pacsave"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "dpkg-old"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "rpmnew"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "pacnew"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "dpkg-dist"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "dpkg-new"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "blend1"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "aae"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "mdmp"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "ips"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "td"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "tlog"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "bbl"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "sublime-workspace"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "meta"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "peak"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "sfap1"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "sfap2"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "dctmp"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "slxc"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "kicad_prl"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "schdocpreview"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "pcbdocpreview"
+review = "added on 30th November 2026 from the hostile review, verified independently."
+
+[[decision]]
+ext = "lrprev"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "vmem"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "vbox-prev"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "gpk"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "gdoc"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "gsheet"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "gslides"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "dwl"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "dwl2"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
+
+[[decision]]
+ext = "foz"
+review = "added on 30th November 2026 from the hostile review, verified independently; not safe."
