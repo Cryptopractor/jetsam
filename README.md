@@ -670,13 +670,18 @@ Documentation is complete by construction: Rust's `missing_docs` and
 Clippy's `missing_docs_in_private_items` reject any undocumented item, and
 `python/tests/test_documentation.py` rejects any Python module, class,
 function or method without a docstring, private and nested ones included.
-Coverage is complete too: every Rust line is run by a test, as
-`cargo llvm-cov --show-missing-lines` counts them (each source line once;
-code that only another platform compiles is measured there), and Python's
-statements and branches are covered in full. The crate forbids `unsafe`
-code: its Windows backend calls the system through `cap-std`. The Python
-package's Windows backend calls it through ctypes; that binding can only be
-measured on Windows, where its tests cover it in full.
+Coverage is complete too, on every platform the pipeline tests: every Rust
+line is run by a test, as `cargo llvm-cov --show-missing-lines` counts them
+(each source line once), and Python's statements and branches are covered
+in full. `make check` measures macOS; the pipeline measures Linux and
+Windows too, so that code only those platforms compile or run (the mount
+IDs of Linux, both Windows backends) is measured where it runs. In Python,
+a line that only some platforms run says so with a marker,
+`# pragma: <platform> only` or `# pragma: not <platform>`, which the
+coverage plugin `python/tests/coverage_platforms.py` turns into exclusions
+on the other platforms. The crate forbids `unsafe` code: its Windows
+backend calls the system through `cap-std`; the Python package's calls it
+through ctypes.
 
 The digit grouping of the programs comes from a table derived from CLDR 48
 through ICU; `.agent/scripts/cldr-grouping` holds the programs that derive
@@ -691,9 +696,12 @@ that breaks the build is found even when nothing is committed):
 
 - **Rust** on Ubuntu, macOS and Windows, each with Rust 1.89 and the current
   stable Rust: every test, with and without the command-line programs, and
-  Clippy with warnings as errors on the stable runs;
+  Clippy with warnings as errors on the stable runs; on Ubuntu and Windows
+  the stable runs also measure coverage, and fail if any line is run by no
+  test (macOS is measured by `make check`);
 - **Python** on the same three systems with Python 3.11, 3.12, 3.13 and
-  3.14: every test, and mypy in strict mode;
+  3.14: every test with coverage, which must be 100% of statements and
+  branches on each, and mypy in strict mode;
 - **`make check`** on macOS, every gate in order, then Clippy for the Linux
   and Windows targets.
 
