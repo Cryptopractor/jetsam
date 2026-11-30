@@ -333,7 +333,7 @@ _DELETE_AT: Final = (
 _DELETE_BY_PATH: Final = sys.platform == "darwin" and os.access in os.supports_follow_symlinks
 
 
-def _denied() -> PermissionError:
+def _denied() -> PermissionError:  # pragma: not windows
     """The error of a deletion that the system says it will refuse."""
     return PermissionError(errno.EACCES, os.strerror(errno.EACCES))
 
@@ -369,7 +369,7 @@ def _mount_id(
 _NO_DESCRIPTORS: Final = "Windows has no directory descriptors; FdBackend is for POSIX systems"
 
 
-class FdBackend:
+class FdBackend:  # pragma: not windows
     """The POSIX backend: directory descriptors and the ``dir_fd`` functions."""
 
     def open_dir(self, path: str) -> int:
@@ -446,7 +446,10 @@ class FdBackend:
         """Raise PermissionError if macOS says the entry may not be deleted."""
         # _DELETE_OK asks the very question, access control lists included, and
         # follow_symlinks=False asks about a link itself (AT_SYMLINK_NOFOLLOW).
-        if _DELETE_AT and not os.access(name, _DELETE_OK, dir_fd=directory, follow_symlinks=False):
+        # The access control lists of macOS (see _DELETE_AT): measured there.
+        if _DELETE_AT and not os.access(  # pragma: macos only
+            name, _DELETE_OK, dir_fd=directory, follow_symlinks=False
+        ):
             # os.access hides why: an entry that has vanished meanwhile is not a
             # refusal (the Rust crate ignores ENOENT here), anything else is.
             try:
@@ -471,7 +474,7 @@ class FdBackend:
         os.close(directory)
 
 
-def _read_only(directory: int) -> bool:
+def _read_only(directory: int) -> bool:  # pragma: not windows
     """Whether the file system holding the open ``directory`` is mounted read-only."""
     try:
         # Windows has no statvfs (and never reaches this); written as a test
@@ -602,7 +605,9 @@ class PathBackend:
         path = _os_path(os.path.join(directory.path, name))
         # The same question as the descriptor backend asks, relative to the
         # current directory rather than to a descriptor.
-        if _DELETE_BY_PATH and not os.access(path, _DELETE_OK, follow_symlinks=False):
+        if _DELETE_BY_PATH and not os.access(  # pragma: macos only
+            path, _DELETE_OK, follow_symlinks=False
+        ):
             # As in the descriptor backend: a vanished entry is not a refusal.
             try:
                 os.lstat(path)
@@ -740,7 +745,7 @@ def _canonical(directory: str, platform: str = sys.platform) -> str:
     # The test of sys.platform changes nothing at run time (on Windows the
     # platform is not "darwin" either); it tells mypy, checking as Windows,
     # that the block (fcntl, O_DIRECTORY) is never reached there.
-    if sys.platform != "win32" and platform == "darwin":
+    if sys.platform != "win32" and platform == "darwin":  # pragma: macos only
         # Imported here: fcntl does not exist on Windows. O_EVTONLY opens for
         # event notification only, which needs no permission to read the
         # directory, only to search the path, as realpath needs.

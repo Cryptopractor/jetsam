@@ -259,6 +259,28 @@ def test_devices_are_never_junk() -> None:
         assert caught.value.kind is FileKind.BLOCK_DEVICE
 
 
+def test_system_errors_are_reported_on_every_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Any error of the system but "not found" is an I/O error naming the file, and not junk.
+
+    Staged, so that it runs on every platform (the test below meets a real
+    refusal, which needs POSIX permissions and an ordinary user).
+    """
+    inside = touch(tmp_path, "inside.temp")
+
+    def refuse(_path: object) -> os.stat_result:
+        """Refuse to examine anything, as a system denying access does."""
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+
+    monkeypatch.setattr(os, "lstat", refuse)
+    with pytest.raises(JunkCleanerIOError) as caught:
+        classify(inside)
+    assert caught.value.errno == errno.EACCES
+    assert caught.value.filename == str(inside)
+    assert not is_junk_file(inside)
+
+
 @pytest.mark.skipif(not POSIX or SUPERUSER, reason="needs an ordinary POSIX user")
 def test_permission_errors_are_reported(tmp_path: Path) -> None:
     """A file that cannot be examined is an I/O error, and not junk."""

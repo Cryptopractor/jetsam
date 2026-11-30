@@ -75,34 +75,30 @@ junk_cleaner = ["py.typed", "data/*.toml"]
 # The examples in the docstrings of the package are run as tests too.
 testpaths = ["src", "tests"]
 addopts = ["-ra", "--strict-markers", "--strict-config", "--doctest-modules"]
+# The folder of the tests is on the import path before coverage loads its
+# plugins, so that coverage_platforms (below) is found however pytest is run.
+pythonpath = ["tests"]
 xfail_strict = true
 
 [tool.coverage.run]
 branch = true
 source = ["junk_cleaner"]
+# Measures the code of each platform on that platform (tests/coverage_platforms.py):
+# a line marked "# pragma: <platform> only" is left out of the report on every
+# other platform, and one marked "# pragma: not <platform>" on that platform.
+plugins = ["coverage_platforms"]
 
 [tool.coverage.report]
 show_missing = true
 skip_covered = false
 fail_under = 100
-# Code that only one kind of platform can run is measured on that platform,
-# as the Rust crate's is: the ctypes binding of the Windows backend (which
-# needs Windows' DLLs; the rest of the backend is portable and runs
-# everywhere against a model of the system) is marked "# pragma: windows
-# only", and the few lines that every platform but Windows runs instead are
-# marked "# pragma: not windows". Coverage substitutes ${OS-} with the
-# variable OS, which every Windows system sets to "Windows_NT" and no other
-# system sets: without it the first pattern matches the marker and the
-# second ("(?!)" never matches) matches nothing; with it the first can never
-# match and the second matches its marker. So the Windows code is left out
-# of the report everywhere but on Windows, where it is measured in full.
-exclude_also = [
-    '# pragma: windows only${OS-}',
-    '# pragma: not windows(?!${OS-})',
-]
-# A test of the platform is one-sided on any one platform: where its block is
-# measured (Windows), the branch that skips it is never taken, by design.
-partial_also = ['^\s*if sys\.platform == "win32":  # pragma: windows only']
+# Coverage is complete on every platform the pipeline tests (Linux, macOS
+# and Windows): each measures every line it can run, and the lines that only
+# another platform runs (the ctypes binding of the Windows backend, the
+# descriptor backend of POSIX systems, F_GETPATH and the access control lists
+# of macOS) carry a marker that the plugin coverage_platforms turns into
+# exclusions elsewhere. The rest of the Windows backend is portable and runs
+# everywhere, against a model of the system.
 
 [tool.ruff]
 line-length = 100
