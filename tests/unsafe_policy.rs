@@ -37,7 +37,16 @@
 //!   keyword `unsafe` nor the lint name `unsafe_code` in its code (comments
 //!   and string literals, where both words may be discussed, are set aside
 //!   by a small tokeniser that knows Rust's comments, strings, raw strings
-//!   and character literals);
+//!   and character literals); every Rust source means every `.rs` file in
+//!   the package's folder, wherever it lies (hidden folders and `target/`
+//!   aside), not the conventional folders alone;
+//! - code pulled in from elsewhere is held to the same rule: a module whose
+//!   file a `#[path]` attribute names, and the text that `include!` pulls
+//!   in, must be a source that the first test reads, or the tables that
+//!   the build script generates (`$OUT_DIR/junk_data.rs`), which are read
+//!   too; any other `#[path]` or `include!` fails (finding TP14 of the final
+//!   review: a module included from `examples/`, `data/` or `OUT_DIR` was
+//!   never read);
 //! - the manifest keeps `unsafe_code` at `deny` (or `forbid`), and keeps
 //!   Clippy's two lints that make every unsafe block carry a `SAFETY`
 //!   argument and make one unsafe operation;
@@ -59,49 +68,99 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// Every Rust source of the package: the build script and every `.rs` file
-/// under `src/` and `tests/`, as paths relative to the package root with `/`
-/// as the separator, sorted.
+/// The generated tables, which `src/data.rs` includes from the folder of
+/// the build script's output.
+const GENERATED: &str = concat!(env!("OUT_DIR"), "/junk_data.rs");
+
+/// Every Rust source of the package: every `.rs` file in the package's
+/// folder and below, as paths relative to the package root with `/` as the
+/// separator, sorted. Two kinds of folder are left out: `target/` at the
+/// root (the build's output, the generated tables being read on their own:
+/// see [`GENERATED`]), and hidden folders (`.git`, and the folders of tools
+/// and agents), which no source of the package can reach unless a
+/// `#[path]` or an `include!` names a file in them, which
+/// [`included_code_is_read_too`] refuses.
 fn sources() -> Vec<String> {
     /// Adds the `.rs` files under `dir` (relative to the root) to `found`.
     fn walk(root: &Path, dir: &Path, found: &mut Vec<String>) {
         let entries = fs::read_dir(root.join(dir)).expect("list a source folder");
         for entry in entries {
             let entry = entry.expect("read a source folder's entry");
-            let relative = dir.join(entry.file_name());
+            let name = entry.file_name();
+            let relative = dir.join(&name);
             if entry.file_type().expect("read an entry's type").is_dir() {
-                walk(root, &relative, found);
+                let hidden = name.to_string_lossy().starts_with('.');
+                let output = dir.as_os_str().is_empty() && name == "target";
+                if !hidden && !output {
+                    walk(root, &relative, found);
+                }
             } else if relative
                 .extension()
                 .is_some_and(|extension| extension == "rs")
             {
-                let parts: Vec<String> = relative
-                    .components()
-                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
-                    .collect();
-                found.push(parts.join("/"));
+                found.push(slashed(&relative));
             }
         }
     }
-    let root = root();
-    let mut found = vec!["build.rs".to_owned()];
-    for dir in ["src", "tests"] {
-        walk(&root, Path::new(dir), &mut found);
-    }
+    let mut found = Vec::new();
+    walk(&root(), Path::new(""), &mut found);
     found.sort();
     found
 }
 
+/// `relative`, a path within the package, with `/` as its separator, and
+/// `.` and `..` resolved (a path that leaves the package keeps its leading
+/// `..`, and so names no source).
+fn slashed(relative: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for part in relative.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir if parts.last().is_some_and(|last| last != "..") => {
+                parts.pop();
+            }
+            other => parts.push(other.as_os_str().to_string_lossy().into_owned()),
+        }
+    }
+    parts.join("/")
+}
+
+/// A token of Rust code, as the policy reads it: a word (an identifier or a
+/// keyword), the contents of a string literal (byte, C and raw strings
+/// included), or a character of punctuation. Comments, whitespace, numbers'
+/// digits and character literals are set aside.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Token {
+    /// An identifier or a keyword.
+    Word(String),
+    /// The contents of a string literal, escapes left as they are written.
+    Text(String),
+    /// A character of punctuation.
+    Mark(char),
+}
+
 /// The identifiers and keywords of `source`, in order, with its comments,
-/// string literals and character literals set aside.
+/// string literals and character literals set aside (see [`tokens`]).
+fn words(source: &str) -> Vec<String> {
+    tokens(source)
+        .into_iter()
+        .filter_map(|token| match token {
+            Token::Word(word) => Some(word),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The tokens of `source`, in order (see [`Token`]).
 ///
 /// A tokeniser for this policy alone, not for Rust in general: it knows
 /// line comments and nested block comments (doc comments included), string
 /// literals with their escapes and their byte and C forms, raw strings with
-/// any number of `#`, and character literals as against lifetimes. Anything
-/// else (numbers, punctuation) only separates the words it returns.
-fn words(source: &str) -> Vec<String> {
+/// any number of `#`, and character literals as against lifetimes. Digits
+/// and whitespace only separate the tokens it returns.
+fn tokens(source: &str) -> Vec<Token> {
     let chars: Vec<char> = source.chars().collect();
+    let text = |from: usize, to: usize| -> String { chars[from..to].iter().collect() };
     let mut found = Vec::new();
     let mut at = 0;
     while at < chars.len() {
@@ -115,7 +174,9 @@ fn words(source: &str) -> Vec<String> {
         } else if here == '/' && next == Some('*') {
             at = past_block_comment(&chars, at);
         } else if here == '"' {
-            at = past_string(&chars, at + 1);
+            let end = past_string(&chars, at + 1);
+            found.push(Token::Text(text(at + 1, end.saturating_sub(1).max(at + 1))));
+            at = end;
         } else if here == '\'' {
             at = past_quote(&chars, at);
         } else if here.is_alphabetic() || here == '_' {
@@ -123,19 +184,112 @@ fn words(source: &str) -> Vec<String> {
             while at < chars.len() && (chars[at].is_alphanumeric() || chars[at] == '_') {
                 at += 1;
             }
-            let word: String = chars[start..at].iter().collect();
+            let word = text(start, at);
             // A prefix of a literal: r"..", r#".."#, b"..", br".." and c"..".
             match (word.as_str(), chars.get(at).copied()) {
-                ("r" | "br" | "cr", Some('"' | '#')) => at = past_raw_string(&chars, at),
-                ("b" | "c", Some('"')) => at = past_string(&chars, at + 1),
+                ("r" | "br" | "cr", Some('"' | '#')) => {
+                    let hashes = chars[at..].iter().take_while(|&&c| c == '#').count();
+                    let end = past_raw_string(&chars, at);
+                    if chars.get(at + hashes) == Some(&'"') {
+                        let inner_end = end.saturating_sub(1 + hashes).max(at + hashes + 1);
+                        found.push(Token::Text(text(at + hashes + 1, inner_end)));
+                    }
+                    at = end;
+                }
+                ("b" | "c", Some('"')) => {
+                    let end = past_string(&chars, at + 1);
+                    found.push(Token::Text(text(at + 1, end.saturating_sub(1).max(at + 1))));
+                    at = end;
+                }
                 ("b", Some('\'')) => at = past_quote(&chars, at),
-                _ => found.push(word),
+                _ => found.push(Token::Word(word)),
             }
         } else {
+            if !here.is_whitespace() && !here.is_ascii_digit() {
+                found.push(Token::Mark(here));
+            }
             at += 1;
         }
     }
     found
+}
+
+/// What a source pulls in from another file: the files that its `#[path]`
+/// attributes and its `include!` macros name, as paths relative to the
+/// package root (see [`slashed`]), the generated tables as [`GENERATED`],
+/// and `Err` with a description for a form this policy does not know
+/// (which it therefore refuses).
+///
+/// `source` is the text of the file at `file`, relative to the package
+/// root; a path in either form is relative to that file's folder, as Rust
+/// reads it there (for `#[path]` on a module declared in a file, and for
+/// `include!`).
+fn pulled_in(file: &str, source: &str) -> Vec<Result<String, String>> {
+    let folder = Path::new(file).parent().unwrap_or(Path::new(""));
+    let relative = |named: &str| slashed(&folder.join(named));
+    let found = tokens(source);
+    let mut pulled = Vec::new();
+    // How deep within an attribute (#[...] or #![...]) the walk is: 0 outside.
+    let mut depth = 0_usize;
+    for (at, token) in found.iter().enumerate() {
+        let ahead = |offset: usize| found.get(at + offset);
+        match token {
+            Token::Mark('#') if depth == 0 => {
+                let bang = ahead(1) == Some(&Token::Mark('!'));
+                if ahead(1 + usize::from(bang)) == Some(&Token::Mark('[')) {
+                    // The bracket itself is counted when the walk reaches it.
+                    depth = usize::MAX;
+                }
+            }
+            Token::Mark('[') if depth == usize::MAX => depth = 1,
+            Token::Mark('[') if depth > 0 => depth += 1,
+            Token::Mark(']') if depth > 0 && depth != usize::MAX => depth -= 1,
+            // `path =` within an attribute (the word alone may be anything
+            // else there, such as an argument of a message: `path.display()`).
+            Token::Word(word)
+                if word == "path"
+                    && depth > 0
+                    && depth != usize::MAX
+                    && ahead(1) == Some(&Token::Mark('=')) =>
+            {
+                match ahead(2) {
+                    Some(Token::Text(named)) => pulled.push(Ok(relative(named))),
+                    _ => pulled.push(Err(format!("{file}: a path attribute of another form"))),
+                }
+            }
+            Token::Word(word) if word == "include" && ahead(1) == Some(&Token::Mark('!')) => {
+                let generated = [
+                    Token::Mark('('),
+                    Token::Word("concat".to_owned()),
+                    Token::Mark('!'),
+                    Token::Mark('('),
+                    Token::Word("env".to_owned()),
+                    Token::Mark('!'),
+                    Token::Mark('('),
+                    Token::Text("OUT_DIR".to_owned()),
+                    Token::Mark(')'),
+                    Token::Mark(','),
+                    Token::Text("/junk_data.rs".to_owned()),
+                    Token::Mark(')'),
+                    Token::Mark(')'),
+                ];
+                if found.get(at + 2..at + 2 + generated.len()) == Some(&generated[..]) {
+                    pulled.push(Ok(GENERATED.to_owned()));
+                } else if let (
+                    Some(Token::Mark('(')),
+                    Some(Token::Text(named)),
+                    Some(Token::Mark(')')),
+                ) = (ahead(2), ahead(3), ahead(4))
+                {
+                    pulled.push(Ok(relative(named)));
+                } else {
+                    pulled.push(Err(format!("{file}: an include! of another form")));
+                }
+            }
+            _ => {}
+        }
+    }
+    pulled
 }
 
 /// The position just past the block comment that starts at `at`, comments
@@ -219,7 +373,8 @@ fn past_quote(chars: &[char], at: usize) -> usize {
 }
 
 /// No Rust source of the package but the one Windows module holds unsafe
-/// code, or an attribute that would allow it.
+/// code, or an attribute that would allow it; nor do the tables that the
+/// build script generates, which `src/data.rs` includes.
 #[test]
 fn unsafe_code_lives_in_one_module() {
     let mut offenders = Vec::new();
@@ -234,10 +389,98 @@ fn unsafe_code_lives_in_one_module() {
             }
         }
     }
+    let generated = fs::read_to_string(GENERATED).expect("read the generated tables");
+    assert!(
+        words(&generated).iter().any(|word| word == "static"),
+        "the generated tables are read"
+    );
+    for word in words(&generated) {
+        if word == "unsafe" || word == "unsafe_code" {
+            offenders.push(format!("{GENERATED}: `{word}`"));
+        }
+    }
     assert!(
         offenders.is_empty(),
         "unsafe code, or an allowance of it, outside {ALLOWED}:\n{}",
         offenders.join("\n")
+    );
+}
+
+/// Code pulled in from another file (a module named by `#[path]`, a text
+/// included by `include!`) is a source that the test above reads, or the
+/// generated tables, which it reads too; any other form is refused, since
+/// the test could not tell what it pulls in (finding TP14 of the final
+/// review). The forms the package uses are seen, so the silence elsewhere
+/// means something.
+#[test]
+fn included_code_is_read_too() {
+    let read = sources();
+    let mut seen = Vec::new();
+    let mut offenders = Vec::new();
+    for source in &read {
+        let text = fs::read_to_string(root().join(source)).expect("read a source");
+        for pulled in pulled_in(source, &text) {
+            match pulled {
+                Ok(named) if named == GENERATED || read.contains(&named) => {
+                    seen.push(format!("{source} -> {named}"));
+                }
+                Ok(named) => offenders.push(format!("{source}: {named} is not read")),
+                Err(form) => offenders.push(form),
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "code pulled in unread:\n{}",
+        offenders.join("\n")
+    );
+    for expected in [
+        "build.rs -> src/matching.rs".to_owned(),
+        "build.rs -> src/schema.rs".to_owned(),
+        format!("src/data.rs -> {GENERATED}"),
+    ] {
+        assert!(seen.contains(&expected), "{expected} not seen in {seen:?}");
+    }
+}
+
+/// The reading of `#[path]` and `include!` finds what it must, resolves it
+/// against the including file's folder, and refuses what it cannot read.
+#[test]
+fn pulled_in_code_is_found() {
+    let found = pulled_in(
+        "src/a/b.rs",
+        "#[path = \"../c.rs\"] mod c;\n#![cfg_attr(x, path = \"d.rs\")]\n\
+         include!(\"e/f.rs\");\n\
+         include!(concat!(env!(\"OUT_DIR\"), \"/junk_data.rs\"));\n\
+         let path = \"not an attribute\";\n\
+         // #[path = \"in a comment\"]\n",
+    );
+    assert_eq!(
+        found,
+        [
+            Ok("src/c.rs".to_owned()),
+            Ok("src/a/d.rs".to_owned()),
+            Ok("src/a/e/f.rs".to_owned()),
+            Ok(GENERATED.to_owned()),
+        ]
+    );
+    let refused = pulled_in(
+        "build.rs",
+        "#[path = concat!(\"x\", \".rs\")] mod x;\ninclude!(concat!(\"y\", \".rs\"));\n",
+    );
+    assert_eq!(
+        refused,
+        [
+            Err("build.rs: a path attribute of another form".to_owned()),
+            Err("build.rs: an include! of another form".to_owned()),
+        ]
+    );
+    assert_eq!(slashed(Path::new("../outside.rs")), "../outside.rs");
+    assert_eq!(slashed(Path::new("src/./a/../b.rs")), "src/b.rs");
+    // Every kind of literal is a text, whatever it holds.
+    assert_eq!(
+        tokens("r#\"a\"# b\"c\" \"d\" c\"e\" r\"f\""),
+        ["a", "c", "d", "e", "f"].map(|text| Token::Text(text.to_owned()))
     );
 }
 

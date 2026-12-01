@@ -65,6 +65,15 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
         # 1.89 is the minimum supported version (rust-version in Cargo.toml).
         rust: ["1.89", stable]
+    env:
+      # A Windows test that cannot stage its case fails unless this names the
+      # case (finding TP6 of the final review: such tests passed silently).
+      # A hosted runner may not reach its own administrative share
+      # (\\localhost\D$) or make short 8.3 names on its work volume; both
+      # cases are run in full on a Windows computer before each release, and
+      # a runner that can stage them runs them here too. Symbolic links are
+      # never skipped: the runner's account may create them.
+      JETSAM_ALLOW_SKIP: ${{ matrix.os == 'windows-latest' && 'smb,short-names' || '' }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
