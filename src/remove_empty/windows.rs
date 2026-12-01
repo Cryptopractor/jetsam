@@ -349,16 +349,27 @@ fn kind_of(handle: BorrowedHandle<'_>) -> io::Result<(FileKind, u32)> {
 /// Everything the backend reads of the object that `handle` holds.
 fn examine(handle: BorrowedHandle<'_>) -> io::Result<Examined> {
     let (kind, attributes) = kind_of(handle)?;
-    let (device, inode) = info::identity(
-        system::query(handle, info::FILE_ID_INFO, info::ID_INFO_SIZE),
-        || system::query_classic(handle),
-    )?;
+    let id_info = system::query(handle, info::FILE_ID_INFO, info::ID_INFO_SIZE);
+    let (device, inode) = identity_of(handle, id_info)?;
     Ok(Examined {
         kind,
         attributes,
         device,
         inode,
     })
+}
+
+/// The volume serial number and the file identifier of the object that
+/// `handle` holds, from `id_info`, the answer `FileIdInfo` gave, or, where
+/// the file system does not know that class (FAT, some network redirectors,
+/// the Parallels share), from `GetFileInformationByHandle`. The answer is a
+/// parameter so that the tests can stand for such a file system on NTFS,
+/// where the pipeline measures every line of this module.
+fn identity_of(
+    handle: BorrowedHandle<'_>,
+    id_info: Result<Vec<u8>, Failure>,
+) -> io::Result<(u64, u128)> {
+    info::identity(id_info, || system::query_classic(handle))
 }
 
 /// Opens `path` with `access`, following links, by `CreateFileW` (through
@@ -570,6 +581,42 @@ mod tests {
         let opened = WindowsBackend.stat_dir(&dir).expect("opened");
         assert_eq!(by_path.identity(), opened.identity());
         assert!(!dir.remote);
+    }
+
+    /// A file system without `FileIdInfo` (FAT, the Parallels share) is
+    /// identified through `GetFileInformationByHandle`: the same object, by
+    /// the 32-bit serial and the 64-bit index that are the low halves of
+    /// what `FileIdInfo` gives on NTFS. Any other failure is reported, never
+    /// answered by the fallback.
+    #[test]
+    fn identities_fall_back_to_the_classic_call() {
+        let guard = tempfile::tempdir().expect("a temporary directory");
+        let dir = WindowsBackend.open_dir(guard.path()).expect("open");
+        let unsupported = Err(Failure::win32(info::ERROR_INVALID_PARAMETER));
+        let (device, inode) = identity_of(dir.handle(), unsupported).expect("the classic identity");
+        let examined = examine(dir.handle()).expect("examined");
+        assert_eq!(device, examined.device & 0xFFFF_FFFF);
+        assert_eq!(inode, examined.inode & u128::from(u64::MAX));
+        // ERROR_ACCESS_DENIED: a refusal, not a file system lacking the class.
+        let refused = identity_of(dir.handle(), Err(Failure::win32(5)));
+        assert!(refused.is_err(), "{refused:?}");
+    }
+
+    /// A name is looked at again after a deletion through a fresh open: the
+    /// identity of whatever holds it now (another object that took the
+    /// name, here an entry that is there), or `NotFound`.
+    #[test]
+    fn names_are_looked_at_again_after_a_deletion() {
+        let guard = tempfile::tempdir().expect("a temporary directory");
+        fs::create_dir(guard.path().join("d")).expect("create a directory");
+        let dir = WindowsBackend.open_dir(guard.path()).expect("open");
+        let now = identity_at(&dir, OsStr::new("d")).expect("there");
+        let status = WindowsBackend
+            .stat_at(&dir, OsStr::new("d"))
+            .expect("its status");
+        assert_eq!(now, status.identity());
+        let gone = identity_at(&dir, OsStr::new("missing")).expect_err("absent");
+        assert_eq!(gone.kind(), io::ErrorKind::NotFound, "{gone}");
     }
 
     /// Finding RA4, the inverse of what the engine did before: while the
