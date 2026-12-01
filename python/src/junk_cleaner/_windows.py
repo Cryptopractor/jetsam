@@ -147,9 +147,16 @@ before it is closed:
    denial of access or a sharing violation.
    ``FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE`` is never passed: a
    read-only file or folder refuses its deletion (``STATUS_CANNOT_DELETE``),
-   which the check predicts. The call is made on the waiter's thread, and
+   which the check predicts by its attributes. A file that a running
+   program has loaded as an image refuses it with the same status; the
+   attributes, read through the deleting handle, tell the two apart, and
+   the image is reported as such (:data:`~junk_cleaner._backend.LOADED`,
+   ``ETXTBSY``; :meth:`WindowsBackend._refused`). The check cannot predict
+   it (see "The check"), so the removal stops there, part-way, having
+   removed only junk. The call is made on the waiter's thread, and
    cancelled if another program's opportunistic lock holds it for longer
-   than about a tenth of a second (see "Opportunistic locks");
+   than the limits of the volume allow (about a tenth of a second locally,
+   five seconds on a remote volume; see "Opportunistic locks");
 4. for a directory, success is then proven, never assumed:
    ``FileStandardInfo`` read through the handle must show the deletion
    pending, or the directory is reported as not empty (``errno.ENOTEMPTY``,
@@ -206,40 +213,24 @@ The check, and what it foresees
 -------------------------------
 
 :meth:`WindowsBackend.check_deletable` asks what the deletion will ask, and
-changes nothing that outlasts it:
+**changes nothing at all**: it opens, reads and closes, and never asks the
+system to delete, to mark or to write anything (the owner's decision of 1st
+December 2026; the tests record every system call that the check makes,
+against the model and against the real system, and find nothing but opens,
+queries, listings and closes). So a dry run, which is the check alone,
+changes nothing, whatever happens to it: interrupted, killed, or cut off
+from a network share in mid-check.
 
-1. it opens the entry with the deletion's own access, sharing and options,
-   retried as the deletion's open is: a failure that foretells a refusal (a
-   denial of access, by the entry's list and its folder's
-   ``FILE_DELETE_CHILD``, which Windows weighs together; a write-protected
-   medium; a read-only share; a sharing or lock violation: another
-   program's handle, which a console holds on its current folder) is a
-   predicted refusal, decided on the Windows code itself, from the one list
-   that the Rust crate shares (:data:`_FORESEEN`, its
-   ``windows_info::foreseen``; findings RA7, RS2 and TP4);
-2. through that handle it **marks the entry for deletion and clears the
-   mark again** (:meth:`WindowsBackend._marked_and_unmarked`: the classic
-   disposition, without POSIX semantics, then the same class with no flag;
-   the owner's decisions of 1st December 2026, finding RW-3 of the final
-   review): the system then answers what the deletion would meet, which no
-   open can tell, above all that a running program has the file loaded as
-   an image (``STATUS_CANNOT_DELETE`` on an entry that is not read-only:
-   :data:`~junk_cleaner._backend.LOADED`), and that another program keeps
-   an opportunistic lock that the deletion would wait on
-   (:data:`~junk_cleaner._backend.WAITED`). Both are made on the waiter's
-   thread (see "Opportunistic locks"; :func:`_marked_then_cleared`): the
-   mark may be cancelled, but from the moment it has answered, its clearing
-   is neither cancelled nor abandoned, and the check waits for it for as
-   long as it takes, trying it again while it fails and the entry stays
-   marked (five times, 20 milliseconds apart, then every second;
-   :func:`_until_unmarked`). The check's handle is closed only once the
-   entry is unmarked, and an interrupt that arrives meanwhile is raised
-   only then (see "Interrupts"). Meanwhile the entry is marked, so that a
-   program opening it is told that it is being deleted; only if this
-   process were killed (or ended) while the entry is marked would it go,
-   when its last handle closed, and it is junk that the check has already
-   judged;
-3. on a volume where a deletion takes effect only once every handle has
+1. It opens the entry with the deletion's own access, sharing and options,
+   retried as the deletion's open is, and closes it again at once: a
+   failure that foretells a refusal (a denial of access, by the entry's
+   list and its folder's ``FILE_DELETE_CHILD``, which Windows weighs
+   together; a write-protected medium; a read-only share; a sharing or lock
+   violation: another program's handle, which a console holds on its
+   current folder) is a predicted refusal, decided on the Windows code
+   itself, from the one list that the Rust crate shares (:data:`_FORESEEN`,
+   its ``windows_info::foreseen``; findings RA7, RS2 and TP4).
+2. On a volume where a deletion takes effect only once every handle has
    closed, it opens a file once more, sharing nothing
    (:meth:`WindowsBackend._lingering`): another program that holds the file
    with access to its data, or the right to delete it, would make it
@@ -248,11 +239,31 @@ changes nothing that outlasts it:
    holds the file for its attributes alone takes no part in sharing, and
    cannot be seen so.
 
-An entry being deleted by someone else is refused as such (see above); one
+A read-only entry is foreseen by its attributes, before any of this. An
+entry being deleted by someone else is refused as such (see above); one
 that has gone, or a name that cannot be opened, is no refusal that can be
 predicted. On a remote volume, what the server opens for a name must be
 what the listing identified (see "Remote volumes"), or nothing more is
 asked of it: the removal refuses it when it gets there.
+
+**What no open can tell, and the check therefore does not foresee:** a file
+that a running program has loaded as an image (finding RW-3 of the final
+review: an installer that runs what it extracted into a folder of temporary
+files), and another program's opportunistic lock that the deletion would
+have to break and that the program does not let go of (findings RW-1 and
+PW1). Only a disposition meets either. The check used to make one, marking
+each entry for deletion and clearing the mark at once, until the focused
+review of 1st December 2026 showed what that cost: over a network share a
+session lost between the mark and its clearing made the server delete the
+marked file, and the check then waited for ever on a dead handle (R1); a
+mark abandoned to its thread was left in effect when the program ended at
+once (R2); and an interrupt in the Rust program deleted the entry being
+checked (R3). A dry run deleted junk. So the owner decided that the check
+makes no disposition at all, and the removal meets both instead: the
+disposition is refused (:data:`~junk_cleaner._backend.LOADED`), or waits
+until it is cancelled (:data:`~junk_cleaner._backend.WAITED`), and the
+removal stops part-way, having removed only junk. The README states it
+among the known limitations.
 
 The flags, and why each is there
 --------------------------------
@@ -353,42 +364,44 @@ holder that steps aside on the break is waited for, and one that keeps its
 handle is refused within about 100 milliseconds, as held open by another
 program (in the check, a predicted refusal, nothing removed).
 
-The disposition itself, and the check's mark, also break a read-handle or
-write-caching oplock and wait for its acknowledgement, and
-``NtSetInformationFile`` has no flag to complete at once (findings RW-1 and
-PW1 of the final review: a reader of one junk file, or a lister of one junk
-folder, stalled a removal part-way, for as long as it pleased, and Ctrl+C
-could not be delivered, the walk's thread being inside a foreign call). So
-every disposition, mark and clearing is made on a thread of its own
-(:class:`_Waiter`, one for the process), which the walk's thread waits for,
-in slices of a hundredth of a second (so that an interrupt is delivered at
-once), for about a tenth of a second, then cancels (``CancelSynchronousIo``,
-through :meth:`_Native.cancel`) every hundredth of a second until the call
-returns (:data:`_LIMITS`). The call's own answer decides: done, it is done;
-cancelled (``STATUS_CANCELLED``), the system is asked whether the entry is
-marked for deletion (``FileStandardInfo``), and it is either done (the
-cancellation came too late) or refused as held open by another program that
-did not let go (:data:`~junk_cleaner._backend.WAITED`), never counted, never
-taken for deleted. A cancellation that reaches no wait cancels nothing, and
-since the walk sends no other call before it has this one's answer, none can
-reach a later call. A wait that a second of cancelling does not end (none
-has been seen) is abandoned to its thread, which keeps the handle until the
-system answers and then closes it (:class:`_Held`); the entry is reported as
+The disposition itself also breaks a read-handle or write-caching oplock and
+waits for its acknowledgement, and ``NtSetInformationFile`` has no flag to
+complete at once (findings RW-1 and PW1 of the final review: a reader of one
+junk file, or a lister of one junk folder, stalled a removal part-way, for as
+long as it pleased, and Ctrl+C could not be delivered, the walk's thread
+being inside a foreign call). So every disposition is made on a thread of its
+own (:class:`_Waiter`, one for the process), which the walk's thread waits
+for, in slices of a hundredth of a second (so that an interrupt is delivered
+at once), then cancels (``CancelSynchronousIo``, through
+:meth:`_Native.cancel`) again and again until the call returns, within the
+limits of the volume: on a local volume, a tenth of a second, then a
+cancellation every hundredth (:data:`_LIMITS`); on a remote volume, where
+every call is a round trip to a server that load can slow, five seconds,
+then a cancellation every tenth (:data:`_REMOTE_LIMITS`; finding R2 of the
+focused review of 1st December 2026: under the local limits a slow server
+was taken for another program's lock, or for a wait that could not be
+cancelled). The call's own answer decides: done, it is done; cancelled
+(``STATUS_CANCELLED``), the system is asked whether the entry is marked for
+deletion (``FileStandardInfo``), and it is either done (the cancellation came
+too late) or refused as held open by another program that did not let go
+(:data:`~junk_cleaner._backend.WAITED`), never counted, never taken for
+deleted. A cancellation that reaches no wait cancels nothing, and since the
+walk sends no other call before it has this one's answer, none can reach a
+later call. A wait that a second of cancelling does not end (ten seconds on a
+remote volume; none has been seen on a local volume) is abandoned to its
+thread, which closes the handle once the system answers (:class:`_Held`);
+the entry is reported as
 unanswered (:data:`~junk_cleaner._backend.UNANSWERED`): it may yet be
-deleted. That thread is never used again; the next call starts another. In
-the check, the mark meets the same oplock, so a holder there at the check is
-a predicted refusal, and nothing is removed; a mark abandoned so is cleared
-by its thread, should it take effect, before that thread closes the check's
-handle (only if this process ended first could the entry go). The clearing
-of the check's mark is the one call that is never cancelled nor abandoned,
-and the one wait that is not bounded, deliberately (the owner's rule of 1st
-December 2026: a check that waits is slow, a check that deletes is wrong):
-the walk's thread cancels a call, or abandons it, only while the call's gate
-is open (:class:`_Gate`), and the call closes it the moment the mark has
-answered, before it asks the system anything else. The opens that only
-examine (attributes alone, sharing everything) conflict with no handle and
-break no oplock that they could wait for (measured: they never wait), and
-the queries and listings break none.
+deleted, and the removal stops there. That thread is never used again; the
+next call starts another. The time spent inside a cancellation is not
+counted towards that bound: over a network share a cancellation returns only
+once the server has answered the call, which a program on the server that
+holds the file can delay for as long as it holds it, and the removal then
+waits as long (a limit of the system that the README states). The check
+makes no disposition, and meets no such lock. The opens that only examine
+(attributes alone, sharing everything) conflict with no handle and break no
+oplock that they could wait for (measured: they never wait), and the queries
+and listings break none.
 
 Remote volumes
 --------------
@@ -464,15 +477,22 @@ An interrupt only ever reaches the walk's own thread, never the waiter's.
 While a call is with the waiter, an interrupt settles the call before it is
 raised further (:meth:`_Waiter.run`): a call not taken yet is withdrawn, and
 one under way is cancelled until it answers (a further interrupt meanwhile
-is let pass, and the settling goes on), so that no handle is ever closed
-while a call may still use it (the number of a closed handle can be given to
-another object at once). The check's mark and its clearing are one call
-(:func:`_marked_then_cleared`): an interrupt that arrives while the mark
-waits cancels the mark, and one that arrives once the mark has answered
-cancels nothing (the call's gate is closed, :class:`_Gate`); either way the
-interrupt is kept until the clearing has answered, the entry unmarked, and
-only then raised, the check's handle closing on an unmarked entry (the
-owner's rule of 1st December 2026).
+is let pass, and the settling goes on), so that no handle is closed while a
+call may still use it (the number of a closed handle can be given to another
+object at once). Should a further interrupt end the settling itself early
+(Python offers no way to keep one out of every instruction), the walk leaves
+the call to the waiter's thread, retires that waiter, and hands it the
+handle, which it closes once the call is over (:class:`_Held`; finding PY-W2
+of the focused review of 1st December 2026: the walk closed the handle while
+the call still used it). The decision to close a handle or to hand it over
+is taken on plain attributes, and made by one call into C, so that no
+interrupt can come between the two. The walk waits for the waiter through
+no lock protocol written in Python (no ``threading.Event``, no
+``Condition``), only by taking a lock of ``_thread`` with a timeout, one call
+into C (finding PY-W1: one Ctrl+C inside an ``Event``'s Python code left its
+lock held, and the walk and the waiter waited on each other for ever, under
+Python 3.11 to 3.14 alike); see :class:`_Waiter`. The check makes no call
+that could wait, so an interrupt there meets only opens, queries and closes.
 
 What remains
 ------------
@@ -487,34 +507,38 @@ What remains
   decide), so a program that rewrites a junk file under its junk name, in
   the tree, has it deleted, as anyone able to write it could have deleted
   it.
-- **The check's mark.** From the moment the check's mark takes effect
-  until its clearing has answered (at once, as a rule; for as long as it
-  takes, if the clearing is held up or fails, since the check waits for it
-  and tries it again without end), a junk entry that the check has judged
-  is marked for deletion: a program that opens it meanwhile is told that
-  it is being deleted, and if this process were killed (or ended)
-  meanwhile, the entry would go when its last handle closed (see "The
-  check"). A mark abandoned to its thread (a wait that a second of
-  cancelling did not end; none has been seen) is cleared by that thread,
-  should it take effect, before it closes the handle: only if the process
-  ended before the system answered could that entry go.
+- **Loaded images, and locks that are not let go of.** The check cannot
+  foresee a junk file that a running program has loaded as an image, nor
+  another program's opportunistic lock that the deletion would have to
+  break, since only a disposition meets either and the check makes none
+  (see "The check"). The removal meets them, and stops part-way, having
+  removed only junk, with the refusal :data:`~junk_cleaner._backend.LOADED`
+  or :data:`~junk_cleaner._backend.WAITED`.
 - **Interrupts in quick succession.** Python offers no way to keep an
   interrupt out of every instruction. The walk keeps every interrupt that
   reaches it while it waits for a call, and the settling that follows an
   interrupt lets a further one pass and goes on; but a few instructions
   (the entry of the settling, and the instruction at which it turns back
   after letting one pass) stand outside every guard. A second interrupt
-  delivered at one of them, right after a first, would end the settling
-  early, and the check's handle could then close before the clearing of
-  its mark had answered, as if the process had been killed then. A Ctrl+C
-  pressed once, or again a human interval later, is always kept.
+  delivered at one of them, right after a first, ends the settling early:
+  the call under way is then left to the waiter's thread, which closes its
+  handle once the call is over, so nothing is closed under it, but a
+  disposition already under way may still take effect, and one not yet
+  taken is made no more. A Ctrl+C pressed once, or again a human interval
+  later, is always kept.
+- **An idle thread, rarely.** An interrupt delivered while the waiter's
+  thread is being started (at the first deletion of the process, or the
+  first after a waiter was retired) can leave that thread running, idle, for
+  the life of the process, with nothing to do and nothing held.
 - **Network shares.** Over SMB and other redirectors, the server resolves
   names; see "Remote volumes". The pinning of folders holds there as far
   as the server enforces the sharing of the handles it opens for the walk
   (a Windows server does, against every client; Samba, among its own
   clients only). Mount points cannot be told apart on a share whose
   objects all report the volume serial number 0 (the Parallels share);
-  removals there are refused anyway, as above.
+  removals there are refused anyway, as above. A deletion that waits on a
+  program of the server that holds the file cannot be cancelled before the
+  server answers (see "Opportunistic locks").
 - **An interrupt at the very entry of a function of the caller's own** that
   closes a handle (a test's wrapper, not this backend) can still leave that
   handle open: Python offers no way to make a call atomic with respect to
@@ -528,35 +552,34 @@ the Rust crate's engine calls the system itself, through one audited module
 (``windows/system.rs``), with the design of this backend: names opened
 relative to handles, listings through handles, deletion through one handle
 that shares no deletion, dispositions through ``NtSetInformationFile`` on a
-thread that cancels them, the check's mark and its clearing, the foreseeing
-of lingering files on classic volumes, the proof of a folder's deletion and
-the look after every removal, the identities of ``FileIdInfo``, the refusal
-of named streams, the verification of names on remote volumes, pinned
-folders, ``FILE_COMPLETE_IF_OPLOCKED`` with its short retry, and the one list
-of the Windows codes that foretell a refusal. The same words in every
-refusal. Where the two still differ:
+thread that cancels them within the limits of the volume, a check that
+changes nothing, the foreseeing of lingering files on classic volumes, the
+proof of a folder's deletion and the look after every removal, the
+identities of ``FileIdInfo``, the refusal of named streams, the
+verification of names on remote volumes, pinned folders,
+``FILE_COMPLETE_IF_OPLOCKED`` with its short retry, and the one list of the
+Windows codes that foretell a refusal. The same words in every refusal.
+Where the two still differ:
 
 - The kind of each refusal: an ``errno`` here, an ``io::ErrorKind`` there,
   one for the other (``EBUSY`` for ``ResourceBusy``, ``EACCES`` for
   ``PermissionDenied``, ``EROFS`` for ``ReadOnlyFilesystem``, ``ETIMEDOUT``
   for ``TimedOut``, ``ETXTBSY`` for ``ExecutableFileBusy``).
-- One waiter here makes the dispositions and the check's marks alike; the
-  Rust crate keeps one for each, its waiters being typed by what their
-  calls answer. The walk makes one call at a time either way.
 - The parent of the target is opened here with ``NtOpenFile`` on the NT
   form of its path (``RtlDosPathNameToNtPathName_U_WithStatus``, Win32's
   rules); the Rust crate finds it with ``CreateFileW``, through the
   standard library, for its attributes alone, then opens it again through
   that handle with ``NtOpenFile``. Both open it pinned, completing at once
   on an oplock.
-- A call abandoned to the waiter's thread takes the handle with it here
-  (:class:`_Held`: Python's integers cannot be shared); there the thread
-  shares the handle, and closes its share when the call returns.
+- A call that the walk leaves to the waiter's thread (abandoned, or after an
+  interrupt that the settling could not keep) has its handle handed to that
+  thread here, which closes it once the call is over (:class:`_Held`:
+  Python's integers cannot be shared); there the thread shares the handle,
+  and lets go of its share when the call returns.
 - An interrupt (Ctrl+C) settles a call with the waiter before it is
-  raised (the clearing of the check's mark included, which it waits for);
-  a Rust program knows no such interrupt (Ctrl+C ends the process, and the
-  system ends the call with it: an entry whose mark is not yet cleared then
-  goes when its last handle closes, as on a kill).
+  raised; a Rust program knows no such interrupt (Ctrl+C ends the process,
+  and the system ends the call with it). A disposition is made only in the
+  removal, so either way a dry run is ended having changed nothing.
 
 ``os.stat`` gives the same identities as this backend from Python 3.12 on;
 Python 3.11's gives the 32-bit serial number and the 64-bit file index,
@@ -578,6 +601,7 @@ measured on Windows, where the whole backend runs against the real system
 
 from __future__ import annotations
 
+import _thread
 import errno
 import queue
 import struct
@@ -698,10 +722,9 @@ _FILE_DISPOSITION_INFORMATION_EX: Final = 64
 
 #: The flags of ``FILE_DISPOSITION_INFORMATION_EX``: delete, with POSIX
 #: semantics. ``FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE`` (0x10) is never
-#: used. No flag at all (``FILE_DISPOSITION_DO_NOT_DELETE``) clears a mark.
+#: used.
 _FILE_DISPOSITION_DELETE: Final = 0x0000_0001
 _FILE_DISPOSITION_POSIX_SEMANTICS: Final = 0x0000_0002
-_FILE_DISPOSITION_DO_NOT_DELETE: Final = 0
 
 #: ``FileFsDeviceInformation`` of ``FS_INFORMATION_CLASS``, and the
 #: characteristic of a device that a network redirector serves.
@@ -826,24 +849,6 @@ _HELD_OPEN_RETRIES: Final = 5
 #: further attempt (see :func:`_retrying`): with :data:`_HELD_OPEN_RETRIES`,
 #: about 100 milliseconds in all.
 _HELD_OPEN_PAUSE: Final = 0.020
-
-#: How many further attempts to clear the check's mark for deletion are made
-#: :data:`_CLEAR_PAUSE` apart, once a clearing has failed while the entry
-#: stayed marked (or while whether it did could not be read), before the
-#: attempts slow to one every :data:`_CLEAR_INTERVAL` (see
-#: :func:`_until_unmarked`; the Rust crate's ``windows_info::CLEAR_RETRIES``).
-_CLEAR_RETRIES: Final = 5
-#: The pause, in seconds, before each of the first :data:`_CLEAR_RETRIES`
-#: further attempts to clear the check's mark: short, since a clearing that
-#: fails at all has met something transient (a network share reconnecting,
-#: say). The Rust crate's ``windows_info::CLEAR_PAUSE``.
-_CLEAR_PAUSE: Final = 0.020
-#: The pause, in seconds, before every further attempt to clear the check's
-#: mark after those: a modest interval, kept for as long as the mark stays,
-#: since the check never lets go of an entry that is marked (the owner's rule
-#: of 1st December 2026: a check that waits is slow, a check that deletes is
-#: wrong). The Rust crate's ``windows_info::CLEAR_INTERVAL``.
-_CLEAR_INTERVAL: Final = 1.0
 
 #: ``THREAD_TERMINATE``: the right on a thread that ``CancelSynchronousIo``
 #: needs (see :meth:`_Native.cancel`).
@@ -1002,7 +1007,7 @@ def _os_error(failure: _SystemError, filename: str | None) -> OSError:
 
 
 def _deletion_check(failure: _SystemError, name: str) -> OSError | None:
-    """The refusal that a failure of the check's open, or of its mark, foretells; None if none.
+    """The refusal that a failure of the check's open foretells; None if none.
 
     An entry that another program is deleting is refused as such (its
     folder cannot go while it stays); an entry deleted under the handle, or
@@ -1399,44 +1404,78 @@ class _Limits:
     """How long a call that may wait on another program is waited for, and how it is cancelled."""
 
     wait: float = 0.100
-    """How long, in seconds, the call is waited for before it is cancelled."""
+    """How long, in seconds, the call is waited for before it is cancelled for the first time."""
     pause: float = 0.010
-    """How long the call is given after each attempt to cancel it."""
+    """How long the call is given to answer after each attempt to cancel it."""
     give_up: float = 1.0
-    """How long, from the first attempt to cancel it, the call is waited for before it is
-    abandoned to its thread."""
+    """How long, in all, the call may go on without answering in the pauses that follow its
+    cancellations before it is abandoned to its thread. Only those pauses count, never the
+    time spent inside a cancellation: over a network share ``CancelSynchronousIo`` returns
+    only once the server has answered the call it cancels (2.9 to 20 seconds, measured), so a
+    clock started at the first cancellation would abandon a call that had just answered
+    (finding R2 of the focused review of 1st December 2026). The pauses are timed as they
+    really last (on Windows a short timed wait lasts at least a tick of its clock, about
+    15.6 milliseconds), so a call is abandoned after at most ``give_up / pause``
+    cancellations that each returned, fewer where the pauses run long."""
 
 
-#: The limits of the removal (findings RW-1, PW1 and PW2 of the final review;
-#: the owner's decision of 1st December 2026): a call that waits on another
-#: program's opportunistic lock is waited for about a tenth of a second,
-#: then cancelled every hundredth of a second until it returns, and
-#: abandoned only if a whole second of that does not end it. They bound a
-#: call only while its :class:`_Gate` is open: the clearing of the check's
-#: mark, which closes it, is bound by none of them. The Rust crate's
+#: The limits of a removal on a local volume (findings RW-1, PW1 and PW2 of the
+#: final review; the owner's decision of 1st December 2026): a call that waits
+#: on another program's opportunistic lock is waited for about a tenth of a
+#: second, then cancelled every hundredth of a second until it answers, and
+#: abandoned only if a second of the pauses that follow its cancellations (a
+#: hundred cancellations at most) does not end it. The Rust crate's
 #: ``windows_info::LIMITS``.
 _LIMITS: Final = _Limits()
 
+#: The limits of a removal on a network share (finding R2 of the focused review
+#: of 1st December 2026): every call there is a round trip to a server, which
+#: load can stretch far beyond a tenth of a second (a disposition that nothing
+#: held answered after 0.114 seconds on a loaded guest, and one cancelled at 0.1
+#: seconds after 0.511 seconds, having taken effect), and under the local limits
+#: such slowness was taken for another program's lock
+#: (:data:`~junk_cleaner._backend.WAITED`) or for a wait that could not be
+#: cancelled (:data:`~junk_cleaner._backend.UNANSWERED`). Five seconds before
+#: the first cancellation, then one every tenth of a second (each is a round
+#: trip too), abandoned after ten seconds of pauses. Windows' own server answers
+#: a cancellation only once a program of the server that holds the file has let
+#: go, and the walk's thread waits inside the cancellation until then (a limit
+#: of the system that the README states). The Rust crate's
+#: ``windows_info::REMOTE_LIMITS``.
+_REMOTE_LIMITS: Final = _Limits(wait=5.0, pause=0.100, give_up=10.0)
+
+#: The longest the walk's thread waits for a call in one piece, in seconds: on
+#: Windows up to Python 3.13 a thread blocked in ``Lock.acquire`` is not woken
+#: by Ctrl+C, so the walk waits in slices this short, and an interrupt is
+#: delivered within a hundredth of a second whatever the limits.
+_SLICE: Final = 0.010
+
 
 class _Held:
-    """The handle of a deletion (or of the check's mark), and whether the walk still owns it.
+    """The handle of a deletion, and the latest call made through it on the waiter's thread.
 
-    A call abandoned to the waiter's thread (see :class:`_Waiter`) takes the
-    handle with it: the thread closes it once the call has returned (for the
-    check's mark, once the mark, should it take effect, has been cleared:
-    see :func:`_marked_then_cleared`), and the walk never closes it again,
-    nor uses it (the Rust crate shares the handle with the thread instead,
-    which Python's plain integers cannot do).
+    The walk closes the handle itself only once that call is over (or if no
+    call was ever handed to the waiter); otherwise it hands the handle to the
+    waiter's thread, which closes it once the call is over, so that no
+    handle is ever closed while a call may still use it (the number of a
+    closed handle can be given to another object at once), whatever
+    interrupts the walk, and however often (finding PY-W2 of the focused
+    review of 1st December 2026: after a second interrupt the walk closed a
+    handle on which the waiter was still making a call). The Rust crate
+    shares the handle with the thread instead, which Python's plain integers
+    cannot do.
     """
 
-    __slots__ = ("handle", "owned")
+    __slots__ = ("call", "close", "handle")
 
-    def __init__(self, handle: int) -> None:
-        """Hold ``handle``, owned by the walk."""
+    def __init__(self, handle: int, close: Callable[[int], None]) -> None:
+        """Hold ``handle``, which ``close`` (``CloseHandle``) closes."""
         self.handle = handle
         """The handle."""
-        self.owned = True
-        """Whether the walk owns it (and closes it), rather than the waiter's thread."""
+        self.close = close
+        """``CloseHandle``, with which the waiter's thread closes a handle handed to it."""
+        self.call: _Call | None = None
+        """The latest call made through the handle on the waiter's thread, if any."""
 
 
 #: What :func:`_holding` returns: whatever its action returns.
@@ -1456,19 +1495,26 @@ class _Lockable(Protocol):
 def _holding(lock: _Lockable, action: Callable[[], _T]) -> _T:
     """Run ``action`` holding ``lock``, which is given back whatever interrupts, wherever.
 
-    ``with lock:`` is not proof against an interrupt: from Python 3.14 the
-    statement calls ``__enter__`` as an ordinary call, at whose return
-    CPython may deliver a KeyboardInterrupt before the block that gives the
-    lock back has begun, and the lock then stays held for ever, so that
-    every later removal in the same interpreter would wait on it (the
-    package's interrupt test found it, under Python 3.14, as a hang). Here
-    the lock is taken inside the ``try`` whose ``finally`` gives it back.
-    The locks of the package are reentrant, which tells whether this thread
-    holds one: giving back one that it does not hold (the interrupt came
+    A ``with`` statement is not proof against an interrupt. Where the lock's
+    ``__enter__`` or ``__exit__`` is Python code (``threading.Condition``,
+    and so ``threading.Event``, which waits through one), an interrupt can
+    arrive inside ``__enter__`` once the lock is taken, or at the entry of
+    ``__exit__``, in every version of Python, and the lock then stays held
+    for ever (finding PY-W1 of the focused review of 1st December 2026: one
+    Ctrl+C there deadlocked the walk and the waiter, under Python 3.11 to
+    3.14 alike); where both are C (the locks of ``_thread``), Python 3.14 has
+    the statement call ``__enter__`` as an ordinary call, at whose return an
+    interrupt can arrive before the block that gives the lock back has begun
+    (the package's interrupt test found it so, as a hang). Here the lock, a
+    reentrant lock of ``_thread``, is taken inside the ``try`` whose
+    ``finally`` gives it back. A reentrant lock tells whether this thread
+    holds it: giving back one that it does not hold (the interrupt came
     while the lock was being taken, before it was) raises RuntimeError,
     which is the sign that there is nothing to give back. Only the walk's
     thread needs this (Python delivers a KeyboardInterrupt to the main
-    thread alone); the waiter's thread uses ``with``.
+    thread alone); the waiter's thread uses ``with``. The walk's thread
+    waits for a call through no lock protocol of Python at all (see
+    :class:`_Waiter`).
     """
     try:
         lock.acquire()
@@ -1482,108 +1528,74 @@ def _holding(lock: _Lockable, action: Callable[[], _T]) -> _T:
             pass  # Not held: the interrupt came before the lock was taken.
 
 
-class _Gate:
-    """Whether the call a waiter makes may still be cancelled, or abandoned.
-
-    Open from the start, until the call itself closes it, on the waiter's
-    thread, the moment it reaches a part that must never be stopped (the
-    clearing of the check's mark for deletion, once the mark has answered;
-    see :func:`_marked_then_cleared`). The dispositions of a removal never
-    close theirs. The Rust crate's ``windows_info::Gate``.
-
-    Why a lock, and not a flag: ``CancelSynchronousIo`` cancels whatever
-    synchronous call the waiter's thread is in at that moment. The walk's
-    thread cancels only while it holds the gate open (:meth:`while_open`),
-    and the call closes it only by taking the same lock, so every
-    cancellation has been made, and has returned, before the call can go on
-    to its next system call; and once the gate is closed none is made again.
-    ``CancelSynchronousIo`` acts on the calls under way when it is made, and
-    on none made afterwards, so no cancellation can ever reach a call made
-    after the gate has closed. The abandonment of a call is decided under
-    the same lock: a call whose gate has closed is waited for until it
-    answers.
-    """
-
-    __slots__ = ("_closed", "_lock")
-
-    def __init__(self) -> None:
-        """An open gate."""
-        self._lock = threading.RLock()
-        """What the walk's thread holds while it cancels, or abandons, the call."""
-        self._closed = False
-        """Whether the call has closed the gate."""
-
-    def close(self) -> None:
-        """Close the gate: from now on the call is neither cancelled nor abandoned.
-
-        Waits for a cancellation under way (which the walk's thread makes
-        holding the gate open) to have been made, and returned.
-        """
-        with self._lock:
-            self._closed = True
-
-    def while_open(self, action: Callable[[], object]) -> bool:
-        """Run ``action`` if the gate is open, holding it open until ``action`` returns.
-
-        Returns whether the gate was open (and ``action`` run).
-        """
-
-        def run() -> bool:
-            """Run ``action`` if the gate is open; whether it was."""
-            if self._closed:
-                return False
-            action()
-            return True
-
-        return _holding(self._lock, run)
-
-
 class _Call:
     """One call handed to a waiter's thread, and what became of it.
 
     Its state moves, under its lock, from ``waiting`` to ``running`` (the
     thread took it) and to ``done``; or from ``waiting`` to ``withdrawn``
-    (the walk took it back before the thread did, after an interrupt), or
-    from ``waiting`` or ``running`` to ``orphaned`` (the walk gave up on it:
-    the thread makes it all the same, if it had not yet, and closes its
-    handle once it returns). A call is given up only while its
-    :class:`_Gate` is open.
+    (the walk took it back before the thread did, after an interrupt, or
+    the thread found that the walk had left it before it was taken). It is
+    ``over`` once it is done or withdrawn: the thread will never use its
+    handle again for it. The walk may leave a call that is not over (it
+    abandoned it, or an interrupt that the settling could not keep took the
+    walk away): the call is then ``left``, and the walk hands the handle to
+    the thread, which closes it once the call is over (see :class:`_Held`).
     """
 
-    __slots__ = ("answer", "close", "done", "function", "gate", "held", "lock", "raised", "state")
+    __slots__ = (
+        "answer",
+        "finished",
+        "function",
+        "hand_over",
+        "held",
+        "left",
+        "lock",
+        "over",
+        "raised",
+        "state",
+    )
 
-    def __init__(
-        self,
-        function: Callable[[], _SystemError | None],
-        held: _Held,
-        close: Callable[[int], None],
-        gate: _Gate | None = None,
-    ) -> None:
-        """A call of ``function`` through the handle of ``held``, which ``close`` closes.
-
-        ``gate`` is the call's gate, which ``function`` may close (see
-        :class:`_Gate`); a call given none has a gate of its own that it
-        never closes (a disposition's).
-        """
+    def __init__(self, function: Callable[[], _SystemError | None], held: _Held) -> None:
+        """A call of ``function`` through the handle of ``held``."""
         self.function = function
         """The call: it returns its failure, or None when it succeeded."""
         self.held = held
         """The handle that the call uses."""
-        self.close = close
-        """``CloseHandle``, with which the waiter's thread closes the handle of a call
-        abandoned to it, once the system has answered it."""
-        self.gate = gate or _Gate()
-        """Whether the call may still be cancelled, or abandoned."""
-        self.lock = threading.RLock()
-        """What settles the state between the walk's thread and the waiter's."""
-        self.done = threading.Event()
-        """Set once the call has returned."""
+        self.lock = _thread.RLock()
+        """What settles the state between the walk's thread and the waiter's: a reentrant
+        lock of ``_thread`` itself, made and taken without any Python code of ``threading``
+        on the walk's thread (see :func:`_holding`)."""
+        self.finished = _thread.allocate_lock()
+        """Taken from the start, and given back by the waiter's thread once the call is done:
+        the walk waits for it by taking it with a timeout, one call into C, which no interrupt
+        can leave half done (finding PY-W1: a ``threading.Event`` waits through the Python
+        code of a ``Condition``, which an interrupt could leave holding its lock for ever)."""
+        self.finished.acquire()
         self.state = "waiting"
         """Where the call stands (see the class docs)."""
+        self.over = False
+        """Whether the call is done or withdrawn: its handle is no longer the thread's to use."""
+        self.left = False
+        """Whether the walk left the call before it was over (see the class docs)."""
+        self.hand_over: Callable[[_Held | _Call], None] | None = None
+        """The ``put`` of the queue of the waiter that the call is handed to, once it is: what
+        hands that waiter the handle to close, should the walk leave the call."""
         self.answer: _SystemError | None = None
         """The failure that the call returned, or None."""
         self.raised: BaseException | None = None
         """Whatever the call raised instead of returning, which the walk raises."""
+
+
+def _answered(call: _Call, timeout: float) -> bool:
+    """Whether ``call`` is over, waiting for it for ``timeout`` seconds at most.
+
+    The waiter's thread sets ``over`` before it gives ``finished`` back, and
+    the walk takes ``finished`` only while ``over`` is not set: so a call
+    whose ``finished`` the walk has already taken (an interrupt having come
+    as the taking returned) is seen over by its flag, and never waited for
+    again. Both are a plain attribute and one call into C (finding PY-W1).
+    """
+    return call.over or call.finished.acquire(True, max(timeout, 0.0))
 
 
 class _Waiter:
@@ -1596,11 +1608,14 @@ class _Waiter:
     and PW1 of the final review: a reader of one junk file, or a lister of
     one junk folder, stalled a removal part-way, and Ctrl+C could not be
     delivered, the walk's thread being inside a foreign call). The call is
-    made on this thread; the walk's thread waits for it in short slices (so
-    that an interrupt is delivered within a hundredth of a second), cancels
-    it after :attr:`_Limits.wait` (``CancelSynchronousIo``, through the
-    ``cancel`` it is given) every :attr:`_Limits.pause` until it answers,
-    and abandons it after :attr:`_Limits.give_up`.
+    made on this thread; the walk's thread waits for it in slices of
+    :data:`_SLICE` (so that an interrupt is delivered within a hundredth of
+    a second), cancels it after :attr:`_Limits.wait`
+    (``CancelSynchronousIo``, through the ``cancel`` it is given) every
+    :attr:`_Limits.pause` until it answers, and abandons it once it has gone
+    without answering through pauses that add up to :attr:`_Limits.give_up`.
+    Only the removal's dispositions are made here: the check makes no call
+    that could change anything (the owner's decision of 1st December 2026).
 
     How the race between the call's own completion and its cancellation is
     settled: the walk's thread keeps cancelling until the call answers, and
@@ -1609,72 +1624,103 @@ class _Waiter:
     answer, none can reach a later call. What a cancelled call did is then
     read from the system, never assumed.
 
-    A call may close its :class:`_Gate`: from then on it is never cancelled
-    nor abandoned, and its answer is waited for for as long as it takes (the
-    clearing of the check's mark, which must never be stopped while the
-    entry is marked; the owner's rule of 1st December 2026).
+    How the walk's thread waits (finding PY-W1 of the focused review of 1st
+    December 2026): through no ``threading.Event``, ``Condition`` or other
+    lock protocol written in Python, whose code an interrupt can cut in two
+    (one Ctrl+C there left an Event's lock held, and the walk and this
+    thread waited on each other for ever, under Python 3.11 to 3.14 alike).
+    It takes, with a timeout, a lock of ``_thread`` that this thread gives
+    back once the call is done (:func:`_answered`): one call into C, after
+    which an interrupt can only leave the walk holding a lock that nobody
+    else needs. Even the thread's start waits on no ``Event`` of the walk's
+    thread: ``threading.Thread.start`` waits on one until the new thread
+    runs, so it is called on a thread of ``_thread``'s own, which does
+    nothing else, and the walk's thread waits for this one to say that it
+    runs by taking a lock of ``_thread`` (the thread itself is a
+    ``threading.Thread``, which coverage and debuggers follow, as they do
+    not follow a thread of ``_thread``).
 
     An interrupt (Ctrl+C) in the walk's thread while a call is with the
     thread settles the call before it is raised further: a call not taken
-    yet is withdrawn, and one under way is cancelled until it answers (but
-    only while its gate is open: one that has closed its gate is waited for,
-    uncancelled, until it answers), so that no handle is ever closed while a
-    call may still use it (the number of a closed handle can be given to
-    another object at once), and the check's handle never while the entry is
-    marked.
+    yet is withdrawn, and one under way is cancelled until it answers, so
+    that no handle is closed while a call may still use it. Should a further
+    interrupt end the settling early (Python offers no way to keep one out of
+    every instruction), the walk leaves the call, retires the waiter, and
+    hands the handle to this thread, which closes it once the call is over
+    (see :class:`_Held`).
     """
 
-    def __init__(self) -> None:
-        """Start the thread, a daemon that never keeps the interpreter from exiting."""
-        self._calls: queue.SimpleQueue[_Call] = queue.SimpleQueue()
-        self._thread = threading.Thread(target=self._serve, name="junk_cleaner waiter", daemon=True)
-        self._thread.start()
-        # Set before start() returns (CPython sets it as the thread starts).
-        self.native_id = self._thread.native_id or 0
-        """The native identifier of the thread, which ``cancel`` is given."""
-        self.retired = False
-        """Whether a call was abandoned to the thread, which is then never used again."""
+    def __init__(self, starting: float = 10.0) -> None:
+        """Start the thread, which never keeps the interpreter from exiting.
 
-    def _serve(self) -> None:
-        """Make the calls, one at a time, for as long as the process lives (or until retired)."""
+        ``starting`` is how long, in seconds, the thread is waited for to
+        run: one that does not (the system could start no further thread)
+        fails the call that needed it, as ``OSError`` (``EAGAIN``).
+        """
+        self._calls: queue.SimpleQueue[_Held | _Call] = queue.SimpleQueue()
+        self.native_id = 0
+        """The native identifier of the thread, which ``cancel`` is given; set by the thread."""
+        self.retired = False
+        """Whether the walk left a call with the thread, which is then never used again."""
+        started = _thread.allocate_lock()
+        started.acquire()
+        thread = threading.Thread(
+            target=self._serve, args=(started,), name="junk_cleaner waiter", daemon=True
+        )
+        # Started by a thread of _thread's own, which waits on the Event of
+        # threading.Thread.start in the walk's stead (see the class docs).
+        _thread.start_new_thread(thread.start, ())
+        # Taken again once the thread runs and has given the lock back: one
+        # call into C, as every wait of the walk's thread.
+        if not started.acquire(True, starting):
+            raise OSError(errno.EAGAIN, "the thread that makes the deletions did not start")
+
+    def _serve(self, started: _thread.LockType) -> None:
+        """Make the calls, one at a time, for as long as the process lives (or until retired).
+
+        Besides calls, the queue brings the handle that a walk handed over
+        when it left a call (a :class:`_Held`): it is closed here, its call
+        being over by then (the queue keeps the order in which they were
+        sent), and the waiter, which the walk retired before it handed the
+        handle over, ends, nothing more being sent to it.
+        """
+        self.native_id = threading.get_native_id()
+        started.release()
         while True:
-            call = self._calls.get()
+            job = self._calls.get()
+            if isinstance(job, _Held):
+                # A handle is handed over only by a walk that left its call,
+                # and the walk retires the waiter before (see _with_waiter
+                # and _Waiter._abandon, whose stores no interrupt can come
+                # between): nothing more is sent here, and the thread ends.
+                job.close(job.handle)
+                return
+            call = job
             with call.lock:
-                if call.state == "withdrawn":
+                if call.state == "withdrawn" or call.left:
+                    # Taken back by the walk, or left by it before this
+                    # thread took it: never made.
+                    call.state = "withdrawn"
+                    call.over = True
                     continue
-                # A call that the walk gave up before this thread took it
-                # stays given up: it is made all the same (as the Rust
-                # crate's waiter makes a job left in its queue), and this
-                # thread closes its handle once it has returned (for the
-                # check's mark, once the mark is cleared).
-                if call.state == "waiting":
-                    call.state = "running"
+                call.state = "running"
             try:
                 call.answer = call.function()
             except BaseException as raised:  # noqa: BLE001 - handed to the walk, which raises it
                 call.raised = raised
             with call.lock:
-                orphaned = call.state == "orphaned"
                 call.state = "done"
-            call.done.set()
-            if orphaned:
-                # The walk gave the call up: the handle is this thread's to
-                # close, now that the system has answered, and this thread
-                # serves no other call.
-                call.close(call.held.handle)
-                return
+                call.over = True
+            call.finished.release()
 
     def run(self, call: _Call, limits: _Limits, cancel: Callable[[int], None]) -> bool:
         """Make ``call`` on the thread; True once it has answered, False if it was abandoned.
 
         Waits for it for ``limits.wait``, then cancels it every
-        ``limits.pause`` until it answers or ``limits.give_up`` has passed,
-        when it is abandoned to the thread (which then owns its handle, see
-        :class:`_Held`); but only while its gate is open (see
-        :class:`_Gate`): once the call has closed its gate, it is neither
-        cancelled nor abandoned again, and is waited for until it answers,
-        without bound. Whatever interrupts the wait settles the call first,
-        and is then raised.
+        ``limits.pause`` until it answers or has gone without answering
+        through pauses that add up to ``limits.give_up``, when it is
+        abandoned to the thread (see :class:`_Held`). Whatever interrupts
+        the wait settles the call first, and is then raised.
         """
         try:
             self._calls.put(call)
@@ -1683,73 +1729,82 @@ class _Waiter:
             self._settle(call, limits, cancel)
             raise
 
-    def _waited(self, call: _Call, limits: _Limits, cancel: Callable[[int], None]) -> bool:
-        """Wait for ``call`` for ``limits.wait``, in short slices, then cancel it."""
-        deadline = time.monotonic() + limits.wait
-        while not call.done.wait(min(max(deadline - time.monotonic(), 0.0), limits.pause)):
-            if time.monotonic() >= deadline:
-                return self._cancelled(call, limits, cancel)
+    @staticmethod
+    def _within(call: _Call, seconds: float) -> bool:
+        """Whether ``call`` is over within ``seconds``, waited for in slices of :data:`_SLICE`.
+
+        Timed with ``time.perf_counter``, which Windows advances finely, not
+        ``time.monotonic``, which it advances in steps of about 15.6
+        milliseconds, longer than the pauses being timed.
+        """
+        deadline = time.perf_counter() + seconds
+        while not _answered(call, min(deadline - time.perf_counter(), _SLICE)):
+            if time.perf_counter() >= deadline:
+                return False
         return True
+
+    def _waited(self, call: _Call, limits: _Limits, cancel: Callable[[int], None]) -> bool:
+        """Wait for ``call`` for ``limits.wait``, then cancel it."""
+        return self._within(call, limits.wait) or self._cancelled(call, limits, cancel)
 
     def _cancelled(self, call: _Call, limits: _Limits, cancel: Callable[[int], None]) -> bool:
         """Cancel ``call`` again and again until it answers (True), or abandon it (False).
 
-        Abandoned once ``limits.give_up`` has passed: the call becomes the
-        thread's (its handle no longer the walk's), unless it answered in
-        that very instant. Both only while the call's gate is open: once the
-        call has closed it, it is waited for, uncancelled, until it answers,
-        however long that takes. Further interrupts meanwhile are kept, and
-        the first is raised once the call has answered, or been abandoned.
+        Abandoned once it has gone without answering through pauses that add
+        up to ``limits.give_up`` (the time inside ``cancel`` is not counted:
+        see :attr:`_Limits.give_up`), unless it answered in that very
+        instant. Further interrupts meanwhile are kept, and the first is
+        raised once the call has answered, or been abandoned.
         """
-        give_up = time.monotonic() + limits.give_up
         kept: BaseException | None = None
-        answered = True
-        while not call.done.is_set():
+        unanswered = 0.0
+        while not (call.over or call.left):
             try:
-                if time.monotonic() >= give_up and self._abandoned(call):
-                    answered = False
-                    break
-                call.gate.while_open(lambda: cancel(self.native_id))
-                call.done.wait(limits.pause)
+                if unanswered >= limits.give_up:
+                    self._abandon(call)
+                    continue
+                cancel(self.native_id)
+                # The pause as it really lasted (a timed wait on Windows
+                # lasts at least a tick of its clock, about 15.6
+                # milliseconds), never the time inside the cancellation.
+                began = time.perf_counter()
+                if not self._within(call, limits.pause):
+                    unanswered += time.perf_counter() - began
             except BaseException as interrupt:  # noqa: BLE001 - kept, and raised once settled
                 kept = kept or interrupt
         if kept is not None:
             raise kept
-        return answered
+        return not call.left
 
-    def _abandoned(self, call: _Call) -> bool:
-        """Give ``call`` up to the thread, if it may be; True if it was given up.
+    def _abandon(self, call: _Call) -> None:
+        """Leave ``call`` to the thread, unless it is over; retire the waiter.
 
-        Not if it has just answered, nor once it has closed its gate (it is
-        then waited for until it answers): the decision is taken holding
-        the gate open, so that the call cannot close it meanwhile.
+        The walk then hands the call's handle to the thread, which closes it
+        once the call is over (see :class:`_Held`). A call that answers in
+        the very instant it is left is reported as abandoned all the same:
+        it may well have taken effect, which is what that report says.
         """
-
-        def orphan() -> None:
-            """Make the call, and its handle, the thread's; retire the thread."""
-            call.state = "orphaned"
-            call.held.owned = False
+        if not call.over:
+            call.left = True
             self.retired = True
-
-        return _holding(call.lock, lambda: call.state != "done" and call.gate.while_open(orphan))
 
     def _settle(self, call: _Call, limits: _Limits, cancel: Callable[[int], None]) -> None:
         """Settle ``call`` after an interrupt: withdraw it if not taken, else see it end.
 
-        Settled means withdrawn, done or abandoned (abandoned only while its
-        gate is open: a call that has closed its gate, the clearing of the
-        check's mark, is waited for, uncancelled, until it is done); until
-        it is, a further interrupt (Python offers no way to keep one out) is
-        let pass, and the settling goes on, so that the interrupt raised
-        afterwards never leaves a call running on a handle that the walk is
-        about to close, nor the check's handle to close on a marked entry.
+        Settled means withdrawn, done or left (abandoned); until it is, a
+        further interrupt is let pass, and the settling goes on, so that the
+        interrupt raised afterwards never leaves a call running on a handle
+        that the walk is about to close. Should a further interrupt end the
+        settling itself early, the walk leaves the call instead (see
+        :func:`_with_waiter`), and no handle is closed under it all the same.
         """
 
         def withdrawn() -> bool:
             """Withdraw the call if it has not been taken; whether it is settled now."""
             if call.state == "waiting":
                 call.state = "withdrawn"
-            return call.state != "running"
+                call.over = True
+            return call.over or call.left
 
         while True:
             try:
@@ -1761,132 +1816,40 @@ class _Waiter:
 
 
 #: The waiter of the process, started at the first call that needs one, and the lock
-#: that hands it to one walk at a time (two removals in two threads take turns). It
-#: makes the dispositions and the check's marks alike (the Rust crate keeps a waiter
-#: for each, its waiters being typed by what their calls answer).
+#: (a reentrant lock of ``_thread``, taken through :func:`_holding`) that hands it to
+#: one walk at a time (two removals in two threads take turns). It makes the
+#: dispositions of the removals; the check makes no call that could wait.
 _WAITERS: list[_Waiter] = []
-_WAITERS_LOCK: Final = threading.RLock()
+_WAITERS_LOCK: Final = _thread.RLock()
 
 
 def _with_waiter(call: _Call, limits: _Limits, cancel: Callable[[int], None]) -> bool:
     """Make ``call`` through the waiter of the process, starting one if there is none.
 
-    A waiter that had to abandon a call is never used again (see
+    A waiter with which the walk left a call is never used again (see
     :attr:`_Waiter.retired`). True once the call has answered, False if it
-    was abandoned. The lock is held for the whole call (the clearing of the
-    check's mark included, for as long as it takes), so that no other walk's
-    cancellation can reach the waiter's thread meanwhile.
+    was abandoned. The lock is held for the whole call, so that no other
+    walk's cancellation can reach the waiter's thread meanwhile. A call that
+    is not over when the walk leaves it here (an interrupt that the settling
+    could not keep) is left to the thread, whose waiter is retired.
     """
 
     def through_the_waiter() -> bool:
-        """Make the call through the waiter, retiring it if the call was abandoned."""
+        """Make the call through the waiter, retiring it if the call was left."""
         if not _WAITERS:
             _WAITERS.append(_Waiter())
         waiter = _WAITERS[0]
+        call.hand_over = waiter._calls.put
         try:
             return waiter.run(call, limits, cancel)
         finally:
+            if not call.over:
+                call.left = True
+                waiter.retired = True
             if waiter.retired:
                 _WAITERS.clear()
 
     return _holding(_WAITERS_LOCK, through_the_waiter)
-
-
-def _until_unmarked(
-    clear: Callable[[], object], marked: Callable[[], bool], pause: Callable[[float], None]
-) -> None:
-    """Clear the check's mark, on this thread, until the system says that it is cleared.
-
-    ``clear`` makes the clearing (``NtSetInformationFile`` of the class that
-    set the mark, with no flag), raising if it fails; ``marked`` reads
-    whether the entry is still marked (``FileStandardInfo``), raising if it
-    cannot. Only a clearing that succeeds, or a look that finds the entry
-    unmarked, ends this, by design: a clearing that fails (whatever it
-    raises, a cancellation that something else made included) while the
-    entry stays marked, or while whether it does cannot be read, is tried
-    again, :data:`_CLEAR_RETRIES` times :data:`_CLEAR_PAUSE` apart, then
-    every :data:`_CLEAR_INTERVAL`, for as long as it takes; ``pause`` waits
-    each pause. Run on the waiter's thread, which no interrupt reaches. The
-    Rust crate's ``windows_info::until_unmarked``.
-    """
-    failed = 0
-    while True:
-        try:
-            clear()
-        except BaseException:  # noqa: BLE001, S110 - whatever failed, the mark may stay: again
-            pass
-        else:
-            return
-        try:
-            if not marked():
-                return
-        except BaseException:  # noqa: BLE001, S110 - unread: the mark may stay, so again
-            pass
-        failed += 1
-        pause(_CLEAR_PAUSE if failed <= _CLEAR_RETRIES else _CLEAR_INTERVAL)
-
-
-def _marked_then_cleared(
-    mark: Callable[[], object],
-    clear: Callable[[], object],
-    marked: Callable[[], bool],
-    gate: _Gate,
-    pause: Callable[[float], None],
-) -> _SystemError | None:
-    """The check's mark and its clearing, one after the other, on the waiter's thread.
-
-    The owner's rule of 1st December 2026 (the defect it ends: a clearing
-    cancelled, or abandoned, left the check's handle to close on a marked
-    entry, which deleted it). The Rust crate's
-    ``windows_info::marked_then_cleared``:
-
-    1. ``mark`` sets the mark (raising :class:`_SystemError` if the system
-       refuses it), while ``gate`` is open, so that the walk's thread may
-       cancel it after the limits;
-    2. ``gate`` is closed the moment the mark has answered, whatever it
-       answered, before anything else is asked of the system: from then on
-       nothing on this thread is cancelled, and the call is never
-       abandoned;
-    3. what the mark did: success is a mark that took effect; a
-       cancellation is judged by what the system says of the entry
-       (``marked``: marked, it took effect, the cancellation came too late;
-       not marked, it did not); any other failure is a refusal, and nothing
-       was set;
-    4. wherever the mark may have taken effect, it is cleared, for as long
-       as that takes, by :func:`_until_unmarked`, before this returns or
-       raises: the handle is closed only after that, by the walk, or by
-       this thread if the walk gave the mark up (see :class:`_Held`).
-
-    Returns None (the mark took effect, and has been cleared), or the mark's
-    failure: ``STATUS_CANCELLED`` where it was cancelled before it took
-    effect (another program's oplock, never let go of), anything else where
-    the system refused it. Raises, once the mark is cleared, whatever kept
-    it from being known whether the mark took effect: what ``marked``
-    raised after a cancellation (the Rust crate's ``Marked::Unread``), or
-    anything but a :class:`_SystemError` that ``mark`` raised.
-    """
-    try:
-        mark()
-    except _SystemError as failure:
-        answer: _SystemError | None = failure
-    except BaseException:
-        gate.close()
-        _until_unmarked(clear, marked, pause)
-        raise
-    else:
-        answer = None
-    gate.close()
-    if answer is not None and answer.status != _STATUS_CANCELLED:
-        return answer
-    if answer is not None:
-        try:
-            if not marked():
-                return answer
-        except BaseException:
-            _until_unmarked(clear, marked, pause)
-            raise
-    _until_unmarked(clear, marked, pause)
-    return None
 
 
 # --- The backend ------------------------------------------------------------------
@@ -1910,19 +1873,22 @@ class WindowsBackend:
         native: _Native,
         pause: Callable[[float], None] = time.sleep,
         limits: _Limits = _LIMITS,
+        remote_limits: _Limits = _REMOTE_LIMITS,
     ) -> None:
-        """Use the system calls of ``native``, ``pause`` between retried opens, and ``limits``.
+        """Use the system calls of ``native``, ``pause`` between retried opens, and the limits.
 
         ``pause`` waits the seconds it is given before an open that shares no
         deletion is tried again (see :func:`_retrying`): the thread's own
         sleep, unless the tests give another, so that they do not sleep.
         ``limits`` bound the calls that may wait on another program (see
-        :class:`_Waiter`): the removal's own, unless the tests give shorter
-        ones.
+        :class:`_Waiter`) on a local volume, and ``remote_limits`` on a
+        remote one: the removal's own (:data:`_LIMITS` and
+        :data:`_REMOTE_LIMITS`), unless the tests give shorter ones.
         """
         self._native = native
         self._pause = pause
         self._limits = limits
+        self._remote_limits = remote_limits
         self.close = native.close
 
     def pins_folders(self) -> bool:
@@ -2065,30 +2031,18 @@ class WindowsBackend:
 
     # --- Deletion -------------------------------------------------------------
 
-    def _through_the_waiter(self, made: _Call) -> _SystemError | Literal[False] | None:
-        """Make the call ``made`` on the waiter's thread (see :class:`_Waiter`).
-
-        Returns what the call returned, or False if it was abandoned (its
-        handle is then the thread's: see :class:`_Held`); raises whatever
-        the call raised.
-        """
-        if not _with_waiter(made, self._limits, self._native.cancel):
-            return False
-        if made.raised is not None:
-            raise made.raised
-        return made.answer
-
     def _waited(
-        self, held: _Held, info_class: int, payload: bytes
+        self, held: _Held, info_class: int, payload: bytes, *, remote: bool
     ) -> _SystemError | Literal[False] | None:
         """Set ``info_class`` of the object of ``held`` to ``payload``, through the waiter.
 
         ``NtSetInformationFile`` is made on the waiter's thread (see
-        :class:`_Waiter`), which cancels it after the limits if another
-        program's opportunistic lock holds it. Returns the failure the call
-        answered (``STATUS_CANCELLED`` included), None if it succeeded, or
-        False if it was abandoned (the handle is then the thread's: see
-        :class:`_Held`).
+        :class:`_Waiter`), which cancels it after the limits of the volume
+        (``remote`` or not) if another program's opportunistic lock holds
+        it. Returns the failure the call answered (``STATUS_CANCELLED``
+        included), None if it succeeded, or False if it was abandoned (the
+        handle is then handed to the thread: see :class:`_Held`); raises
+        whatever the call raised.
         """
         native = self._native
 
@@ -2100,12 +2054,20 @@ class WindowsBackend:
                 return failure
             return None
 
-        # A disposition never closes its gate: it is cancelled, and
-        # abandoned, as the limits say.
-        return self._through_the_waiter(_Call(call, held, native.close))
+        # The holder knows its latest call from the instant the call exists,
+        # so that whatever interrupts the walk from then on, its handle is
+        # closed only once that call is over (see _Held and _delete).
+        made = _Call(call, held)
+        held.call = made
+        limits = self._remote_limits if remote else self._limits
+        if not _with_waiter(made, limits, native.cancel):
+            return False
+        if made.raised is not None:
+            raise made.raised
+        return made.answer
 
     def _settled(
-        self, held: _Held, info_class: int, payload: bytes, shown: str
+        self, held: _Held, info_class: int, payload: bytes, shown: str, *, remote: bool
     ) -> _SystemError | None:
         """Set ``info_class`` through the waiter, and settle a cancellation or an abandonment.
 
@@ -2114,11 +2076,15 @@ class WindowsBackend:
         what the system says of the object (marked: it took effect, None; not
         marked: :data:`~junk_cleaner._backend.WAITED`, raised as a
         :class:`~junk_cleaner._backend.RefusalError`, never counted, never
-        taken for deleted), and an abandoned one is unanswered
+        taken for deleted; a reading that fails, its own error, the entry not
+        counted: finding R4 of the focused review of 1st December 2026, which
+        feared that a cancelled call might have taken effect all the same,
+        ruled out, since a call that Windows cancels is one that it did not
+        carry out), and an abandoned one is unanswered
         (:data:`~junk_cleaner._backend.UNANSWERED`, ``ETIMEDOUT``): it may
         yet take effect.
         """
-        outcome = self._waited(held, info_class, payload)
+        outcome = self._waited(held, info_class, payload, remote=remote)
         if outcome is False:
             raise RefusalError(errno.ETIMEDOUT, UNANSWERED, shown)
         if isinstance(outcome, _SystemError) and outcome.status == _STATUS_CANCELLED:
@@ -2127,16 +2093,42 @@ class WindowsBackend:
             raise RefusalError(errno.EBUSY, WAITED, shown)
         return outcome if isinstance(outcome, _SystemError) else None
 
-    def _dispose(self, held: _Held, shown: str, *, classic: bool) -> bool:
+    def _refused(self, held: _Held, failure: _SystemError, shown: str) -> OSError:
+        """The error of a disposition of the object of ``held`` that the system refused.
+
+        ``STATUS_CANNOT_DELETE`` stands for two refusals that its Windows
+        code (``ERROR_ACCESS_DENIED``) would hide alike: a read-only object,
+        and a file that a running program has mapped as an image, which no
+        one may delete while it is loaded. The attributes, read through the
+        deleting handle, tell them apart: read-only,
+        :data:`~junk_cleaner._backend.READ_ONLY` (``EACCES``); otherwise
+        :data:`~junk_cleaner._backend.LOADED` (``ETXTBSY``). A reading that
+        fails raises its own error. Every other failure is as
+        :func:`_os_error` makes it. The check, which asks the system to
+        delete nothing, cannot foresee a loaded image (the owner's decision
+        of 1st December 2026): the removal meets it here, and stops
+        part-way, having removed only junk. As the Rust crate's
+        ``windows_info::cannot_delete``.
+        """
+        if failure.status != _STATUS_CANNOT_DELETE:
+            return _os_error(failure, shown)
+        _kind, attributes = self._kind_of(held.handle, shown)
+        if attributes & _FILE_ATTRIBUTE_READONLY:
+            return RefusalError(errno.EACCES, READ_ONLY, shown)
+        return RefusalError(errno.ETXTBSY, LOADED, shown)
+
+    def _dispose(self, held: _Held, shown: str, *, classic: bool, remote: bool) -> bool:
         """Ask for the deletion of the object of ``held``; True if the disposition was classic.
 
         Through ``NtSetInformationFile``, which keeps the ``NTSTATUS`` (an
         object that someone else deleted under the handle reports
         ``STATUS_FILE_DELETED``, which :func:`_os_error` reads as gone), on
-        the waiter's thread (see :meth:`_settled`). POSIX semantics first,
-        unless the volume is known to be ``classic`` (see :func:`_classic`),
-        and the classic disposition where the file system does not know them.
-        As the Rust crate's ``windows_info::dispose``.
+        the waiter's thread, within the limits of the volume (``remote`` or
+        not; see :meth:`_settled`). POSIX semantics first, unless the volume
+        is known to be ``classic`` (see :func:`_classic`), and the classic
+        disposition where the file system does not know them. A read-only
+        object, or a file that a running program has loaded, is refused (see
+        :meth:`_refused`). As the Rust crate's ``windows_info::dispose``.
         """
         if not classic:
             failure = self._settled(
@@ -2144,103 +2136,21 @@ class WindowsBackend:
                 _FILE_DISPOSITION_INFORMATION_EX,
                 struct.pack("<I", _FILE_DISPOSITION_DELETE | _FILE_DISPOSITION_POSIX_SEMANTICS),
                 shown,
+                remote=remote,
             )
             if failure is None:
                 return False
             if failure.code not in _UNSUPPORTED:
-                raise _os_error(failure, shown)
+                raise self._refused(held, failure, shown)
         # The file system knows neither the class nor POSIX semantics: the
         # classic disposition (a BOOLEAN DeleteFile), which takes effect when
         # the last handle to the object closes.
-        failure = self._settled(held, _FILE_DISPOSITION_INFORMATION, struct.pack("<B", 1), shown)
-        if failure is not None:
-            raise _os_error(failure, shown)
-        return True
-
-    def _mark(
-        self, held: _Held, info_class: int, shown: str
-    ) -> _SystemError | Literal[False] | None:
-        """Mark the object of ``held`` for deletion through ``info_class``, then clear the mark.
-
-        :func:`_marked_then_cleared` on the waiter's thread, with a gate of
-        its own: the mark may be cancelled after the limits, and abandoned
-        after a second of cancelling; from the moment it has answered, the
-        gate is closed, and its clearing is neither cancelled nor abandoned,
-        and is waited for for as long as it takes (an interrupt meanwhile is
-        kept, and raised once it has answered: see :class:`_Waiter`). The
-        mark is ``FILE_DISPOSITION_DELETE`` (or the classic class's
-        ``BOOLEAN`` true), the clearing the same class with no flag
-        (``FILE_DISPOSITION_DO_NOT_DELETE``, or the ``BOOLEAN`` false).
-
-        Returns what :func:`_marked_then_cleared` returned (None: the mark
-        took effect, and is cleared; otherwise the mark's failure), or False
-        if the mark was abandoned: the handle is then the thread's (see
-        :class:`_Held`), which clears the mark, should it take effect,
-        before it closes the handle. Raises what that function raised, once
-        the mark is cleared. The Rust crate's ``Checking::mark``.
-        """
-        native, handle = self._native, held.handle
-        extended = info_class == _FILE_DISPOSITION_INFORMATION_EX
-        marking = struct.pack("<I", _FILE_DISPOSITION_DELETE) if extended else struct.pack("<B", 1)
-        clearing = (
-            struct.pack("<I", _FILE_DISPOSITION_DO_NOT_DELETE) if extended else struct.pack("<B", 0)
+        failure = self._settled(
+            held, _FILE_DISPOSITION_INFORMATION, struct.pack("<B", 1), shown, remote=remote
         )
-        gate = _Gate()
-
-        def call() -> _SystemError | None:
-            """The mark and its clearing, on the waiter's thread."""
-            return _marked_then_cleared(
-                lambda: native.set_information(handle, info_class, marking),
-                lambda: native.set_information(handle, info_class, clearing),
-                lambda: self._pending(handle, shown),
-                gate,
-                self._pause,
-            )
-
-        return self._through_the_waiter(_Call(call, held, native.close, gate))
-
-    def _marked_and_unmarked(self, held: _Held, shown: str) -> None:
-        """Mark the object of ``held`` for deletion and clear the mark again (the check's).
-
-        The classic mark (``FileDispositionInformationEx`` with
-        ``FILE_DISPOSITION_DELETE``, or ``FileDispositionInformation`` where
-        that class is unknown), through the check's own handle, which shares
-        no deletion: the system then answers what the deletion would meet,
-        which no open can tell (finding RW-3 of the final review; the owner's
-        decisions of 1st December 2026). The mark and its clearing are made
-        on the waiter's thread (see :meth:`_mark`): the clearing is never
-        cancelled nor abandoned, and is retried while it fails and the entry
-        stays marked, so the entry is unmarked by the time this returns or
-        raises, unless the mark was abandoned, when its thread holds the
-        handle until it has cleared it.
-
-        What the mark came to: accepted (and cleared), nothing; a mapped
-        image (``STATUS_CANNOT_DELETE``, the object not read-only),
-        :data:`~junk_cleaner._backend.LOADED`; a read-only object,
-        :data:`~junk_cleaner._backend.READ_ONLY`; cancelled before it took
-        effect (another program's oplock not let go of),
-        :data:`~junk_cleaner._backend.WAITED`; abandoned,
-        :data:`~junk_cleaner._backend.UNANSWERED`; any other failure as the
-        open's would be read (see :func:`_deletion_check`). As the Rust
-        crate's ``windows_info::marked_and_unmarked``.
-        """
-        failure = self._mark(held, _FILE_DISPOSITION_INFORMATION_EX, shown)
-        if isinstance(failure, _SystemError) and failure.code in _UNSUPPORTED:
-            failure = self._mark(held, _FILE_DISPOSITION_INFORMATION, shown)
-        if failure is False:
-            raise RefusalError(errno.ETIMEDOUT, UNANSWERED, shown)
-        if failure is None:
-            return
-        if failure.status == _STATUS_CANCELLED:
-            raise RefusalError(errno.EBUSY, WAITED, shown)
-        if failure.status == _STATUS_CANNOT_DELETE:
-            _kind, attributes = self._kind_of(held.handle, shown)
-            if attributes & _FILE_ATTRIBUTE_READONLY:
-                raise RefusalError(errno.EACCES, READ_ONLY, shown)
-            raise RefusalError(errno.ETXTBSY, LOADED, shown)
-        refusal = _deletion_check(failure, shown)
-        if refusal is not None:
-            raise refusal
+        if failure is not None:
+            raise self._refused(held, failure, shown)
+        return True
 
     def _open_for_deletion(self, directory: int, name: str, options: int) -> Handle:
         """Open ``name`` relative to ``directory`` as its deletion does, and as the check asks.
@@ -2287,7 +2197,7 @@ class WindowsBackend:
         # block, since an interrupt may arrive as its construction begins.
         held: _Held | None = None
         try:
-            held = _Held(handle)
+            held = _Held(handle, self._native.close)
             examined = self._examine(handle, name)
             if examined.kind is not kind:
                 raise _not_plain(kind, examined.kind, name)
@@ -2301,20 +2211,32 @@ class WindowsBackend:
                 raise BeingDeletedError(errno.ENOENT, BEING_DELETED, name)
             if kind is FileKind.DIRECTORY and self._carries_streams(handle, name):
                 raise NamedStreamsError(None, _STREAMS, name)
-            classic = self._dispose(held, name, classic=directory.classic)
+            classic = self._dispose(held, name, classic=directory.classic, remote=directory.remote)
             if kind is FileKind.DIRECTORY and not self._pending(handle, name):
                 # Accepted and not carried out: the directory stays, and says
                 # so (taken for one not empty, so that the walk looks again).
                 raise OSError(errno.ENOTEMPTY, _UNMARKED, name)
             return (examined.device, examined.inode), classic
         finally:
-            # Closed here, inline (a call to a function of the package would
-            # be an instant at which an interrupt could leave it open). A
-            # disposition abandoned to the waiter's thread took the handle with
-            # it: the thread closes it once the system answers, and the walk
-            # never closes it again (that disposition always raises).
-            if held is None or held.owned:
+            # Closed here, inline, by one call into C, decided on attributes
+            # alone (a call to a function of the package would be an instant
+            # at which an interrupt could leave it open; finding PC4). Closed
+            # by the walk if no call was ever handed to the waiter's thread
+            # through it, or if the latest one is over and the walk did not
+            # leave it; otherwise handed to that thread, which closes it once
+            # the call is over (the call was abandoned, or an interrupt that
+            # the settling could not keep took the walk away from it: finding
+            # PY-W2 of the focused review of 1st December 2026), so that the
+            # handle is never closed while a call may still use it.
+            if (
+                held is None
+                or held.call is None
+                or held.call.hand_over is None
+                or (held.call.over and not held.call.left)
+            ):
                 self._native.close(handle)
+            else:
+                held.call.hand_over(held)
 
     def _after_removal(
         self, directory: _Directory, name: str, identity: tuple[int, int], *, folder: bool
@@ -2551,39 +2473,37 @@ class WindowsBackend:
     def check_deletable(self, directory: _Directory, name: str) -> None:
         """Raise if the system will refuse the deletion of ``name`` (see "The check").
 
-        The deletion's own open (access, sharing and options) is made: a
-        failure that foretells a refusal (:func:`_deletion_check`) is that
-        refusal. On a remote volume, what the server opened must be the
-        entry the listing identified, or nothing more is asked of it. Then,
-        through that handle, the entry is marked for deletion and the mark
-        cleared again (:meth:`_marked_and_unmarked`: the clearing is waited
-        for for as long as it takes), and the handle is closed, on an
-        unmarked entry. On a
-        classic volume, a file is opened once more, sharing nothing (see
-        :meth:`_lingering`). Anything else (the entry has gone, a name that
-        cannot be opened) is not a refusal that can be predicted, and
-        surfaces, if it lasts, when the removal is attempted.
+        Changes nothing at all: it opens, reads and closes, and never asks
+        the system to delete, mark or write anything (the owner's decision
+        of 1st December 2026). The deletion's own open (access, sharing and
+        options) is made, and closed again at once: a failure that foretells
+        a refusal (:func:`_deletion_check`) is that refusal. On a remote
+        volume, what the server opened must be the entry the listing
+        identified, or nothing more is asked of it. On a classic volume, a
+        file is opened once more, sharing nothing (see :meth:`_lingering`).
+        Anything else (the entry has gone, a name that cannot be opened) is
+        not a refusal that can be predicted, and surfaces, if it lasts, when
+        the removal is attempted; so does what only an attempt to delete
+        could learn (a file that a running program has loaded, another
+        program's opportunistic lock that the deletion would have to break).
         """
         try:
             checked = _single_name(name)
         except OSError:
             return
-        if self._marked_and_unmarked_through_its_own_handle(directory, checked, name) and (
-            directory.classic
-        ):
+        if self._opened_as_the_deletion_opens(directory, checked, name) and directory.classic:
             self._lingering(directory, checked, name)
 
-    def _marked_and_unmarked_through_its_own_handle(
-        self, directory: _Directory, name: str, shown: str
-    ) -> bool:
-        """The first part of the check: the deletion's own open, then the mark and its clearing.
+    def _opened_as_the_deletion_opens(self, directory: _Directory, name: str, shown: str) -> bool:
+        """The first part of the check: the deletion's own open, closed again at once.
 
-        Returns whether the entry was asked about (False if it could not be
-        opened for a reason that foretells nothing, or if the server opened
-        another object than the listing identified for the name); raises the
-        refusal foreseen. The handle is closed before this returns, so that
-        the check's last look (see :meth:`_lingering`) meets no handle of
-        its own.
+        Returns whether the entry was opened as the deletion opens it (False
+        if it could not be, for a reason that foretells nothing, or if the
+        server opened another object than the listing identified for the
+        name); raises the refusal foreseen. Nothing is asked through the
+        handle but the identifier that a remote volume's listing is held to.
+        The handle is closed before this returns, so that the check's last
+        look (see :meth:`_lingering`) meets no handle of its own.
         """
         try:
             handle = self._open_for_deletion(directory, name, 0)
@@ -2592,28 +2512,17 @@ class WindowsBackend:
             if refusal is not None:
                 raise refusal from None
             return False
-        # Held from the next instruction on: the holder is built inside the
-        # block, since an interrupt may arrive as its construction begins.
-        held: _Held | None = None
+        # Held from the next instruction on, and closed inline.
         try:
-            held = _Held(handle)
-            try:
-                self._verify_listed(directory, shown, handle)
-            except OSError:
-                # The server reached another object: nothing is asked of it,
-                # and the removal refuses it when it gets there.
-                return False
-            self._marked_and_unmarked(held, shown)
+            self._verify_listed(directory, shown, handle)
+        except OSError:
+            # The server reached another object: nothing is asked of it, and
+            # the removal refuses it when it gets there.
+            return False
+        else:
             return True
         finally:
-            # Inline, and skipped for a mark abandoned to the waiter's thread
-            # (which always raises), as in :meth:`_delete`: that thread clears
-            # the mark, should it take effect, before it closes the handle.
-            # Otherwise the entry is unmarked by now (the mark's clearing has
-            # answered: see :meth:`_mark`), so the handle never closes here on
-            # a marked entry.
-            if held is None or held.owned:
-                self._native.close(handle)
+            self._native.close(handle)
 
     def _lingering(self, directory: _Directory, name: str, shown: str) -> None:
         """Refuse a file that another program holds open, on a classic volume.
