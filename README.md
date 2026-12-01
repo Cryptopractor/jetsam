@@ -830,10 +830,11 @@ that breaks the build is found even when nothing is committed):
   network share that cannot be reached, a volume without short 8.3 names)
   fails, unless the environment variable `JETSAM_ALLOW_SKIP` names the case
   (`links`, `smb`, `short-names`), when it says on its standard error that
-  it skipped it; the pipeline names `smb` and `short-names` on Windows,
-  which a hosted runner may not offer, and every case is run in full on a
-  Windows computer before a release (the Python tests skip such cases with
-  `pytest.skip`, which `pytest -ra` lists);
+  it skipped it. The pipeline names none: its Windows runner reaches its own
+  administrative share (`\\localhost\C$`) and makes short names, so the
+  tests of the network-share and short-name protections run there in both
+  languages, and a green run proves them (the Python tests skip a case they
+  cannot stage with `pytest.skip`, which `pytest -ra` lists by reason);
 - **Python** on the same three systems with Python 3.11, 3.12, 3.13 and
   3.14: every test with coverage, which must be 100% of statements and
   branches on each, and mypy in strict mode;
