@@ -884,7 +884,7 @@ one, the minimum supported Rust included.
 
 ## Changes
 
-### 0.3.0 (unreleased)
+### 0.3.0 (1st December 2026)
 
 The changes of the hostile review of 30th November 2026:
 
