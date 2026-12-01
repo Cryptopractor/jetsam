@@ -2209,8 +2209,10 @@ def test_no_interrupt_leaves_a_handle_open() -> None:
 # --- Opportunistic locks, the waiter and the check's mark, against the model -----------
 
 #: Limits short enough for the tests: a call is waited for 20 milliseconds,
-#: then cancelled every millisecond, and abandoned after 300 milliseconds.
-QUICK = _windows._Limits(wait=0.020, pause=0.001, give_up=0.300)
+#: then cancelled every millisecond, and abandoned after two seconds (long
+#: enough that a call that answers at once is never abandoned on a loaded
+#: computer, where a thread may take tens of milliseconds to run it).
+QUICK = _windows._Limits(wait=0.020, pause=0.001, give_up=2.0)
 #: Limits long enough that only an interrupt ends the wait in a test.
 PATIENT = _windows._Limits(wait=30.0, pause=0.010, give_up=30.0)
 

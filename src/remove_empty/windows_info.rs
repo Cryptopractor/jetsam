@@ -2835,7 +2835,11 @@ mod tests {
     /// (an oplock's wait), and takes its answer; abandons a call that no
     /// cancellation ends, after the limits; and abandons every call of a
     /// thread that has died. Limits shorter than the removal's keep the
-    /// test short.
+    /// test short where a call is to be cancelled or abandoned; a call that
+    /// is to answer at once is given limits that a loaded computer never
+    /// reaches (on the Windows guest, with every test running at once, a
+    /// thread took more than 30 milliseconds to make a call that returns
+    /// at once), so that the test proves the answer, not the scheduler.
     #[test]
     fn waiters_answer_cancel_and_abandon() {
         let limits = Limits {
@@ -2843,13 +2847,18 @@ mod tests {
             pause: Duration::from_millis(5),
             give_up: Duration::from_millis(80),
         };
+        let patient = Limits {
+            wait: Duration::from_secs(30),
+            pause: Duration::from_millis(5),
+            give_up: Duration::from_secs(30),
+        };
         assert_eq!(LIMITS.wait, Duration::from_millis(100));
         assert_eq!(LIMITS.pause, Duration::from_millis(10));
         assert_eq!(LIMITS.give_up, Duration::from_secs(1));
         let waiter = Waiter::<u32>::start().expect("a thread");
         let mut cancels = 0;
         assert_eq!(
-            waiter.run(Box::new(|| 7), limits, |_| cancels += 1),
+            waiter.run(Box::new(|| 7), patient, |_| cancels += 1),
             Waited::Answered(7)
         );
         assert_eq!(cancels, 0);
@@ -2869,11 +2878,13 @@ mod tests {
             },
         );
         assert_eq!(answered, Waited::Answered(995));
-        assert_eq!(cancels, 1);
+        // Once, or more if the call's thread is slow to take its wake-up:
+        // a cancellation that reaches no wait cancels nothing.
+        assert!(cancels >= 1, "{cancels}");
         assert!(started.elapsed() >= limits.wait);
         // The waiter serves the next call.
         assert_eq!(
-            waiter.run(Box::new(|| 8), limits, |_| ()),
+            waiter.run(Box::new(|| 8), patient, |_| ()),
             Waited::Answered(8)
         );
         // A call that no cancellation ends: abandoned, after the wait and a
@@ -2914,10 +2925,17 @@ mod tests {
     /// dropped, and the next call starts another.
     #[test]
     fn waiters_are_kept_and_replaced() {
+        // Short limits for the call that is to be abandoned; limits that a
+        // loaded computer never reaches for the calls that are to answer.
         let limits = Limits {
             wait: Duration::from_millis(20),
             pause: Duration::from_millis(5),
             give_up: Duration::from_millis(40),
+        };
+        let patient = Limits {
+            wait: Duration::from_secs(30),
+            pause: Duration::from_millis(5),
+            give_up: Duration::from_secs(30),
         };
         let slot: Mutex<Option<Waiter<u32>>> = Mutex::new(None);
         let thread_of = |slot: &Mutex<Option<Waiter<u32>>>| {
@@ -2926,11 +2944,11 @@ mod tests {
                 .as_ref()
                 .map(|waiter| waiter.thread.thread().id())
         };
-        let answered = with_waiter(&slot, Box::new(|| 1), limits, |_| ()).expect("started");
+        let answered = with_waiter(&slot, Box::new(|| 1), patient, |_| ()).expect("started");
         assert_eq!(answered, Waited::Answered(1));
         let first = thread_of(&slot).expect("kept");
         assert_eq!(
-            with_waiter(&slot, Box::new(|| 2), limits, |_| ()).expect("kept"),
+            with_waiter(&slot, Box::new(|| 2), patient, |_| ()).expect("kept"),
             Waited::Answered(2)
         );
         assert_eq!(thread_of(&slot), Some(first));
@@ -2949,7 +2967,7 @@ mod tests {
         assert_eq!(thread_of(&slot), None);
         drop(release);
         assert_eq!(
-            with_waiter(&slot, Box::new(|| 4), limits, |_| ()).expect("another"),
+            with_waiter(&slot, Box::new(|| 4), patient, |_| ()).expect("another"),
             Waited::Answered(4)
         );
         assert_ne!(thread_of(&slot), Some(first));
