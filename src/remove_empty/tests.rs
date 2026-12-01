@@ -151,6 +151,10 @@ impl<B> Faulty<B> {
 impl<B: Backend> Backend for Faulty<B> {
     type Dir = B::Dir;
 
+    fn pins_folders(&self) -> bool {
+        self.inner.pins_folders()
+    }
+
     fn open_dir(&self, path: &Path) -> io::Result<B::Dir> {
         self.before(Op::OpenDir, path.as_os_str())?;
         self.inner.open_dir(path)
@@ -220,6 +224,82 @@ impl<B: Backend> Backend for Faulty<B> {
     }
 }
 
+/// A backend that is `B` in everything but [`Backend::pins_folders`], which
+/// it answers with `PINS`.
+///
+/// The walk keeps the folders it works in where it found them in one of two
+/// ways, by what its backend can do: a backend that pins its folders needs
+/// no look at the chain of folders, and any other has the walk look at the
+/// chain before every deletion, relisting and removal (see `walk.rs`). Each
+/// platform's own backends have one of the two (Unix and the path-based
+/// backend look, Windows pins), so this wrapper runs every scenario through
+/// the other one too, on every platform: claiming to pin on Unix and with
+/// paths (where the walk then looks at nothing, and nothing pins: the
+/// scenarios in which a folder moves are run without it), and claiming not
+/// to on Windows (where the walk looks, while the backend pins anyway).
+#[derive(Debug, Clone, Copy, Default)]
+struct Claiming<B, const PINS: bool>(B);
+
+impl<B: Backend, const PINS: bool> Backend for Claiming<B, PINS> {
+    type Dir = B::Dir;
+
+    fn pins_folders(&self) -> bool {
+        PINS
+    }
+
+    fn open_dir(&self, path: &Path) -> io::Result<B::Dir> {
+        self.0.open_dir(path)
+    }
+
+    fn open_dir_at(&self, dir: &B::Dir, name: &OsStr) -> io::Result<B::Dir> {
+        self.0.open_dir_at(dir, name)
+    }
+
+    fn stat_at(&self, dir: &B::Dir, name: &OsStr) -> io::Result<Meta> {
+        self.0.stat_at(dir, name)
+    }
+
+    fn stat_dir(&self, dir: &B::Dir) -> io::Result<Meta> {
+        self.0.stat_dir(dir)
+    }
+
+    fn stat_path(&self, path: &Path) -> io::Result<Meta> {
+        self.0.stat_path(path)
+    }
+
+    fn dir_path(&self, dir: &B::Dir) -> Option<PathBuf> {
+        self.0.dir_path(dir)
+    }
+
+    fn list(&self, dir: &B::Dir) -> io::Result<Vec<OsString>> {
+        self.0.list(dir)
+    }
+
+    fn named_streams(&self, dir: &B::Dir) -> io::Result<bool> {
+        self.0.named_streams(dir)
+    }
+
+    fn unlink_at(&self, dir: &B::Dir, name: &OsStr, expected: Identity) -> io::Result<()> {
+        self.0.unlink_at(dir, name, expected)
+    }
+
+    fn rmdir_at(&self, dir: &B::Dir, name: &OsStr, expected: Identity) -> io::Result<()> {
+        self.0.rmdir_at(dir, name, expected)
+    }
+
+    fn check_writable(&self, dir: &B::Dir) -> io::Result<()> {
+        self.0.check_writable(dir)
+    }
+
+    fn check_deletable(&self, dir: &B::Dir, name: &OsStr) -> io::Result<()> {
+        self.0.check_deletable(dir, name)
+    }
+
+    fn effective_uid(&self) -> Option<u32> {
+        self.0.effective_uid()
+    }
+}
+
 /// A temporary directory holding a tree `t` built from `spec`: a name
 /// ending in `/` is a directory, `name -> target` a symbolic link (Unix),
 /// anything else an empty file. Returns the guard and the path of `t`.
@@ -254,17 +334,24 @@ fn error(kind: io::ErrorKind) -> io::Error {
 
 /// Defines a test that runs a scenario against each backend of the
 /// platform in turn: the path-based backend, and the handle-based backend
-/// of Unix (`FdBackend`) or of Windows (`WindowsBackend`).
+/// of Unix (`FdBackend`) or of Windows (`WindowsBackend`), each as it is
+/// and claiming the other way of keeping its folders in place (see
+/// [`Claiming`]).
 macro_rules! both_backends {
     ($(#[$attribute:meta])* $test:ident => $scenario:ident) => {
         $(#[$attribute])*
         #[test]
         fn $test() {
             $scenario(PortableBackend);
+            $scenario(Claiming::<_, true>(PortableBackend));
             #[cfg(unix)]
             $scenario(FdBackend);
+            #[cfg(unix)]
+            $scenario(Claiming::<_, true>(FdBackend));
             #[cfg(windows)]
             $scenario(WindowsBackend);
+            #[cfg(windows)]
+            $scenario(Claiming::<_, false>(WindowsBackend));
         }
     };
 }
@@ -1419,20 +1506,50 @@ fn moved_folders_stop_the_handle_backend() {
     assert!(root.join("@eaDir").join("newcomer.txt").exists());
 }
 
-/// A folder that leaves its place in the middle of its removal is left
-/// alone from then on, whether it went before its describers were looked at
-/// again or before it was removed, before or after it was found not empty;
-/// a folder replaced under its name stops a handle-based removal.
+/// Whether `result` stopped the removal as a folder moved or replaced,
+/// plainly, before anything was removed.
+fn stopped_as_moved_at_once(result: &crate::error::Result<RemoveOutcome>) -> bool {
+    matches!(result, Err(JetsamError::Io { source, .. }) if source.to_string() == MOVED)
+}
+
+/// Whether `result` stopped the removal as a folder moved or replaced, once
+/// `removed` (directories, files) had gone.
+fn stopped_as_moved_after(
+    result: &crate::error::Result<RemoveOutcome>,
+    removed: (usize, usize),
+) -> bool {
+    matches!(result, Err(JetsamError::Incomplete { removed: done, .. }) if counts(*done) == removed)
+        && stopped_as_moved(result)
+}
+
+/// A folder that leaves its place in the middle of its removal stops it,
+/// on a backend that does not pin its folders, whenever the walk next looks
+/// at the chain: before a file of it is deleted, before it is listed again,
+/// or before it is removed; the files that went with it stay where they
+/// went. Only a folder whose own name nothing holds when it is itself to be
+/// removed is done with, and not counted. A failure of a look at any level
+/// of the chain stops the removal too, naming that level.
+///
+/// Run against the backends that do not pin their folders, as they are (see
+/// [`folders_that_leave_their_place_stop_the_removal`]): on Windows no
+/// folder can be moved while the walk holds it.
 fn folders_leaving_their_place<B: Backend + Copy>(backend: B) {
-    // Moved away (nothing in its place) or replaced, before the look that
-    // precedes its describer.
+    // Moved away (nothing in its place) or replaced, as its first file is
+    // examined in the removal (its second examination: the first is the
+    // check's), before the look that precedes the file's deletion: that
+    // file, and the describer, stay where they went. (Moved later, between
+    // that look and the deletion, the file would go where it went: the last
+    // instant, which no look can close on a backend that does not pin.)
     for replaced in [false, true] {
         let (guard, root) = tree(&["sub/", "sub/a.temp", "sub/.DS_Store"]);
         let sub = root.join("sub");
         let away = guard.path().join("away");
-        let mut staged = false;
+        let (mut seen, mut staged) = (0, false);
         let racing = Faulty::new(backend).on(move |op, name| {
-            if op == Op::Unlink && name == "a.temp" && !staged {
+            if op == Op::StatAt && name == "a.temp" {
+                seen += 1;
+            }
+            if seen == 2 && !staged {
                 staged = true;
                 fs::rename(&sub, &away).expect("move the folder away");
                 if replaced {
@@ -1442,73 +1559,204 @@ fn folders_leaving_their_place<B: Backend + Copy>(backend: B) {
             None
         });
         let result = run(&racing, &root, true, true);
+        let away = guard.path().join("away");
         assert!(
-            guard.path().join("away").join(".DS_Store").exists(),
-            "{replaced}: the describer outside the tree stays ({result:?})"
+            away.join("a.temp").exists() && away.join(".DS_Store").exists(),
+            "{replaced}: what went with the folder stays ({result:?})"
         );
-        if !replaced {
-            assert!(result.is_ok(), "{result:?}");
-            assert!(!root.exists());
+        // The path-based backend of Windows reports no identities: a folder
+        // put under the name is the folder there, to it.
+        if !replaced || reports_inodes(&backend) {
+            assert!(stopped_as_moved_at_once(&result), "{replaced}: {result:?}");
         }
     }
 
-    // Moved away just before it is removed, or just after it was found not
-    // empty: nothing more is done with it, and the rest goes.
-    for after in [false, true] {
-        let (guard, root) = tree(&["sub/", "sub/a.temp"]);
-        let sub = root.join("sub");
-        let away = guard.path().join("away");
-        let mut staged = false;
-        let racing = Faulty::new(backend).on(move |op, name| {
-            let moment = if after {
-                op == Op::Rmdir && name == "sub"
-            } else {
-                op == Op::Unlink && name == "a.temp"
-            };
-            if moment && !staged {
-                staged = true;
-                fs::rename(&sub, &away).expect("move the folder away");
-                return after.then(|| error(io::ErrorKind::DirectoryNotEmpty));
+    // Gone, nothing in its place, once its files are gone and before it is
+    // removed: done with, not counted, and the rest goes.
+    let (guard, root) = tree(&["sub/", "sub/b.temp"]);
+    let (sub, away) = (root.join("sub"), guard.path().join("away"));
+    let (mut unlinked, mut staged) = (false, false);
+    let racing = Faulty::new(backend).on(move |op, name| {
+        unlinked |= op == Op::Unlink;
+        if unlinked && op == Op::StatAt && name == "sub" && !staged {
+            staged = true;
+            fs::rename(&sub, &away).expect("move the folder away");
+        }
+        None
+    });
+    assert_eq!(
+        counts(run(&racing, &root, true, true).expect("removed")),
+        (1, 1)
+    );
+    assert!(guard.path().join("away").is_dir() && !root.exists());
+
+    // Gone once its removal was refused as not empty, before it is listed
+    // again: the removal stops, and the folder is left where it went.
+    let (guard, root) = tree(&["sub/", "sub/a.temp"]);
+    let (sub, away) = (root.join("sub"), guard.path().join("away"));
+    let mut staged = false;
+    let racing = Faulty::new(backend).on(move |op, name| {
+        if op == Op::Rmdir && name == "sub" && !staged {
+            staged = true;
+            fs::rename(&sub, &away).expect("move the folder away");
+            return Some(error(io::ErrorKind::DirectoryNotEmpty));
+        }
+        None
+    });
+    let result = run(&racing, &root, true, true);
+    assert!(stopped_as_moved_after(&result, (0, 1)), "{result:?}");
+    assert!(guard.path().join("away").is_dir());
+
+    // The look itself fails, at the target's level or at a folder's, as the
+    // second file is about to go: the removal stops, naming that level. The
+    // first look at "t" after the first deletion is the chain's; at "sub",
+    // the second (the first examines it as an entry of t).
+    for (level, nth) in [("t", 1), ("sub", 2)] {
+        let (_guard, root) = tree(&["a.temp", "sub/", "sub/b.temp"]);
+        let (mut unlinked, mut seen) = (false, 0);
+        let failing = Faulty::new(backend).on(move |op, name| {
+            unlinked |= op == Op::Unlink;
+            if unlinked && op == Op::StatAt && name == level {
+                seen += 1;
+                if seen == nth {
+                    return Some(error(io::ErrorKind::PermissionDenied));
+                }
+            }
+            None
+        });
+        let result = run(&failing, &root, true, true);
+        let shown = if level == "t" {
+            root.clone()
+        } else {
+            root.join(level)
+        };
+        assert!(
+            matches!(&result, Err(JetsamError::Incomplete { removed, source })
+                if counts(*removed) == (0, 1)
+                    && matches!(&**source, JetsamError::Io { path, source }
+                        if *path == shown && source.kind() == io::ErrorKind::PermissionDenied)),
+            "{level}: {result:?}"
+        );
+    }
+}
+
+/// Folders that leave their place stop a removal that looks at its chain:
+/// the path-based backend everywhere, and the descriptor backend of Unix.
+#[test]
+fn folders_that_leave_their_place_stop_the_removal() {
+    folders_leaving_their_place(PortableBackend);
+    #[cfg(unix)]
+    folders_leaving_their_place(FdBackend);
+}
+
+/// The gap that the Python package's model found: a folder moved out of the
+/// tree before the walk entered one of its subfolders, and a document
+/// written into that subfolder where it now lies. Looking at the folder
+/// alone, the walk would empty the subfolder there (a junk folder, whose
+/// every file is junk); looking at the whole chain, it finds the folder
+/// above gone before it deletes anything there. The same when the folder is
+/// replaced by another, and when it is moved while the walk is already in
+/// its subfolder (after a first file of it went, in its place).
+///
+/// Run against the backends that do not pin their folders, as
+/// [`folders_leaving_their_place`] is.
+fn subfolders_of_moved_folders<B: Backend + Copy>(backend: B) {
+    for (moment, replaced) in [
+        // Just before the walk opens the subfolder in the removal (the first
+        // opening is the check's).
+        ((Op::OpenDirAt, "@eaDir", 2), false),
+        ((Op::OpenDirAt, "@eaDir", 2), true),
+        // Once the walk is in the subfolder, a file of it gone, as it looks
+        // at the next (the first look at it is the check's).
+        ((Op::StatAt, "b.jpg", 2), false),
+    ] {
+        let (guard, root) = tree(&[
+            "sub/",
+            "sub/@eaDir/",
+            "sub/@eaDir/a.jpg",
+            "sub/@eaDir/b.jpg",
+        ]);
+        let outside = guard.path().join("outside");
+        fs::create_dir(&outside).expect("create the folder outside");
+        let (sub, moved) = (root.join("sub"), outside.join("Project"));
+        let (op, wanted, nth) = moment;
+        let mut seen = 0;
+        let racing = Faulty::new(backend).on(move |current, name| {
+            if current == op && name == wanted {
+                seen += 1;
+                if seen == nth {
+                    fs::rename(&sub, &moved).expect("move the folder out of the tree");
+                    if replaced {
+                        fs::create_dir(&sub).expect("another folder under its name");
+                    }
+                    fs::write(moved.join("@eaDir").join("report.docx"), b"VICTIM REPORT")
+                        .expect("a program writes into the subfolder where it lies");
+                }
             }
             None
         });
         let result = run(&racing, &root, true, true);
-        assert!(result.is_ok(), "{after}: {result:?}");
-        assert!(guard.path().join("away").exists(), "{after}");
-        assert!(!root.exists(), "{after}");
-    }
-
-    // The look itself fails: by name, or through the folder's own handle.
-    for op in [Op::StatAt, Op::StatDir] {
-        let (_guard, root) = tree(&["sub/", "sub/a.temp"]);
-        let mut unlinked = false;
-        let failing = Faulty::new(backend).on(move |current, name| {
-            unlinked |= current == Op::Unlink;
-            let looked_at = current == op && (op == Op::StatDir || name == "sub");
-            (unlinked && looked_at).then(|| error(io::ErrorKind::PermissionDenied))
-        });
-        let result = run(&failing, &root, true, true);
+        let lies = outside.join("Project").join("@eaDir");
+        assert_eq!(
+            fs::read(lies.join("report.docx")).expect("the document outside the tree stays"),
+            b"VICTIM REPORT",
+            "{moment:?} {replaced}: {result:?}"
+        );
         assert!(
-            matches!(&result, Err(JetsamError::Incomplete { source, .. })
-                if matches!(&**source, JetsamError::Io { path, source }
-                    if path.ends_with("sub") && source.kind() == io::ErrorKind::PermissionDenied)),
-            "{op:?}: {result:?}"
+            lies.join("b.jpg").exists(),
+            "{moment:?} {replaced}: the junk where it went stays ({result:?})"
         );
     }
 }
-both_backends!(
-    /// Folders that leave their place are left alone.
-    folders_that_leave_their_place_are_left_alone => folders_leaving_their_place
-);
+
+/// Subfolders of folders moved out of the tree are never emptied where they
+/// lie: the path-based backend everywhere, and the descriptor backend of
+/// Unix.
+#[test]
+fn subfolders_of_moved_folders_are_never_emptied() {
+    subfolders_of_moved_folders(PortableBackend);
+    #[cfg(unix)]
+    subfolders_of_moved_folders(FdBackend);
+}
+
+/// The same gap through the descriptor backend, which follows the folder
+/// and its subfolder wherever they are moved: the walk finds the folder
+/// above gone, or replaced, before its first deletion in the subfolder, and
+/// stops at once, nothing removed.
+#[cfg(unix)]
+#[test]
+fn subfolders_of_moved_folders_stop_the_descriptor_backend() {
+    for replaced in [false, true] {
+        let (guard, root) = tree(&["sub/", "sub/@eaDir/", "sub/@eaDir/a.jpg"]);
+        let (sub, moved) = (root.join("sub"), guard.path().join("Project"));
+        let mut opens = 0;
+        let racing = Faulty::new(FdBackend).on(move |op, name| {
+            if op == Op::OpenDirAt && name == "@eaDir" {
+                opens += 1;
+                if opens == 2 {
+                    fs::rename(&sub, &moved).expect("move the folder out of the tree");
+                    if replaced {
+                        fs::create_dir(&sub).expect("another folder under its name");
+                    }
+                }
+            }
+            None
+        });
+        let result = run(&racing, &root, true, true);
+        assert!(stopped_as_moved_at_once(&result), "{replaced}: {result:?}");
+        assert!(guard.path().join("Project/@eaDir/a.jpg").exists());
+    }
+}
 
 /// A folder replaced under its name before its describers are looked at
-/// again stops a handle-based removal.
+/// again stops the descriptor backend's removal.
+#[cfg(unix)]
 #[test]
-fn replaced_folders_stop_the_handle_backend_at_the_describers() {
+fn replaced_folders_stop_the_descriptor_backend_at_the_describers() {
     let (guard, root) = tree(&["sub/", "sub/a.temp", "sub/.DS_Store"]);
     let sub = root.join("sub");
     let away = guard.path().join("away");
-    let racing = Faulty::new(HandleBackend::default()).on(move |op, name| {
+    let racing = Faulty::new(FdBackend).on(move |op, name| {
         if op == Op::Unlink && name == "a.temp" && !away.exists() {
             fs::rename(&sub, &away).expect("move the folder away");
             fs::create_dir(&sub).expect("another folder under its name");
@@ -1519,6 +1767,181 @@ fn replaced_folders_stop_the_handle_backend_at_the_describers() {
     assert!(stopped_as_moved(&result), "{result:?}");
     assert!(guard.path().join("away").join(".DS_Store").exists());
 }
+
+/// The looks at the chain of folders, counted in the removal: one look by
+/// name per level of the chain for each deletion, and for each folder's
+/// removal, where the backend does not pin its folders; none at all where
+/// it does (the one look at `sub` left is its examination as an entry).
+fn chain_looks<B: Backend>(backend: B) {
+    let (_guard, root) = tree(&["a.temp", "sub/", "sub/b.temp", "sub/c.temp"]);
+    let looks = std::rc::Rc::new(RefCell::new((0_usize, 0_usize)));
+    let counted = std::rc::Rc::clone(&looks);
+    let mut opens_of_target = 0;
+    let pins = backend.pins_folders();
+    let counting = Faulty::new(backend).on(move |op, name| {
+        if op == Op::OpenDirAt && name == "t" {
+            opens_of_target += 1;
+        }
+        // The removal begins with the second opening of the target.
+        if op == Op::StatAt && opens_of_target == 2 {
+            let mut looked = counted.borrow_mut();
+            if name == "t" {
+                looked.0 += 1;
+            } else if name == "sub" {
+                looked.1 += 1;
+            }
+        }
+        None
+    });
+    assert_eq!(
+        counts(run(&counting, &root, true, true).expect("removed")),
+        (2, 3)
+    );
+    // Not pinned: a.temp (1 look: t), b.temp and c.temp (2 each: t, sub),
+    // sub's removal (t, then sub) and t's (t), and sub's examination.
+    let expected = if pins { (0, 1) } else { (5, 4) };
+    assert_eq!(*looks.borrow(), expected, "pins: {pins}");
+}
+both_backends!(
+    /// Each way of keeping folders in place makes the looks it should.
+    chains_are_looked_at_only_where_folders_are_not_pinned => chain_looks
+);
+
+/// What takes a folder's place once its removal is refused, in
+/// [`reopenings`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Instead {
+    /// Nothing: the folder is moved away.
+    Nothing,
+    /// Another, empty folder.
+    Folder,
+    /// A file.
+    File,
+}
+
+/// A folder whose removal is refused as not empty is opened again by name,
+/// to be listed anew, its own handle having been given up for the removal:
+/// what opens must be the folder walked. Gone, replaced by another folder
+/// (where identities are known) or by a file, the removal stops ([`MOVED`]),
+/// whichever way the backend keeps its folders in place; a failure to open
+/// it, or to read what opened, is reported for the folder.
+fn reopenings<B: Backend + Copy>(backend: B) {
+    for instead in [Instead::Nothing, Instead::Folder, Instead::File] {
+        let (guard, root) = tree(&["sub/", "sub/a.temp"]);
+        let (sub, away) = (root.join("sub"), guard.path().join("away"));
+        let mut staged = false;
+        let racing = Faulty::new(backend).on(move |op, name| {
+            if op == Op::Rmdir && name == "sub" && !staged {
+                staged = true;
+                fs::rename(&sub, &away).expect("move the folder away");
+                match instead {
+                    Instead::Nothing => {}
+                    Instead::Folder => fs::create_dir(&sub).expect("another folder"),
+                    Instead::File => fs::write(&sub, b"").expect("a file"),
+                }
+                return Some(error(io::ErrorKind::DirectoryNotEmpty));
+            }
+            None
+        });
+        let result = run(&racing, &root, true, true);
+        if instead != Instead::Folder || reports_inodes(&backend) {
+            assert!(
+                stopped_as_moved_after(&result, (0, 1)),
+                "{instead:?}: {result:?}"
+            );
+        }
+        assert!(guard.path().join("away").is_dir(), "{instead:?}");
+    }
+
+    // The opening fails (the third opening of sub: the check's, the
+    // removal's, then this one), or the status of what opened cannot be
+    // read (the status of every folder opened is read once, so the first
+    // read after the refusal is the reopened folder's).
+    for op in [Op::OpenDirAt, Op::StatDir] {
+        let (_guard, root) = tree(&["sub/", "sub/a.temp"]);
+        let (mut refused, mut opens) = (false, 0);
+        let failing = Faulty::new(backend).on(move |current, name| {
+            if current == Op::OpenDirAt && name == "sub" {
+                opens += 1;
+            }
+            if current == Op::Rmdir && name == "sub" && !refused {
+                refused = true;
+                return Some(error(io::ErrorKind::DirectoryNotEmpty));
+            }
+            let reopening = refused && current == op && (op == Op::StatDir || opens == 3);
+            reopening.then(|| error(io::ErrorKind::PermissionDenied))
+        });
+        let result = run(&failing, &root, true, true);
+        assert!(
+            matches!(&result, Err(JetsamError::Incomplete { removed, source })
+                if counts(*removed) == (0, 1)
+                    && matches!(&**source, JetsamError::Io { path, source }
+                        if path.ends_with("sub") && source.kind() == io::ErrorKind::PermissionDenied)),
+            "{op:?}: {result:?}"
+        );
+    }
+}
+both_backends!(
+    /// Folders refused as not empty are opened again, and must be the ones
+    /// walked.
+    refused_folders_are_reopened_as_themselves => reopenings
+);
+
+/// A folder that cannot be opened because another program holds it in a
+/// way that the walk's pinning cannot share (`ResourceBusy` from the
+/// backend) is the refusal that another program's handle causes, with its
+/// own reason: the parent of the target, the target in either phase, a
+/// subfolder, and a folder opened again after its removal was refused
+/// (then after something was removed).
+fn folders_held_by_others<B: Backend + Copy>(backend: B) {
+    for (op, name, nth, refused, shown) in [
+        (Op::OpenDir, "", 1, false, ".."),
+        (Op::OpenDirAt, "t", 1, false, ""),
+        (Op::OpenDirAt, "t", 2, false, ""),
+        (Op::OpenDirAt, "sub", 1, false, "sub"),
+        (Op::OpenDirAt, "sub", 3, true, "sub"),
+    ] {
+        let (_guard, root) = tree(&["sub/", "sub/a.temp"]);
+        let (mut seen, mut rmdirs) = (0, 0);
+        let held = Faulty::new(backend).on(move |current, current_name| {
+            if refused && current == Op::Rmdir && current_name == "sub" {
+                rmdirs += 1;
+                if rmdirs == 1 {
+                    return Some(error(io::ErrorKind::DirectoryNotEmpty));
+                }
+            }
+            if current == op && (name.is_empty() || current_name == name) {
+                seen += 1;
+                if seen == nth {
+                    return Some(error(io::ErrorKind::ResourceBusy));
+                }
+            }
+            None
+        });
+        let result = run(&held, &root, true, true);
+        let expected = match shown {
+            "" => root.clone(),
+            ".." => root.parent().expect("a parent").to_path_buf(),
+            entry => root.join(entry),
+        };
+        let refusal = match &result {
+            Err(JetsamError::Incomplete { source, .. }) if refused => &**source,
+            Err(error) if !refused => error,
+            other => panic!("{op:?} {name:?} #{nth}: {other:?}"),
+        };
+        assert!(
+            matches!(refusal, JetsamError::Io { path, source }
+                if *path == expected
+                    && source.kind() == io::ErrorKind::ResourceBusy
+                    && source.to_string() == "another program holds it open without sharing its deletion (a console's current folder, for example)"),
+            "{op:?} {name:?} #{nth}: {result:?}"
+        );
+    }
+}
+both_backends!(
+    /// Folders held by other programs are refused as in use.
+    folders_held_by_other_programs_are_in_use => folders_held_by_others
+);
 
 /// The layout of finding RA5: a tree `t` inside an item of a volume's
 /// Trash, a tree `t` in a folder that is not, and a link `door` that leads
@@ -1624,7 +2047,10 @@ fn parents_located_by_their_canonical_path<B: Backend + Copy>(backend: B) {
 
     // The parent itself is moved away once opened: its canonical path
     // cannot be had, and the removal is refused (or, for the path-based
-    // backend, the parent can no longer be read at all).
+    // backend, the parent can no longer be read at all). A backend that
+    // really pins its folders (Windows) holds the parent so that it cannot
+    // be moved at all (a sharing violation, or access denied): the removal
+    // then goes on, in the parent where it stays.
     let (guard, root) = tree(&["a.temp"]);
     let parent = root.parent().expect("a parent").join("p");
     fs::create_dir(&parent).expect("create a parent");
@@ -1633,25 +2059,35 @@ fn parents_located_by_their_canonical_path<B: Backend + Copy>(backend: B) {
     let away = guard.path().join("p-away");
     let from = parent.clone();
     let mut moved = false;
+    let pinned = std::rc::Rc::new(std::cell::Cell::new(None));
+    let refusal = std::rc::Rc::clone(&pinned);
     let vanishing = Faulty::new(backend)
         .on(|op, _| (op == Op::DirPath).then(|| error(io::ErrorKind::Unsupported)))
         .meta(move |op, _, meta| {
             if op == Op::StatDir && !moved {
                 moved = true;
-                fs::rename(&from, &away).expect("move the parent away");
+                if let Err(refused) = fs::rename(&from, &away) {
+                    refusal.set(Some(refused.raw_os_error()));
+                }
             }
             meta
         });
     let result = run(&vanishing, &inner, false, true);
-    assert!(matches!(result, Err(JetsamError::Io { .. })), "{result:?}");
-    assert!(
-        guard
-            .path()
-            .join("p-away")
-            .join("t")
-            .join("a.temp")
-            .exists()
-    );
+    if let Some(code) = pinned.get() {
+        assert!(matches!(code, Some(32 | 5)), "{code:?}");
+        assert_eq!(counts(result.expect("removed")), (1, 1));
+        assert!(parent.is_dir() && !inner.exists());
+    } else {
+        assert!(matches!(result, Err(JetsamError::Io { .. })), "{result:?}");
+        assert!(
+            guard
+                .path()
+                .join("p-away")
+                .join("t")
+                .join("a.temp")
+                .exists()
+        );
+    }
 }
 both_backends!(
     /// Parents are located by their canonical path where need be.
@@ -2080,81 +2516,129 @@ mod windows {
         })
     }
 
+    /// What became of the swap that [`swap_at`] attempts.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Swap {
+        /// Its moment has not come.
+        Pending,
+        /// The junk folder was moved out of the tree, and a junction to the
+        /// victim's folder put in its place.
+        Staged,
+        /// The junk folder could not be moved: the walk held it, pinned
+        /// (the error of the move, a sharing violation or access denied).
+        Pinned(Option<i32>),
+    }
+
     /// A hook that, just before the `nth` call (counting from 1) of `op` on
     /// `name`, swaps the junk folder `t/@eaDir` for a junction to `victim`,
     /// as an attacker who may write to the tree can: the folder is renamed
     /// out of the tree, and a junction takes its name. The hook then checks
     /// that the path the tree had now leads outside it, so that the attack is
-    /// known to be staged, not merely attempted.
+    /// known to be staged, not merely attempted. Where the walk holds the
+    /// folder at that moment, it is pinned, and cannot be moved: the swap is
+    /// refused, and what became of it is told by the cell returned.
     fn swap_at(
         op: Op,
         name: &'static str,
         nth: usize,
         root: &Path,
         victim: &Path,
-    ) -> impl FnMut(Op, &OsStr) -> Option<io::Error> + 'static {
+    ) -> (
+        impl FnMut(Op, &OsStr) -> Option<io::Error> + 'static,
+        std::rc::Rc<std::cell::Cell<Swap>>,
+    ) {
         let junk = root.join("@eaDir");
         let away = root.parent().expect("a parent").join("away");
         let victim = victim.to_path_buf();
         let mut seen = 0;
-        move |current, current_name| {
+        let outcome = std::rc::Rc::new(std::cell::Cell::new(Swap::Pending));
+        let told = std::rc::Rc::clone(&outcome);
+        let hook = move |current, current_name: &OsStr| {
             if current == op && current_name == name {
                 seen += 1;
                 if seen == nth {
-                    fs::rename(&junk, &away).expect("move the junk folder out of the tree");
+                    if let Err(refused) = fs::rename(&junk, &away) {
+                        told.set(Swap::Pinned(refused.raw_os_error()));
+                        return None;
+                    }
                     junction(&junk, &victim);
                     assert_eq!(
                         fs::read_to_string(junk.join("thesis.docx")).expect("through the junction"),
                         "victim thesis"
                     );
+                    told.set(Swap::Staged);
                 }
             }
             None
-        }
+        };
+        (hook, outcome)
     }
 
     /// The moments at which the attack is staged: the operation, the name it
-    /// concerns, and which call of it (phase 1 makes the first call of each,
-    /// phase 2 the second).
-    const MOMENTS: [(Op, &str, usize); 8] = [
+    /// concerns, which call of it (phase 1 makes the first call of each,
+    /// phase 2 the second), and whether the walk then holds the junk folder
+    /// (pinned, so that it cannot be moved at all).
+    const MOMENTS: [(Op, &str, usize, bool); 8] = [
         // Between the phases: phase 2 reopens the target.
-        (Op::OpenDirAt, "t", 2),
+        (Op::OpenDirAt, "t", 2, false),
         // Phase 2, before the junk folder is examined again...
-        (Op::StatAt, "@eaDir", 2),
+        (Op::StatAt, "@eaDir", 2, false),
         // ...between its examination and its opening...
-        (Op::OpenDirAt, "@eaDir", 2),
+        (Op::OpenDirAt, "@eaDir", 2, false),
         // ...and between its opening and its listing. Phase 1 lists t,
         // @eaDir and bait; phase 2 lists t, lists it again before its first
         // describer (@eaDir is one), then lists @eaDir: the sixth listing.
-        (Op::List, "", 6),
+        (Op::List, "", 6, true),
         // Inside it, after it was opened and listed: before the first file is
         // deleted...
-        (Op::Unlink, "a.jpg", 1),
+        (Op::Unlink, "a.jpg", 1, true),
         // ...before a subfolder of the listing is examined...
-        (Op::StatAt, "bait", 2),
+        (Op::StatAt, "bait", 2, true),
         // ...before a file of the listing is examined...
-        (Op::StatAt, "thesis.docx", 2),
-        // ...and once it has been emptied, before it is removed.
-        (Op::Rmdir, "@eaDir", 1),
+        (Op::StatAt, "thesis.docx", 2, true),
+        // ...and once it has been emptied, its handle given up for its
+        // removal, before it is removed.
+        (Op::Rmdir, "@eaDir", 1, false),
     ];
+
+    /// Whether a swap that the walk's pinning refused was refused as it
+    /// should be (a sharing violation, or access denied), with the removal
+    /// then finishing untouched (`result`: the three folders and the three
+    /// files of the tree).
+    fn refused_by_the_pin(swap: Swap, result: &crate::error::Result<RemoveOutcome>) -> bool {
+        matches!(swap, Swap::Pinned(Some(32 | 5)))
+            && matches!(result, Ok(outcome) if counts(*outcome) == (3, 3))
+    }
 
     /// Finding C2: a junk folder swapped for a junction to a folder outside
     /// the tree, between the phases or between any two operations of phase
-    /// 2, never sends the removal outside the tree. Every handle opened before
-    /// the swap still names the original folder, every open after it opens
-    /// the junction itself and refuses it, and so the files outside survive,
-    /// unchanged, at every moment; the junction is not removed either, and
-    /// the removal fails.
+    /// 2, never sends the removal outside the tree. While the walk holds the
+    /// folder, it is pinned and cannot be moved at all: the swap fails, and
+    /// the removal finishes. At every other moment, every handle opened
+    /// before the swap still names the original folder, every open after it
+    /// opens the junction itself and refuses it, and so the files outside
+    /// survive, unchanged; the junction is not removed either, and the
+    /// removal fails.
     #[test]
     fn junctions_swapped_in_never_redirect_the_removal() {
-        for (op, name, nth) in MOMENTS {
+        for (op, name, nth, held) in MOMENTS {
             let (_guard, root, victim) = attack_tree();
-            let attacked = Faulty::new(WindowsBackend).on(swap_at(op, name, nth, &root, &victim));
+            let (hook, swap) = swap_at(op, name, nth, &root, &victim);
+            let attacked = Faulty::new(WindowsBackend).on(hook);
             let result = run(&attacked, &root, false, true);
             assert!(
                 victim_intact(&victim),
                 "{op:?} {name:?} #{nth}: files outside the tree were deleted ({result:?})"
             );
+            if held {
+                assert!(
+                    refused_by_the_pin(swap.get(), &result),
+                    "{op:?} {name:?} #{nth}: {:?} {result:?}",
+                    swap.get()
+                );
+                continue;
+            }
+            assert_eq!(swap.get(), Swap::Staged, "{op:?} {name:?} #{nth}");
             assert!(
                 result.is_err(),
                 "{op:?} {name:?} #{nth}: the removal went through the junction"
@@ -2170,19 +2654,29 @@ mod windows {
     }
 
     /// The control of the test above: the same attack, staged in the same
-    /// way, against the path-based backend, does reach the folder outside
-    /// the tree and deletes its files. So the test above proves the
-    /// handle-based backend, not a staging that fails to stage anything.
+    /// way, against the path-based backend, which pins nothing, is staged
+    /// (the folder is moved while the walk is in it) and does reach the
+    /// folder outside the tree: the file deleted in the instant after the
+    /// walk's last look at the chain is the victim's. So the test above
+    /// proves the handle-based backend, not a staging that fails to stage
+    /// anything. The walk's next look at the chain, before the next
+    /// deletion, finds the junction in the folder's place and stops it.
     #[test]
     fn the_attack_reaches_outside_through_paths() {
         let (_guard, root, victim) = attack_tree();
-        let attacked =
-            Faulty::new(PortableBackend).on(swap_at(Op::Unlink, "a.jpg", 1, &root, &victim));
-        let _ = run(&attacked, &root, false, true);
+        let (hook, swap) = swap_at(Op::Unlink, "a.jpg", 1, &root, &victim);
+        let attacked = Faulty::new(PortableBackend).on(hook);
+        let result = run(&attacked, &root, false, true);
+        assert_eq!(swap.get(), Swap::Staged);
         assert!(
-            !victim.join("thesis.docx").exists(),
+            !victim.join("a.jpg").exists(),
             "the staging did not reach outside the tree"
         );
+        assert!(
+            victim.join("thesis.docx").exists() && victim.join("bait/x.jpg").exists(),
+            "the next look stopped the removal ({result:?})"
+        );
+        assert!(stopped_as_moved(&result), "{result:?}");
     }
 
     /// Junctions are never followed, whether inside the tree, named like a
@@ -2608,9 +3102,11 @@ mod windows {
     /// The removal of a directory that is not empty is refused by the
     /// disposition itself (`ERROR_DIR_NOT_EMPTY`, finding RS5: no look
     /// afterwards is needed to tell), with the error the walk relists on; an
-    /// empty one goes even while a handle to it is open (as the walk holds
-    /// one to every directory it removes); and each operation reports the
-    /// kinds and absences it meets as the walk expects.
+    /// empty one is refused while this backend holds it (pinned: a sharing
+    /// violation, after the brief retry), and goes once that handle is given
+    /// up, as the walk gives up its own before every removal; and each
+    /// operation reports the kinds and absences it meets as the walk
+    /// expects.
     #[test]
     fn handle_operations_report_what_they_meet() {
         let (_guard, root) = tree(&["full/", "full/x.temp", "empty/", "file.temp"]);
@@ -2627,10 +3123,14 @@ mod windows {
         let held = backend
             .open_dir_at(&dir, name("empty"))
             .expect("open empty");
+        let pinned = backend
+            .rmdir_at(&dir, name("empty"), any)
+            .expect_err("pinned by this backend's own handle");
+        assert_eq!(pinned.raw_os_error(), Some(32), "{pinned}");
+        drop(held);
         backend
             .rmdir_at(&dir, name("empty"), any)
             .expect("remove empty");
-        drop(held);
         assert!(!root.join("empty").exists());
         let kind = |result: io::Result<()>| result.expect_err("refused").kind();
         assert_eq!(
@@ -2732,10 +3232,118 @@ mod windows {
         assert_eq!(fs::read(verbatim.join("CON")).expect("kept"), b"data");
     }
 
+    /// Pinned folders: while the walk holds a folder, neither that folder
+    /// nor any folder above it, up to the parent of the target, can be
+    /// renamed by another program (a sharing violation, or access denied).
+    /// The walk's own work is unaffected: it lists, examines and deletes
+    /// the folder's entries, then the folder itself, and the tree goes
+    /// whole.
+    #[test]
+    fn folders_are_pinned_while_they_are_walked() {
+        let (guard, root) = tree(&["a/", "a/b/", "a/b/x.temp", "a/b/y.temp", "a/z.temp"]);
+        let levels = [
+            root.join("a").join("b"),
+            root.join("a"),
+            root.clone(),
+            guard.path().to_path_buf(),
+        ];
+        let tried = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let record = std::rc::Rc::clone(&tried);
+        let mut staged = false;
+        let racing = Faulty::new(WindowsBackend).on(move |op, name| {
+            // In the removal, inside a/b, as its first file is to go.
+            if op == Op::Unlink && name == "x.temp" && !staged {
+                staged = true;
+                for level in &levels {
+                    let mut moved = level.as_os_str().to_owned();
+                    moved.push("-moved");
+                    let outcome = fs::rename(level, PathBuf::from(moved));
+                    record.borrow_mut().push((
+                        level.clone(),
+                        outcome.map_err(|refused| refused.raw_os_error()),
+                    ));
+                }
+            }
+            None
+        });
+        let result = run(&racing, &root, true, true);
+        let tried = tried.borrow();
+        assert_eq!(tried.len(), 4, "{tried:?}");
+        for (level, outcome) in tried.iter() {
+            assert!(
+                matches!(outcome, Err(Some(32 | 5))),
+                "{}: {outcome:?}",
+                level.display()
+            );
+        }
+        assert_eq!(counts(result.expect("removed, untouched")), (3, 3));
+        assert!(!root.exists());
+    }
+
+    /// A folder that another program holds with the right to delete it
+    /// cannot be pinned: the walk's open meets that program's access, and
+    /// the folder is refused as held open by another program, the reason
+    /// the check gives for an entry held without shared deletion, in either
+    /// phase: the parent of the target, and a subfolder taken just as the
+    /// walk is about to open it (after the check has asked about its
+    /// deletion). Nothing is removed.
+    #[test]
+    fn folders_held_with_the_right_to_delete_cannot_be_pinned() {
+        /// Opens the folder `path` as a program that may delete it would,
+        /// sharing everything.
+        fn hold(path: &Path) -> fs::File {
+            fs::OpenOptions::new()
+                .access_mode(0x0001_0000 | 0x0000_0080)
+                .share_mode(0x0000_0001 | 0x0000_0002 | 0x0000_0004)
+                .custom_flags(0x0200_0000)
+                .open(path)
+                .expect("hold the folder with the right to delete it")
+        }
+        let reason = "another program holds it open without sharing its deletion (a console's current folder, for example)";
+        let (guard, root) = tree(&["a.temp"]);
+        let holder = hold(guard.path());
+        for remove in [false, true] {
+            let result = run(&WindowsBackend, &root, false, remove);
+            assert!(
+                matches!(&result, Err(JetsamError::Io { path, source })
+                    if path == guard.path()
+                        && source.kind() == io::ErrorKind::ResourceBusy
+                        && source.to_string() == reason),
+                "{remove}: {result:?}"
+            );
+        }
+        drop(holder);
+        assert!(root.join("a.temp").exists(), "nothing removed");
+
+        let (_guard, root) = tree(&["sub/", "sub/a.temp"]);
+        let sub = root.join("sub");
+        let taken = std::rc::Rc::new(RefCell::new(None));
+        let keep = std::rc::Rc::clone(&taken);
+        let held = Faulty::new(WindowsBackend).on(move |op, name| {
+            if op == Op::OpenDirAt && name == "sub" && keep.borrow().is_none() {
+                *keep.borrow_mut() = Some(hold(&sub));
+            }
+            None
+        });
+        let result = run(&held, &root, true, true);
+        assert!(
+            matches!(&result, Err(JetsamError::Io { path, source })
+                if path == &root.join("sub")
+                    && source.kind() == io::ErrorKind::ResourceBusy
+                    && source.to_string() == reason),
+            "{result:?}"
+        );
+        drop(taken);
+        assert!(root.join("sub").join("a.temp").exists(), "nothing removed");
+    }
+
     /// A directory held open by another program without sharing its
-    /// deletion cannot be removed (a sharing violation), and the check
-    /// predicts it; this backend's own handles share deletion, so the
-    /// directory goes while one is open. Junctions are never entered.
+    /// deletion cannot be removed (a sharing violation, after the brief
+    /// retry), and the check predicts it. This backend's own folder handles
+    /// share no deletion either (they pin the folder): while one is open,
+    /// the folder can be neither moved nor removed, not even by this
+    /// backend, which gives its handle up before each removal; once it is
+    /// given up, the folder goes. Junctions are never entered.
     #[test]
     fn directory_handles_and_their_sharing() {
         let (guard, root) = tree(&["sub/"]);
@@ -2764,17 +3372,25 @@ mod windows {
         let ours = backend
             .open_dir_at(&dir, OsStr::new("sub"))
             .expect("open sub as this backend does");
+        let moved = fs::rename(root.join("sub"), root.join("away")).expect_err("pinned");
+        assert!(matches!(moved.raw_os_error(), Some(32 | 5)), "{moved}");
+        let pinned = backend
+            .rmdir_at(&dir, OsStr::new("sub"), Identity::UNKNOWN)
+            .expect_err("pinned by this backend's own handle");
+        assert_eq!(pinned.raw_os_error(), Some(32), "{pinned}");
+        drop(ours);
         backend
             .rmdir_at(&dir, OsStr::new("sub"), Identity::UNKNOWN)
-            .expect("removed while this backend's handle is open");
-        drop(ours);
+            .expect("removed once the handle is given up");
         assert!(!root.join("sub").exists());
     }
 
     /// Findings RA7 and RS2: a junk file that another program holds open
     /// without sharing its deletion, and a folder that is a console's
     /// current folder, are refused by the check, with their own reason,
-    /// before anything is removed.
+    /// before anything is removed. The check's open is tried again for about
+    /// 100 milliseconds first (five pauses of 20 milliseconds), in case the
+    /// holder steps aside: so a refusal takes that long at least.
     #[test]
     fn entries_held_without_shared_deletion_are_refused_beforehand() {
         let reason = "another program holds it open without sharing its deletion (a console's current folder, for example)";
@@ -2785,13 +3401,19 @@ mod windows {
             .open(root.join("b.temp"))
             .expect("hold b.temp");
         for remove in [false, true] {
+            let started = std::time::Instant::now();
             let result = run(&WindowsBackend, &root, false, remove);
+            let waited = started.elapsed();
             assert!(
                 matches!(&result, Err(JetsamError::Io { path, source })
                     if path == &root.join("b.temp")
                         && source.kind() == io::ErrorKind::ResourceBusy
                         && source.to_string() == reason),
                 "{remove}: {result:?}"
+            );
+            assert!(
+                waited >= std::time::Duration::from_millis(100),
+                "{remove}: refused after {waited:?}, without the retry"
             );
         }
         drop(held);
@@ -3002,11 +3624,11 @@ mod windows {
     }
 
     /// Finding RA3: a listing is that of the directory the handle holds,
-    /// never of a path: after the directory is renamed and a decoy is put
-    /// where it was (so that any path rebuilt from before names the decoy),
-    /// it lists the folder's own entries. (NTFS refuses to rename the folder
-    /// above while a handle to one inside it is open.) The path read back
-    /// from the handle is absolute, and names where the folder is now.
+    /// never of a path. Before folders were pinned, the test renamed the
+    /// folder and put a decoy where it was; now the folder held cannot be
+    /// renamed at all (a sharing violation, or access denied), nor can the
+    /// folder above it, and the listing is the folder's own. The path read
+    /// back from the handle is absolute, and names where the folder is.
     #[test]
     fn listings_follow_the_handle_never_a_path() {
         let guard = tempfile::tempdir().expect("a temporary directory");
@@ -3017,9 +3639,14 @@ mod windows {
         let child = WindowsBackend
             .open_dir_at(&dir, OsStr::new("dir"))
             .expect("open dir");
-        fs::rename(parent.join("dir"), parent.join("renamed")).expect("rename it");
-        fs::create_dir_all(parent.join("dir")).expect("a decoy where it was");
-        fs::write(parent.join("dir").join("decoy.txt"), b"").expect("a decoy file");
+        for (from, to) in [("parent/dir", "parent/renamed"), ("parent", "renamed")] {
+            let refused =
+                fs::rename(guard.path().join(from), guard.path().join(to)).expect_err("pinned");
+            assert!(
+                matches!(refused.raw_os_error(), Some(32 | 5)),
+                "{from}: {refused}"
+            );
+        }
         assert_eq!(
             WindowsBackend.list(&child).expect("listed"),
             vec![OsString::from("own.temp")]
@@ -3027,7 +3654,7 @@ mod windows {
         let opened = WindowsBackend.dir_path(&child).expect("a path");
         assert!(opened.is_absolute(), "{}", opened.display());
         assert!(
-            opened.ends_with(Path::new("parent").join("renamed")),
+            opened.ends_with(Path::new("parent").join("dir")),
             "{}",
             opened.display()
         );
@@ -3180,15 +3807,27 @@ mod windows {
         );
         assert!(!root.exists());
         drop(guard);
-        for (op, name, nth) in MOMENTS {
+        for (op, name, nth, held) in MOMENTS {
             let (_guard, root, victim) = attack_tree();
             let shared = through_loopback(&root).expect("reached before");
-            let attacked = Faulty::new(WindowsBackend).on(swap_at(op, name, nth, &root, &victim));
+            let (hook, swap) = swap_at(op, name, nth, &root, &victim);
+            let attacked = Faulty::new(WindowsBackend).on(hook);
             let result = run(&attacked, &shared, false, true);
             assert!(
                 victim_intact(&victim),
                 "{op:?} {name:?} #{nth}: files outside the tree were deleted over SMB ({result:?})"
             );
+            // The server holds the folder for the walk with the walk's own
+            // sharing, so the pin holds through the share too.
+            if held {
+                assert!(
+                    refused_by_the_pin(swap.get(), &result),
+                    "{op:?} {name:?} #{nth}: {:?} {result:?}",
+                    swap.get()
+                );
+                continue;
+            }
+            assert_eq!(swap.get(), Swap::Staged, "{op:?} {name:?} #{nth}");
             assert!(
                 result.is_err(),
                 "{op:?} {name:?} #{nth}: the removal went through the junction"

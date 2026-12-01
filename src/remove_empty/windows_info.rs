@@ -62,6 +62,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::time::Duration;
 
 use super::backend::{Identity, MOVED, Meta};
 use crate::is_junk::{FileKind, windows_kind};
@@ -110,7 +111,10 @@ pub(crate) const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHAR
 /// stands for it: reading and writing, but **not deletion**, so that while
 /// the handle is held nobody can rename the object out of its place or
 /// delete it (finding RA4 of the review of the Windows engines), and the
-/// object deleted is the one examined through that very handle.
+/// object deleted is the one examined through that very handle. It is also
+/// the sharing of every folder the walk holds (the parent of the target,
+/// the target and every folder entered), which pins each where it is: no
+/// other program can rename, move or delete it while it is held.
 pub(crate) const SHARE_KEEP: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
 
 // --- Options of NtOpenFile (ntifs.h) and attributes of the name ---------------
@@ -121,6 +125,13 @@ pub(crate) const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 pub(crate) const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
 /// `FILE_NON_DIRECTORY_FILE`: the object must not be a directory.
 pub(crate) const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+/// `FILE_COMPLETE_IF_OPLOCKED`: an open that breaks another program's
+/// opportunistic lock completes at once (`STATUS_OPLOCK_BREAK_IN_PROGRESS`,
+/// a success) rather than waiting, for as long as that program pleases, for
+/// it to acknowledge the break (finding RS3 of the review of the Windows
+/// engines). Passed on every open that asks for `DELETE` (see
+/// [`open_options`]).
+pub(crate) const FILE_COMPLETE_IF_OPLOCKED: u32 = 0x0000_0100;
 /// `FILE_OPEN_REPARSE_POINT`: a reparse point is opened itself, never
 /// followed or recalled.
 pub(crate) const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -263,6 +274,20 @@ const LISTING_CLASSES: [(i32, i32, Shape); 2] = [
 /// The longest name, in UTF-16 units, that a `UNICODE_STRING` can count
 /// (its length is a 16-bit count of bytes).
 pub(crate) const MAX_NAME_UNITS: usize = 0x7FFF;
+// The size in bytes of the longest name [`single_name`] accepts fits the
+// 16-bit count of a `UNICODE_STRING`: so the count of every [`SingleName`]
+// is its whole size, and no name can ever reach the system shortened.
+const _: () = assert!(MAX_NAME_UNITS * 2 <= u16::MAX as usize);
+
+// --- Opens refused because another program holds the object ------------------
+
+/// How many further attempts an open that asks for `DELETE` makes after it
+/// was refused with a sharing or a lock violation (see [`retrying`]).
+pub(crate) const HELD_OPEN_RETRIES: usize = 5;
+/// How long an open that asks for `DELETE` waits before each further
+/// attempt (see [`retrying`]): with [`HELD_OPEN_RETRIES`], about 100
+/// milliseconds in all.
+pub(crate) const HELD_OPEN_PAUSE: Duration = Duration::from_millis(20);
 
 // --- Error codes (winerror.h) and statuses (ntstatus.h) -------------------------
 
@@ -339,6 +364,13 @@ impl Failure {
         UNSUPPORTED.contains(&self.code)
     }
 
+    /// Whether another program holds the object open in a way that forbids
+    /// the access asked for: a sharing violation, or a lock violation
+    /// (`STATUS_FILE_LOCK_CONFLICT`, `STATUS_LOCK_NOT_GRANTED`).
+    pub(crate) const fn held_open(self) -> bool {
+        self.code == ERROR_SHARING_VIOLATION || self.code == ERROR_LOCK_VIOLATION
+    }
+
     /// The error that the walk is told of.
     ///
     /// Three statuses keep a meaning that their Windows error code
@@ -389,50 +421,178 @@ pub(crate) fn in_use(error: &io::Error) -> bool {
 pub(crate) fn deletion_check(opened: io::Result<()>) -> io::Result<()> {
     match opened {
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Err(error),
-        Err(error) if in_use(&error) => Err(io::Error::new(io::ErrorKind::ResourceBusy, error)),
+        Err(error) if in_use(&error) => Err(busy(error)),
         _ => Ok(()),
+    }
+}
+
+/// The error of an open refused because another program holds the object
+/// (see [`in_use`]), as the walk understands it: `ResourceBusy`, which it
+/// reports with its own reason, wrapping the system's error.
+fn busy(error: io::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::ResourceBusy, error)
+}
+
+/// The result of an open of a folder that the walk will hold (`opened`): a
+/// sharing or lock violation is `ResourceBusy`, anything else is as it came.
+///
+/// Every folder the walk holds is opened sharing reading and writing but
+/// not deletion, which pins it where it is (see [`SHARE_KEEP`]). Such an
+/// open fails with a sharing violation where another program already holds
+/// the folder with the right to delete it (or shares no reading or writing
+/// with the walk's listing): a refusal that another program's handle
+/// causes, as `check_deletable` predicts it for an entry, which the walk
+/// reports with the same reason.
+pub(crate) fn pinned<T>(opened: io::Result<T>) -> io::Result<T> {
+    opened.map_err(|error| if in_use(&error) { busy(error) } else { error })
+}
+
+/// The open options of an open with the access `access`: `options`, with
+/// [`FILE_COMPLETE_IF_OPLOCKED`] wherever the access asks for `DELETE` (the
+/// check's open and the deletion's own). An open for attributes alone, or
+/// for listing, breaks no oplock that it could wait for, and is left as it
+/// is.
+pub(crate) const fn open_options(access: u32, options: u32) -> u32 {
+    if access & DELETE == 0 {
+        options
+    } else {
+        options | FILE_COMPLETE_IF_OPLOCKED
+    }
+}
+
+/// Opens through `open`, which asks the system once, retrying an open that
+/// asks for `DELETE` (`access`) as long as another program holds the
+/// object: after a sharing or a lock violation, up to [`HELD_OPEN_RETRIES`]
+/// further attempts, each after `pause` has waited [`HELD_OPEN_PAUSE`]
+/// (about 100 milliseconds in all), after which the refusal stands. Any
+/// other outcome, and every outcome of an open that does not ask for
+/// `DELETE`, is returned at once.
+///
+/// Why: with [`FILE_COMPLETE_IF_OPLOCKED`], an open that breaks the
+/// opportunistic lock of a program that shares no deletion fails at once
+/// with a sharing violation, even when that program would close its handle
+/// a fraction of a millisecond after the break (the search indexer steps
+/// aside exactly so), where the plain open would have waited for it and
+/// succeeded. A short retry gives such a program the time to step aside,
+/// while a program that keeps its handle is refused within about 100
+/// milliseconds, never stalling a removal for as long as it likes. `pause`
+/// is the thread's sleep, a parameter so that the tests do not sleep.
+pub(crate) fn retrying<T>(
+    access: u32,
+    mut open: impl FnMut() -> Result<T, Failure>,
+    mut pause: impl FnMut(Duration),
+) -> Result<T, Failure> {
+    let retries = if access & DELETE == 0 {
+        0
+    } else {
+        HELD_OPEN_RETRIES
+    };
+    let mut attempt = 0;
+    loop {
+        match open() {
+            Err(failure) if failure.held_open() && attempt < retries => {
+                pause(HELD_OPEN_PAUSE);
+                attempt += 1;
+            }
+            outcome => return outcome,
+        }
     }
 }
 
 // --- Names ------------------------------------------------------------------------
 
+/// A name that [`single_name`] has checked: one name, which an open relative
+/// to a directory resolves inside that directory and nowhere else, with its
+/// size in bytes, as the 16-bit length of a `UNICODE_STRING` counts it.
+///
+/// Only `single_name` makes one (its fields are private to this module), so
+/// a name that the system's count could not hold can never reach the
+/// system: the open is given exactly the size of the name, computed once,
+/// never a shortened one that would open another, shorter name (the
+/// assertion beside [`MAX_NAME_UNITS`] proves that the longest name it
+/// accepts fits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SingleName<'a> {
+    /// The UTF-16 units of the name, exactly.
+    units: &'a [u16],
+    /// The size of the name in bytes: twice the number of its units.
+    bytes: u16,
+}
+
+impl<'a> SingleName<'a> {
+    /// The UTF-16 units of the name, exactly as they were checked.
+    pub(crate) const fn units(self) -> &'a [u16] {
+        self.units
+    }
+
+    /// The size of the name in bytes, which the `Length` and the
+    /// `MaximumLength` of a `UNICODE_STRING` count.
+    pub(crate) const fn bytes(self) -> u16 {
+        self.bytes
+    }
+}
+
 /// Checks that `name` (UTF-16 units, exactly as the listing returned them,
 /// unpaired surrogates included) is a single name that an open relative to
-/// a directory resolves inside that directory and nowhere else.
+/// a directory resolves inside that directory and nowhere else, and returns
+/// it with its size (see [`SingleName`]).
 ///
 /// Refused, as invalid input: the empty name, `.` and `..`, any name holding
 /// a separator (`\` or `/`), a colon (which would name a data stream of
 /// another entry) or a NUL character, and a name too long to be counted in a
-/// `UNICODE_STRING`. The names a directory's own listing returns never hold
-/// any of these. Device names of DOS (`CON`, `aux.temp`) are ordinary names
-/// here: an open relative to a directory handle knows no DOS devices.
-pub(crate) fn single_name(name: &[u16]) -> io::Result<()> {
+/// `UNICODE_STRING` (more than [`MAX_NAME_UNITS`] units). The names a
+/// directory's own listing returns never hold any of these. Device names of
+/// DOS (`CON`, `aux.temp`) are ordinary names here: an open relative to a
+/// directory handle knows no DOS devices.
+pub(crate) fn single_name(name: &[u16]) -> io::Result<SingleName<'_>> {
     /// The UTF-16 code of `.`.
     const DOT: u16 = 0x2E;
     /// The UTF-16 codes that may not appear in a single component: NUL, `\`,
     /// `/` and `:`.
     const FORBIDDEN: [u16; 4] = [0, 0x5C, 0x2F, 0x3A];
-    if name.is_empty()
-        || name.len() > MAX_NAME_UNITS
-        || matches!(name, [DOT] | [DOT, DOT])
-        || name.iter().any(|unit| FORBIDDEN.contains(unit))
-    {
-        return Err(io::Error::new(
+    // The size in bytes, computed once, from a length that is first held
+    // to MAX_NAME_UNITS: nothing for a longer name, so no size is ever
+    // shortened to fit (the assertion beside MAX_NAME_UNITS shows that the
+    // doubling of a length so held cannot overflow either).
+    let bytes = u16::try_from(name.len())
+        .ok()
+        .filter(|units| usize::from(*units) <= MAX_NAME_UNITS)
+        .and_then(|units| units.checked_mul(2));
+    match bytes {
+        Some(bytes)
+            if !name.is_empty()
+                && !matches!(name, [DOT] | [DOT, DOT])
+                && !name.iter().any(|unit| FORBIDDEN.contains(unit)) =>
+        {
+            Ok(SingleName { units: name, bytes })
+        }
+        _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "not a single name: it is empty, \".\" or \"..\", or it holds a separator, a colon or a NUL character, or it is too long",
-        ));
+        )),
     }
-    Ok(())
 }
 
 // --- Structures ---------------------------------------------------------------------
 
-/// The error for an answer of the system that cannot be read: a structure
-/// or a chain of entries that runs past the bytes returned.
-fn malformed() -> io::Error {
+/// What a fixed structure that the system returned describes, in the error
+/// for one that cannot be read: the system fills each of them whole, so
+/// none ever comes back short, and the error is never seen in practice.
+const INFORMATION: &str = "information";
+/// What a directory listing is, in the error for one that cannot be read
+/// (the same words as the Python package's).
+const LISTING: &str = "a directory listing";
+/// What a list of streams is, in the error for one that cannot be read (the
+/// same words as the Python package's).
+const STREAMS: &str = "a list of streams";
+
+/// The error for an answer of the system that cannot be read (`what` it
+/// describes: see [`INFORMATION`], [`LISTING`] and [`STREAMS`]): a
+/// structure or a chain of entries that runs past the bytes returned.
+fn malformed(what: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        "the system returned information that cannot be read",
+        format!("the system returned {what} that cannot be read"),
     )
 }
 
@@ -441,65 +601,70 @@ fn bytes_at<const N: usize>(raw: &[u8], offset: usize) -> Option<[u8; N]> {
     raw.get(offset..offset.checked_add(N)?)?.try_into().ok()
 }
 
-/// The little-endian `u32` of `raw` at `offset`.
-fn u32_at(raw: &[u8], offset: usize) -> io::Result<u32> {
+/// The little-endian `u32` of `raw` (an answer describing `what`) at
+/// `offset`.
+fn u32_at(raw: &[u8], offset: usize, what: &str) -> io::Result<u32> {
     bytes_at(raw, offset)
         .map(u32::from_le_bytes)
-        .ok_or_else(malformed)
+        .ok_or_else(|| malformed(what))
 }
 
-/// The little-endian `u64` of `raw` at `offset`.
-fn u64_at(raw: &[u8], offset: usize) -> io::Result<u64> {
+/// The little-endian `u64` of `raw` (an answer describing `what`) at
+/// `offset`.
+fn u64_at(raw: &[u8], offset: usize, what: &str) -> io::Result<u64> {
     bytes_at(raw, offset)
         .map(u64::from_le_bytes)
-        .ok_or_else(malformed)
+        .ok_or_else(|| malformed(what))
 }
 
-/// The little-endian `u128` of `raw` at `offset`.
+/// The little-endian `u128` of `raw` (a fixed structure) at `offset`.
 fn u128_at(raw: &[u8], offset: usize) -> io::Result<u128> {
     bytes_at(raw, offset)
         .map(u128::from_le_bytes)
-        .ok_or_else(malformed)
+        .ok_or_else(|| malformed(INFORMATION))
 }
 
 /// The attributes and the reparse tag of a `FILE_ATTRIBUTE_TAG_INFO`.
 pub(crate) fn attribute_tag(raw: &[u8]) -> io::Result<(u32, u32)> {
-    Ok((u32_at(raw, 0)?, u32_at(raw, 4)?))
+    Ok((u32_at(raw, 0, INFORMATION)?, u32_at(raw, 4, INFORMATION)?))
 }
 
 /// The identity in a `FILE_ID_INFO`: the 64-bit volume serial number and
 /// the 128-bit file identifier.
 pub(crate) fn id_info(raw: &[u8]) -> io::Result<(u64, u128)> {
-    Ok((u64_at(raw, 0)?, u128_at(raw, 8)?))
+    Ok((u64_at(raw, 0, INFORMATION)?, u128_at(raw, 8)?))
 }
 
 /// The identity in a `BY_HANDLE_FILE_INFORMATION`: the 32-bit volume serial
 /// number (at offset 28) and the 64-bit file index (high part at 44, low
 /// part at 48), widened.
 pub(crate) fn by_handle(raw: &[u8]) -> io::Result<(u64, u128)> {
-    let serial = u32_at(raw, 28)?;
-    let index = (u64::from(u32_at(raw, 44)?) << 32) | u64::from(u32_at(raw, 48)?);
+    let serial = u32_at(raw, 28, INFORMATION)?;
+    let index =
+        (u64::from(u32_at(raw, 44, INFORMATION)?) << 32) | u64::from(u32_at(raw, 48, INFORMATION)?);
     Ok((u64::from(serial), u128::from(index)))
 }
 
 /// Whether a `FILE_STANDARD_INFO` says that a deletion is pending (the
 /// `DeletePending` byte at offset 20).
 pub(crate) fn delete_pending(raw: &[u8]) -> io::Result<bool> {
-    let [pending] = bytes_at::<1>(raw, 20).ok_or_else(malformed)?;
+    let [pending] = bytes_at::<1>(raw, 20).ok_or_else(|| malformed(INFORMATION))?;
     Ok(pending != 0)
 }
 
-/// The names of a chain of entries, each with the offset of its entry:
-/// each entry holds the offset of the next (0 ending the chain) at its
-/// start, the length of its name in bytes at `length_offset`, and the name,
-/// UTF-16, at `name_offset`. Each name is kept as its UTF-16 units, exactly
-/// (an unpaired surrogate stays as it is, so that the name opens the same
-/// entry again). An empty buffer holds no entry; a chain or a name that runs
-/// past the buffer, or a name of an odd number of bytes, is an error.
+/// The names of a chain of entries (an answer describing `what`), each
+/// with the offset of its entry: each entry holds the offset of the next (0
+/// ending the chain) at its start, the length of its name in bytes at
+/// `length_offset`, and the name, UTF-16, at `name_offset`. Each name is
+/// kept as its UTF-16 units, exactly (an unpaired surrogate stays as it is,
+/// so that the name opens the same entry again). An empty buffer holds no
+/// entry; a chain or a name that runs past the buffer, or a name of an odd
+/// number of bytes, is an error.
 fn chain(
     raw: &[u8],
     length_offset: usize,
     name_offset: usize,
+    what: &str,
 ) -> io::Result<Vec<(usize, Vec<u16>)>> {
     let mut names = Vec::new();
     if raw.is_empty() {
@@ -507,13 +672,17 @@ fn chain(
     }
     let mut offset = 0_usize;
     loop {
-        let following = u32_at(raw, offset)?;
-        let length = widened(u32_at(raw, offset.saturating_add(length_offset))?);
-        let start = offset.checked_add(name_offset).ok_or_else(malformed)?;
-        let bytes = raw
-            .get(start..start.checked_add(length).ok_or_else(malformed)?)
+        let following = u32_at(raw, offset, what)?;
+        let length = widened(u32_at(raw, offset.saturating_add(length_offset), what)?);
+        // An offset past the end of the address space saturates, and lies
+        // past the end of any buffer: the name is then missing, an error,
+        // never a wrap.
+        let start = offset.saturating_add(name_offset);
+        let bytes = start
+            .checked_add(length)
+            .and_then(|end| raw.get(start..end))
             .filter(|bytes| bytes.len() % 2 == 0)
-            .ok_or_else(malformed)?;
+            .ok_or_else(|| malformed(what))?;
         // The length is even (checked above), so the pairs cover the name.
         let name = bytes
             .as_chunks::<2>()
@@ -525,9 +694,9 @@ fn chain(
         if following == 0 {
             return Ok(names);
         }
-        offset = offset
-            .checked_add(widened(following))
-            .ok_or_else(malformed)?;
+        // A next entry past the end of the address space saturates, and the
+        // read of its head then fails: an error, never a wrap.
+        offset = offset.saturating_add(widened(following));
     }
 }
 
@@ -555,12 +724,17 @@ pub(crate) fn directory_entries(raw: &[u8], shape: Shape) -> io::Result<Vec<List
     /// no entries to judge.
     const SELF_AND_PARENT: [&[u16]; 2] = [&[0x2E], &[0x2E, 0x2E]];
     let mut entries = Vec::new();
-    for (offset, name) in chain(raw, DIRECTORY_NAME_LENGTH_OFFSET, shape.name_offset)? {
+    for (offset, name) in chain(
+        raw,
+        DIRECTORY_NAME_LENGTH_OFFSET,
+        shape.name_offset,
+        LISTING,
+    )? {
         if SELF_AND_PARENT.contains(&name.as_slice()) {
             continue;
         }
         let id = match shape.id_offset {
-            Some(at) => Some(u64_at(raw, offset.saturating_add(at))?),
+            Some(at) => Some(u64_at(raw, offset.saturating_add(at), LISTING)?),
             None => None,
         };
         entries.push(Listed { name, id });
@@ -633,7 +807,7 @@ pub(crate) const UNIDENTIFIED: &str = "it lies on a network share that does not 
 /// share every name opened is held to the identifier its directory's own
 /// listing gave it (see [`listed_matches`]).
 pub(crate) fn remote(raw: &[u8]) -> io::Result<bool> {
-    Ok(u32_at(raw, 4)? & FILE_REMOTE_DEVICE != 0)
+    Ok(u32_at(raw, 4, INFORMATION)? & FILE_REMOTE_DEVICE != 0)
 }
 
 /// Refuses a directory on a network share (`remote`) whose listing did not
@@ -753,9 +927,11 @@ pub(crate) fn named_streams(answer: Result<Vec<u8>, Failure>) -> io::Result<bool
     /// The name of the unnamed data stream, `::$DATA`, in UTF-16.
     const UNNAMED: [u16; 7] = [0x3A, 0x3A, 0x24, 0x44, 0x41, 0x54, 0x41];
     match answer {
-        Ok(raw) => Ok(chain(&raw, STREAM_NAME_LENGTH_OFFSET, STREAM_NAME_OFFSET)?
-            .iter()
-            .any(|(_, name)| name.as_slice() != UNNAMED)),
+        Ok(raw) => Ok(
+            chain(&raw, STREAM_NAME_LENGTH_OFFSET, STREAM_NAME_OFFSET, STREAMS)?
+                .iter()
+                .any(|(_, name)| name.as_slice() != UNNAMED),
+        ),
         Err(failure) if failure.code == ERROR_HANDLE_EOF || failure.unsupported() => Ok(false),
         Err(failure) if failure.code == ERROR_MORE_DATA => Ok(true),
         Err(failure) => Err(failure.into_error()),
@@ -946,12 +1122,8 @@ pub(crate) fn verified(
             (FileKind::Directory, FileKind::RegularFile) => {
                 io::Error::new(io::ErrorKind::NotADirectory, "it is not a directory")
             }
-            (FileKind::Directory, _) => io::Error::other(
-                "it is not a plain directory: it is a junction, a link or another reparse point, which is never entered or removed",
-            ),
-            _ => io::Error::other(
-                "it is not a plain file: it is a junction, a link or another reparse point, which is never entered or removed",
-            ),
+            (FileKind::Directory, _) => io::Error::other(NOT_PLAIN_DIRECTORY),
+            _ => io::Error::other(NOT_PLAIN_FILE),
         });
     }
     if examined.identity().differs(expected) {
@@ -960,14 +1132,21 @@ pub(crate) fn verified(
     Ok(())
 }
 
+/// The reason given for an object met where a plain directory is wanted (to
+/// be walked, or deleted) that is a junction, a directory link or another
+/// reparse point (the same words as the Python package's).
+const NOT_PLAIN_DIRECTORY: &str = "it is not a plain directory: it is a junction, a link or another reparse point, which is never entered or removed";
+/// The reason given for an object met where a plain file is wanted (to be
+/// deleted) that is a link or another reparse point (the same words as the
+/// Python package's).
+const NOT_PLAIN_FILE: &str = "it is not a plain file: it is a junction, a link or another reparse point, which is never entered or removed";
+
 /// The error for an object opened as a directory to walk that is not a
 /// plain directory: a junction, a directory link or another reparse point,
-/// none of which is ever entered.
+/// none of which is ever entered (a file never gets this far: the open
+/// itself refuses it, as `FILE_DIRECTORY_FILE` asks).
 pub(crate) fn not_entered() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::NotADirectory,
-        "it is not a plain directory (a file, a junction, a link or another reparse point), and is never entered",
-    )
+    io::Error::new(io::ErrorKind::NotADirectory, NOT_PLAIN_DIRECTORY)
 }
 
 #[cfg(test)]
@@ -1108,8 +1287,122 @@ mod tests {
         }
     }
 
+    /// An open that asks for `DELETE` meets a sharing or lock violation and
+    /// is tried again, up to five more times, each after a pause of 20
+    /// milliseconds; it succeeds as soon as the holder steps aside, and the
+    /// refusal stands once the attempts are spent. Any other failure, and
+    /// every open that does not ask for `DELETE`, is returned at once. The
+    /// pauses are recorded, never slept.
+    #[test]
+    fn opens_for_deletion_wait_briefly_for_their_holders() {
+        assert_eq!(HELD_OPEN_RETRIES, 5);
+        assert_eq!(HELD_OPEN_PAUSE, Duration::from_millis(20));
+        // A holder that steps aside after the third attempt.
+        for (access, code) in [
+            (DELETING_ACCESS, ERROR_SHARING_VIOLATION),
+            (DELETE, ERROR_LOCK_VIOLATION),
+        ] {
+            let (mut attempts, mut pauses) = (0, Vec::new());
+            let opened = retrying(
+                access,
+                || {
+                    attempts += 1;
+                    if attempts < 3 {
+                        Err(failure(code))
+                    } else {
+                        Ok(attempts)
+                    }
+                },
+                |pause| pauses.push(pause),
+            );
+            assert_eq!(opened, Ok(3), "{code}");
+            assert_eq!(pauses, [HELD_OPEN_PAUSE; 2], "{code}");
+        }
+        // A holder that never steps aside: six attempts, five pauses (100
+        // milliseconds in all), and the violation stands.
+        let (mut attempts, mut pauses) = (0, Vec::new());
+        let refused = retrying(
+            DELETING_ACCESS,
+            || -> Result<(), Failure> {
+                attempts += 1;
+                Err(failure(ERROR_SHARING_VIOLATION))
+            },
+            |pause| pauses.push(pause),
+        );
+        assert_eq!(refused, Err(failure(ERROR_SHARING_VIOLATION)));
+        assert_eq!(attempts, HELD_OPEN_RETRIES + 1);
+        assert_eq!(pauses.iter().sum::<Duration>(), Duration::from_millis(100));
+        // Another failure, and any failure of an open that does not ask for
+        // DELETE: at once, no pause.
+        for (access, code) in [
+            (DELETING_ACCESS, 5),
+            (LISTING_ACCESS, ERROR_SHARING_VIOLATION),
+            (EXAMINING_ACCESS, ERROR_LOCK_VIOLATION),
+        ] {
+            // One attempt, so no pause (a pause comes only before a retry).
+            let mut attempts = 0;
+            let outcome = retrying(
+                access,
+                || -> Result<(), Failure> {
+                    attempts += 1;
+                    Err(failure(code))
+                },
+                drop,
+            );
+            assert_eq!(outcome, Err(failure(code)));
+            assert_eq!(attempts, 1, "{access:#x} {code}");
+        }
+        assert!(failure(32).held_open() && failure(33).held_open());
+        assert!(!failure(5).held_open() && !failure(145).held_open());
+    }
+
+    /// Every open that asks for `DELETE` completes at once if it breaks an
+    /// oplock; every other open is left as it is.
+    #[test]
+    fn opens_for_deletion_never_wait_on_oplocks() {
+        for (access, options) in [
+            (DELETING_ACCESS, FILE_NON_DIRECTORY_FILE),
+            (DELETING_ACCESS, FILE_DIRECTORY_FILE),
+            (DELETING_ACCESS, 0),
+        ] {
+            assert_eq!(
+                open_options(access, options),
+                options | FILE_COMPLETE_IF_OPLOCKED
+            );
+        }
+        for (access, options) in [
+            (
+                LISTING_ACCESS,
+                FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            ),
+            (EXAMINING_ACCESS, 0),
+        ] {
+            assert_eq!(open_options(access, options), options);
+        }
+    }
+
+    /// An open of a folder to be held (pinned) that meets another program's
+    /// handle is `ResourceBusy`, wrapping the system's error; anything else
+    /// is as it came.
+    #[test]
+    fn pinned_opens_tell_held_folders_apart() {
+        assert_eq!(pinned(Ok(7)).ok(), Some(7));
+        for code in [32, 33] {
+            let busy = pinned::<()>(Err(io::Error::from_raw_os_error(code))).expect_err("held");
+            assert_eq!(busy.kind(), io::ErrorKind::ResourceBusy, "{code}");
+            assert!(
+                busy.to_string().contains(&format!("os error {code}")),
+                "{busy}"
+            );
+        }
+        let denied = pinned::<()>(Err(io::Error::from_raw_os_error(5))).expect_err("denied");
+        assert_eq!(denied.raw_os_error(), Some(5));
+    }
+
     /// Only a single name can be opened relative to a directory; device
     /// names, trailing dots and spaces, and unpaired surrogates are names.
+    /// A name that passes carries its exact size in bytes, the longest
+    /// included.
     #[test]
     fn names_must_be_single_components() {
         for refused in ["", ".", "..", "a\\b", "a/b", "a:b", "a:$DATA", "a\0b"] {
@@ -1117,7 +1410,15 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{refused:?}");
         }
         assert!(single_name(&vec![0x61; MAX_NAME_UNITS + 1]).is_err());
-        assert!(single_name(&vec![0x61; MAX_NAME_UNITS]).is_ok());
+        // Far too long for any count: refused, never shortened.
+        assert!(single_name(&vec![0x61; usize::from(u16::MAX) + 7]).is_err());
+        let longest = vec![0x61; MAX_NAME_UNITS];
+        let name = single_name(&longest).expect("the longest name");
+        assert_eq!(name.bytes(), 0xFFFE);
+        assert_eq!(name.units(), longest.as_slice());
+        let short = wide("a.temp");
+        let name = single_name(&short).expect("a name");
+        assert_eq!((name.units(), name.bytes()), (short.as_slice(), 12));
         for accepted in [
             "a.temp",
             "...",
@@ -1205,15 +1506,38 @@ mod tests {
         let mut odd = full.clone();
         odd[60..64].copy_from_slice(&3_u32.to_le_bytes());
         assert!(directory_entries(&odd, FULL_SHAPE).is_err());
-        assert!(chain(&full, 60, usize::MAX).is_err());
+        assert!(chain(&full, 60, usize::MAX, LISTING).is_err());
         let mut endless = full.clone();
         endless[60..64].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(chain(&endless, 60, 68).is_err());
+        assert!(chain(&endless, 60, 68, LISTING).is_err());
         let late_id = Shape {
             name_offset: FULL_NAME_OFFSET,
             id_offset: Some(4096),
         };
         assert!(directory_entries(&full, late_id).is_err());
+    }
+
+    /// An answer that cannot be read says what it was, in the words of the
+    /// Python package: a directory listing, a list of streams, or (a fixed
+    /// structure) information.
+    #[test]
+    fn unreadable_answers_say_what_they_were() {
+        let message = |error: io::Error| {
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            error.to_string()
+        };
+        assert_eq!(
+            message(directory_entries(&[1, 2, 3], FULL_SHAPE).expect_err("a listing")),
+            "the system returned a directory listing that cannot be read"
+        );
+        assert_eq!(
+            message(named_streams(Ok(vec![0; 3])).expect_err("streams")),
+            "the system returned a list of streams that cannot be read"
+        );
+        assert_eq!(
+            message(attribute_tag(&[0; 7]).expect_err("a structure")),
+            "the system returned information that cannot be read"
+        );
     }
 
     /// A chain whose next offset would overflow the address space is an
@@ -1224,9 +1548,9 @@ mod tests {
         raw.resize(32, 0);
         // The first entry is read; the offset of the next overflows only on
         // 32-bit targets, and runs past the buffer everywhere.
-        assert!(chain(&raw, 4, 24).is_err());
-        assert!(u32_at(&raw, usize::MAX).is_err());
-        assert!(u64_at(&raw, usize::MAX).is_err());
+        assert!(chain(&raw, 4, 24, STREAMS).is_err());
+        assert!(u32_at(&raw, usize::MAX, INFORMATION).is_err());
+        assert!(u64_at(&raw, usize::MAX, INFORMATION).is_err());
     }
 
     /// A listing restarts, continues to the end, and falls back to the
@@ -1685,10 +2009,18 @@ mod tests {
         );
         let plain_file =
             verified(&junction, FileKind::RegularFile, Identity::UNKNOWN).expect_err("a link");
-        assert!(
-            plain_file.to_string().contains("plain file"),
-            "{plain_file}"
+        assert_eq!(
+            plain_file.to_string(),
+            "it is not a plain file: it is a junction, a link or another reparse point, which is never entered or removed"
         );
-        assert_eq!(not_entered().kind(), io::ErrorKind::NotADirectory);
+        // A folder that is not plain, met to be walked, is refused in the
+        // words of its deletion's refusal (and of the Python package).
+        let entered = not_entered();
+        assert_eq!(entered.kind(), io::ErrorKind::NotADirectory);
+        assert_eq!(entered.to_string(), plain_directory.to_string());
+        assert_eq!(
+            entered.to_string(),
+            "it is not a plain directory: it is a junction, a link or another reparse point, which is never entered or removed"
+        );
     }
 }

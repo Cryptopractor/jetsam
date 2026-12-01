@@ -98,7 +98,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::core::BOOL;
 
-use super::super::windows_info::{self as info, Failure};
+use super::super::windows_info::{self as info, Failure, SingleName};
 
 /// The size of an `OBJECT_ATTRIBUTES`, as its `Length` field states it.
 #[allow(
@@ -172,26 +172,28 @@ fn capacity(words: &[u64]) -> u32 {
     u32::try_from(size_of_val(words)).unwrap_or(u32::MAX)
 }
 
-/// Opens `name` (UTF-16 units, one name, checked by the caller) relative to
-/// the directory `root`, with `access`, the sharing `share` and the open
-/// options `options`; the name is matched without regard to case, as
-/// `CreateFileW` matches it.
+/// Opens `name` (one name, checked by `windows_info::single_name`, which
+/// alone makes a [`SingleName`]) relative to the directory `root`, with
+/// `access`, the sharing `share` and the open options `options`; the name
+/// is matched without regard to case, as `CreateFileW` matches it.
 pub(super) fn open_relative(
     root: BorrowedHandle<'_>,
-    name: &[u16],
+    name: SingleName<'_>,
     access: u32,
     share: u32,
     options: u32,
 ) -> Result<OwnedHandle, Failure> {
-    // The length is counted in bytes in a 16-bit field; the caller's check
-    // of the name keeps it at 0x7FFF units, so this never fails.
-    let length = u16::try_from(size_of_val(name)).unwrap_or(u16::MAX);
+    // The length is counted in bytes in a 16-bit field: SingleName holds
+    // the exact size of the name, computed once by single_name from a name
+    // short enough for the count to hold whole (a compile-time assertion in
+    // windows_info proves it), so the name passed is never shortened.
+    let units = name.units();
     let object_name = UNICODE_STRING {
-        Length: length,
-        MaximumLength: length,
+        Length: name.bytes(),
+        MaximumLength: name.bytes(),
         // NtOpenFile never writes through the name; the pointer is mutable
         // only because the structure's field is.
-        Buffer: name.as_ptr().cast_mut(),
+        Buffer: units.as_ptr().cast_mut(),
     };
     let attributes = OBJECT_ATTRIBUTES {
         Length: OBJECT_ATTRIBUTES_SIZE,
@@ -206,11 +208,11 @@ pub(super) fn open_relative(
     // SAFETY: every pointer passed is to a local of this frame, alive until
     // the call returns: `opened` and `status_block`, which the call writes
     // (one handle, one IO_STATUS_BLOCK), and `attributes`, which it reads,
-    // as it reads `object_name` through it and the `length` bytes of `name`
-    // through that (a borrowed slice of at least `length` bytes, since
-    // `length` is its size, or less). `root` is a borrowed handle, so it
-    // stays open for the call. The call is synchronous: nothing is written
-    // after it returns.
+    // as it reads `object_name` through it and the `name.bytes()` bytes of
+    // `units` through that (a borrowed slice of exactly that many bytes,
+    // since SingleName's size is the slice's own, computed by single_name).
+    // `root` is a borrowed handle, so it stays open for the call. The call
+    // is synchronous: nothing is written after it returns.
     let status = unsafe {
         NtOpenFile(
             &raw mut opened,
@@ -380,6 +382,7 @@ const _: () = {
     assert!(info::FILE_DIRECTORY_FILE == nt::FILE_DIRECTORY_FILE);
     assert!(info::FILE_SYNCHRONOUS_IO_NONALERT == nt::FILE_SYNCHRONOUS_IO_NONALERT);
     assert!(info::FILE_NON_DIRECTORY_FILE == nt::FILE_NON_DIRECTORY_FILE);
+    assert!(info::FILE_COMPLETE_IF_OPLOCKED == nt::FILE_COMPLETE_IF_OPLOCKED);
     assert!(info::FILE_OPEN_REPARSE_POINT == nt::FILE_OPEN_REPARSE_POINT);
     assert!(info::OBJ_CASE_INSENSITIVE == foundation::OBJ_CASE_INSENSITIVE);
     assert!(info::FILE_FLAG_BACKUP_SEMANTICS == fs::FILE_FLAG_BACKUP_SEMANTICS);

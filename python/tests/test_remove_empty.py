@@ -40,7 +40,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -90,6 +90,16 @@ from junk_cleaner._remove_empty import (
 
 POSIX = os.name == "posix"
 
+#: The words of the refusal of a folder that left its place, or was
+#: replaced, during a removal (the same as the Rust crate's).
+MOVED = "it was moved or replaced while it was being removed"
+#: The words of the refusal that another program's handle causes (the same
+#: as the Rust crate's).
+HELD_OPEN = (
+    "another program holds it open without sharing its deletion "
+    "(a console's current folder, for example)"
+)
+
 #: Whether this process runs as the superuser (never on Windows, which has no
 #: user numbers). A test of sys.platform, which mypy follows: checking as
 #: Windows, it does not look at os.geteuid, which Windows lacks.
@@ -103,20 +113,73 @@ if sys.platform == "win32":
 else:
     ST_RDONLY = os.ST_RDONLY
 WINDOWS = sys.platform == "win32"
+
+
+class PinnedPathBackend(PathBackend):
+    """The path backend, claiming to pin its folders (see :class:`PinnedFdBackend`)."""
+
+    def pins_folders(self) -> bool:
+        """Claim to pin: the walk then looks at no chain, and nothing pins anything."""
+        return True
+
+
+class PinnedFdBackend(FdBackend):  # pragma: not windows
+    """The descriptor backend, claiming to pin its folders.
+
+    The walk keeps the folders it works in where it found them in one of
+    two ways, by what its backend can do: a backend that pins its folders
+    needs no look at the chain of folders, and any other has the walk look
+    at the chain before every deletion, relisting and removal. Each
+    platform's own backends have one of the two (POSIX and the path backend
+    look, Windows pins), so these subclasses run every scenario through the
+    other one too, on every platform, as the Rust crate's ``Claiming``
+    does: claiming to pin on POSIX and with paths (where the walk then looks
+    at nothing, and nothing pins: the scenarios in which a folder moves are
+    run without them), and claiming not to on Windows (where the walk looks,
+    while the backend pins anyway).
+    """
+
+    def pins_folders(self) -> bool:
+        """Claim to pin: the walk then looks at no chain, and nothing pins anything."""
+        return True
+
+
 #: Every backend of this platform: the path backend everywhere, and the
-#: handle-based backend of POSIX systems (descriptors) or of Windows.
-BACKENDS: list[Any] = [PathBackend(), *([FdBackend()] if _remove_empty._USE_FD else [])]
+#: handle-based backend of POSIX systems (descriptors) or of Windows, each as
+#: it is and claiming the other way of keeping its folders in place.
+BACKENDS: list[Any] = [
+    PathBackend(),
+    PinnedPathBackend(),
+    *([FdBackend(), PinnedFdBackend()] if _remove_empty._USE_FD else []),
+]
+#: The backends of this platform that do not pin their folders, as they are:
+#: on them a folder can be moved while the walk holds it, as the scenarios
+#: of finding RA2 do (on Windows the folders are pinned, and cannot be).
+UNPINNED: list[Any] = [PathBackend(), *([FdBackend()] if _remove_empty._USE_FD else [])]
 if sys.platform == "win32":
     from junk_cleaner._windows import WindowsBackend, native
 
-    BACKENDS.append(WindowsBackend(native()))
+    class UnpinnedWindowsBackend(WindowsBackend):
+        """The Windows backend, claiming not to pin its folders (see :class:`PinnedFdBackend`)."""
+
+        def pins_folders(self) -> bool:
+            """Claim not to pin: the walk then looks at the chain, while the folders are pinned."""
+            return False
+
+    BACKENDS.extend([WindowsBackend(native()), UnpinnedWindowsBackend(native())])
 #: A device number no real file system has, for staged mount points.
 ELSEWHERE = 2**63
 
 
 @pytest.fixture(params=BACKENDS, ids=lambda backend: type(backend).__name__)
 def backend(request: pytest.FixtureRequest) -> Any:
-    """Each backend in turn."""
+    """Each backend in turn, each as it is and claiming the other way of keeping folders."""
+    return request.param
+
+
+@pytest.fixture(params=UNPINNED, ids=lambda backend: type(backend).__name__)
+def unpinned(request: pytest.FixtureRequest) -> Any:
+    """Each backend in turn that does not pin its folders, as it is."""
     return request.param
 
 
@@ -261,16 +324,14 @@ class Faulty:
         self._before("list", "")
         return self.inner.list(directory)  # type: ignore[no-any-return]
 
-    def unlink_at(
-        self,
-        directory: Any,
-        name: str,
-        expected: Meta | None = None,
-        confirm: Callable[[], None] | None = None,
-    ) -> None:
+    def pins_folders(self) -> bool:
+        """Whether the wrapped backend pins its folders (or claims to)."""
+        return self.inner.pins_folders()  # type: ignore[no-any-return]
+
+    def unlink_at(self, directory: Any, name: str, expected: Meta | None = None) -> None:
         """Remove a file, once the hook has run."""
         self._before("unlink", name)
-        self.inner.unlink_at(directory, name, expected, confirm)
+        self.inner.unlink_at(directory, name, expected)
 
     def rmdir_at(self, directory: Any, name: str, expected: Meta | None = None) -> None:
         """Remove an empty directory, once the hook has run."""
@@ -1542,8 +1603,8 @@ def test_every_backend_reads_paths_and_streams(backend: Any, tmp_path: Path) -> 
 
     The status of a path follows links and has the identity of what the
     directory opened has; no POSIX directory carries named streams, and the
-    model of Windows is tested on its own. A removal asked of a backend
-    without a confirmation still removes.
+    model of Windows is tested on its own. A removal asked of the backend
+    directly removes.
     """
     root = tree(tmp_path, ["a.temp"])
     directory = backend.open_dir(str(root))
@@ -1559,46 +1620,343 @@ def test_every_backend_reads_paths_and_streams(backend: Any, tmp_path: Path) -> 
     assert not (root / "a.temp").exists()
 
 
+def at_nth(
+    op: str, wanted: str, nth: int, act: Callable[[], None]
+) -> Callable[[str, str], OSError | None]:
+    """A hook that runs ``act`` just before the ``nth`` call (from 1) of ``op`` on ``wanted``."""
+    seen = 0
+
+    def hook(current: str, name: str) -> OSError | None:
+        """Count the calls of the operation, and act before the chosen one."""
+        nonlocal seen
+        if current == op and name == wanted:
+            seen += 1
+            if seen == nth:
+                act()
+        return None
+
+    return hook
+
+
+def stopped_as_moved(error: BaseException) -> bool:
+    """Whether ``error`` (or its cause) stopped a removal as a folder moved or replaced."""
+    cause = error.__cause__ if isinstance(error, IncompleteRemovalError) else error
+    return isinstance(cause, JunkCleanerIOError) and cause.strerror == MOVED
+
+
 @pytest.mark.parametrize("newcomer", [True, False])
 def test_directories_moved_out_are_never_touched_again(
-    backend: Any, tmp_path: Path, newcomer: bool
+    unpinned: Any, tmp_path: Path, newcomer: bool
 ) -> None:
     """A junk folder moved out of the tree mid-removal: nothing in it is touched again (RA2).
 
-    After its first file goes, @eaDir is moved to outside/Project, a folder
-    may take its name, and a document is written into the moved folder.
-    Every backend stops before it deletes anything more in the moved
-    folder: the handle backends find, while they hold the next file, that
-    @eaDir is no longer where it was; the path backend finds the directory
-    it opened replaced. The document, and the junk left in the moved
-    folder, survive.
+    After its first file goes, @eaDir is moved to outside/Project, as its
+    second file is examined in the removal (before the walk's look at the
+    chain that precedes that file's deletion), a folder may take its name,
+    and a document is written into the moved folder. Every backend that does
+    not pin its folders stops before it deletes anything more in the moved
+    folder: the walk's look finds @eaDir no longer where it was (the path
+    backend, examining by path, finds the file gone first). The document,
+    and the junk left in the moved folder, survive. (On Windows the folder
+    cannot be moved at all while the walk holds it: see the Windows tests.)
     """
     root = tree(tmp_path, ["@eaDir/", "@eaDir/f1.jpg", "@eaDir/f2.jpg", "@eaDir/f3.jpg"])
     outside = tmp_path / "outside"
     outside.mkdir()
+
+    def move() -> None:
+        """Move @eaDir away, maybe put a folder in its place, and write into the moved one."""
+        (root / "@eaDir").rename(outside / "Project")
+        if newcomer:
+            (root / "@eaDir").mkdir()
+            (root / "@eaDir" / "newcomer.txt").write_bytes(b"NEWCOMER")
+        (outside / "Project" / "report.docx").write_bytes(b"VICTIM REPORT")
+
+    result: RemoveOutcome | IncompleteRemovalError
+    try:
+        result = _run(
+            Faulty(unpinned, at_nth("stat_at", "f2.jpg", 2, move)), root, False, remove=True
+        )
+    except IncompleteRemovalError as caught:
+        result = caught
+    if isinstance(result, IncompleteRemovalError):
+        assert counts(result.removed) == (0, 1)
+        assert stopped_as_moved(result)
+    else:
+        # The path backend examines by path: the moved folder's files are
+        # gone from its sight, and the folder, once its name is free (or
+        # holds, to a backend that knows no identities, another folder), is
+        # done with; nothing outside the tree is touched.
+        assert isinstance(unpinned, PathBackend), result
+        assert not newcomer or not reports_inodes(unpinned, tmp_path)
+    assert (outside / "Project" / "report.docx").read_bytes() == b"VICTIM REPORT"
+    assert sorted(os.listdir(outside / "Project")) == ["f2.jpg", "f3.jpg", "report.docx"]
+
+
+def test_folders_that_leave_their_place_stop_the_removal(unpinned: Any, tmp_path: Path) -> None:
+    """A folder that leaves its place stops a removal that looks at its chain (RA2).
+
+    As the Rust crate's ``folders_leaving_their_place``: moved away (or
+    replaced) as its first file is examined in the removal, the walk stops
+    at once, that file and the describer staying where they went; gone once
+    its removal was refused as not empty, before it is listed again, the
+    walk stops; and a failure of the look at any level of the chain stops
+    the removal, naming that level.
+    """
+    for replaced in [False, True]:
+        root = tree(tmp_path / f"a{replaced}", ["sub/", "sub/a.temp", "sub/.DS_Store"])
+        away = tmp_path / f"away{replaced}"
+
+        def move(root: Path = root, away: Path = away, replaced: bool = replaced) -> None:
+            """Move sub away, and maybe put another folder under its name."""
+            (root / "sub").rename(away)
+            if replaced:
+                (root / "sub").mkdir()
+
+        with pytest.raises(JunkCleanerError) as caught:
+            _run(Faulty(unpinned, at_nth("stat_at", "a.temp", 2, move)), root, True, remove=True)
+        assert (away / "a.temp").exists()
+        assert (away / ".DS_Store").exists()
+        assert not isinstance(caught.value, IncompleteRemovalError)
+        if not replaced or reports_inodes(unpinned, tmp_path):
+            assert stopped_as_moved(caught.value)
+
+    # Gone once its removal was refused as not empty: the walk stops.
+    root = tree(tmp_path / "b", ["sub/", "sub/a.temp"])
     staged: list[bool] = []
 
-    def move(op: str, name: str) -> OSError | None:
-        """Move @eaDir away just before its second file goes."""
-        if op == "unlink" and name == "f2.jpg" and not staged:
+    def refuse(op: str, name: str) -> OSError | None:
+        """Move sub away just before its removal, and refuse that removal as not empty."""
+        if op == "rmdir" and name == "sub" and not staged:
             staged.append(True)
-            (root / "@eaDir").rename(outside / "Project")
-            if newcomer:
-                (root / "@eaDir").mkdir()
-                (root / "@eaDir" / "newcomer.txt").write_bytes(b"NEWCOMER")
-            (outside / "Project" / "report.docx").write_bytes(b"VICTIM REPORT")
+            (root / "sub").rename(tmp_path / "b-away")
+            return OSError(errno.ENOTEMPTY, "Directory not empty")
+        return None
+
+    with pytest.raises(IncompleteRemovalError) as stopped:
+        _run(Faulty(unpinned, refuse), root, True, remove=True)
+    assert counts(stopped.value.removed) == (0, 1)
+    assert stopped_as_moved(stopped.value)
+    assert (tmp_path / "b-away").is_dir()
+
+    # The look fails, at the target's level or at sub's, as sub's file is
+    # about to go: the first look at "t" after a.temp's deletion is the
+    # chain's; at "sub", the second (the first examines it as an entry).
+    for level, nth in [("t", 1), ("sub", 2)]:
+        root = tree(tmp_path / f"c{level}", ["a.temp", "sub/", "sub/b.temp"])
+        unlinked: list[bool] = []
+        seen = 0
+
+        def fail(
+            op: str,
+            name: str,
+            level: str = level,
+            nth: int = nth,
+            unlinked: list[bool] = unlinked,
+        ) -> OSError | None:
+            """Fail the chosen look at the chain, once a file has gone."""
+            nonlocal seen
+            if op == "unlink":
+                unlinked.append(True)
+            if unlinked and op == "stat_at" and name == level:
+                seen += 1
+                if seen == nth:
+                    return denied()
+            return None
+
+        with pytest.raises(IncompleteRemovalError) as failed:
+            _run(Faulty(unpinned, fail), root, True, remove=True)
+        cause = failed.value.__cause__
+        assert counts(failed.value.removed) == (0, 1)
+        assert isinstance(cause, JunkCleanerIOError)
+        assert cause.errno == errno.EACCES
+        assert cause.filename == str(root if level == "t" else root / level)
+
+
+@pytest.mark.parametrize(
+    ("moment", "replaced"),
+    [
+        (("open_dir_at", "@eaDir", 2), False),
+        (("open_dir_at", "@eaDir", 2), True),
+        (("stat_at", "b.jpg", 2), False),
+    ],
+)
+def test_subfolders_of_moved_folders_are_never_emptied(
+    unpinned: Any, tmp_path: Path, moment: tuple[str, str, int], replaced: bool
+) -> None:
+    """The gap found by the model: a folder moved out before the walk entered its subfolder.
+
+    sub is moved out of the tree (and maybe replaced) just before the walk
+    opens its subfolder @eaDir in the removal, or once the walk is in it, a
+    file gone, as it examines the next; a document is written into the
+    subfolder where it now lies. Looking at the subfolder alone, the walk
+    would empty it there (a junk folder, whose every file is junk); looking
+    at the whole chain, it finds sub gone before it deletes anything there.
+    As the Rust crate's ``subfolders_of_moved_folders``.
+    """
+    root = tree(tmp_path, ["sub/", "sub/@eaDir/", "sub/@eaDir/a.jpg", "sub/@eaDir/b.jpg"])
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    def move() -> None:
+        """Move sub out of the tree, maybe replace it, and write into its subfolder."""
+        (root / "sub").rename(outside / "Project")
+        if replaced:
+            (root / "sub").mkdir()
+        (outside / "Project" / "@eaDir" / "report.docx").write_bytes(b"VICTIM REPORT")
+
+    op, name, nth = moment
+    with suppress(JunkCleanerError):
+        _run(Faulty(unpinned, at_nth(op, name, nth, move)), root, True, remove=True)
+    lies = outside / "Project" / "@eaDir"
+    assert (lies / "report.docx").read_bytes() == b"VICTIM REPORT"
+    assert (lies / "b.jpg").exists(), "the junk where it went stays"
+
+
+def test_chains_are_looked_at_only_where_folders_are_not_pinned(
+    backend: Any, tmp_path: Path
+) -> None:
+    """The looks at the chain, counted in the removal: one per level per deletion and removal.
+
+    Where the backend does not pin its folders: a.temp (one look: t), b.temp
+    and c.temp (two each: t, sub), sub's removal (t, then sub) and t's (t),
+    with sub's examination as an entry. Where it pins: none but that
+    examination. As the Rust crate's ``chain_looks``.
+    """
+    root = tree(tmp_path, ["a.temp", "sub/", "sub/b.temp", "sub/c.temp"])
+    opens = 0
+    looks = {"t": 0, "sub": 0}
+
+    def count(op: str, name: str) -> OSError | None:
+        """Count the looks at t and sub once the removal has begun (t opened again)."""
+        nonlocal opens
+        if op == "open_dir_at" and name == "t":
+            opens += 1
+        if op == "stat_at" and opens == 2 and name in looks:
+            looks[name] += 1
+        return None
+
+    assert counts(_run(Faulty(backend, count), root, True, remove=True)) == (2, 3)
+    expected = {"t": 0, "sub": 1} if backend.pins_folders() else {"t": 5, "sub": 4}
+    assert looks == expected
+
+
+@pytest.mark.parametrize("instead", ["nothing", "folder", "file"])
+def test_refused_folders_are_reopened_as_themselves(
+    backend: Any, tmp_path: Path, instead: str
+) -> None:
+    """A folder whose removal is refused as not empty is opened again, and must be itself.
+
+    Its handle was given up for the removal; what opens under its name must
+    be the folder walked. Gone, replaced by another folder (where identities
+    are known) or by a file, the removal stops, whichever way the backend
+    keeps its folders in place. As the Rust crate's ``reopenings``.
+    """
+    root = tree(tmp_path, ["sub/", "sub/a.temp"])
+    staged: list[bool] = []
+
+    def refuse(op: str, name: str) -> OSError | None:
+        """Move sub away, put something in its place, and refuse its removal as not empty."""
+        if op == "rmdir" and name == "sub" and not staged:
+            staged.append(True)
+            (root / "sub").rename(tmp_path / "away")
+            if instead == "folder":
+                (root / "sub").mkdir()
+            elif instead == "file":
+                (root / "sub").write_bytes(b"")
+            return OSError(errno.ENOTEMPTY, "Directory not empty")
+        return None
+
+    if instead == "folder" and not reports_inodes(backend, tmp_path):
+        with suppress(JunkCleanerError):
+            _run(Faulty(backend, refuse), root, True, remove=True)
+    else:
+        with pytest.raises(IncompleteRemovalError) as caught:
+            _run(Faulty(backend, refuse), root, True, remove=True)
+        assert counts(caught.value.removed) == (0, 1)
+        assert stopped_as_moved(caught.value)
+    assert (tmp_path / "away").is_dir()
+
+
+@pytest.mark.parametrize("op", ["open_dir_at", "stat_dir"])
+def test_refused_folders_that_cannot_be_reopened_stop_the_removal(
+    backend: Any, tmp_path: Path, op: str
+) -> None:
+    """The reopening fails (the third opening of sub), or the status of what opened does."""
+    root = tree(tmp_path, ["sub/", "sub/a.temp"])
+    refused: list[bool] = []
+    opens = 0
+
+    def fail(current: str, name: str) -> OSError | None:
+        """Refuse sub's removal as not empty once, then fail its reopening."""
+        nonlocal opens
+        if current == "open_dir_at" and name == "sub":
+            opens += 1
+        if current == "rmdir" and name == "sub" and not refused:
+            refused.append(True)
+            return OSError(errno.ENOTEMPTY, "Directory not empty")
+        if refused and current == op and (op == "stat_dir" or opens == 3):
+            return denied()
         return None
 
     with pytest.raises(IncompleteRemovalError) as caught:
-        _run(Faulty(backend, move), root, False, remove=True)
-    assert staged
+        _run(Faulty(backend, fail), root, True, remove=True)
+    cause = caught.value.__cause__
     assert counts(caught.value.removed) == (0, 1)
-    assert (outside / "Project" / "report.docx").read_bytes() == b"VICTIM REPORT"
-    assert sorted(os.listdir(outside / "Project")) == ["f2.jpg", "f3.jpg", "report.docx"]
-    if reports_inodes(backend, tmp_path) and not isinstance(backend, PathBackend):
-        assert str(caught.value.__cause__).startswith(
-            "it was moved or replaced while it was being removed"
-        )
+    assert isinstance(cause, JunkCleanerIOError)
+    assert (cause.errno, cause.filename) == (errno.EACCES, str(root / "sub"))
+
+
+@pytest.mark.parametrize(
+    ("op", "name", "nth", "refused", "shown"),
+    [
+        ("open_dir", "", 1, False, ".."),
+        ("open_dir_at", "t", 1, False, ""),
+        ("open_dir_at", "t", 2, False, ""),
+        ("open_dir_at", "sub", 1, False, "sub"),
+        ("open_dir_at", "sub", 3, True, "sub"),
+    ],
+)
+def test_folders_held_by_other_programs_are_in_use(
+    backend: Any, tmp_path: Path, op: str, name: str, nth: int, refused: bool, shown: str
+) -> None:
+    """A folder that cannot be pinned, held by another program, is refused as in use.
+
+    The opening fails with :class:`HeldOpenError` (another program holds the
+    folder with the right to delete it): the refusal another program's
+    handle causes, with its own reason, for the parent of the target, the
+    target in either phase, a subfolder, and a folder opened again after its
+    removal was refused (then after something was removed). As the Rust
+    crate's ``folders_held_by_others``.
+    """
+    root = tree(tmp_path, ["sub/", "sub/a.temp"])
+    seen = 0
+    rmdirs = 0
+
+    def hold(current: str, current_name: str) -> OSError | None:
+        """Refuse sub's first removal if asked, and fail the chosen opening as held."""
+        nonlocal seen, rmdirs
+        if refused and current == "rmdir" and current_name == "sub":
+            rmdirs += 1
+            if rmdirs == 1:
+                return OSError(errno.ENOTEMPTY, "Directory not empty")
+        if current == op and (not name or current_name == name):
+            seen += 1
+            if seen == nth:
+                return HeldOpenError(errno.EBUSY, "held", current_name)
+        return None
+
+    with pytest.raises(JunkCleanerError) as caught:
+        _run(Faulty(backend, hold), root, True, remove=True)
+    error = caught.value
+    if refused:
+        assert isinstance(error, IncompleteRemovalError)
+        error = error.__cause__  # type: ignore[assignment]
+    else:
+        assert not isinstance(error, IncompleteRemovalError)
+    expected = {"": str(root), "..": str(root.parent)}.get(shown, str(root / shown))
+    assert isinstance(error, JunkCleanerIOError)
+    assert (error.errno, error.strerror, error.filename) == (errno.EBUSY, HELD_OPEN, expected)
 
 
 def test_directories_replaced_before_their_removal_are_never_listed_again(
@@ -1609,7 +1967,12 @@ def test_directories_replaced_before_their_removal_are_never_listed_again(
     The removal of @eaDir meets the newcomer, which is not empty; the walk
     must not list @eaDir's own handle again (it would now list the moved
     folder, where a document has been written, and delete it as junk). It
-    stops instead, and the document survives.
+    opens the name again, finds another folder (by its identity) and stops
+    instead, and the document survives. The path backend of Windows reports
+    no identities (as the Rust crate's does not): to it the folder under the
+    name is the folder walked, and the newcomer, which lies in the tree
+    under a junk folder's name, is emptied and removed; the document outside
+    survives all the same.
     """
     root = tree(tmp_path, ["@eaDir/", "@eaDir/f1.jpg"])
     outside = tmp_path / "outside"
@@ -1624,17 +1987,21 @@ def test_directories_replaced_before_their_removal_are_never_listed_again(
             (outside / "Project" / "report.docx").write_bytes(b"VICTIM REPORT")
         return None
 
-    with pytest.raises(IncompleteRemovalError):
-        _run(Faulty(backend, move), root, False, remove=True)
+    if reports_inodes(backend, tmp_path):
+        with pytest.raises(IncompleteRemovalError):
+            _run(Faulty(backend, move), root, False, remove=True)
+        assert (root / "@eaDir" / "newcomer.txt").exists()
+    else:
+        assert counts(_run(Faulty(backend, move), root, False, remove=True)) == (2, 2)
     assert (outside / "Project" / "report.docx").read_bytes() == b"VICTIM REPORT"
-    assert (root / "@eaDir" / "newcomer.txt").exists()
 
 
-def test_directories_gone_before_their_removal_are_done_with(backend: Any, tmp_path: Path) -> None:
+def test_directories_gone_before_their_removal_are_done_with(unpinned: Any, tmp_path: Path) -> None:
     """A directory whose name has gone when it is to be removed is done with, and not counted.
 
     As one that rmdir finds gone: someone else removed it, or took it away
     with nothing of the tree's left in it, and nothing more is done to it.
+    (A backend that pins its folders makes no such look: none can go.)
     """
     root = tree(tmp_path, [])
     looks = 0
@@ -1648,11 +2015,11 @@ def test_directories_gone_before_their_removal_are_done_with(backend: Any, tmp_p
                 root.rename(tmp_path / "taken")
         return None
 
-    assert counts(_run(Faulty(backend, take), root, False, remove=True)) == (0, 0)
+    assert counts(_run(Faulty(unpinned, take), root, False, remove=True)) == (0, 0)
     assert (tmp_path / "taken").is_dir()
 
 
-def test_describers_wait_for_their_directory_to_be_in_place(backend: Any, tmp_path: Path) -> None:
+def test_describers_wait_for_their_directory_to_be_in_place(unpinned: Any, tmp_path: Path) -> None:
     """The fresh look before the describers: a target moved away by then is not listed again."""
     root = tree(tmp_path, [".DS_Store", "a.temp"])
     moved = tmp_path / "moved"
@@ -1666,7 +2033,7 @@ def test_describers_wait_for_their_directory_to_be_in_place(backend: Any, tmp_pa
         return None
 
     with pytest.raises(JunkCleanerError):
-        _run(Faulty(backend, move), root, False, remove=True)
+        _run(Faulty(unpinned, move), root, False, remove=True)
     assert (moved / ".DS_Store").exists(), "the describer of the moved folder stays"
     assert (moved / "photo.jpg").exists()
 
@@ -1674,7 +2041,7 @@ def test_describers_wait_for_their_directory_to_be_in_place(backend: Any, tmp_pa
 # --- The path backend's verification (stop-gap for the Windows backend) -------------
 
 
-def test_directories_swapped_for_links_are_never_followed(backend: Any, tmp_path: Path) -> None:
+def test_directories_swapped_for_links_are_never_followed(unpinned: Any, tmp_path: Path) -> None:
     """A junk directory swapped for a link mid-removal sends nothing outside the tree.
 
     The attack of the review: @eaDir, where every file is junk whatever its
@@ -1699,13 +2066,13 @@ def test_directories_swapped_for_links_are_never_followed(backend: Any, tmp_path
         return None
 
     with pytest.raises(IncompleteRemovalError) as caught:
-        _run(Faulty(backend, swap), root, False, remove=True)
+        _run(Faulty(unpinned, swap), root, False, remove=True)
     assert caught.value.removed.files_removed >= 1
     assert (victim / "thesis.docx").exists(), "nothing outside the tree is removed"
 
 
 def test_directories_replaced_by_others_are_never_entered_again(
-    backend: Any, tmp_path: Path
+    unpinned: Any, tmp_path: Path
 ) -> None:
     """A junk directory replaced by another real directory mid-removal: its files are kept."""
     root = tree(tmp_path, ["@eaDir/", "@eaDir/a.jpg", "@eaDir/b.jpg"])
@@ -1719,7 +2086,7 @@ def test_directories_replaced_by_others_are_never_entered_again(
         return None
 
     with pytest.raises(IncompleteRemovalError):
-        _run(Faulty(backend, replace), root, False, remove=True)
+        _run(Faulty(unpinned, replace), root, False, remove=True)
     assert (root / "@eaDir" / "thesis.docx").exists()
 
 

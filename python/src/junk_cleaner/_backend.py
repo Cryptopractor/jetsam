@@ -45,7 +45,6 @@ the same whichever of them notices it, and the same as in the Rust crate.
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final, Protocol, TypeVar
 
@@ -65,9 +64,12 @@ class HeldOpenError(OSError):
     Raised by :meth:`Backend.check_deletable` where the platform can tell
     this refusal apart from a denial of access (Windows: a sharing or a lock
     violation on an open that asks for the right to delete), so that the
-    refusal predicted in phase 1 can say why. Its ``errno`` is
-    ``errno.EBUSY``: the entry is busy, not forbidden (the Rust crate
-    reports it as ``ErrorKind::ResourceBusy``).
+    refusal predicted in phase 1 can say why. Raised too by the opening of a
+    folder that a backend which pins its folders cannot pin, because another
+    program holds it with the right to delete it (see
+    :meth:`Backend.pins_folders`). Its ``errno`` is ``errno.EBUSY``: the
+    entry is busy, not forbidden (the Rust crate reports it as
+    ``ErrorKind::ResourceBusy``).
     """
 
 
@@ -117,11 +119,34 @@ D = TypeVar("D")
 class Backend(Protocol[D]):
     """The file-system operations of the algorithm; names are never followed."""
 
+    def pins_folders(self) -> bool:
+        """Whether every directory this backend holds open stays where it is while it is held.
+
+        True where no other program can rename, move or delete a directory
+        while the backend holds it: the Windows backend opens every folder
+        without sharing its deletion, and renaming or deleting a folder
+        needs an open that asks for exactly that (SMB servers enforce the
+        sharing too). The walk then looks at no chain of directories (see
+        :mod:`junk_cleaner._remove_empty`). False for the descriptor backend
+        (no open descriptor stops a ``rename``) and the path backend, for
+        which the walk looks at the chain before every deletion, relisting
+        and removal. As the Rust crate's ``Backend::pins_folders``.
+        """
+
     def open_dir(self, path: str) -> D:
-        """Open a directory by path, following links (for the parent only)."""
+        """Open a directory by path, following links (for the parent only).
+
+        A backend that pins its folders raises :class:`HeldOpenError` where
+        another program holds the directory in a way that the pinning cannot
+        share (with the right to delete it).
+        """
 
     def open_dir_at(self, directory: D, name: str) -> D:
-        """Open the directory ``name`` within ``directory``; fail if it is not one."""
+        """Open the directory ``name`` within ``directory``; fail if it is not one.
+
+        A backend that pins its folders raises :class:`HeldOpenError` as
+        :meth:`open_dir` does.
+        """
 
     def stat_at(self, directory: D, name: str) -> Meta:
         """Read the metadata of ``name`` within ``directory``."""
@@ -156,23 +181,12 @@ class Backend(Protocol[D]):
     def list(self, directory: D) -> list[str]:
         """List the names in ``directory``, without ``.`` and ``..``."""
 
-    def unlink_at(
-        self,
-        directory: D,
-        name: str,
-        expected: Meta | None = None,
-        confirm: Callable[[], None] | None = None,
-    ) -> None:
+    def unlink_at(self, directory: D, name: str, expected: Meta | None = None) -> None:
         """Remove the non-directory ``name`` within ``directory``.
 
         ``expected`` is the status the algorithm judged: a backend that can
         compare it with what it is about to delete, through the very handle
-        that deletes it, refuses another object (the Windows backend). The
-        backend calls ``confirm`` once the entry is in its hands, just before
-        it is deleted (on Windows, while it is held open so that neither it
-        nor any folder above it can be renamed); ``confirm`` raises to stop
-        the deletion. Backends that cannot hold an entry call it just before
-        they delete it.
+        that deletes it, refuses another object (the Windows backend).
         """
 
     def rmdir_at(self, directory: D, name: str, expected: Meta | None = None) -> None:
@@ -182,6 +196,8 @@ class Backend(Protocol[D]):
         ``errno.EEXIST``, which some systems give), on which the walk lists
         it again. ``expected`` is as for :meth:`unlink_at`. A directory that
         carries named data streams fails with :class:`NamedStreamsError`.
+        The walk has given up its own handle on the directory first, which a
+        backend that pins its folders needs (see :meth:`pins_folders`).
         """
 
     def check_writable(self, directory: D) -> None:

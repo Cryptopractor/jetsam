@@ -113,6 +113,13 @@ fn meta_of(metadata: &fs::Metadata) -> Meta {
 impl Backend for PortableBackend {
     type Dir = PathBuf;
 
+    fn pins_folders(&self) -> bool {
+        // A path holds nothing open, so nothing stops a directory from
+        // leaving its place; the walk looks at the chain of directories
+        // instead (see walk.rs).
+        false
+    }
+
     fn open_dir(&self, path: &Path) -> io::Result<PathBuf> {
         // "Opening" a directory is checking it is one; fs::metadata follows
         // links, as opening the parent should.

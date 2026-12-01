@@ -63,7 +63,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import FrameType
@@ -312,6 +312,9 @@ def test_errors_keep_their_meaning(
     assert (error.errno, error.filename) == (number, "name")
     if status is None:
         assert error.strerror == "described"
+    elif status in _windows._STATUS_TEXT:
+        # The words of the Rust crate, which "access is denied" would belie.
+        assert error.strerror == _windows._STATUS_TEXT[status]
     else:
         assert error.strerror == f"described (NTSTATUS 0x{status:08X})"
     if WINDOWS and status not in _windows._STATUS_ERRNO:
@@ -557,6 +560,33 @@ class Model:
         """Open ``node`` as another program would, with ``access`` and ``share``."""
         return self._handle(node, access, share)
 
+    def move(self, node: Node, parent: Node, name: str) -> None:
+        """Move ``node`` to ``parent``, under ``name``, as another program would: if NTFS lets it.
+
+        As NTFS answers (verified on Windows 11): refused with a sharing
+        violation while a handle to the node shares no deletion (a folder
+        that the walk holds is pinned so), and with access denied while any
+        handle is open to anything below it.
+        """
+        for handle, held in self.handles.items():
+            if held is node and not self.modes[handle][1] & 4:
+                raise _SystemError(
+                    ERROR_SHARING_VIOLATION,
+                    "The process cannot access the file because it is being used by another "
+                    "process.",
+                    _windows._STATUS_SHARING_VIOLATION,
+                )
+            above = held.parent
+            while above is not None:
+                if above is node:
+                    raise _SystemError(ERROR_ACCESS_DENIED, "Access is denied.", 0xC000_0022)
+                above = above.parent
+        old = node.parent
+        assert old is not None
+        assert old.children is not None
+        del old.children[node.name]
+        self.add(parent, name, node)
+
     # --- The system calls ----------------------------------------------------
 
     def _node(self, handle: int) -> Node:
@@ -586,7 +616,8 @@ class Model:
         SYNCHRONIZE and synchronous I/O on the handles that are listed, and
         on no other (finding PC3); the deletion's own sharing, without
         deletion, and FILE_COMPLETE_IF_OPLOCKED on every open that asks for
-        DELETE (findings RA4 and RS3); every other open shares everything.
+        DELETE (findings RA4 and RS3); the same sharing on every folder held
+        to be listed, which pins it; every other open shares everything.
         """
         listed = bool(access & _windows._FILE_LIST_DIRECTORY)
         synchronous = bool(access & _windows._SYNCHRONIZE)
@@ -596,6 +627,8 @@ class Model:
         if access & _windows._DELETE:
             assert share == _windows._SHARE_KEEP
             assert options & _windows._FILE_COMPLETE_IF_OPLOCKED
+        elif listed:
+            assert share == _windows._SHARE_KEEP
         else:
             assert share == _windows._SHARE_ALL
 
@@ -648,10 +681,10 @@ class Model:
     def open_path(self, path: str, access: int, share: int, options: int) -> Handle:
         """NtOpenFile by a path the model knows, following links."""
         self.hook("open_path", (path, access, share, options))
-        assert share == _windows._SHARE_ALL
-        assert (access, options) in (
-            (_windows._DIRECTORY_ACCESS, _windows._LISTED),
-            (_windows._FILE_READ_ATTRIBUTES, 0),
+        # The parent of the target is held, pinned; a status by path only looks.
+        assert (access, share, options) in (
+            (_windows._DIRECTORY_ACCESS, _windows._SHARE_KEEP, _windows._LISTED),
+            (_windows._FILE_READ_ATTRIBUTES, _windows._SHARE_ALL, 0),
         )
         node = self.paths.get(path)
         if node is None:
@@ -1019,7 +1052,7 @@ def test_files_are_deleted_through_handles(model: Model) -> None:
         assert "a.temp" not in (model.root.children or {})
         with pytest.raises(IsADirectoryError):
             backend.unlink_at(parent, "sub")
-        with pytest.raises(OSError, match="not a plain regular file") as refused:
+        with pytest.raises(OSError, match="not a plain file") as refused:
             backend.unlink_at(parent, "flink.temp")
         assert refused.value.errno is None
         with pytest.raises(FileNotFoundError):
@@ -1105,8 +1138,8 @@ def test_deletions_refuse_what_was_not_judged(model: Model, change: str) -> None
     else:
         model.hold(file, _windows._DELETE, 7)
     expected = {
-        "identity": "it changed between its examination and its deletion",
-        "kind": "not a plain regular file",
+        "identity": MOVED,
+        "kind": "not a plain file",
         "shared": "being used by another process",
     }[change]
     with pytest.raises(OSError, match=expected) as caught:
@@ -1116,8 +1149,14 @@ def test_deletions_refuse_what_was_not_judged(model: Model, change: str) -> None
 
 
 def test_directories_are_deleted_only_when_empty(model: Model) -> None:
-    """An empty plain directory goes; one that is not empty is refused with ENOTEMPTY."""
-    backend = WindowsBackend(model)
+    """An empty plain directory goes; one that is not empty is refused with ENOTEMPTY.
+
+    One that this backend holds open (pinned: shared for reading and
+    writing, not deletion) is refused until that handle is given up, as the
+    walk gives up its own before every removal.
+    """
+    pauses: list[float] = []
+    backend = WindowsBackend(model, pauses.append)
     model.folder(model.root, "empty")
     full = model.folder(model.root, "full")
     model.file(full, "x.temp")
@@ -1127,8 +1166,13 @@ def test_directories_are_deleted_only_when_empty(model: Model) -> None:
     with no_leaks(model):
         parent = opened(backend)
         held = backend.open_dir_at(parent, "empty")
-        backend.rmdir_at(parent, "empty", backend.stat_dir(held))
+        walked = backend.stat_dir(held)
+        with pytest.raises(OSError, match="being used by another process") as pinned:
+            backend.rmdir_at(parent, "empty", walked)
+        assert pinned.value.errno == errno.EBUSY
+        assert pauses == [_windows._HELD_OPEN_PAUSE] * _windows._HELD_OPEN_RETRIES
         backend.close(held)
+        backend.rmdir_at(parent, "empty", walked)
         assert "empty" not in (model.root.children or {})
         with pytest.raises(OSError, match="not empty") as caught:
             backend.rmdir_at(parent, "full")
@@ -1148,13 +1192,15 @@ def test_directories_still_there_after_deletion_are_not_empty(model: Model) -> N
 
     Staged by a system that accepts the disposition and does not carry it
     out: FileStandardInfo, read through the deleting handle, shows no
-    deletion pending, and the directory is reported as not empty.
+    deletion pending, and the directory is reported so, in the Rust crate's
+    words, as one not empty (so that the walk looks again).
     """
     backend = WindowsBackend(model)
     model.folder(model.root, "d")
     parent = opened(backend)
     model.inert = True
-    with no_leaks(model), pytest.raises(OSError, match="was not empty") as caught:
+    unmarked = "the system accepted its deletion, but did not mark it for deletion"
+    with no_leaks(model), pytest.raises(OSError, match=unmarked) as caught:
         backend.rmdir_at(parent, "d")
     assert caught.value.errno == errno.ENOTEMPTY
     assert "d" in (model.root.children or {})
@@ -1226,17 +1272,21 @@ def test_directories_replaced_after_deletion_are_not_reported(model: Model) -> N
 
 
 def test_directories_marked_for_deletion_have_gone() -> None:
-    """With the classic disposition a directory the walk holds open is marked, and taken as gone."""
+    """With the classic disposition a directory another program holds is marked, and taken as gone.
+
+    The holder shares its deletion (as an indexer does); the directory goes
+    when its last handle closes, and meanwhile is gone to the backend.
+    """
     model = Model(posix=False)
     backend = WindowsBackend(model)
-    model.folder(model.root, "d")
+    folder = model.folder(model.root, "d")
     parent = opened(backend)
-    held = backend.open_dir_at(parent, "d")
+    held = model.hold(folder)
     backend.rmdir_at(parent, "d")
     assert "d" in (model.root.children or {})
     with pytest.raises(FileNotFoundError):
         backend.stat_at(parent, "d")
-    backend.close(held)
+    model.close(held)
     assert "d" not in (model.root.children or {})
 
 
@@ -1300,12 +1350,137 @@ def test_deletion_predictions(model: Model) -> None:
         assert in_use.value.errno == errno.EBUSY
         model.close(holder)
         backend.check_deletable(parent, "d.temp")
-        model.hook = failing("open_at", ERROR_LOCK_VIOLATION, STATUS_FILE_LOCK_CONFLICT)
+
+        def locked(method: str, arguments: tuple[Any, ...]) -> None:
+            """Refuse every open of a.temp for its deletion with a lock conflict."""
+            if method == "open_at" and arguments[1] == "a.temp":
+                raise _SystemError(ERROR_LOCK_VIOLATION, "Locked.", STATUS_FILE_LOCK_CONFLICT)
+
+        model.hook = locked
         with pytest.raises(HeldOpenError):
             backend.check_deletable(parent, "a.temp")
+        # A conflict that ends before the retries do is no refusal.
+        model.hook = failing("open_at", ERROR_LOCK_VIOLATION, STATUS_FILE_LOCK_CONFLICT)
+        backend.check_deletable(parent, "a.temp")
         backend.check_writable(parent)
         assert backend.effective_uid() is None
         backend.close(parent)
+
+
+def test_opens_for_deletion_wait_briefly_for_their_holders() -> None:
+    """An open for deletion that meets another program's handle is tried again, about 100 ms.
+
+    Up to five more attempts, each after a pause of 20 milliseconds: it
+    succeeds as soon as the holder steps aside, and the refusal stands once
+    the attempts are spent. Any other failure, and every open that does not
+    ask for DELETE, comes back at once. The pauses are recorded, never
+    slept. As the Rust crate's ``retrying``.
+    """
+    assert (_windows._HELD_OPEN_RETRIES, _windows._HELD_OPEN_PAUSE) == (5, 0.020)
+    delete = _windows._DELETE_ACCESS
+    for code in (ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION):
+        attempts: list[int] = []
+        pauses: list[float] = []
+
+        def steps_aside(code: int = code, attempts: list[int] = attempts) -> Handle:
+            """Fail twice, as a holder that closes its handle on the break, then open."""
+            attempts.append(1)
+            if len(attempts) < 3:
+                raise _SystemError(code, "held")
+            return Handle(4)
+
+        assert _windows._retrying(delete, steps_aside, pauses.append) == 4
+        assert pauses == [0.020, 0.020], code
+    attempts = []
+    pauses = []
+
+    def keeps(code: int = ERROR_SHARING_VIOLATION) -> Handle:
+        """Fail every time, as a holder that keeps its handle."""
+        attempts.append(1)
+        raise _SystemError(code, "held")
+
+    with pytest.raises(_SystemError) as kept:
+        _windows._retrying(delete, keeps, pauses.append)
+    assert kept.value.code == ERROR_SHARING_VIOLATION
+    assert len(attempts) == 6
+    assert sum(pauses) == pytest.approx(0.1)
+    for access, code in [
+        (delete, ERROR_ACCESS_DENIED),
+        (_windows._DIRECTORY_ACCESS, ERROR_SHARING_VIOLATION),
+        (_windows._FILE_READ_ATTRIBUTES, ERROR_LOCK_VIOLATION),
+    ]:
+        attempts = []
+
+        def once(code: int = code, attempts: list[int] = attempts) -> Handle:
+            """Fail once, with a failure that is not retried."""
+            attempts.append(1)
+            raise _SystemError(code, "refused")
+
+        with pytest.raises(_SystemError):
+            _windows._retrying(access, once, lambda _seconds: pytest.fail("no pause"))
+        assert attempts == [1], (access, code)
+
+
+def test_objects_that_are_not_plain_are_refused_in_the_rust_crate_words() -> None:
+    """A deletion that opened an object of another kind says what it found, as Rust says it."""
+    directory = _windows._not_plain(FileKind.DIRECTORY, FileKind.REGULAR_FILE, "d")
+    assert isinstance(directory, NotADirectoryError)
+    assert (directory.errno, directory.strerror) == (errno.ENOTDIR, "it is not a directory")
+    junction = _windows._not_plain(FileKind.DIRECTORY, FileKind.SYMLINK, "d")
+    assert junction.errno is None
+    assert junction.strerror == (
+        "it is not a plain directory: it is a junction, a link or another reparse point, "
+        "which is never entered or removed"
+    )
+    link = _windows._not_plain(FileKind.REGULAR_FILE, FileKind.REPARSE_POINT, "f")
+    assert link.strerror == (
+        "it is not a plain file: it is a junction, a link or another reparse point, "
+        "which is never entered or removed"
+    )
+
+
+def test_folders_are_pinned_and_held_folders_cannot_be(model: Model) -> None:
+    """Every folder the backend holds shares no deletion; one held with DELETE cannot be pinned.
+
+    The backend pins (the walk then looks at no chain). While it holds a
+    folder, the folder cannot be moved (a sharing violation), nor can the
+    folder above it (access denied). A folder that another program holds
+    with the right to delete it makes the walk's open fail: held open by
+    another program, whether opened by path (the parent of the target) or
+    by name; any other failure is reported as it is.
+    """
+    backend = WindowsBackend(model)
+    assert backend.pins_folders()
+    sub = model.folder(model.root, "sub")
+    inner = model.folder(sub, "inner")
+    with no_leaks(model):
+        parent = opened(backend)
+        held = backend.open_dir_at(parent, "sub")
+        deeper = backend.open_dir_at(held, "inner")
+        for node in [inner, sub]:
+            with pytest.raises(_SystemError) as pinned:
+                model.move(node, model.root, "away")
+            assert pinned.value.code == ERROR_SHARING_VIOLATION
+        backend.close(held)
+        with pytest.raises(_SystemError) as above:
+            model.move(sub, model.root, "away")
+        assert above.value.code == ERROR_ACCESS_DENIED
+        backend.close(deeper)
+        rival = model.hold(sub, _windows._DELETE, 7)
+        with pytest.raises(HeldOpenError) as busy:
+            backend.open_dir_at(parent, "sub")
+        assert (busy.value.errno, busy.value.filename) == (errno.EBUSY, "sub")
+        model.close(rival)
+        backend.close(parent)
+        rival = model.hold(model.root, _windows._DELETE, 7)
+        with pytest.raises(HeldOpenError):
+            backend.open_dir("/model")
+        model.close(rival)
+        parent = opened(backend)
+        with pytest.raises(FileNotFoundError):
+            backend.open_dir_at(parent, "missing")
+        backend.close(parent)
+    model.move(inner, model.root, "away")  # Nothing holds it any more.
 
 
 def test_files_held_open_are_refused_before_anything_goes(model: Model) -> None:
@@ -1340,35 +1515,31 @@ def test_the_deletion_handle_lets_no_one_rename_or_delete(model: Model) -> None:
     """While the deletion holds an entry, no other program can open it to rename or delete it.
 
     Finding RA4: the entry cannot leave its place, or its name, between its
-    examination and its deletion. The walk's confirmation runs then, while
-    the entry is held; a confirmation that refuses leaves the entry.
+    examination and its deletion: a rival's open for that, tried as the
+    disposition is set, meets a sharing violation, and the entry deleted is
+    the one held.
     """
     backend = WindowsBackend(model)
     file = model.file(model.root, "x.crdownload")
     parent = opened(backend)
     refused: list[str] = []
 
-    def rival() -> None:
-        """Try to open the entry as a program that would rename or delete it."""
-        try:
-            model.open_at(parent, "x.crdownload", _windows._DELETE, 3, 0x0020_0100)
-        except _SystemError as failure:
-            refused.append(failure.text)
+    def rival(method: str, arguments: tuple[Any, ...]) -> None:
+        """Try, as the disposition is set, to open the entry as a renaming program would."""
+        if method == "set_information" and not refused:
+            try:
+                model.open_at(parent, "x.crdownload", _windows._DELETE, 3, 0x0020_0100)
+            except _SystemError as failure:
+                refused.append(failure.text)
 
-    backend.unlink_at(parent, "x.crdownload", None, rival)
+    model.hook = rival
+    with no_leaks(model):
+        backend.unlink_at(parent, "x.crdownload", None)
     assert refused == [
         "The process cannot access the file because it is being used by another process."
     ]
     assert file.orphan, "the entry deleted is the one held"
-    model.file(model.root, "y.crdownload")
-
-    def stop() -> None:
-        """Refuse, as the walk does when the folder has left its place."""
-        raise OSError(None, MOVED)
-
-    with no_leaks(model), pytest.raises(OSError, match=MOVED):
-        backend.unlink_at(parent, "y.crdownload", None, stop)
-    assert "y.crdownload" in (model.root.children or {})
+    backend.close(parent)
 
 
 def test_named_streams_of_folders_are_never_removed(model: Model) -> None:
@@ -1606,19 +1777,21 @@ def test_refusals_against_the_model(model: Model) -> None:
 ATTACKED = ["@eaDir/", "@eaDir/a.jpg", "@eaDir/thesis.docx", "@eaDir/bait/", "@eaDir/bait/x.jpg"]
 
 #: The moments at which the attack is staged: the operation of the walk, the
-#: name it concerns, and which call of it (phase 1 makes the first call of
-#: each, phase 2 the second). Phase 1 lists t, @eaDir and bait; phase 2 lists
-#: t, lists it again before its first describer (@eaDir is one), then
-#: @eaDir: the sixth listing. The same moments as the Rust crate's tests.
+#: name it concerns, which call of it (phase 1 makes the first call of each,
+#: phase 2 the second), and whether the walk then holds the junk folder
+#: (pinned, so that it cannot be moved at all). Phase 1 lists t, @eaDir and
+#: bait; phase 2 lists t, lists it again before its first describer (@eaDir
+#: is one), then @eaDir: the sixth listing. The same moments as the Rust
+#: crate's tests.
 MOMENTS = [
-    ("open_dir_at", "t", 2),  # Between the phases: phase 2 reopens the target.
-    ("stat_at", "@eaDir", 2),  # Before the junk folder is examined again...
-    ("open_dir_at", "@eaDir", 2),  # ...between its examination and its opening...
-    ("list", "", 6),  # ...between its opening and its listing...
-    ("unlink", "a.jpg", 1),  # ...before its first file is deleted...
-    ("stat_at", "bait", 2),  # ...before a subfolder of the listing is examined...
-    ("stat_at", "thesis.docx", 2),  # ...before a file of the listing is examined...
-    ("rmdir", "@eaDir", 1),  # ...and once it is emptied, before it is removed.
+    ("open_dir_at", "t", 2, False),  # Between the phases: phase 2 reopens the target.
+    ("stat_at", "@eaDir", 2, False),  # Before the junk folder is examined again...
+    ("open_dir_at", "@eaDir", 2, False),  # ...between its examination and its opening...
+    ("list", "", 6, True),  # ...between its opening and its listing...
+    ("unlink", "a.jpg", 1, True),  # ...before its first file is deleted...
+    ("stat_at", "bait", 2, True),  # ...before a subfolder of the listing is examined...
+    ("stat_at", "thesis.docx", 2, True),  # ...before a file of the listing is examined...
+    ("rmdir", "@eaDir", 1, False),  # ...and once emptied and given up, before it is removed.
 ]
 
 
@@ -1637,35 +1810,50 @@ def at_moment(op: str, name: str, nth: int, act: Callable[[], None]) -> Callable
     return hook
 
 
-@pytest.mark.parametrize(("op", "name", "nth"), MOMENTS)
+@pytest.mark.parametrize(("op", "name", "nth", "held"), MOMENTS)
 def test_swapped_junk_folders_never_redirect_the_model(
-    model: Model, op: str, name: str, nth: int
+    model: Model, op: str, name: str, nth: int, held: bool
 ) -> None:
     """The attack of finding C2, against the model, at every moment of the Rust crate's tests.
 
-    ``@eaDir`` is moved out of the tree and a junction takes its name: every
-    handle opened before the swap still holds the original folder, every
-    open after it opens the junction itself (the model fails any open that
-    would follow it) and refuses it, and nothing in the moved folder is
-    deleted once it has left its place. Nothing outside the tree is
-    touched, the junction stays, and the removal fails, leaving no handle
-    open.
+    ``@eaDir`` is moved out of the tree and a junction takes its name. While
+    the walk holds the folder, it is pinned, and the move is refused (a
+    sharing violation): the removal finishes, untouched. At every other
+    moment, every handle opened before the swap still holds the original
+    folder, every open after it opens the junction itself (the model fails
+    any open that would follow it) and refuses it, and nothing in the moved
+    folder is deleted once it has left its place. Nothing outside the tree
+    is touched, the junction stays, and the removal fails, leaving no
+    handle open.
     """
     root = build(model, ATTACKED)
     victim = model.folder(model.root, "victim")
     for file in ["a.jpg", "thesis.docx"]:
         model.file(victim, file)
     staged: list[Node] = []
+    refused: list[int] = []
     moved: set[str] = set()
 
     def swap() -> None:
         """Move @eaDir away, and put a junction in its place; note what the moved folder holds."""
         assert root.children is not None
-        staged.append(model.add(model.root, "away", root.children.pop("@eaDir")))
-        moved.update(staged[0].children or {})
+        folder = root.children["@eaDir"]
+        try:
+            model.move(folder, model.root, "away")
+        except _SystemError as failure:
+            refused.append(failure.code)
+            return
+        staged.append(folder)
+        moved.update(folder.children or {})
         model.junction(root, "@eaDir")
 
     faulty = Faulty(WindowsBackend(model), at_moment(op, name, nth, swap))
+    if held:
+        with no_leaks(model):
+            assert counts(_run(faulty, target(model), False, remove=True)) == (3, 3)
+        assert refused == [ERROR_SHARING_VIOLATION], "the pin refused the move"
+        assert set(victim.children or {}) == {"a.jpg", "thesis.docx"}, "the victim's files survive"
+        return
     with no_leaks(model), pytest.raises(JunkCleanerError):
         _run(faulty, target(model), False, remove=True)
     assert staged, "the attack was staged"
@@ -2025,29 +2213,44 @@ def listing(folder: Path) -> list[str]:
 
 
 @windows_only
-@pytest.mark.parametrize(("op", "name", "nth"), MOMENTS)
+@pytest.mark.parametrize(("op", "name", "nth", "held"), MOMENTS)
 def test_junctions_swapped_in_never_redirect_the_removal(
-    tmp_path: Path, op: str, name: str, nth: int
+    tmp_path: Path, op: str, name: str, nth: int, held: bool
 ) -> None:
     """Finding C2: a junk folder swapped for a junction never sends the removal outside the tree.
 
-    Between the phases, or between any two operations of phase 2, every
-    handle opened before the swap still names the original folder, every
-    open after it opens the junction itself and refuses it, and nothing in
-    the moved folder is deleted once it has left its place (finding RA2):
-    the files outside survive, unchanged, at every moment; the junction is
-    not removed either, and the removal fails.
+    While the walk holds the folder, it is pinned, and cannot be moved at
+    all (a sharing violation, or access denied): the swap fails, and the
+    removal finishes, untouched. At every other moment (between the phases,
+    or between two operations of phase 2), every handle opened before the
+    swap still names the original folder, every open after it opens the
+    junction itself and refuses it, and nothing in the moved folder is
+    deleted once it has left its place (finding RA2): the files outside
+    survive, unchanged; the junction is not removed either, and the removal
+    fails.
     """
     root, victim = attack_tree(tmp_path)
     moved: list[list[str]] = []
+    refused: list[int | None] = []
 
     def act() -> None:
-        """Stage the swap, and note what the moved folder holds."""
-        swap(root, victim)
+        """Stage the swap, and note what the moved folder holds (or why it could not move)."""
+        try:
+            swap(root, victim)
+        except OSError as error:
+            refused.append(getattr(error, "winerror", None))
+            return
         moved.append(listing(tmp_path / "away"))
 
+    faulty = Faulty(real_backend(), at_moment(op, name, nth, act))
+    if held:
+        assert counts(_run(faulty, root, False, remove=True)) == (3, 3)
+        assert refused, "the move was tried"
+        assert refused[0] in (32, 5), refused
+        assert victim_intact(victim), "files outside the tree were deleted"
+        return
     with pytest.raises(JunkCleanerError):
-        _run(Faulty(real_backend(), at_moment(op, name, nth, act)), root, False, remove=True)
+        _run(faulty, root, False, remove=True)
     assert moved, "the attack was staged"
     assert victim_intact(victim), "files outside the tree were deleted"
     assert _is_junk._kind_of(os.lstat(root / "@eaDir")) is FileKind.SYMLINK, "the junction stays"
@@ -2088,38 +2291,44 @@ def test_the_path_backend_leaves_a_window(tmp_path: Path, monkeypatch: pytest.Mo
 
 @windows_only
 def test_junk_in_a_moved_folder_is_never_deleted(tmp_path: Path) -> None:
-    """The same swap, staged inside the deletion itself: through handles nothing is deleted.
+    """The same swap, tried inside the deletion itself: the folder walked cannot be moved.
 
-    Staged as the deletion of the first junk file opens it, relative to the
-    handle of @eaDir: that handle still holds the original folder, now
-    moved out of the tree as ``away``, so the file opened is the original
-    one. It is not deleted there: holding it, the removal finds @eaDir no
-    longer where it was (a junction holds its name), and stops (findings
-    RA2 and RA4; before them the file was deleted where it had been moved
-    to). The victim's files and the moved folder survive untouched.
+    Tried as the deletion of the first junk file opens it, relative to the
+    handle of @eaDir: the walk holds @eaDir, pinned, sharing no deletion, so
+    the move is refused (a sharing violation, or access denied), and every
+    file is deleted where the removal found it (findings RA2 and RA4; before
+    them the file was deleted where it had been moved to, and then, before
+    the pinning, the walk found @eaDir moved and stopped). The victim's files
+    survive untouched, and the tree goes whole. The same holds for every
+    folder above, up to the parent of the target.
     """
     root, victim = attack_tree(tmp_path)
-    staged: list[bool] = []
+    refused: list[tuple[str, int | None]] = []
 
     def hook(method: str, arguments: tuple[Any, ...]) -> None:
-        """Swap @eaDir just before the open of a.jpg for its deletion."""
+        """Try to move @eaDir, and every folder above it, as a.jpg is opened for its deletion."""
         # The deletion's open (not the check's, which asks for DELETE too).
         deleting = (
             method == "open_at"
             and arguments[2] & _windows._DELETE
             and arguments[4] & _windows._FILE_NON_DIRECTORY_FILE
         )
-        if deleting and arguments[1] == "a.jpg" and not staged:
-            staged.append(True)
-            swap(root, victim)
+        if deleting and arguments[1] == "a.jpg" and not refused:
+            for folder in [root / "@eaDir", root, tmp_path]:
+                try:
+                    folder.rename(folder.with_name(folder.name + "-moved"))
+                except OSError as error:
+                    refused.append((folder.name, getattr(error, "winerror", None)))
+                else:
+                    refused.append((folder.name, None))
 
-    with pytest.raises(JunkCleanerIOError) as caught:
-        _run(WindowsBackend(Proxy(real_system(), hook)), root, False, remove=True)
-    assert staged
-    assert caught.value.strerror == MOVED
+    assert counts(_run(WindowsBackend(Proxy(real_system(), hook)), root, False, remove=True)) == (
+        3,
+        3,
+    )
+    assert [code in (32, 5) for _folder, code in refused] == [True, True, True], refused
     assert victim_intact(victim)
-    assert (tmp_path / "away" / "a.jpg").exists(), "the moved junk file is not deleted"
-    assert listing(tmp_path / "away") == ["a.jpg", "bait", "bait\\x.jpg", "thesis.docx"]
+    assert not root.exists()
 
 
 @windows_only
@@ -2198,7 +2407,7 @@ def never_entered_or_deleted(
             with pytest.raises(OSError, match="not a plain directory"):
                 backend.rmdir_at(directory, name)
         else:
-            with pytest.raises(OSError, match="not a plain regular file"):
+            with pytest.raises(OSError, match="not a plain file"):
                 backend.unlink_at(directory, name)
             with pytest.raises(NotADirectoryError):
                 backend.rmdir_at(directory, name)
@@ -2369,18 +2578,24 @@ def test_access_control_lists_are_predicted(tmp_path: Path) -> None:
         directory = backend.open_dir(str(root))
         try:
             backend.check_deletable(directory, "b.temp")
-            icacls(root, "/deny", "*S-1-1-0:(DC)")
+        finally:
+            backend.close(directory)
+        icacls(root, "/deny", "*S-1-1-0:(DC)")
+        try:
+            directory = backend.open_dir(str(root))
             try:
                 with pytest.raises(PermissionError) as refused:
                     backend.check_deletable(directory, "b.temp")
                 assert not isinstance(refused.value, HeldOpenError)
                 backend.check_deletable(directory, "a.temp")
-                with pytest.raises(JunkCleanerIOError) as caught:
-                    _run(backend, root, False, remove=True)
             finally:
-                icacls(root, "/remove:d", "*S-1-1-0")
+                # Given up before the removal: this handle pins the folder,
+                # whose own deletion the removal's check would find held.
+                backend.close(directory)
+            with pytest.raises(JunkCleanerIOError) as caught:
+                _run(backend, root, False, remove=True)
         finally:
-            backend.close(directory)
+            icacls(root, "/remove:d", "*S-1-1-0")
         assert (caught.value.filename, caught.value.errno) == (str(locked), errno.EACCES)
         assert "denies its deletion" in str(caught.value)
         assert (root / "a.temp").exists(), "nothing removed"
@@ -2601,8 +2816,10 @@ def test_operations_report_what_they_meet(tmp_path: Path) -> None:
     """Each operation reports the kinds and absences it meets as the walk expects.
 
     The removal of a directory that is not empty is refused with ENOTEMPTY,
-    on which the walk lists it again; an empty one goes even while a handle
-    to it is open, as the walk holds one to every directory it removes.
+    on which the walk lists it again; an empty one is refused while this
+    backend holds it (pinned: a sharing violation, after the brief retry),
+    and goes once that handle is given up, as the walk gives its own up
+    before every removal.
     """
     root = tree(tmp_path, ["full/", "full/x.temp", "empty/", "file.temp"])
     backend = real_backend()
@@ -2613,8 +2830,12 @@ def test_operations_report_what_they_meet(tmp_path: Path) -> None:
         assert full.value.errno == errno.ENOTEMPTY
         assert (root / "full" / "x.temp").exists()
         held_directory = backend.open_dir_at(directory, "empty")
-        backend.rmdir_at(directory, "empty", backend.stat_dir(held_directory))
+        walked = backend.stat_dir(held_directory)
+        with pytest.raises(OSError, match="being used by another process") as pinned:
+            backend.rmdir_at(directory, "empty", walked)
+        assert pinned.value.errno == errno.EBUSY
         backend.close(held_directory)
+        backend.rmdir_at(directory, "empty", walked)
         assert not (root / "empty").exists()
         with pytest.raises(NotADirectoryError):
             backend.rmdir_at(directory, "file.temp")
@@ -2677,8 +2898,10 @@ def test_entries_held_for_deletion_cannot_be_renamed_or_deleted(tmp_path: Path) 
     not junk, between its examination and its deletion, and was deleted
     there. Now its one handle shares no deletion: the rename and the
     deletion by another program fail with a sharing violation (32), the
-    rename of its folder with access denied (5, NTFS), and the entry
-    deleted is the one in the tree. Nothing reaches the folder outside.
+    rename of its folder too (the walk holds the folder, pinned; access
+    denied, 5, is what NTFS answers for a folder above an open entry), and
+    the entry deleted is the one in the tree. Nothing reaches the folder
+    outside.
     """
     root = tree(tmp_path, ["x.crdownload"])
     outside = tmp_path / "outside"
@@ -2707,7 +2930,8 @@ def test_entries_held_for_deletion_cannot_be_renamed_or_deleted(tmp_path: Path) 
         1,
         1,
     )
-    assert attempts == {"rename": 32, "unlink": 32, "move folder": 5}
+    assert attempts["rename"] == attempts["unlink"] == 32, attempts
+    assert attempts["move folder"] in (32, 5), attempts
     assert os.listdir(outside) == []
     assert not root.exists()
 
@@ -2793,19 +3017,93 @@ def test_files_held_open_without_sharing_are_predicted(tmp_path: Path) -> None:
 
     CPython's own ``open`` shares reading and writing, not deletion; a
     program holding the file so stops the removal, and the check foresees
-    it: nothing is removed, and the refusal says why.
+    it: nothing is removed, and the refusal says why. The check's open is
+    tried again for about 100 milliseconds first (five pauses of 20
+    milliseconds), in case the holder steps aside: a refusal takes that long
+    at least.
     """
     root = tree(tmp_path, ["a.temp", "m.temp", "z.temp"])
     with open(root / "m.temp", "rb"):
         for run in (check_removable, remove_empty_dir):
+            started = time.monotonic()
             with pytest.raises(JunkCleanerIOError) as caught:
                 run(root)
+            waited = time.monotonic() - started
             assert (caught.value.strerror, caught.value.filename) == (
                 HELD_OPEN,
                 str(root / "m.temp"),
             )
+            assert waited >= 0.1, f"refused after {waited:.3f} s, without the retry"
     assert sorted(os.listdir(root)) == ["a.temp", "m.temp", "z.temp"]
     assert counts(remove_empty_dir(root)) == (1, 3)
+
+
+@windows_only
+def test_folders_are_pinned_while_they_are_walked(tmp_path: Path) -> None:
+    """While the walk holds a folder, neither it nor a folder above it can be renamed.
+
+    Tried as the first file of ``a/b`` is about to go: ``a/b``, ``a``, the
+    target and the parent of the target each refuse (a sharing violation,
+    or access denied). The walk's own work is unaffected: it lists,
+    examines and deletes the folders' entries, then the folders, and the
+    tree goes whole.
+    """
+    root = tree(tmp_path, ["a/", "a/b/", "a/b/x.temp", "a/b/y.temp", "a/z.temp"])
+    levels = [root / "a" / "b", root / "a", root, tmp_path]
+    tried: list[tuple[str, int | None]] = []
+
+    def rename_all(op: str, name: str) -> OSError | None:
+        """Try to rename every folder from a/b up to the parent of the target, once."""
+        if op == "unlink" and name == "x.temp" and not tried:
+            for level in levels:
+                try:
+                    level.rename(level.with_name(level.name + "-moved"))
+                except OSError as error:
+                    tried.append((level.name, getattr(error, "winerror", None)))
+                else:
+                    tried.append((level.name, None))
+        return None
+
+    assert counts(_run(Faulty(real_backend(), rename_all), root, True, remove=True)) == (3, 3)
+    assert [code in (32, 5) for _level, code in tried] == [True] * 4, tried
+    assert not root.exists()
+
+
+@windows_only
+def test_folders_held_with_the_right_to_delete_cannot_be_pinned(tmp_path: Path) -> None:
+    """A folder another program holds with the right to delete it is refused as in use.
+
+    The walk's pinning open meets that program's access: the parent of the
+    target, in either phase, and a subfolder taken just as the walk is about
+    to open it (after the check has asked about its deletion). Nothing is
+    removed.
+    """
+    root = tree(tmp_path / "p", ["a.temp"])
+    with held_with_the_right_to_delete(root.parent):
+        for run in (check_removable, remove_empty_dir):
+            with pytest.raises(JunkCleanerIOError) as caught:
+                run(root)
+            assert (caught.value.errno, caught.value.strerror, caught.value.filename) == (
+                errno.EBUSY,
+                HELD_OPEN,
+                str(root.parent),
+            )
+    assert (root / "a.temp").exists()
+    root = tree(tmp_path / "q", ["sub/", "sub/a.temp"])
+    taken: list[bool] = []
+    with ExitStack() as holders:
+
+        def take(op: str, name: str) -> OSError | None:
+            """Take sub with the right to delete it, just as the walk is about to open it."""
+            if op == "open_dir_at" and name == "sub" and not taken:
+                taken.append(True)
+                holders.enter_context(held_with_the_right_to_delete(root / "sub"))
+            return None
+
+        with pytest.raises(JunkCleanerIOError) as refused:
+            _run(Faulty(real_backend(), take), root, True, remove=True)
+    assert (refused.value.strerror, refused.value.filename) == (HELD_OPEN, str(root / "sub"))
+    assert (root / "sub" / "a.temp").exists()
 
 
 @windows_only
@@ -3321,13 +3619,40 @@ def test_named_streams_of_folders_on_the_real_system(tmp_path: Path) -> None:
 
 
 @contextmanager
-def oplocked(path: Path, share: int) -> Iterator[None]:
+def held_with_the_right_to_delete(path: Path) -> Iterator[None]:
+    """Hold the folder ``path`` for the block as a program that may rename or delete it would.
+
+    ``DELETE`` and ``FILE_READ_ATTRIBUTES``, sharing everything: a holder
+    that the walk's pinning (which shares no deletion) cannot share with.
+    """
+    if sys.platform == "win32":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        pointer, u32 = ctypes.c_void_p, ctypes.c_uint32
+        kernel32.CreateFileW.restype = pointer
+        kernel32.CreateFileW.argtypes = (ctypes.c_wchar_p, u32, u32, pointer, u32, u32, pointer)
+        kernel32.CloseHandle.argtypes = (pointer,)
+        # DELETE | FILE_READ_ATTRIBUTES; every sharing; OPEN_EXISTING;
+        # FILE_FLAG_BACKUP_SEMANTICS, which lets a folder be opened.
+        handle = kernel32.CreateFileW(str(path), 0x0001_0080, 7, None, 3, 0x0200_0000, None)
+        assert handle not in (None, ctypes.c_void_p(-1).value), ctypes.get_last_error()
+        try:
+            yield
+        finally:
+            kernel32.CloseHandle(handle)
+    else:
+        pytest.skip("needs the Windows system itself")
+
+
+@contextmanager
+def oplocked(path: Path, share: int, *, closes_on_break: bool = False) -> Iterator[None]:
     """Hold an opportunistic lock on ``path`` for the block, as another program would hold it.
 
     The file is opened for overlapped I/O, sharing ``share``, and a batch
     oplock is requested; the break that another open causes is never
-    acknowledged: the lock ends, and any wait for it, when the handle is
-    closed at the end of the block.
+    acknowledged. Unless ``closes_on_break``, the lock ends, and any wait for
+    it, when the handle is closed at the end of the block; with it, a thread
+    closes the handle as soon as the break is notified, as the search
+    indexer steps aside.
     """
     if sys.platform == "win32":
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -3346,6 +3671,8 @@ def oplocked(path: Path, share: int) -> Iterator[None]:
             pointer,
             pointer,
         )
+        kernel32.WaitForSingleObject.argtypes = (pointer, u32)
+        kernel32.WaitForSingleObject.restype = u32
         kernel32.CloseHandle.argtypes = (pointer,)
         # GENERIC_READ, OPEN_EXISTING, FILE_FLAG_OVERLAPPED.
         handle = kernel32.CreateFileW(str(path), 0x8000_0000, share, None, 3, 0x4000_0000, None)
@@ -3353,6 +3680,25 @@ def oplocked(path: Path, share: int) -> Iterator[None]:
         event = kernel32.CreateEventW(None, 1, 0, None)
         # OVERLAPPED, on 64 bits: Internal, InternalHigh, Offset and OffsetHigh, hEvent.
         overlapped = (ctypes.c_void_p * 4)(None, None, None, event)
+        closing = threading.Lock()
+        closed: list[bool] = []
+        done = threading.Event()
+
+        def close_once() -> None:
+            """Close the holder's handle, once, whichever thread comes first."""
+            with closing:
+                if not closed:
+                    closed.append(True)
+                    kernel32.CloseHandle(handle)
+
+        def step_aside() -> None:
+            """Close the handle as soon as the break is notified (the event is set)."""
+            while not done.is_set():
+                if kernel32.WaitForSingleObject(event, 20) == 0:  # WAIT_OBJECT_0
+                    close_once()
+                    return
+
+        watcher = threading.Thread(target=step_aside)
         try:
             granted = kernel32.DeviceIoControl(
                 handle, 0x0009_0008, None, 0, None, 0, None, ctypes.addressof(overlapped)
@@ -3360,24 +3706,36 @@ def oplocked(path: Path, share: int) -> Iterator[None]:
             # ERROR_IO_PENDING: the oplock is granted, until it is broken.
             assert not granted
             assert ctypes.get_last_error() == 997
+            if closes_on_break:
+                watcher.start()
             yield
         finally:
-            kernel32.CloseHandle(handle)
+            done.set()
+            if watcher.is_alive():
+                watcher.join()
+            close_once()
             kernel32.CloseHandle(event)
     else:
         pytest.skip("needs the Windows system itself")
 
 
 @windows_only
-@pytest.mark.parametrize(("share", "removed"), [(7, True), (3, False)])
-def test_oplocks_never_stall_a_removal(tmp_path: Path, share: int, removed: bool) -> None:
+@pytest.mark.parametrize(
+    ("share", "closes_on_break", "removed"), [(7, False, True), (3, False, False), (3, True, True)]
+)
+def test_oplocks_never_stall_a_removal(
+    tmp_path: Path, share: int, closes_on_break: bool, removed: bool
+) -> None:
     """An unacknowledged oplock on a junk file never stalls a check or a removal (RS3).
 
     Without FILE_COMPLETE_IF_OPLOCKED, an open that asks for DELETE waits
     for the holder to acknowledge the break, for as long as it likes. With
     it, a holder that shares deletion sees its file removed at once; one
-    that does not is a refusal predicted at once. The removal runs in a
-    thread, so that a stall would fail the test rather than hang it.
+    that does not, and keeps its handle, is a refusal predicted within about
+    100 milliseconds (the open is tried again meanwhile); one that does not,
+    and closes its handle on the break, is waited for by those attempts, and
+    its file is removed. The removal runs in a thread, so that a stall would
+    fail the test rather than hang it.
     """
     root = tree(tmp_path, ["a.temp", "x.temp"])
     (root / "x.temp").write_bytes(b"junk")
@@ -3393,7 +3751,7 @@ def test_oplocks_never_stall_a_removal(tmp_path: Path, share: int, removed: bool
                 results.append(error)
 
     worker = threading.Thread(target=removal)
-    with oplocked(root / "x.temp", share):
+    with oplocked(root / "x.temp", share, closes_on_break=closes_on_break):
         started = time.monotonic()
         worker.start()
         worker.join(5.0)
@@ -3425,37 +3783,48 @@ def require_smb(tmp_path: Path) -> None:
 
 
 @windows_only
-def test_junctions_swapped_in_over_smb_never_redirect_the_removal(tmp_path: Path) -> None:
-    """Finding C2 over SMB: the server resolves names by path, and is caught at it (decision 6).
+@pytest.mark.parametrize(("op", "name", "nth", "held"), MOMENTS)
+def test_junctions_swapped_in_over_smb_never_redirect_the_removal(
+    tmp_path: Path, op: str, name: str, nth: int, held: bool
+) -> None:
+    """Finding C2 over SMB, at the moments of the local attack, through \\\\localhost\\C$.
 
-    Staged as the deletion of the first junk file opens it through
-    \\\\localhost\\C$: the server opens ``a.jpg`` by its path, through the
-    junction swapped in, and so opens the victim's file. Its file ID is not
-    the one the listing of @eaDir gave for ``a.jpg``: it is refused, and the
-    victim's files survive (the parity check saw them deleted).
+    The server opens every name by its path, through any junction on the
+    way. It holds every folder the walk holds with the walk's own sharing,
+    so the pin holds through the share: while the walk holds @eaDir, the
+    swap fails (a sharing violation, or access denied) and the removal
+    finishes untouched. At every other moment the swap is staged, and the
+    removal refuses what it then meets (the junction itself is never
+    entered; a name the server would resolve through it opens another file
+    ID than the listing gave, decision 6, which the model's tests stage, the
+    pin leaving no moment to stage it here). The victim's files survive
+    every time (the parity check saw them deleted before decision 6).
     """
     require_smb(tmp_path)
     root, victim = attack_tree(tmp_path)
     staged: list[bool] = []
+    refused: list[int | None] = []
 
-    def hook(method: str, arguments: tuple[Any, ...]) -> None:
-        """Swap @eaDir just before the open of a.jpg for its deletion."""
-        # The deletion's open (not the check's, which asks for DELETE too).
-        deleting = (
-            method == "open_at"
-            and arguments[2] & _windows._DELETE
-            and arguments[4] & _windows._FILE_NON_DIRECTORY_FILE
-        )
-        if deleting and arguments[1] == "a.jpg" and not staged:
-            staged.append(True)
+    def act() -> None:
+        """Stage the swap, or note why it could not be staged."""
+        try:
             swap(root, victim)
+        except OSError as error:
+            refused.append(getattr(error, "winerror", None))
+            return
+        staged.append(True)
 
-    with pytest.raises(JunkCleanerIOError) as caught:
-        _run(WindowsBackend(Proxy(real_system(), hook)), smb_path(root), False, remove=True)
-    assert staged
-    assert caught.value.strerror == MOVED
+    faulty = Faulty(real_backend(), at_moment(op, name, nth, act))
+    if held:
+        assert counts(_run(faulty, smb_path(root), False, remove=True)) == (3, 3)
+        assert refused, "the move was tried"
+        assert refused[0] in (32, 5), refused
+        assert victim_intact(victim)
+        return
+    with pytest.raises(JunkCleanerError):
+        _run(faulty, smb_path(root), False, remove=True)
+    assert staged, "the attack was staged"
     assert victim_intact(victim)
-    assert (tmp_path / "away" / "a.jpg").exists()
 
 
 @windows_only

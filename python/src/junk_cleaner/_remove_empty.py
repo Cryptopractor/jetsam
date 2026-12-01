@@ -62,16 +62,41 @@ step for step, and is written once for both backends. It has two phases:
 Every directory the walk works in must stay where the removal found it
 (finding RA2 of the review of the Windows engines: a junk folder moved out
 of the tree was listed again, through its handle, and emptied where it then
-lay, documents written there afterwards included). So before an entry is
-deleted (the backend asks, holding the entry: on NTFS no folder above an
-open entry can be renamed), before a directory is listed again (after a
-refused ``rmdir``, or before its describers), and before a directory is
-removed, the walk compares what holds each name, from the parent of the
-target down, with the identity that the directory's own handle reported
-when it was opened; anything else there stops the removal ("it was moved
-or replaced while it was being removed"). A directory whose name nothing
-holds any more when it is to be removed is done with, as one that ``rmdir``
-finds gone. Backends that report no identity compare the kind alone.
+lay, documents written there afterwards included). Two kinds of backend
+meet this in two ways (:meth:`~junk_cleaner._backend.Backend.pins_folders`),
+as the Rust crate's do:
+
+- **A backend that pins its folders** (Windows) holds every folder the walk
+  works in (the parent of the target, the target and every directory it
+  has entered) through a handle that shares no deletion: no other program
+  can rename, move or delete any of them while it is held, so none can
+  leave its place, and the walk looks at no chain. A folder that another
+  program already holds with the right to delete it cannot be pinned, and
+  is refused as held open by another program (the refusal the check
+  predicts for an entry held without shared deletion).
+- **Any other backend** (the descriptor backend, whose ``rename`` no open
+  descriptor can refuse, and the path backend) has the walk look at the
+  whole chain, before an entry is deleted, before a directory is listed
+  again (after a refused ``rmdir``, or before its describers), and before a
+  directory is removed: what holds each name, from the parent of the target
+  down, must be a directory with the identity that the directory's own
+  handle reported when it was opened; anything else there stops the
+  removal ("it was moved or replaced while it was being removed"). A
+  directory whose name nothing holds any more when it is itself to be
+  removed is done with, as one that ``rmdir`` finds gone. Backends that
+  report no identity compare the kind alone. The whole chain is looked at,
+  because a folder moved out of the tree before the walk entered one of its
+  subfolders would otherwise have the subfolder emptied where it lies. The
+  cost is one look by name per level of the chain for each deletion,
+  relisting and removal (half a million for fifty thousand files ten levels
+  deep); pinning makes the move impossible instead, cheaper and stronger,
+  where the system offers it.
+
+Every backend gives up a directory's own handle just before the directory
+is removed (a backend that pins would otherwise meet its own sharing), and,
+should the directory turn out not to be empty, opens it again by name to
+list it anew: what opens must be the directory walked (its identity), or
+the removal stops ("it was moved or replaced while it was being removed").
 
 Nothing that is not junk is ever removed. If the tree changes, or the system
 refuses what could not be predicted, after removal has begun, the error is
@@ -122,7 +147,11 @@ Interrupts: every directory the walk opens is held, from the instruction
 that follows its opening, by a ``try`` that closes it on anything raised, a
 ``KeyboardInterrupt`` included, until the stack of the walk holds it; a
 finished directory leaves the stack before it is closed, and is closed in a
-``finally``, so that it is closed once (finding PC4). The Windows backend
+``finally``, so that it is closed once (finding PC4). A frame that gives up
+its directory's handle before the directory's removal marks it given up
+before it closes it, in a ``finally``, and one that opens it again holds the
+new handle in a ``try`` until it is marked held, so that every handle is
+still closed once, whatever interrupts the walk. The Windows backend
 closes its handles with no Python function between the walk and the
 system, and receives each handle it opens through an out-parameter that it
 guards (see :mod:`junk_cleaner._windows`). What remains is POSIX's:
@@ -435,6 +464,14 @@ _NO_DESCRIPTORS: Final = "Windows has no directory descriptors; FdBackend is for
 class FdBackend:  # pragma: not windows
     """The POSIX backend: directory descriptors and the ``dir_fd`` functions."""
 
+    def pins_folders(self) -> bool:
+        """No: no open descriptor stops another process from moving a directory.
+
+        ``rename`` knows nothing of open descriptors, so the walk looks at
+        the chain of directories instead (see the module docs).
+        """
+        return False
+
     def open_dir(self, path: str) -> int:
         """Open a directory by path."""
         # The test of sys.platform is one that mypy follows: checking as
@@ -494,20 +531,12 @@ class FdBackend:  # pragma: not windows
         with os.scandir(directory) as entries:
             return [entry.name for entry in entries]
 
-    def unlink_at(
-        self,
-        directory: int,
-        name: str,
-        expected: Meta | None = None,
-        confirm: Callable[[], None] | None = None,
-    ) -> None:
-        """Remove a file, once the walk has confirmed where its directory is."""
-        # POSIX has no way to hold an entry while confirming, nor to unlink
-        # only a given inode: the confirmation comes just before the unlink,
-        # and the walk's own look, just before that, is the identity check.
+    def unlink_at(self, directory: int, name: str, expected: Meta | None = None) -> None:
+        """Remove a file (the walk has just looked at where its directory is)."""
+        # POSIX has no way to unlink only a given inode: the walk's own look,
+        # just before this, at the file and at the chain of its directories,
+        # is the identity check.
         del expected
-        if confirm is not None:
-            confirm()
         # unlink never removes a directory, and removes a link rather than its target.
         os.unlink(name, dir_fd=directory)
 
@@ -671,6 +700,10 @@ class PathBackend:
     everywhere, as the path-based backend of the Rust crate does.
     """
 
+    def pins_folders(self) -> bool:
+        """No: a path holds nothing open, so nothing stops a directory from leaving its place."""
+        return False
+
     def open_dir(self, path: str) -> _PathDir:
         """Check that a path is a directory, following links, and record which it is."""
         # "Opening" by path is checking that the path is a directory (following links,
@@ -719,18 +752,10 @@ class PathBackend:
         self._verify(directory)
         return os.listdir(_os_path(directory.path))
 
-    def unlink_at(
-        self,
-        directory: _PathDir,
-        name: str,
-        expected: Meta | None = None,
-        confirm: Callable[[], None] | None = None,
-    ) -> None:
-        """Remove a file, once its directory is verified and the walk has confirmed its place."""
+    def unlink_at(self, directory: _PathDir, name: str, expected: Meta | None = None) -> None:
+        """Remove a file, once its directory is verified to be the one opened."""
         del expected  # An unlink by path cannot be told which object to remove.
         self._verify(directory)
-        if confirm is not None:
-            confirm()
         os.unlink(_os_path(os.path.join(directory.path, name)))
 
     def rmdir_at(self, directory: _PathDir, name: str, expected: Meta | None = None) -> None:
@@ -1106,6 +1131,9 @@ class _Frame(Generic[D]):
     """Whether it is (or lies inside) a junk directory, whose entries are junk by default."""
     gated: bool = False
     """Whether a fresh listing has shown that only describers are left in it."""
+    held: bool = True
+    """Whether ``directory`` is open, held by this frame: it is given up just before the
+    directory's removal, and held again if the directory is opened anew to be listed."""
 
 
 def _is_not_empty(error: OSError) -> bool:
@@ -1121,6 +1149,21 @@ def _blocked(path: str, reason: str, code: int = errno.EACCES) -> JunkCleanerIOE
     holds the entry open.
     """
     return JunkCleanerIOError(code, reason, path)
+
+
+def _opening_error(path: str, error: OSError | ValueError) -> JunkCleanerIOError:
+    """The error for a directory (shown as ``path``) that could not be opened.
+
+    A backend that pins its folders opens each without sharing its
+    deletion, so another program that holds the folder with the right to
+    delete it makes the open fail (:class:`HeldOpenError`): the refusal that
+    another program's handle causes, with its own reason, as the check
+    predicts it for an entry, in either phase. Anything else is reported as
+    it came. As the Rust crate's ``opening_error``.
+    """
+    if isinstance(error, HeldOpenError):
+        return _blocked(path, _HELD_OPEN, errno.EBUSY)
+    return _io_error(path, error)
 
 
 def _deletion_denied(backend: Backend[D], shown: str, directory: D, name: str) -> None:
@@ -1198,16 +1241,18 @@ class _Walk(Generic[D]):
         """Raise unless every directory of ``frames`` still holds its name in the one above it.
 
         ``frames`` runs from the target down; the parent of the target holds
-        the first. Asked before anything more is done inside the last of
-        them: before each entry is deleted (by the backend, while it holds
-        the entry: on NTFS no folder above an open entry can then be
-        renamed), before it is listed again, before its describers go, and
-        (for the folders above it) before it is removed. A directory gone
-        from its place has left the tree as far as this removal knows, and
-        whatever lies below it is no longer the removal's to touch: so the
-        whole chain is asked, not the last directory alone (a folder moved
-        out before the walk entered one of its subfolders would otherwise
-        have the subfolder emptied where it now lies).
+        the first. Asked, unless the backend pins its folders (see the module
+        docs), before anything more is done inside the last of them: just
+        before each entry is deleted, before it is listed again, before its
+        describers go, and (for the folders above it) before it is removed.
+        A directory gone from its place has left the tree as far as this
+        removal knows, and whatever lies below it is no longer the removal's
+        to touch: so the whole chain is asked, not the last directory alone
+        (a folder moved out before the walk entered one of its subfolders
+        would otherwise have the subfolder emptied where it now lies). One
+        look by name per level: the price of the guarantee where nothing
+        pins the folders, since any level may have been moved on its own,
+        and only a look in the directory above it can tell.
         """
         container = parent
         for frame in frames:
@@ -1223,7 +1268,12 @@ class _Walk(Generic[D]):
         phase: _Phase,
         counts: _Counts,
     ) -> _Frame[D] | None:
-        """Deal with one entry; return the frame of a subdirectory to enter."""
+        """Deal with one entry; return the frame of a subdirectory to enter.
+
+        ``confirm`` looks at the chain of directories that holds the entry
+        (see :meth:`_require_in_place`); it is asked just before a file is
+        deleted, where the backend does not pin its folders.
+        """
         relative = os.path.join(frame.relative, name)
         shown = self._shown(relative)
         try:
@@ -1277,16 +1327,18 @@ class _Walk(Generic[D]):
             _deletion_denied(self.backend, shown, frame.directory, name)
             counts.files += 1
             return
+        # Its directory, and every one above it, must still be where the
+        # removal found them as it goes: looked at here, just before the
+        # deletion, unless the backend pins its folders, so that none of them
+        # can have moved (see the module docs).
+        if not self.backend.pins_folders():
+            confirm()
         # The file must be the one just judged (the backend compares it with
-        # ``meta`` where it can), and its directory, and every one above it,
-        # must still be where the removal found them when it goes (the
-        # backend asks ``confirm``, holding the file).
+        # ``meta`` where it can).
         try:
-            self.backend.unlink_at(frame.directory, name, meta, confirm)
+            self.backend.unlink_at(frame.directory, name, meta)
         except FileNotFoundError:
             return  # Removed by someone else meanwhile: not ours to count.
-        except JunkCleanerError:
-            raise  # The confirmation's own refusal, which names the directory.
         except OSError as error:
             raise _io_error(shown, error) from error
         counts.files += 1
@@ -1320,13 +1372,15 @@ class _Walk(Generic[D]):
 
         If only describers are left, the frame is marked gated and they go; if
         anything else arrived meanwhile, it is dealt with first (a bounded
-        number of times), and the describers wait for the next look. The
-        directory, and every one above it, must still be where the removal
-        found it (finding RA2).
+        number of times), and the describers wait for the next look. Unless
+        the backend pins its folders, the directory, and every one above it,
+        is looked at first, and must still be where the removal found it
+        (finding RA2).
         """
         frame = stack[-1]
         shown = self._shown(frame.relative)
-        self._require_in_place(parent, stack)
+        if not self.backend.pins_folders():
+            self._require_in_place(parent, stack)
         try:
             entries = self._list_ordered(frame.directory, _Phase.REMOVE, junk=False)
         except OSError as error:
@@ -1371,7 +1425,7 @@ class _Walk(Generic[D]):
         except FileNotFoundError:
             return None
         except OSError as error:
-            raise _io_error(shown, error) from error
+            raise _opening_error(shown, error) from error
         # From the next instruction on, the directory is held: until its frame
         # is on the stack, nothing else would close it, so it is closed on
         # anything raised, an interrupt included (finding PC4).
@@ -1419,23 +1473,94 @@ class _Walk(Generic[D]):
         except OSError as error:
             raise _io_error(shown, error) from error
 
+    def _give_up(self, frame: _Frame[D]) -> None:
+        """Close the frame's own handle, just before its directory's removal.
+
+        The frame is marked as no longer holding it before it is closed, and
+        the closing follows in ``finally``, so that, whatever interrupts
+        this, the handle is closed once (see "Interrupts" in the module
+        docs).
+        """
+        directory = frame.directory
+        try:
+            frame.held = False
+        finally:
+            self.backend.close(directory)
+
+    def _reopen(self, container: D, frame: _Frame[D]) -> None:
+        """Open the frame's directory again, by its name in ``container``, to list it anew.
+
+        Its handle was given up for its removal, which was refused as not
+        empty. What the name opens must be the directory walked: a directory
+        with the identity of ``frame.meta``, its status when it was first
+        opened. Anything else under the name, or nothing at all, means it
+        left its place after its removal was refused, and the removal stops
+        ("it was moved or replaced while it was being removed"): a handle
+        opened on a newcomer would have its contents judged as the walked
+        directory's. The handle opened is held by a ``try`` until the frame
+        holds it (finding PC4). As the Rust crate's ``reopen``.
+        """
+        shown = self._shown(frame.relative)
+        try:
+            child = self.backend.open_dir_at(container, frame.name)
+        except (FileNotFoundError, NotADirectoryError) as error:
+            raise JunkCleanerIOError(None, _MOVED, shown) from error
+        except OSError as error:
+            raise _opening_error(shown, error) from error
+        try:
+            self._walked(child, frame.meta, shown)
+            frame.directory = child
+            frame.held = True
+        except BaseException:
+            self.backend.close(child)
+            raise
+
+    def _walked(self, child: D, meta: Meta, shown: str) -> None:
+        """Raise unless the directory open as ``child`` has the identity of ``meta``.
+
+        ``meta`` is the status of the directory walked, when it was first
+        opened; anything else under its name has taken its place ("it was
+        moved or replaced while it was being removed").
+        """
+        try:
+            opened = self.backend.stat_dir(child)
+        except OSError as error:
+            raise _io_error(shown, error) from error
+        if _differ(opened.device, meta.device) or _differ(opened.inode, meta.inode):
+            raise JunkCleanerIOError(None, _MOVED, shown)
+
     def _finish(self, parent: D, stack: list[_Frame[D]], counts: _Counts) -> bool:
         """Remove the deepest directory, whose entries are all dealt with.
 
         Returns True if the directory was not empty and has been listed again
-        (its frame then stays open), False when it is done with. The folders
-        above it must still be where the removal found them, and what holds
-        its own name must be the directory itself, before it is removed and
-        before it is listed again (finding RA2); one whose name nothing holds
-        any more is done with, as one that rmdir finds gone: someone else
-        removed it, or took it away, and nothing more is done to it.
+        (its frame then stays open), False when it is done with. Unless the
+        backend pins its folders, the folders above it must still be where
+        the removal found them, and what holds its own name must be the
+        directory itself, before it is removed and before it is listed again
+        (finding RA2); one whose name nothing holds any more is done with, as
+        one that rmdir finds gone: someone else removed it, or took it away,
+        and nothing more is done to it.
+
+        Its own handle is given up just before its removal, on every
+        backend: a backend that pins its folders holds each through a handle
+        that shares no deletion, which its own deletion would meet. Should
+        the removal be refused as not empty, the directory is opened again
+        by name, and must be the very directory walked (see :meth:`_reopen`).
         """
         frame = stack[-1]
         container = stack[-2].directory if len(stack) > 1 else parent
         shown = self._shown(frame.relative)
-        self._require_in_place(parent, stack[:-1])
-        if not self._in_place(container, frame):
-            return False
+        pins = self.backend.pins_folders()
+        if not pins:
+            self._require_in_place(parent, stack[:-1])
+            if not self._in_place(container, frame):
+                return False
+        # The deletion opens the name afresh, and on a backend that pins its
+        # folders it would otherwise meet this handle's sharing; it holds the
+        # name to the identity of the directory walked, so a directory moved
+        # away in this instant, and another put in its place, is never
+        # deleted.
+        self._give_up(frame)
         try:
             self.backend.rmdir_at(container, frame.name, frame.meta)
         except FileNotFoundError:
@@ -1451,7 +1576,9 @@ class _Walk(Generic[D]):
             # Not empty: something arrived after the listing. List again, if
             # the directory is still in its place, and let the loop deal with
             # the newcomers like any other entry.
-            self._require_in_place(parent, stack)
+            if not pins:
+                self._require_in_place(parent, stack)
+            self._reopen(container, frame)
             try:
                 frame.entries = self._list_ordered(frame.directory, _Phase.REMOVE, junk=frame.junk)
             except OSError as relisting:
@@ -1497,38 +1624,40 @@ class _Walk(Generic[D]):
         close. The frame leaves the stack before its directory is closed,
         and the closing follows in ``finally``, so that, whatever interrupts
         this, the directory is closed once: by this or, while the frame is
-        still on the stack, by the walk's own ``finally``.
+        still on the stack, by the walk's own ``finally``. A directory whose
+        handle the frame gave up for its removal is not closed again.
         """
         finished = stack[-1]
         try:
             stack.pop()
         finally:
-            if stack:
+            if stack and finished.held:
                 self.backend.close(finished.directory)
 
-    def walk(
-        self, parent: D, root: D, root_meta: Meta, root_name: str, phase: _Phase
-    ) -> RemoveOutcome:
+    def walk(self, parent: D, root: _Frame[D], phase: _Phase) -> RemoveOutcome:
         """Walk the tree in the given phase; return what was (or would be) removed.
 
-        The caller owns ``root`` and closes it. The walk owns every directory
-        it opens below the root: each is held from the instruction that
-        follows its opening, stays on the stack until it is finished, and is
-        closed either when its frame completes or, on any error or
-        interrupt, by the ``finally`` clause. The target is judged entry by
-        entry even if its own name is that of a junk directory.
+        ``root`` is the frame of the target, made by the caller, which owns
+        the target's handle and closes it if the frame still holds it at the
+        end (the walk gives it up for the target's removal, and holds a new
+        one if it opens the target anew). The walk owns every directory it
+        opens below the root: each is held from the instruction that follows
+        its opening, stays on the stack until it is finished, and is closed
+        either when its frame completes or, on any error or interrupt, by
+        the ``finally`` clause. The target is judged entry by entry even if
+        its own name is that of a junk directory.
         """
         counts = _Counts()
-        stack = [_Frame(root, root_meta, root_name, "", [])]
+        stack = [root]
         try:
             try:
-                if self.backend.named_streams(root):
+                if self.backend.named_streams(root.directory):
                     raise ContainsNonJunkError(
-                        self.display, NonJunkReason.NAMED_STREAMS, entry_name=root_name
+                        self.display, NonJunkReason.NAMED_STREAMS, entry_name=root.name
                     )
-                stack[0].entries = self._list_ordered(root, phase, junk=False)
-                if phase is _Phase.CHECK and stack[0].entries:
-                    self.backend.check_writable(root)
+                root.entries = self._list_ordered(root.directory, phase, junk=False)
+                if phase is _Phase.CHECK and root.entries:
+                    self.backend.check_writable(root.directory)
             except OSError as error:
                 raise _io_error(self.display, error) from error
             # Each turn takes the deepest open directory and either deals with its
@@ -1551,9 +1680,10 @@ class _Walk(Generic[D]):
                 raise IncompleteRemovalError(counts.outcome()) from error
             raise
         finally:
-            # Every directory still open below the root, whatever happened.
+            # Every directory still held below the root, whatever happened.
             for frame in stack[1:]:
-                self.backend.close(frame.directory)
+                if frame.held:
+                    self.backend.close(frame.directory)
         return counts.outcome()
 
 
@@ -1607,28 +1737,28 @@ def _open_target(
 
 def _open_root(
     backend: Backend[D], shown: str, parent: D, parent_meta: Meta, name: str
-) -> tuple[D, Meta]:
-    """Open the directory to remove, never following a link, and read what was opened.
+) -> _Frame[D]:
+    """Open the directory to remove, never following a link, and return its frame.
 
     Called once per phase: between the phases the target could have been
     replaced, and opening it again makes phase 2 work on whatever directory
     is there now, re-checking all of it. A file system mounted on the target
     (seen only in the status of what was opened) is refused before anything
-    on it is touched. The directory is closed on anything raised before it
-    is returned, an interrupt included.
+    on it is touched. The directory is closed on anything raised before its
+    frame is returned, an interrupt included; from then on the frame holds
+    it (see :func:`_walk_root`).
     """
     try:
         root = backend.open_dir_at(parent, name)
     except FileNotFoundError as error:
         raise PathNotFoundError(shown) from error
     except OSError as error:
-        raise _io_error(shown, error) from error
+        raise _opening_error(shown, error) from error
     try:
-        opened = _opened_root(backend, shown, root, parent_meta)
+        return _Frame(root, _opened_root(backend, shown, root, parent_meta), name, "", [])
     except BaseException:
         backend.close(root)
         raise
-    return root, opened
 
 
 def _opened_root(backend: Backend[D], shown: str, root: D, parent_meta: Meta) -> Meta:
@@ -1663,13 +1793,16 @@ def _walk_root(  # noqa: PLR0913, PLR0917 - a phase, and everything it is run on
     in its place in between is refused, not judged by a name that is not its
     own). In phase 2 whatever directory is there now is checked as it goes.
     """
-    root, opened = _open_root(walk.backend, walk.display, parent, parent_meta, name)
-    # Held from the next instruction on (finding PC4).
+    frame = _open_root(walk.backend, walk.display, parent, parent_meta, name)
+    # Held from the next instruction on (finding PC4), by the frame, which
+    # gives the handle up for the target's removal (and holds a new one,
+    # should the target be listed anew): closed here if it is still held.
     try:
-        _same_target(examined, opened, walk.display)
-        return walk.walk(parent, root, opened, name, phase)
+        _same_target(examined, frame.meta, walk.display)
+        return walk.walk(parent, frame, phase)
     finally:
-        walk.backend.close(root)
+        if frame.held:
+            walk.backend.close(frame.directory)
 
 
 def _run(backend: Backend[D], path: PathArg, recursive: bool, remove: bool) -> RemoveOutcome:  # noqa: FBT001
@@ -1682,10 +1815,11 @@ def _run(backend: Backend[D], path: PathArg, recursive: bool, remove: bool) -> R
         parent = backend.open_dir(parent_path)
     except (OSError, ValueError) as error:
         # A parent that does not exist, or is not a directory, means the target
-        # cannot exist either.
+        # cannot exist either; one that cannot be pinned is held by another
+        # program (see _opening_error).
         if isinstance(error, (FileNotFoundError, NotADirectoryError)):
             raise PathNotFoundError(shown) from error
-        raise _io_error(parent_path, error) from error
+        raise _opening_error(parent_path, error) from error
     # Held from the next instruction on (finding PC4).
     try:
         parent_meta, root_meta = _open_target(backend, shown, parent_path, parent, name)

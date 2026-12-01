@@ -54,10 +54,61 @@
 //!    is listed again (a bounded number of times) and the newcomers are
 //!    dealt with like any other entry, so junk that a file manager writes
 //!    meanwhile does not stop the removal, while anything that is not junk
-//!    does. A directory is listed again, or removed, only while it is still
-//!    the directory under its name in the directory that holds it: one moved
-//!    away is left alone, and one replaced under its name stops the removal
-//!    (finding RA2 of the review of the Windows engines).
+//!    does.
+//!
+//! # Every directory stays where the removal found it
+//!
+//! A handle follows its directory wherever the directory is moved, so a
+//! directory of the tree moved elsewhere in mid-removal would otherwise be
+//! emptied where it then lies, through its handle, and inside a junk folder
+//! every file is junk whatever its name (finding RA2 of the review of the
+//! Windows engines: a document written into a junk folder moved out of the
+//! tree was deleted there). Two kinds of backend meet this in two ways
+//! ([`Backend::pins_folders`]):
+//!
+//! - **A backend that pins its folders** (Windows) holds every folder the
+//!   walk works in (the parent of the target, the target and every
+//!   directory below it that the walk has entered) through a handle that
+//!   shares no deletion: no other program can rename, move or delete any of
+//!   them while the walk holds it, so none can leave its place, and the walk
+//!   looks at no chain. A folder's own handle is given up just before the
+//!   folder's removal (the deletion's own open would otherwise meet it), and
+//!   the deletion, which opens the name afresh, must find the very folder
+//!   the walk walked there (its identity), or it deletes nothing.
+//! - **Any other backend** (the descriptor backend of Unix, whose rename
+//!   cannot be refused by an open descriptor, and the path-based backend)
+//!   has the walk look at the whole chain, from the parent of the target
+//!   down to the directory concerned, before an entry is deleted, before a
+//!   directory is listed again (after a refused `rmdir`, or before its
+//!   describers) and before a directory is removed: what holds each name
+//!   must be a directory with the identity that the directory's own handle
+//!   reported when it was opened. Anything else stops the removal with
+//!   [`MOVED`]: a directory gone from its place, or something else under
+//!   its name. The one exception is a directory whose own name nothing
+//!   holds any more when it is itself to be removed: someone else removed
+//!   it, or took it away, and it is done with, as one that `rmdir` finds
+//!   gone.
+//!
+//! The whole chain is looked at, not the last directory alone, because a
+//! folder moved out of the tree before the walk entered one of its
+//! subfolders would otherwise have that subfolder emptied where it now lies
+//! (the gap that the Python package's model of the system found; its walk
+//! asks the same questions at the same moments). The cost is one look by
+//! name per level of the chain for each deletion, relisting and removal: a
+//! deletion at depth `d` below the target costs `d + 1` looks, half a
+//! million for fifty thousand files ten levels deep, and on a network share
+//! each look is a round trip. It is paid because no single look can stand
+//! for the chain: each level can be moved on its own, and only a look by
+//! name, in the directory above, can tell that a level has left its place
+//! (its own handle reports the same identity wherever it is). Pinning makes
+//! the move itself impossible, which is cheaper and stronger, where the
+//! system offers it.
+//!
+//! Every backend gives up a directory's own handle just before the
+//! directory is removed (the one code path, tested on every platform), and,
+//! should the directory turn out not to be empty, opens it again by name to
+//! list it anew: what it opens must be the directory the walk walked (its
+//! identity), or the removal stops with [`MOVED`].
 //!
 //! Before anything else, whether the target lies inside a folder listed as
 //! unsafe is decided on the path of the very folder opened as its parent,
@@ -112,10 +163,11 @@ use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
+use std::iter;
 use std::path::{Component, Path, PathBuf};
 
 use super::RemoveOutcome;
-use super::backend::{Backend, Identity, MOVED, Meta, differ, removal_blocker, same};
+use super::backend::{Backend, MOVED, Meta, differ, removal_blocker, same};
 use crate::data::{self, Rule};
 use crate::error::{JetsamError, NonJunkReason, Result};
 use crate::is_junk::{
@@ -331,6 +383,27 @@ fn deletion_denied(path: &Path, answer: io::Result<()>) -> Result<()> {
     Err(blocked_as(path.to_path_buf(), kind, reason))
 }
 
+/// The error for a directory that could not be opened (shown as `path`),
+/// other than one that is not there, which each caller decides on itself.
+///
+/// A backend that pins its folders (see [`Backend::pins_folders`]) opens
+/// each without sharing its deletion, so another program that holds the
+/// folder with the right to delete it (and a holder that shares no deletion
+/// with the walk) makes the open fail with [`io::ErrorKind::ResourceBusy`]:
+/// that is the refusal that another program's handle causes, with its own
+/// reason ([`IN_USE`]), as `check_deletable` predicts it for an entry, in
+/// either phase. Any other failure is reported as it came.
+fn opening_error(path: PathBuf, cause: io::Error) -> JetsamError {
+    if cause.kind() == io::ErrorKind::ResourceBusy {
+        blocked_as(path, io::ErrorKind::ResourceBusy, IN_USE)
+    } else {
+        JetsamError::Io {
+            path,
+            source: cause,
+        }
+    }
+}
+
 /// The error for an entry whose removal the check predicts will be refused.
 fn blocked(path: PathBuf, reason: &str) -> JetsamError {
     blocked_as(path, io::ErrorKind::PermissionDenied, reason)
@@ -345,21 +418,37 @@ fn blocked_as(path: PathBuf, kind: io::ErrorKind, reason: &str) -> JetsamError {
     }
 }
 
-/// Where the directory of a frame lies now, as its container sees it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Place {
-    /// Still under its name in its container (or the backend cannot tell
-    /// otherwise, having no identities), with this identity.
-    Here(Identity),
-    /// Nothing holds its name any more: someone else removed it, or moved
-    /// it away. Either way it is no longer part of the tree, and nothing in
-    /// it is touched again.
-    Gone,
+/// The chain of directories that holds the entry being dealt with: the
+/// parent of the target, which holds the first frame, the frames of the
+/// directories from the target down to the one that holds `frame`, and the
+/// frame of the entry's own directory, each holding the next.
+///
+/// The walk keeps the directory it works in off its stack while it deals
+/// with one of its entries (so that it can enter a subdirectory), so the
+/// chain is the stack and that frame together.
+struct Chain<'w, D> {
+    /// The parent of the target, which holds the target under its name.
+    parent: &'w D,
+    /// The frames from the target down, each holding the next; the last
+    /// holds `frame` (none when `frame` is the target's own).
+    above: &'w [Frame<D>],
+    /// The frame of the directory that holds the entry.
+    frame: &'w Frame<D>,
+}
+
+impl<'w, D> Chain<'w, D> {
+    /// Every frame of the chain, from the target down to the entry's own
+    /// directory.
+    fn frames(&self) -> impl Iterator<Item = &'w Frame<D>> + use<'w, D> {
+        self.above.iter().chain(iter::once(self.frame))
+    }
 }
 
 /// One directory being walked.
 struct Frame<D> {
-    /// The open directory.
+    /// The open directory: given up just before the directory's removal,
+    /// and opened anew if the removal finds it not empty (see
+    /// [`Walk::finish`]).
     dir: D,
     /// Its metadata.
     meta: Meta,
@@ -439,16 +528,18 @@ impl<B: Backend> Walk<'_, B> {
         }
     }
 
-    /// Deals with the entry `name` of `frame`: counts or removes junk,
-    /// refuses anything that is not junk, and returns the frame of a
-    /// subdirectory to enter. An entry that has vanished is skipped.
+    /// Deals with the entry `name` of the last directory of `chain`: counts
+    /// or removes junk, refuses anything that is not junk, and returns the
+    /// frame of a subdirectory to enter. An entry that has vanished is
+    /// skipped.
     fn visit(
         &self,
-        frame: &Frame<B::Dir>,
+        chain: &Chain<'_, B::Dir>,
         name: &OsStr,
         phase: Phase,
         outcome: &mut RemoveOutcome,
     ) -> Result<Option<Frame<B::Dir>>> {
+        let frame = chain.frame;
         let relative = frame.relative.join(name);
         let meta = match self.backend.stat_at(&frame.dir, name) {
             Ok(meta) => meta,
@@ -463,7 +554,7 @@ impl<B: Backend> Walk<'_, B> {
         };
         match meta.kind {
             FileKind::RegularFile => {
-                self.visit_file(frame, name, &meta, &relative, phase, outcome)?;
+                self.visit_file(chain, name, &meta, &relative, phase, outcome)?;
                 Ok(None)
             }
             FileKind::Directory => self.visit_directory(frame, name, meta, relative, phase),
@@ -476,17 +567,19 @@ impl<B: Backend> Walk<'_, B> {
         }
     }
 
-    /// Deals with a regular file: counts it (check) or unlinks it (remove)
-    /// if it is junk, and refuses it otherwise.
+    /// Deals with a regular file of the last directory of `chain`: counts it
+    /// (check) or unlinks it (remove) if it is junk, and refuses it
+    /// otherwise.
     fn visit_file(
         &self,
-        frame: &Frame<B::Dir>,
+        chain: &Chain<'_, B::Dir>,
         name: &OsStr,
         meta: &Meta,
         relative: &Path,
         phase: Phase,
         outcome: &mut RemoveOutcome,
     ) -> Result<()> {
+        let frame = chain.frame;
         // Inside a junk directory every file is junk; elsewhere the name
         // decides, and companions and describers count as junk (see the
         // module docs).
@@ -522,6 +615,14 @@ impl<B: Backend> Walk<'_, B> {
             )?;
             outcome.files_removed += 1;
             return Ok(());
+        }
+        // Every directory from the parent of the target down to the file's
+        // own must still be where the removal found it as the file goes:
+        // looked at here, just before the deletion, unless the backend pins
+        // its folders, so that none of them can have moved (see the module
+        // docs).
+        if !self.backend.pins_folders() {
+            self.require_in_place(chain.parent, chain.frames())?;
         }
         // The file must still be the one just examined: a backend that can
         // bind its deletion to an object (Windows) refuses any other.
@@ -570,38 +671,85 @@ impl<B: Backend> Walk<'_, B> {
         }
     }
 
-    /// Where the directory of `frame` lies now: what holds its name in
-    /// `container` must be the very directory the frame walks (the same
-    /// device and inode as the frame's own handle reports now), or the
-    /// removal stops with [`MOVED`]; nothing at all under the name is
-    /// [`Place::Gone`]. A backend without identities cannot tell, and is
-    /// taken at its word (the path-based backend, whose "handle" is the
-    /// name itself).
-    ///
-    /// This is what keeps a relisting inside the tree (finding RA2 of the
-    /// review of the Windows engines): a handle follows its directory
-    /// wherever it is moved, so a junk folder moved out of the tree in
-    /// mid-removal, listed again through its handle, would have whatever was
-    /// written there since deleted as junk.
-    fn place(&self, container: &B::Dir, frame: &Frame<B::Dir>) -> Result<Place> {
-        let io_error = |source: io::Error| JetsamError::Io {
-            path: self.shown(&frame.relative),
-            source,
-        };
-        let named = match self.backend.stat_at(container, &frame.name) {
-            Ok(meta) => meta.identity(),
-            Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(Place::Gone),
-            Err(cause) => return Err(io_error(cause)),
-        };
-        let own = self
-            .backend
-            .stat_dir(&frame.dir)
-            .map_err(io_error)?
-            .identity();
-        if named.differs(own) {
-            return Err(io_error(io::Error::other(MOVED)));
+    /// The error that stops the removal when the directory at `relative` in
+    /// the tree has left its place, or something else holds its name.
+    fn moved(&self, relative: &Path) -> JetsamError {
+        JetsamError::Io {
+            path: self.shown(relative),
+            source: io::Error::other(MOVED),
         }
-        Ok(Place::Here(own))
+    }
+
+    /// Whether the directory `name`, walked with the status `meta` and found
+    /// at `relative` in the tree, still holds its name in `container`, the
+    /// directory above it (finding RA2 of the review of the Windows engines;
+    /// see the module docs).
+    ///
+    /// One look, by name: what holds the name must be a directory with the
+    /// identity (device and inode) that the directory's own handle reported
+    /// when it was opened (`meta`, the frame's status), or the removal
+    /// stops with [`MOVED`]. Nothing at all under the name is `false`:
+    /// someone else removed the directory, or took it away, and it is no
+    /// longer part of the tree. A failure to look is reported for the
+    /// directory. A backend without identities (the path-based backend of
+    /// Windows) compares the kind alone, as the Python package's does.
+    ///
+    /// The identity is the one recorded at the opening, not one read from
+    /// the handle again: a handle reports the same identity wherever its
+    /// directory lies, so a second read would add a look and tell nothing,
+    /// and the path-based backend, whose "handle" is the path itself, could
+    /// only ever find the directory now at that path there.
+    fn in_place(
+        &self,
+        container: &B::Dir,
+        name: &OsStr,
+        meta: &Meta,
+        relative: &Path,
+    ) -> Result<bool> {
+        let now = match self.backend.stat_at(container, name) {
+            Ok(now) => now,
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(cause) => {
+                return Err(JetsamError::Io {
+                    path: self.shown(relative),
+                    source: cause,
+                });
+            }
+        };
+        if now.kind != FileKind::Directory || now.identity().differs(meta.identity()) {
+            return Err(self.moved(relative));
+        }
+        Ok(true)
+    }
+
+    /// Requires every directory of `chain`, from the target down, to hold
+    /// its name in the directory above it (`parent` holds the first), or
+    /// stops the removal with [`MOVED`], naming the first that does not: a
+    /// directory gone from its place has left the tree as far as this
+    /// removal knows, and nothing below it is the removal's to touch any
+    /// more (see the module docs).
+    ///
+    /// Asked, unless the backend pins its folders (see
+    /// [`Backend::pins_folders`]), before an entry of the last directory is
+    /// deleted, before that directory is listed again, and (for the
+    /// directories above it) before it is removed. It costs one look per
+    /// level of the chain (see [`Self::in_place`]); that cost is the price
+    /// of the guarantee where nothing pins the folders, since any level may
+    /// have been moved on its own, and only a look in the directory above it
+    /// can tell.
+    fn require_in_place<'f>(
+        &self,
+        parent: &'f B::Dir,
+        chain: impl IntoIterator<Item = &'f Frame<B::Dir>>,
+    ) -> Result<()> {
+        let mut container = parent;
+        for frame in chain {
+            if !self.in_place(container, &frame.name, &frame.meta, &frame.relative)? {
+                return Err(self.moved(&frame.relative));
+            }
+            container = &frame.dir;
+        }
+        Ok(())
     }
 
     /// Refuses the directory at `relative` in the tree, open as `dir`, if it
@@ -623,22 +771,27 @@ impl<B: Backend> Walk<'_, B> {
         }
     }
 
-    /// Lists the directory of `frame`, which `container` holds, again before
-    /// its first describer is removed. If only describers are left, the
-    /// frame is marked gated and they go; if anything else arrived
-    /// meanwhile, it is dealt with first (a bounded number of times), and
-    /// the describers wait for the next look. A directory that is no longer
-    /// in its place is never listed again: if it has gone, nothing more in
-    /// it is touched (its frame is left with nothing to do), and if
-    /// something else holds its name, the removal stops.
-    fn gate(&self, container: &B::Dir, frame: &mut Frame<B::Dir>) -> Result<()> {
-        if self.place(container, frame)? == Place::Gone {
-            frame.entries.clear();
-            frame.next = 0;
-            frame.gated = true;
-            return Ok(());
-        }
+    /// Lists the directory of `frame` again before its first describer is
+    /// removed. If only describers are left, the frame is marked gated and
+    /// they go; if anything else arrived meanwhile, it is dealt with first
+    /// (a bounded number of times), and the describers wait for the next
+    /// look.
+    ///
+    /// Unless the backend pins its folders, the directory, and every one
+    /// above it (`above`, from the target down, the first held by
+    /// `parent`), is looked at first, and must still be where the removal
+    /// found it: a directory that has left its place is never listed again,
+    /// and the removal stops (see the module docs).
+    fn gate(
+        &self,
+        parent: &B::Dir,
+        above: &[Frame<B::Dir>],
+        frame: &mut Frame<B::Dir>,
+    ) -> Result<()> {
         let shown = self.shown(&frame.relative);
+        if !self.backend.pins_folders() {
+            self.require_in_place(parent, above.iter().chain(iter::once(&*frame)))?;
+        }
         let entries = self
             .list_ordered(&frame.dir, Phase::Remove, false)
             .map_err(|source| JetsamError::Io {
@@ -708,7 +861,7 @@ impl<B: Backend> Walk<'_, B> {
         let child = match self.backend.open_dir_at(&frame.dir, name) {
             Ok(child) => child,
             Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(cause) => return Err(io_error(cause)),
+            Err(cause) => return Err(opening_error(shown, cause)),
         };
         // The status read before opening may be stale: a file system
         // mounted on the directory between the two is only seen in the
@@ -751,26 +904,114 @@ impl<B: Backend> Walk<'_, B> {
         }))
     }
 
-    /// Removes the directory of `frame`, whose entries are all dealt with,
-    /// from `container`. Returns the frame, listed again, if something
-    /// appeared in the directory meanwhile.
+    /// Whether the directory `name`, walked with the status `meta` and found
+    /// at `relative` in the tree, still holds its name in `container`, the
+    /// last directory of `above` (or `parent`), every directory of `above`
+    /// being required in its place first (see [`Self::require_in_place`]).
     ///
-    /// The directory must still be in its place, before it is removed and
-    /// again before it is listed anew (see [`Self::place`]): one that has
-    /// gone is left alone, and one whose name something else holds stops
-    /// the removal. It must not carry named data streams either.
-    fn finish(
+    /// Asked of a frame whose handle may already have been given up (see
+    /// [`Self::finish`]), so it takes the frame's parts, not the frame.
+    fn frame_in_place(
+        &self,
+        parent: &B::Dir,
+        above: &[Frame<B::Dir>],
+        name: &OsStr,
+        meta: &Meta,
+        relative: &Path,
+    ) -> Result<bool> {
+        self.require_in_place(parent, above)?;
+        let container = above.last().map_or(parent, |below| &below.dir);
+        self.in_place(container, name, meta, relative)
+    }
+
+    /// Opens the directory `name` of `container` again, to list it anew
+    /// after its removal was refused as not empty, its own handle having
+    /// been given up for that removal (see [`Self::finish`]).
+    ///
+    /// What the name opens must be the directory that was walked: a
+    /// directory with the identity of `meta`, its status when it was first
+    /// opened. Anything else under the name, or nothing at all, means that
+    /// it left its place after its removal was refused, and the removal
+    /// stops ([`MOVED`]): a handle opened on a newcomer would have the
+    /// newcomer's contents judged as the walked directory's. A failure to
+    /// open it is reported as any other opening's (see [`opening_error`]).
+    fn reopen(
         &self,
         container: &B::Dir,
+        name: &OsStr,
+        meta: &Meta,
+        relative: &Path,
+    ) -> Result<B::Dir> {
+        let child = match self.backend.open_dir_at(container, name) {
+            Ok(child) => child,
+            Err(cause)
+                if matches!(
+                    cause.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Err(self.moved(relative));
+            }
+            Err(cause) => return Err(opening_error(self.shown(relative), cause)),
+        };
+        let opened = self
+            .backend
+            .stat_dir(&child)
+            .map_err(|source| JetsamError::Io {
+                path: self.shown(relative),
+                source,
+            })?;
+        if opened.identity().differs(meta.identity()) {
+            return Err(self.moved(relative));
+        }
+        Ok(child)
+    }
+
+    /// Removes the directory of `frame`, whose entries are all dealt with,
+    /// from the directory that holds it: the last of `above` (the frames
+    /// from the target down), or `parent` for the target itself. Returns
+    /// the frame, listed again, if something appeared in the directory
+    /// meanwhile.
+    ///
+    /// Unless the backend pins its folders, the directories above it must
+    /// still be where the removal found them, and so must the directory
+    /// itself, before it is removed and again before it is listed anew (see
+    /// the module docs); anything else stops the removal. A directory whose
+    /// own name nothing holds any more when it is to be removed is done
+    /// with, and not counted: someone else removed it, or took it away. It
+    /// must not carry named data streams either.
+    ///
+    /// Its own handle is given up just before its removal, on every
+    /// backend: a backend that pins its folders holds each through a handle
+    /// that shares no deletion, which its own deletion would meet. Should
+    /// the removal be refused as not empty, the directory is opened again by
+    /// name, and must be the very directory walked (see [`Self::reopen`]).
+    fn finish(
+        &self,
+        parent: &B::Dir,
+        above: &[Frame<B::Dir>],
         mut frame: Frame<B::Dir>,
         outcome: &mut RemoveOutcome,
     ) -> Result<Option<Frame<B::Dir>>> {
-        // Removed (or moved away) by someone else meanwhile: nothing to do.
-        let Place::Here(identity) = self.place(container, &frame)? else {
+        let pins = self.backend.pins_folders();
+        // Removed (or taken away) by someone else meanwhile: nothing to do.
+        if !pins
+            && !self.frame_in_place(parent, above, &frame.name, &frame.meta, &frame.relative)?
+        {
             return Ok(None);
-        };
+        }
         self.refuse_streams(&frame.dir, &frame.relative)?;
-        match self.backend.rmdir_at(container, &frame.name, identity) {
+        // The directory's own handle goes now: the deletion opens the name
+        // afresh, and on a backend that pins its folders it would otherwise
+        // meet this handle's sharing. The deletion then holds the name to
+        // the identity of the directory walked, so a directory moved away in
+        // this instant, and another put in its place, is never deleted.
+        drop(frame.dir);
+        let container = above.last().map_or(parent, |below| &below.dir);
+        match self
+            .backend
+            .rmdir_at(container, &frame.name, frame.meta.identity())
+        {
             Ok(()) => {
                 outcome.directories_removed += 1;
                 Ok(None)
@@ -779,12 +1020,23 @@ impl<B: Backend> Walk<'_, B> {
             Err(cause) if cause.kind() == io::ErrorKind::NotFound => Ok(None),
             // Not empty: something arrived after the listing. List again and
             // let the loop deal with the newcomers like any other entry, but
-            // only a directory still in its place: "not empty" may describe
-            // a newcomer put under the name of one moved away.
+            // only a directory still in its place, below directories still
+            // in theirs: "not empty" may describe a newcomer put under the
+            // name of one moved away, whose contents would then be judged as
+            // the walked directory's.
             Err(cause) if is_not_empty(&cause) && frame.relists < MAX_RELISTS => {
-                if self.place(container, &frame)? == Place::Gone {
-                    return Ok(None);
+                if !pins
+                    && !self.frame_in_place(
+                        parent,
+                        above,
+                        &frame.name,
+                        &frame.meta,
+                        &frame.relative,
+                    )?
+                {
+                    return Err(self.moved(&frame.relative));
                 }
+                frame.dir = self.reopen(container, &frame.name, &frame.meta, &frame.relative)?;
                 frame.entries = self
                     .list_ordered(&frame.dir, Phase::Remove, frame.junk)
                     .map_err(|source| JetsamError::Io {
@@ -856,15 +1108,21 @@ impl<B: Backend> Walk<'_, B> {
                     && !frame.gated
                     && group(name.as_encoded_bytes()) == Group::Describer
                 {
-                    let container = stack.last().map_or(parent, |below| &below.dir);
-                    if let Err(error) = self.gate(container, &mut frame) {
+                    if let Err(error) = self.gate(parent, &stack, &mut frame) {
                         return Err(Self::interrupted(phase, error, outcome));
                     }
                     stack.push(frame);
                     continue;
                 }
                 frame.next += 1;
-                let visited = self.visit(&frame, &name, phase, &mut outcome);
+                // The chain that holds the entry: the frames below on the
+                // stack, from the target down, and this one.
+                let chain = Chain {
+                    parent,
+                    above: &stack,
+                    frame: &frame,
+                };
+                let visited = self.visit(&chain, &name, phase, &mut outcome);
                 if visited.is_ok() {
                     // The directory stays open beneath any subdirectory
                     // just entered.
@@ -876,10 +1134,10 @@ impl<B: Backend> Walk<'_, B> {
                 outcome.directories_removed += 1;
                 Ok(None)
             } else {
-                // The directory below on the stack (or the parent of the
-                // target) is the one that holds this directory.
-                let container = stack.last().map_or(parent, |below| &below.dir);
-                self.finish(container, frame, &mut outcome)
+                // The directories below on the stack, from the target down
+                // (and the parent of the target), are those that hold this
+                // directory.
+                self.finish(parent, &stack, frame, &mut outcome)
             };
             match step {
                 Ok(Some(next)) => stack.push(next),
@@ -957,10 +1215,7 @@ fn open_target<B: Backend>(
             io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
                 JetsamError::NotFound(path.to_path_buf())
             }
-            _ => JetsamError::Io {
-                path: target.parent.clone(),
-                source: cause,
-            },
+            _ => opening_error(target.parent.clone(), cause),
         })?;
     let parent_error = |source: io::Error| JetsamError::Io {
         path: target.parent.clone(),
@@ -1043,7 +1298,7 @@ fn open_root<B: Backend>(
         .open_dir_at(parent, &target.name)
         .map_err(|cause| match cause.kind() {
             io::ErrorKind::NotFound => JetsamError::NotFound(path.to_path_buf()),
-            _ => io_error(cause),
+            _ => opening_error(path.to_path_buf(), cause),
         })?;
     let opened = backend.stat_dir(&root).map_err(io_error)?;
     if crosses(parent_meta, &opened) {

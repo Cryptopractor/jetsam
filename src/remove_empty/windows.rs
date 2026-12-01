@@ -64,6 +64,31 @@
 //!   directory, and every later operation within it (listing, examining,
 //!   opening, deleting) happens there, never at the junction's target.
 //!
+//! # Pinned folders
+//!
+//! Every folder the walk holds (the parent of the target, opened by path,
+//! the target and every folder it enters) is opened sharing reading and
+//! writing but **not deletion**. Renaming, moving or deleting a folder needs
+//! an open that asks for `DELETE`, which that sharing refuses, so while the
+//! walk holds a folder no other program can take it out of its place (the
+//! open fails with a sharing violation); SMB servers enforce sharing too,
+//! so this holds on a network share. So no folder the walk works in can
+//! leave the tree in mid-removal, and the walk looks at no chain of folders
+//! before its deletions (finding RA2 of the review of the Windows engines;
+//! see `walk.rs` and [`Backend::pins_folders`]). A folder's own handle is
+//! given up just before the folder's removal, which opens it afresh with
+//! `DELETE` (it would otherwise meet that very sharing); the removal then
+//! holds the name to the identity of the folder walked, so a folder moved
+//! in that instant, and another put in its place, is never deleted.
+//!
+//! **A side effect, intended:** during a removal, other programs cannot
+//! rename, move or delete the folders being worked in, nor the parent of
+//! the target; they get a sharing violation until the walk lets each go. A
+//! folder that another program already holds with the right to delete it
+//! cannot be pinned (the walk's open meets that program's access), and is
+//! refused as held open by another program, the same refusal that the check
+//! predicts for an entry held without shared deletion.
+//!
 //! The listing, too, goes through the handle (`GetFileInformationByHandleEx`
 //! with `FileIdBothDirectoryRestartInfo`, then `FileIdBothDirectoryInfo`,
 //! falling back to the `FileFullDirectory` classes), never through a path.
@@ -131,12 +156,13 @@
 //!
 //! | Operation         | Access                                        | Sharing     | Options |
 //! |-------------------|-----------------------------------------------|-------------|---------|
-//! | `open_dir`        | `FILE_LIST_DIRECTORY`, `FILE_READ_ATTRIBUTES` | all         | by path (`CreateFileW`, which adds `SYNCHRONIZE` and synchronous I/O), `FILE_FLAG_BACKUP_SEMANTICS`, following links |
-//! | `open_dir_at`     | `FILE_LIST_DIRECTORY`, `FILE_READ_ATTRIBUTES`, `SYNCHRONIZE` | all | `FILE_DIRECTORY_FILE`, `FILE_SYNCHRONOUS_IO_NONALERT` |
+//! | `open_dir`        | `FILE_LIST_DIRECTORY`, `FILE_READ_ATTRIBUTES` | read, write | by path (`CreateFileW`, which adds `SYNCHRONIZE` and synchronous I/O), `FILE_FLAG_BACKUP_SEMANTICS`, following links |
+//! | `open_dir_at`     | `FILE_LIST_DIRECTORY`, `FILE_READ_ATTRIBUTES`, `SYNCHRONIZE` | read, write | `FILE_DIRECTORY_FILE`, `FILE_SYNCHRONOUS_IO_NONALERT` |
 //! | `stat_at`         | `FILE_READ_ATTRIBUTES`                        | all         | none |
-//! | `unlink_at`       | `DELETE`, `FILE_READ_ATTRIBUTES`              | read, write | `FILE_NON_DIRECTORY_FILE` |
-//! | `rmdir_at`        | `DELETE`, `FILE_READ_ATTRIBUTES`              | read, write | `FILE_DIRECTORY_FILE` |
-//! | `check_deletable` | `DELETE`, `FILE_READ_ATTRIBUTES`              | read, write | none |
+//! | `stat_path`       | `FILE_READ_ATTRIBUTES`                        | all         | by path, following links |
+//! | `unlink_at`       | `DELETE`, `FILE_READ_ATTRIBUTES`              | read, write | `FILE_NON_DIRECTORY_FILE`, `FILE_COMPLETE_IF_OPLOCKED` |
+//! | `rmdir_at`        | `DELETE`, `FILE_READ_ATTRIBUTES`              | read, write | `FILE_DIRECTORY_FILE`, `FILE_COMPLETE_IF_OPLOCKED` |
+//! | `check_deletable` | `DELETE`, `FILE_READ_ATTRIBUTES`              | read, write | `FILE_COMPLETE_IF_OPLOCKED` |
 //!
 //! - `SYNCHRONIZE` with `FILE_SYNCHRONOUS_IO_NONALERT` only where a handle
 //!   is listed, which needs synchronous I/O: Windows grants `SYNCHRONIZE`
@@ -151,12 +177,15 @@
 //!   the POSIX `unlinkat` reports `EISDIR`), so no file is ever opened with
 //!   `FILE_LIST_DIRECTORY` (for a file, the right to read its data, which
 //!   would draw an antivirus scan) and no directory is ever unlinked.
-//! - Sharing of everything on every open that examines or lists: a removal
-//!   never stops another program from reading, writing, renaming or
-//!   deleting anything, and the walk's own handle on a directory never
-//!   stops that directory's deletion. Sharing of reading and writing only on
-//!   the handle that deletes (see above), and on the check's open, which
-//!   stands for it.
+//! - Sharing of everything on every open that only examines: a look never
+//!   stops another program from reading, writing, renaming or deleting
+//!   anything. Sharing of reading and writing only on the handle that
+//!   deletes (see above), on the check's open, which stands for it, and on
+//!   every folder the walk holds, which pins it (see "Pinned folders"); the
+//!   walk gives up a folder's handle before the folder's own deletion.
+//! - `FILE_COMPLETE_IF_OPLOCKED` on every open that asks for `DELETE`, and
+//!   a short retry of such an open while another program holds the entry
+//!   (see "Opportunistic locks" below).
 //! - No `FILE_OPEN_FOR_BACKUP_INTENT` on relative opens: with the backup or
 //!   restore privilege enabled it would grant what the access control lists
 //!   deny, and `check_deletable` must ask exactly what the deletion asks.
@@ -206,18 +235,28 @@
 //!   so the object deleted is the object examined, in its place in the
 //!   tree, under the name the removal judged junk.
 //! - **Opportunistic locks.** Every open with `DELETE` access breaks a batch
-//!   or handle oplock that another program holds on the entry, and waits
-//!   until that program acknowledges the break or closes its handle; a
-//!   local break has no timeout. So a writer of the tree can hold a check or
-//!   a removal for as long as it wishes (finding RS3). `FILE_COMPLETE_IF_OPLOCKED`
-//!   was measured on Windows 11 and not adopted: it returns at once
-//!   (`STATUS_OPLOCK_BREAK_IN_PROGRESS`) and the disposition then goes
-//!   through without waiting, but against a holder that does not share
-//!   deletion it fails with a sharing violation even when the holder would
-//!   have closed its handle on the break, turning a short wait into a
-//!   refusal, and nothing bounds the other waits of a removal (the breaks of
-//!   a folder's own leases). The stall ends when the process is
-//!   interrupted, and nothing is removed while it lasts.
+//!   or handle oplock that another program holds on the entry; without
+//!   `FILE_COMPLETE_IF_OPLOCKED` it would wait until that program
+//!   acknowledges the break or closes its handle, and a local break has no
+//!   timeout, so a writer of the tree could hold a check or a removal for as
+//!   long as it wished (finding RS3). Both engines therefore pass the flag
+//!   on every open that asks for `DELETE` (the check's and the deletion's):
+//!   the open completes at once (`STATUS_OPLOCK_BREAK_IN_PROGRESS`, a
+//!   success) and the disposition through it goes through while the break
+//!   proceeds, so a holder that shares deletion sees its file removed
+//!   promptly. Against a holder that does not share deletion, the open then
+//!   fails at once with a sharing violation, even where that holder would
+//!   close its handle a fraction of a millisecond after the break (the
+//!   search indexer steps aside exactly so), where the plain open would have
+//!   waited for it. So an open that asks for `DELETE` and meets a sharing or
+//!   lock violation is tried again, up to five times, 20 milliseconds apart
+//!   (`windows_info::retrying`): a holder that steps aside on the break is
+//!   waited for, and one that keeps its handle is refused within about 100
+//!   milliseconds, as held open by another program (in the check, a
+//!   predicted refusal, nothing removed). The opens that only examine or
+//!   list break no oplock that they could wait for (measured: they never
+//!   wait), and folders take only read oplocks on NTFS, which never make an
+//!   open wait.
 //!
 //! # Unsafe code
 //!
@@ -237,6 +276,7 @@ use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::{AsHandle as _, BorrowedHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
+use std::thread;
 
 use super::backend::{Backend, Identity, Meta};
 use super::windows_info::{self as info, Examined, Failure};
@@ -289,6 +329,13 @@ fn units(name: &OsStr) -> Vec<u16> {
 /// is a reparse point, with `access`, the open options `options` and the
 /// sharing `share` (see the module docs), without holding it to its
 /// directory's listing.
+///
+/// An open that asks for `DELETE` (the check's, and the deletion's own)
+/// adds `FILE_COMPLETE_IF_OPLOCKED`, and is tried again for about 100
+/// milliseconds while another program holds the entry without sharing its
+/// deletion (see "Opportunistic locks" in the module docs, and
+/// `windows_info::retrying`, which decides; the pause is the thread's own
+/// sleep).
 fn open_named(
     dir: &Directory,
     name: &[u16],
@@ -296,13 +343,12 @@ fn open_named(
     options: u32,
     share: u32,
 ) -> io::Result<OwnedHandle> {
-    info::single_name(name)?;
-    system::open_relative(
-        dir.handle(),
-        name,
+    let name = info::single_name(name)?;
+    let options = info::open_options(access, options) | info::FILE_OPEN_REPARSE_POINT;
+    info::retrying(
         access,
-        share,
-        options | info::FILE_OPEN_REPARSE_POINT,
+        || system::open_relative(dir.handle(), name, access, share, options),
+        thread::sleep,
     )
     .map_err(Failure::into_error)
 }
@@ -372,14 +418,14 @@ fn identity_of(
     info::identity(id_info, || system::query_classic(handle))
 }
 
-/// Opens `path` with `access`, following links, by `CreateFileW` (through
-/// the standard library, which handles long paths), with the sharing of
-/// every examining open and `FILE_FLAG_BACKUP_SEMANTICS`, which lets a
-/// directory be opened at all.
-fn by_path(path: &Path, access: u32) -> io::Result<fs::File> {
+/// Opens `path` with `access` and the sharing `share`, following links, by
+/// `CreateFileW` (through the standard library, which handles long paths),
+/// with `FILE_FLAG_BACKUP_SEMANTICS`, which lets a directory be opened at
+/// all.
+fn by_path(path: &Path, access: u32, share: u32) -> io::Result<fs::File> {
     fs::OpenOptions::new()
         .access_mode(access)
-        .share_mode(info::SHARE_ALL)
+        .share_mode(share)
         .custom_flags(info::FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
 }
@@ -421,11 +467,22 @@ fn identity_at(dir: &Directory, name: &OsStr) -> io::Result<Identity> {
 impl Backend for WindowsBackend {
     type Dir = Directory;
 
+    fn pins_folders(&self) -> bool {
+        // Every folder this backend holds is opened sharing no deletion (see
+        // "Pinned folders" in the module docs): nobody can rename, move or
+        // delete it while it is held, so the walk looks at no chain.
+        true
+    }
+
     fn open_dir(&self, path: &Path) -> io::Result<Directory> {
         // Used only for the parent of the target, where following links is
         // expected (a path through a linked folder is still that folder),
-        // and by the tests.
-        let file = by_path(path, info::FILE_LIST_DIRECTORY | info::FILE_READ_ATTRIBUTES)?;
+        // and by the tests. Pinned, as every folder the walk holds.
+        let file = info::pinned(by_path(
+            path,
+            info::FILE_LIST_DIRECTORY | info::FILE_READ_ATTRIBUTES,
+            info::SHARE_KEEP,
+        ))?;
         if !file.metadata()?.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::NotADirectory,
@@ -450,14 +507,15 @@ impl Backend for WindowsBackend {
         // Relative to the directory's handle and never followed. Only a
         // plain directory is ever entered: a file fails the open itself,
         // and a junction, a directory link or any other reparse point is
-        // closed again at once.
-        let handle = open_entry(
+        // closed again at once. Pinned: shared for reading and writing, not
+        // for deletion, so that nobody can move it while it is walked.
+        let handle = info::pinned(open_entry(
             dir,
             name,
             info::LISTING_ACCESS,
             info::FILE_DIRECTORY_FILE | info::FILE_SYNCHRONOUS_IO_NONALERT,
-            info::SHARE_ALL,
-        )?;
+            info::SHARE_KEEP,
+        ))?;
         if kind_of(handle.as_handle())?.0 != FileKind::Directory {
             return Err(info::not_entered());
         }
@@ -477,7 +535,8 @@ impl Backend for WindowsBackend {
     }
 
     fn stat_path(&self, path: &Path) -> io::Result<Meta> {
-        let file = by_path(path, info::FILE_READ_ATTRIBUTES)?;
+        // A look, not a hold: attributes alone, sharing everything.
+        let file = by_path(path, info::FILE_READ_ATTRIBUTES, info::SHARE_ALL)?;
         Ok(info::directory_meta(&examine(file.as_handle())?))
     }
 

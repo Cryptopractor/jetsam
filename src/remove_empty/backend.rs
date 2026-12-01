@@ -139,12 +139,31 @@ pub(crate) trait Backend {
     /// An open directory.
     type Dir;
 
+    /// Whether this backend pins its folders: whether every directory it
+    /// opens ([`open_dir`](Self::open_dir), [`open_dir_at`](Self::open_dir_at))
+    /// stays where it is, under its name, for as long as it is held open,
+    /// because no other program can rename, move or delete it meanwhile.
+    ///
+    /// The Windows backend pins: it opens every folder without sharing its
+    /// deletion, and renaming or deleting a folder needs an open that asks
+    /// for exactly that (SMB servers enforce the sharing too). The walk then
+    /// looks at no chain of folders (see `walk.rs`). The descriptor backend
+    /// of Unix cannot pin (no open descriptor stops a `rename`), nor can the
+    /// path-based backend; for them the walk looks at the chain before every
+    /// deletion, relisting and removal.
+    fn pins_folders(&self) -> bool;
+
     /// Opens a directory by path, following symbolic links (used only for
-    /// the parent of the directory to be removed).
+    /// the parent of the directory to be removed). A backend that pins its
+    /// folders fails with [`io::ErrorKind::ResourceBusy`] where another
+    /// program holds the directory in a way that the pinning cannot share
+    /// (with the right to delete it).
     fn open_dir(&self, path: &Path) -> io::Result<Self::Dir>;
 
     /// Opens the directory `name` within `dir`, failing if it is not a
-    /// directory, symbolic links included.
+    /// directory, symbolic links included, and, on a backend that pins its
+    /// folders, with [`io::ErrorKind::ResourceBusy`] as
+    /// [`open_dir`](Self::open_dir) does.
     fn open_dir_at(&self, dir: &Self::Dir, name: &OsStr) -> io::Result<Self::Dir>;
 
     /// Reads the metadata of `name` within `dir`.
@@ -185,7 +204,9 @@ pub(crate) trait Backend {
 
     /// Removes the empty directory `name` within `dir`, which the walk
     /// opened as `expected` (compared as [`unlink_at`](Self::unlink_at)
-    /// compares).
+    /// compares). The walk has given up its own handle on the directory
+    /// first, which a backend that pins its folders needs (see
+    /// [`pins_folders`](Self::pins_folders)).
     fn rmdir_at(&self, dir: &Self::Dir, name: &OsStr, expected: Identity) -> io::Result<()>;
 
     /// Fails if entries cannot be added to or removed from `dir` by this

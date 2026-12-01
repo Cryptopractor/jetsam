@@ -192,6 +192,13 @@ pub(crate) fn deletable<Fd: std::os::fd::AsFd>(_dir: Fd, _name: &OsStr) -> io::R
 impl Backend for FdBackend {
     type Dir = OwnedFd;
 
+    fn pins_folders(&self) -> bool {
+        // No open descriptor stops another process from renaming or moving
+        // a directory (rename(2) knows nothing of sharing), so the walk looks
+        // at the chain of directories instead (see walk.rs).
+        false
+    }
+
     fn open_dir(&self, path: &Path) -> io::Result<OwnedFd> {
         // Used only for the parent of the target, where following links is
         // expected (a path through a linked folder is still that folder).
