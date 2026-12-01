@@ -399,8 +399,8 @@ backups), `.goutputstream-*` (an interrupted save of GLib), `._sync_*.db*`
    control list that denies deletion (macOS puts one on `~/Desktop`;
    Windows ones are predicted too), a read-only file or folder on Windows,
    a file or folder that another program holds open without sharing its
-   deletion (Windows; a console's current folder, for example: a holder
-   that lets go within about a tenth of a second is waited for) — so that if anything
+   deletion (Windows; a console's current folder, for example; a holder
+   that steps aside when asked is waited for, briefly) — so that if anything
    is refused, **nothing has been removed**, and the error names the first
    offending entry (entries are taken depth first, in bytewise order).
 2. **Remove.** The tree is walked again and every entry is checked again at
@@ -412,10 +412,15 @@ backups), `.goutputstream-*` (an interrupted save of GLib), `._sync_*.db*`
    left. Directories are removed with `rmdir`, which refuses a directory
    that is not empty. Junk that appears meanwhile (Finder writing a
    `.DS_Store` while the removal runs) is removed after a bounded relisting;
-   anything else stops the removal. Before every deletion, every relisting
-   and every removal of a folder, each folder from the parent of the target
-   down must still be the folder under its name: one moved out of the tree
-   is never emptied where it went, and the removal stops.
+   anything else stops the removal. No folder being emptied may leave its
+   place. On Windows every folder the removal holds, from the parent of the
+   target down, is opened so that no other program can rename, move or
+   delete it until the removal lets it go, just before removing it.
+   Elsewhere, before every deletion, every relisting and every removal of a
+   folder, each folder from the parent of the target down must still be the
+   folder under its name. Either way a folder moved out of the tree is never
+   emptied where it went, and one that leaves its place or is replaced stops
+   the removal.
 
 The target itself is refused if it is a folder listed as unsafe in **any
 spelling** — case-insensitive volumes open `.Trashes` for `.trashes`, and
@@ -451,8 +456,11 @@ its folder's listing identified (by its file ID), and a share whose
 listings identify nothing is refused. Each directory opened is also
 compared with the status read before opening it, so one replaced in between
 is refused. What no program can close on a live file system is the instant
-between the last look at an entry and its removal; on Windows that instant
-ends when the deletion opens the entry, which from then on cannot move.
+between the last look at an entry and its removal: on Unix, a folder moved
+out of the tree in that instant can still have the one entry being unlinked
+deleted where it went. On Windows that instant does not exist for folders,
+which the removal pins, and ends for an entry when the deletion opens it,
+after which it cannot move.
 
 A tree that does not change is removed all or nothing. What no program can
 promise on a live file system is all-or-nothing in the face of *changes*:
@@ -693,7 +701,7 @@ Python package with its tools: `python3 -m pip install -e 'python[dev]'`.
 |----------------------------|--------------|
 | `make check`               | every gate below, in this order: `toolchain`, `check-data`, `fmt-check`, `lint`, `test`, `coverage`, `doc`, `msrv`, `publish-check`; what a release must pass |
 | `make toolchain`           | fails unless cargo is Rust 1.100 (current stable) or later |
-| `make test`                | both test suites (Rust: 183 tests on macOS; Python: 641 on macOS, 2 that run only on Linux and 44 only on Windows) |
+| `make test`                | both test suites (Rust: 227 tests on macOS; Python: 890 on macOS, 76 more that run only on Windows, 1 only on Linux, and 1 that macOS file systems cannot hold) |
 | `make coverage`            | coverage of both, each with a floor: Rust fails if any line is run by no test; Python fails below 100% of statements and branches |
 | `make lint`                | Clippy (pedantic, warnings as errors, with and without the `cli` feature), ruff, mypy (strict) |
 | `make fmt` / `fmt-check`   | rustfmt and ruff format |
@@ -792,8 +800,11 @@ The changes of the hostile review of 30th November 2026:
   system has them; over network shares every entry opened must be the one
   its listing identified. Folders carrying named streams, and entries held
   open without shared deletion, are refused beforehand.
-- Removal, after the review of the Windows engines: every folder's place
-  checked before each deletion, relisting and removal; the recycle-bin
+- Removal, after the review of the Windows engines: folders kept in their
+  place, pinned on Windows and elsewhere looked at again before each
+  deletion, relisting and removal; on Windows a file another program holds
+  is waited for briefly, and an opportunistic lock never stalls a removal;
+  the recycle-bin
   refusal decided on the path read back from the opened parent, and refused
   when it cannot be read; on Windows the path given read as Win32 reads it.
 - `tests/unsafe_policy.rs` enforces that unsafe code lives in one module.
@@ -852,7 +863,8 @@ at its own acceptance criteria. Each departure, and why:
   and its removal, which no program can close; all-or-nothing does not
   hold under concurrent changes (see above). On Unix, a folder moved out of
   the tree in that instant can still have the one entry being unlinked
-  deleted where it went; on Windows the deleting handle pins the entry.
+  deleted where it went; on Windows the folders being worked in, and the
+  entry being deleted, are pinned.
 - **Predictions are best effort.** The Linux immutable attribute
   (`chattr +i`) is invisible to `stat`, so a removal meeting it stops with
   `Incomplete` rather than being refused up front; so does any other
@@ -875,8 +887,21 @@ at its own acceptance criteria. Each departure, and why:
   with it.
 - **Programs that hold files open.** On Windows a removal never waits on
   another program's opportunistic lock: a holder that does not share
-  deletion and does not let go within about a tenth of a second refuses
-  the removal (predicted, so nothing is removed).
+  deletion and does not let go within about a tenth of a second (0.15 to
+  0.17 seconds as measured on a Windows 11 guest, whose pauses of 20
+  milliseconds run long) refuses the removal, as predicted, so nothing is
+  removed; one that steps aside when asked is waited for.
+- **Folders held during a removal.** On Windows other programs cannot
+  rename, move or delete the folders being worked in, nor the parent of the
+  target, until the removal is done with them: they meet a sharing
+  violation. That is intended. A folder that another program holds open
+  with the right to delete it, without sharing that right, refuses the
+  removal.
+- **The cost of keeping folders in place on Unix.** Every deletion looks
+  again at each folder from the parent of the target down: measured on a
+  Mac's own disk, about 37% more time (3.4 seconds instead of 2.5 in Rust,
+  8.0 instead of 5.9 in Python, for 50,000 files ten levels deep), and on a
+  network file system one round trip per folder level per file.
 - **Interrupts.** A Ctrl+C leaves no handle open in the Python package on
   Windows; on POSIX, an interrupt delivered exactly as `os.open` returns
   loses that one descriptor, which Python offers no way to recover.

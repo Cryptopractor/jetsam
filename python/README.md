@@ -111,9 +111,13 @@ never junk.
   entry another program holds open without sharing its deletion, are
   refused before anything is removed. The path-based backend that Windows
   used before remains, for the tests.
-- Before every deletion, every folder from the parent of the target down
-  must still be the folder under its name: a folder moved out of the tree
-  is never emptied where it went. Whether the target lies inside a folder
+- No folder being emptied may leave its place: on Windows the removal pins
+  every folder it holds, so that no other program can rename, move or
+  delete it until the removal lets it go; elsewhere, before every deletion,
+  every folder from the parent of the target down must still be the folder
+  under its name. A folder moved out of the tree is never emptied where it
+  went. On Windows a file another program holds is waited for briefly, and
+  an opportunistic lock never stalls a removal. Whether the target lies inside a folder
   listed as unsafe (a volume's Trash) is decided on the path the system
   reads back from the opened parent, never on the path as typed.
 - Without `recursive`, any ordinary subdirectory, even an empty one, blocks
