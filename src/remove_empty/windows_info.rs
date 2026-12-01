@@ -2975,15 +2975,14 @@ mod tests {
         };
         let waiter = Waiter::<u32>::start().expect("a thread");
         let (release, stuck) = mpsc::channel::<()>();
+        let job: Job<u32> = Box::new(move || {
+            let _released = stuck.recv();
+            2
+        });
+        // The cancellation, never made, on the line of the call (a line
+        // of its own would be a line that no test runs).
         let mut cancels = 0;
-        let abandoned = waiter.run(
-            Box::new(move || {
-                let _released = stuck.recv();
-                2
-            }),
-            eager,
-            |_| cancels += 1,
-        );
+        let abandoned = waiter.run(job, eager, |_| cancels += 1);
         assert_eq!((abandoned, cancels), (Waited::Abandoned, 0));
         drop(release);
     }
