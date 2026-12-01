@@ -2778,6 +2778,7 @@ mod windows {
     use crate::remove_empty::backend::{
         BEING_DELETED, LINGERING, LOADED, WAITED, refusal as refusal_of,
     };
+    use crate::remove_empty::windows::system::journal::{self, Call};
     use crate::remove_empty::windows::system::{images, oplocks};
 
     /// Fails the test, saying `why` its case `case` cannot be staged here,
@@ -4355,14 +4356,16 @@ mod windows {
 
     /// Findings RW-1 and PW1 of the final review: an opportunistic lock that
     /// its holder never lets go of (a reader's read-handle lock, a writer's
-    /// write-caching one) on a junk file never stalls a check or a removal.
-    /// The deletion, and the check's mark, must break it, and wait for the
-    /// break to be acknowledged, which a local break never times out; the
-    /// wait is cancelled after about a tenth of a second, and the file is
-    /// refused as held by another program that did not let go. Held at the
-    /// check, it is a predicted refusal, and nothing is removed; taken
-    /// between the phases, the removal stops at it, after the junk before
-    /// it. The holder needs nothing but the right to read the file's
+    /// write-caching one) on a junk file never stalls a removal. The
+    /// deletion must break it, and wait for the break to be acknowledged,
+    /// which a local break never times out; the wait is cancelled after
+    /// about a tenth of a second, and the file is refused as held by another
+    /// program that did not let go. The check cannot foresee it: it makes no
+    /// disposition, and the opens it makes meet no lock (the owner's
+    /// decision of 1st December 2026), so the dry run would remove the tree,
+    /// and changes nothing; the removal stops at the file, after the junk
+    /// before it, whether the lock was there at the check or taken between
+    /// the phases. The holder needs nothing but the right to read the file's
     /// attributes. Every outcome comes within [`BOUND`].
     #[test]
     fn oplocks_never_stall_a_removal() {
@@ -4374,16 +4377,26 @@ mod windows {
         ] {
             let (_guard, root) = tree(&["a.temp", "x.temp"]);
             let (holder, _oplock) = oplocked(&root.join("x.temp"), access, level);
-            for remove in [false, true] {
-                let (result, took) = bounded(&root, false, remove, || WindowsBackend)
-                    .unwrap_or_else(|| panic!("{level} {access:#x} {remove}: stalled"));
-                assert!(
-                    waited_on(&result, &root.join("x.temp"), (0, 0)),
-                    "{level} {access:#x} {remove}: {result:?} after {took:?}"
-                );
-            }
+            let (result, took) = bounded(&root, false, false, || WindowsBackend)
+                .unwrap_or_else(|| panic!("{level} {access:#x}: the dry run stalled"));
+            assert_eq!(
+                result.map(counts).ok(),
+                Some((1, 2)),
+                "{level} {access:#x}: the dry run, after {took:?}"
+            );
+            assert!(root.join("a.temp").exists() && root.join("x.temp").exists());
+            let (result, took) = bounded(&root, false, true, || WindowsBackend)
+                .unwrap_or_else(|| panic!("{level} {access:#x}: the removal stalled"));
+            assert!(
+                waited_on(&result, &root.join("x.temp"), (0, 1)),
+                "{level} {access:#x}: {result:?} after {took:?}"
+            );
             drop(holder);
-            assert!(root.join("a.temp").exists(), "{level}: nothing removed");
+            assert!(
+                !root.join("a.temp").exists(),
+                "{level}: the junk before it went"
+            );
+            assert!(root.join("x.temp").exists(), "{level}: the file held stays");
 
             // Taken between the phases, as the first file goes.
             let (_guard, root) = tree(&["a.temp", "x.temp"]);
@@ -4430,12 +4443,15 @@ mod windows {
 
     /// Findings PW1 and PW2 of the final review, for folders. A lister of a
     /// junk folder that holds a read-handle oplock on it, never let go of,
-    /// is a predicted refusal (the check's mark of the folder must break
-    /// it). A holder with the right to delete the parent of the target, or
-    /// a folder of the tree taken between the phases, and a read-handle
-    /// oplock on it, never stalls the walk's open that holds the folder
-    /// (which completes at once on the oplock, and meets the holder's
-    /// access): the folder is refused as held open, within [`BOUND`].
+    /// stops the removal at that folder, once its contents and the junk
+    /// before it have gone (the folder's deletion must break the lock; the
+    /// check, which makes no deletion, cannot foresee it, and the dry run
+    /// would remove the tree). A holder with the right to delete the parent
+    /// of the target, or a folder of the tree taken between the phases, and
+    /// a read-handle oplock on it, never stalls the walk's open that holds
+    /// the folder (which completes at once on the oplock, and meets the
+    /// holder's access): the folder is refused as held open, within
+    /// [`BOUND`].
     #[test]
     fn oplocked_folders_never_stall_a_removal() {
         use oplocks::{HANDLE, READ};
@@ -4443,10 +4459,13 @@ mod windows {
         let listing = 0x0000_0001 | 0x0000_0080;
         let (_guard, root) = tree(&["a.temp", "sub/", "sub/b.temp"]);
         let (holder, _oplock) = oplocked(&root.join("sub"), listing, READ | HANDLE);
+        let (result, _) = bounded(&root, true, false, || WindowsBackend).expect("not stalled");
+        assert_eq!(result.map(counts).ok(), Some((2, 2)), "the dry run");
         let (result, _) = bounded(&root, true, true, || WindowsBackend).expect("not stalled");
-        assert!(waited_on(&result, &root.join("sub"), (0, 0)), "{result:?}");
+        assert!(waited_on(&result, &root.join("sub"), (0, 2)), "{result:?}");
         drop(holder);
-        assert!(root.join("a.temp").exists());
+        assert!(!root.join("a.temp").exists() && !root.join("sub").join("b.temp").exists());
+        assert!(root.join("sub").exists(), "the folder held stays");
 
         let (guard, root) = tree(&["a.temp"]);
         let (holder, _oplock) = oplocked(guard.path(), listing | 0x0001_0000, READ | HANDLE);
@@ -4485,7 +4504,7 @@ mod windows {
     }
 
     /// Not a test of its own: the running program that
-    /// `images_loaded_by_programs_are_refused_beforehand` needs. That test
+    /// `images_loaded_by_programs_stop_the_removal` needs. That test
     /// runs this very test program, with this test alone, so that an image
     /// stays loaded for as long as that test needs it (that test ends it):
     /// either a copy of the program itself, named like junk, which is the
@@ -4494,7 +4513,7 @@ mod windows {
     /// loaded, as an installer keeps loaded a DLL it extracted. Ignored, so
     /// that nothing else runs it.
     #[test]
-    #[ignore = "run by images_loaded_by_programs_are_refused_beforehand, as a running program"]
+    #[ignore = "run by images_loaded_by_programs_stop_the_removal, as a running program"]
     fn image_holder() {
         if let Some(image) = std::env::var_os("JETSAM_IMAGE") {
             images::load(Path::new(&image));
@@ -4510,14 +4529,22 @@ mod windows {
     /// Finding RW-3 of the final review: a junk file that a running program
     /// has loaded as an image (an installer runs what it extracted into a
     /// folder of temporary files, and loads its DLLs) cannot be deleted
-    /// while it is loaded; the check's mark for deletion meets that refusal,
-    /// and predicts it, so nothing is removed. The programs here are a copy
+    /// while it is loaded. No open tells, and the check makes no disposition
+    /// (the owner's decision of 1st December 2026, after the focused review
+    /// showed that the mark for deletion with which the check foresaw it
+    /// could delete junk in a dry run), so the check does not foresee it: the
+    /// dry run reports the tree as removable, and changes nothing (every
+    /// system call it makes is an open, a query or a listing, and the image
+    /// stays, unmarked). The removal meets the refusal at the image's
+    /// disposition (`STATUS_CANNOT_DELETE`, the file not read-only), reports
+    /// it as such (`LOADED`, `ExecutableFileBusy`), and stops part-way,
+    /// having removed only the junk before it. The programs here are a copy
     /// of this test program, running, and this test program running with a
     /// copy of a DLL of the system loaded (the Python package's test loads
-    /// the same DLL through ctypes). Once the program has ended, the tree
-    /// goes.
+    /// the same DLL through ctypes). Once the program has ended, the rest of
+    /// the tree goes.
     #[test]
-    fn images_loaded_by_programs_are_refused_beforehand() {
+    fn images_loaded_by_programs_stop_the_removal() {
         let system32 =
             PathBuf::from(std::env::var_os("SYSTEMROOT").expect("SYSTEMROOT")).join("System32");
         for dll in [false, true] {
@@ -4559,25 +4586,46 @@ mod windows {
                 // before spawn returns: it can no longer be deleted.
                 assert!(fs::remove_file(&image).is_err(), "the image is mapped");
             }
-            for remove in [false, true] {
-                let result = run(&WindowsBackend, &root, false, remove);
-                assert!(
-                    matches!(&result, Err(JetsamError::Io { path, source })
-                        if path == &image
-                            && source.kind() == io::ErrorKind::ExecutableFileBusy
-                            && source.to_string() == LOADED),
-                    "{dll} {remove}: {result:?}"
-                );
-            }
+            // The dry run: removable, as far as anything can tell without
+            // asking the system to delete; nothing changed.
+            let (result, calls) = journal::kept(|| run(&WindowsBackend, &root, false, false));
+            assert_eq!(result.map(counts).ok(), Some((1, 2)), "{dll}: the dry run");
+            assert!(
+                changed_nothing(&calls),
+                "{dll}: the dry run asked for {calls:?}"
+            );
+            assert!(
+                root.join("a.temp").exists(),
+                "{dll}: the dry run removed nothing"
+            );
+            // Not marked for deletion: an open for its attributes succeeds.
+            fs::metadata(&image).expect("the image, unmarked");
+            // The removal: the junk before the image goes, and the image
+            // stops it, said to be loaded.
+            let result = run(&WindowsBackend, &root, false, true);
+            assert!(
+                matches!(&result, Err(JetsamError::Incomplete { removed, source })
+                    if counts(*removed) == (0, 1)
+                        && matches!(&**source, JetsamError::Io { path, source }
+                            if path == &image
+                                && source.kind() == io::ErrorKind::ExecutableFileBusy
+                                && source.to_string() == LOADED)),
+                "{dll}: {result:?}"
+            );
+            assert!(
+                !root.join("a.temp").exists(),
+                "{dll}: the junk before it went"
+            );
+            assert!(image.exists(), "{dll}: the image stays");
             // Its input closed, the holder ends, normally (see image_holder).
             drop(running.stdin.take());
             running.wait().expect("the holder ends");
-            assert!(root.join("a.temp").exists(), "{dll}: nothing removed");
             assert_eq!(
                 counts(run(&WindowsBackend, &root, false, true).expect("removed")),
-                (1, 2),
+                (1, 1),
                 "{dll}"
             );
+            assert!(!root.exists(), "{dll}");
         }
     }
 
@@ -4705,7 +4753,7 @@ mod windows {
             .share_mode(0x0000_0007)
             .open(root.join("sub").join("x.temp"))
             .expect("read the file");
-        let result = run(&WindowsBackend, &shared, true, true);
+        let (result, calls) = journal::kept(|| run(&WindowsBackend, &shared, true, true));
         assert!(
             matches!(&result, Err(JetsamError::Io { path, source })
                 if path == &shared.join("sub").join("x.temp")
@@ -4714,11 +4762,206 @@ mod windows {
             "{result:?}"
         );
         assert!(root.join("a.temp").exists(), "nothing removed");
+        // Refused by the check, over the share too, which made no call that
+        // could change anything.
+        assert!(changed_nothing(&calls), "{calls:?}");
         drop(reader);
         assert_eq!(
             counts(run(&WindowsBackend, &shared, true, true).expect("removed over SMB")),
             (2, 2)
         );
+        assert!(!root.exists());
+    }
+
+    /// Whether every system call in `calls` (a journal of the walk's
+    /// thread: see `system::journal`) is one that changes nothing: an open,
+    /// a query or a listing. A handle is closed by dropping it, which
+    /// changes nothing either, and is not noted.
+    fn changed_nothing(calls: &[Call]) -> bool {
+        calls
+            .iter()
+            .all(|call| matches!(call, Call::Open | Call::Query | Call::Listing))
+    }
+
+    /// Every entry below `root`, by its path, depth first, in order: what a
+    /// tree holds, to compare before and after.
+    fn entries(root: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut listed: Vec<PathBuf> = fs::read_dir(root)
+            .expect("listed")
+            .map(|entry| entry.expect("an entry").path())
+            .collect();
+        listed.sort();
+        for path in listed {
+            if path.is_dir() {
+                found.extend(entries(&path));
+            }
+            found.push(path);
+        }
+        found
+    }
+
+    /// The owner's decision of 1st December 2026: the check, and so a dry
+    /// run (which is the check alone), changes nothing at all. A journal of
+    /// every system call that the walk's thread makes, and of every
+    /// disposition that it hands to the waiter's thread (`system::journal`),
+    /// holds nothing but opens, queries and listings, for a tree of every
+    /// kind of entry that the walk treats apart (which the dry run would
+    /// remove), for a tree refused by each refusal that the check foresees
+    /// on Windows (a read-only file, a file another program holds without
+    /// sharing its deletion, one that another program is deleting, a file
+    /// that is not junk), and for a file that another program holds with an
+    /// opportunistic lock (which the check cannot see); each tree is as it
+    /// was, entry for entry. The removal of the first tree, on the other
+    /// hand, shows its dispositions in the journal, which proves that the
+    /// journal would see one.
+    #[test]
+    fn dry_runs_change_nothing() {
+        let every_kind = [
+            "a.temp",
+            "._a.temp",
+            ".DS_Store",
+            "@eaDir/",
+            "@eaDir/x",
+            "sub/",
+            "sub/y.temp",
+        ];
+        let (_guard, root) = tree(&every_kind);
+        let before = entries(&root);
+        let (result, calls) = journal::kept(|| run(&WindowsBackend, &root, true, false));
+        assert_eq!(result.map(counts).ok(), Some((3, 5)), "the dry run");
+        assert!(changed_nothing(&calls), "{calls:?}");
+        for kind in [Call::Open, Call::Query, Call::Listing] {
+            assert!(calls.contains(&kind), "{kind:?}: {calls:?}");
+        }
+        assert_eq!(entries(&root), before, "nothing changed");
+
+        // Each refusal the check foresees, and a lock it cannot see.
+        let (_guard, root) = tree(&["a.temp", "x.temp"]);
+        let file = root.join("x.temp");
+        let before = entries(&root);
+        set_read_only(&file, true);
+        let (read_only, calls) = journal::kept(|| run(&WindowsBackend, &root, false, false));
+        set_read_only(&file, false);
+        assert!(read_only.is_err(), "{read_only:?}");
+        assert!(changed_nothing(&calls), "read-only: {calls:?}");
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x0000_0003)
+            .open(&file)
+            .expect("read the file without sharing its deletion");
+        let (held, calls) = journal::kept(|| run(&WindowsBackend, &root, false, false));
+        drop(reader);
+        assert!(held.is_err(), "{held:?}");
+        assert!(changed_nothing(&calls), "held: {calls:?}");
+        let kept = fs::OpenOptions::new()
+            .access_mode(0x0000_0080)
+            .share_mode(0x0000_0007)
+            .open(&file)
+            .expect("keep a handle");
+        drop(
+            fs::OpenOptions::new()
+                .access_mode(0x0001_0080)
+                .share_mode(0x0000_0007)
+                .custom_flags(0x0400_0000)
+                .open(&file)
+                .expect("delete it on close"),
+        );
+        let (pending, calls) = journal::kept(|| run(&WindowsBackend, &root, false, false));
+        assert!(pending.is_err(), "{pending:?}");
+        assert!(changed_nothing(&calls), "being deleted: {calls:?}");
+        drop(kept);
+        assert!(!file.exists(), "the other program's deletion took effect");
+        fs::write(&file, b"").expect("put the file back");
+        fs::write(root.join("notes.txt"), b"keep").expect("a file that is not junk");
+        let (not_junk, calls) = journal::kept(|| run(&WindowsBackend, &root, false, false));
+        assert!(
+            matches!(not_junk, Err(JetsamError::ContainsNonJunk { .. })),
+            "{not_junk:?}"
+        );
+        assert!(changed_nothing(&calls), "not junk: {calls:?}");
+        fs::remove_file(root.join("notes.txt")).expect("take it away again");
+        let (holder, _oplock) = oplocked(&file, GENERIC_READ, oplocks::READ | oplocks::HANDLE);
+        let (locked, calls) = journal::kept(|| run(&WindowsBackend, &root, false, false));
+        drop(holder);
+        assert_eq!(
+            locked.map(counts).ok(),
+            Some((1, 2)),
+            "the lock is not seen"
+        );
+        assert!(changed_nothing(&calls), "locked: {calls:?}");
+        assert_eq!(entries(&root), before, "nothing changed");
+
+        // The removal: its dispositions are in the journal.
+        let (removed, calls) = journal::kept(|| run(&WindowsBackend, &root, false, true));
+        assert_eq!(removed.map(counts).ok(), Some((1, 2)), "removed");
+        assert!(calls.contains(&Call::Set), "{calls:?}");
+        assert!(!root.exists());
+    }
+
+    /// Finding R2 of the focused review of 1st December 2026, on the real
+    /// system, through the computer's own share (`\\localhost\C$`): a
+    /// disposition over a network share that waits on another program (here
+    /// a program on the server that holds a read-handle oplock on the file,
+    /// taken between the phases, and lets go of it two seconds after its
+    /// break, as a slow server would answer) is waited for within the limits
+    /// of a share, five seconds before its first cancellation, and is never
+    /// cancelled when it answers within them: the journal of the walk's
+    /// thread holds no cancellation, the removal ends only once the holder
+    /// has let go, and the tree goes. Under the limits of a local volume the
+    /// call was cancelled at a tenth of a second; a server that honoured the
+    /// cancellation would then have had the entry refused as held by an
+    /// opportunistic lock, and this one, which does not, held the walk's
+    /// thread in the cancellation instead (measured by the review: 2.9 to
+    /// 20 seconds). The removal runs on a thread of its own, the holder on
+    /// this one, which alone may use the oplock it requested.
+    #[test]
+    fn dispositions_over_smb_wait_for_a_slow_server() {
+        let (_guard, root) = tree(&["a.temp", "x.temp"]);
+        let Some(shared) = through_loopback(&root) else {
+            return;
+        };
+        let file = root.join("x.temp");
+        let (take, taking) = mpsc::channel::<()>();
+        let (taken, waiting) = mpsc::channel::<()>();
+        let (answer, answered) = mpsc::channel();
+        std::thread::spawn(move || {
+            let signals = RefCell::new(Some((take, waiting)));
+            let faulty = Faulty::new(WindowsBackend).on(move |op, name| {
+                let signalled = if op == Op::Unlink && name == "a.temp" {
+                    signals.borrow_mut().take()
+                } else {
+                    None
+                };
+                if let Some((take, waiting)) = signalled {
+                    take.send(()).expect("the holder listens");
+                    waiting
+                        .recv_timeout(Duration::from_secs(30))
+                        .expect("the holder took its lock");
+                }
+                None
+            });
+            let outcome = journal::kept(|| run(&faulty, &shared, false, true));
+            let _ = answer.send((outcome, Instant::now()));
+        });
+        taking
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the removal reached its first deletion");
+        let (holder, oplock) = oplocked(&file, GENERIC_READ, oplocks::READ | oplocks::HANDLE);
+        taken.send(()).expect("the removal waits for the lock");
+        // The disposition of x.temp breaks the lock; its holder lets go two
+        // seconds later, as a slow server would answer.
+        oplocks::broken(holder.as_handle(), &oplock);
+        std::thread::sleep(Duration::from_secs(2));
+        let let_go = Instant::now();
+        drop(holder);
+        let ((result, calls), ended) = answered
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the removal ends");
+        assert_eq!(result.map(counts).ok(), Some((1, 2)), "removed over SMB");
+        assert!(ended >= let_go, "the disposition waited for the holder");
+        assert!(calls.contains(&Call::Set), "{calls:?}");
+        assert!(!calls.contains(&Call::Cancel), "cancelled: {calls:?}");
         assert!(!root.exists());
     }
 }

@@ -74,14 +74,17 @@
 //! | [`query`]            | `GetFileInformationByHandleEx`     | attributes and reparse tag, identity, streams, pending deletion, and the listing through the handle |
 //! | [`query_classic`]    | `GetFileInformationByHandle`       | the identity where `FileIdInfo` is unknown, and the 64-bit file index that a listing's identifier is compared with |
 //! | [`file_type`]        | `GetFileType`                      | tells a file on a disk from a device or a pipe |
-//! | [`set_information`]  | `NtSetInformationFile`             | the disposition (deletion), and the check's mark and its clearing, through the handle that examined the object; keeps the `NTSTATUS` |
+//! | [`set_information`]  | `NtSetInformationFile`             | the disposition (deletion), through the handle that examined the object, and only in the removal (the check never sets anything); keeps the `NTSTATUS` |
 //! | [`cancel_synchronous_io`] | `CancelSynchronousIo`         | ends the wait of the waiter's thread on another program's opportunistic lock (see `windows_info::Waiter`) |
 //! | [`query_volume`]     | `NtQueryVolumeInformationFile`     | the characteristics of the volume's device, which tell a network share, and the attributes of its file system, which tell whether it knows POSIX deletion |
 //! | [`final_path`]       | `GetFinalPathNameByHandleW`        | the path of the open parent of the target, read back from its handle |
 //!
 //! The tests add two calls of their own (`oplocks`, compiled for the tests
 //! alone): `DeviceIoControl`, which takes an opportunistic lock as another
-//! program would, and `GetOverlappedResult`, which waits for its break.
+//! program would, and `GetOverlappedResult`, which waits for its break. For
+//! the tests alone too, every function above notes in a journal of its
+//! thread what kind of call it makes (`journal`), so that a test can prove
+//! that the check, and a dry run, make no call that changes anything.
 
 #![allow(
     unsafe_code,
@@ -227,6 +230,8 @@ fn open_object(
     share: u32,
     options: u32,
 ) -> Result<OwnedHandle, Failure> {
+    #[cfg(test)]
+    journal::note(journal::Call::Open);
     // The length is counted in bytes in a 16-bit field: SingleName holds
     // the exact size of the name, computed once by single_name from a name
     // short enough for the count to hold whole (a compile-time assertion in
@@ -288,6 +293,8 @@ pub(super) fn query(
     class: i32,
     size: usize,
 ) -> Result<Vec<u8>, Failure> {
+    #[cfg(test)]
+    journal::note(journal::Call::of_query(class));
     let mut words = vec![0_u64; size.div_ceil(8)];
     let length = capacity(&words);
     // SAFETY: `words` is a live, writable buffer of at least `length` bytes,
@@ -310,6 +317,8 @@ pub(super) fn query(
 /// The bytes of the `BY_HANDLE_FILE_INFORMATION` of the object that
 /// `handle` holds, from `GetFileInformationByHandle`.
 pub(super) fn query_classic(handle: BorrowedHandle<'_>) -> Result<Vec<u8>, Failure> {
+    #[cfg(test)]
+    journal::note(journal::Call::Query);
     let mut words = [0_u64; BY_HANDLE_WORDS];
     // SAFETY: `words` is a live, writable local of this frame, large enough
     // and aligned at least as strictly as a BY_HANDLE_FILE_INFORMATION (both
@@ -324,6 +333,8 @@ pub(super) fn query_classic(handle: BorrowedHandle<'_>) -> Result<Vec<u8>, Failu
 /// The type of the object that `handle` holds (`FILE_TYPE_DISK` for a file
 /// or a directory; 0 when the system cannot tell).
 pub(super) fn file_type(handle: BorrowedHandle<'_>) -> u32 {
+    #[cfg(test)]
+    journal::note(journal::Call::Query);
     // SAFETY: GetFileType reads nothing but the handle, which is borrowed,
     // so it stays open for the call.
     unsafe { GetFileType(handle.as_raw_handle()) }
@@ -338,6 +349,8 @@ pub(super) fn set_information(
     class: i32,
     value: u32,
 ) -> Result<(), Failure> {
+    #[cfg(test)]
+    journal::note(journal::Call::Set);
     let mut status_block = IO_STATUS_BLOCK::default();
     // SAFETY: the call reads VALUE_SIZE (4) bytes from `value`, a local of
     // this frame aligned to 4 bytes (as both disposition classes require),
@@ -369,6 +382,8 @@ pub(super) fn set_information(
 /// `windows_info::Waiter`). A thread waiting on nothing cancellable makes
 /// the call fail with `ERROR_NOT_FOUND`, which is ignored.
 pub(super) fn cancel_synchronous_io(thread: BorrowedHandle<'_>) {
+    #[cfg(test)]
+    journal::note(journal::Call::Cancel);
     // SAFETY: CancelSynchronousIo takes the thread's handle by value and
     // reads no memory of the caller. `thread` is borrowed from the
     // JoinHandle of a thread that this process started (the standard
@@ -386,6 +401,8 @@ pub(super) fn query_volume(
     class: i32,
     size: usize,
 ) -> Result<Vec<u8>, Failure> {
+    #[cfg(test)]
+    journal::note(journal::Call::Query);
     let mut words = vec![0_u64; size.div_ceil(8)];
     let length = capacity(&words);
     let mut status_block = IO_STATUS_BLOCK::default();
@@ -416,6 +433,8 @@ pub(super) fn final_path(
     handle: BorrowedHandle<'_>,
     capacity: usize,
 ) -> Result<(usize, Vec<u16>), Failure> {
+    #[cfg(test)]
+    journal::note(journal::Call::Query);
     let mut buffer = vec![0_u16; capacity];
     let length = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
     // SAFETY: `buffer` is a live, writable buffer of at least `length`
@@ -482,7 +501,6 @@ const _: () = {
         info::FILE_SUPPORTS_POSIX_UNLINK_RENAME
             == windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_POSIX_UNLINK_RENAME
     );
-    assert!(info::FILE_DISPOSITION_DO_NOT_DELETE == nt::FILE_DISPOSITION_DO_NOT_DELETE);
     assert!(info::ERROR_INVALID_FUNCTION == foundation::ERROR_INVALID_FUNCTION);
     assert!(info::ERROR_FILE_NOT_FOUND == foundation::ERROR_FILE_NOT_FOUND);
     assert!(info::ERROR_ACCESS_DENIED == foundation::ERROR_ACCESS_DENIED);
@@ -504,6 +522,88 @@ const _: () = {
     assert!(info::STATUS_CANCELLED == foundation::STATUS_CANCELLED.cast_unsigned());
     assert!(info::STATUS_CANNOT_DELETE == foundation::STATUS_CANNOT_DELETE.cast_unsigned());
 };
+
+// --- The journal of the system calls of a thread (the tests alone) -----------------
+
+/// The kind of every system call that a thread makes through this module,
+/// kept while a test asks for it: what proves, on the real system, that the
+/// check and a dry run change nothing at all (the owner's decision of 1st
+/// December 2026: the check makes no disposition, no mark and no write of
+/// any kind; it opens, reads and closes). Compiled for the tests alone.
+///
+/// Every function of this module notes its call here, on the thread that
+/// makes it; the backend notes, on the walk's thread, each disposition
+/// that it hands to the waiter's thread (`windows.rs`, `Held::set`), so
+/// that the journal of the walk's thread holds every write that the walk
+/// asks for, wherever it is made. Handles are closed by `OwnedHandle`
+/// (`CloseHandle`), which changes nothing on the file system, and is not
+/// noted. A thread keeps a journal only while [`journal::kept`] runs on
+/// it, so that the tests that run at once on other threads do not mix
+/// their calls into it.
+#[cfg(test)]
+pub(in super::super) mod journal {
+    use std::cell::RefCell;
+
+    use super::super::super::windows_info as info;
+
+    /// The kind of a system call, as it bears on the file system.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(in super::super::super) enum Call {
+        /// An open (`NtOpenFile`): it creates a handle, and changes nothing.
+        Open,
+        /// A query that reads an object or its volume
+        /// (`GetFileInformationByHandleEx` of a class that is no listing,
+        /// `GetFileInformationByHandle`, `GetFileType`,
+        /// `NtQueryVolumeInformationFile`, `GetFinalPathNameByHandleW`).
+        Query,
+        /// A listing of a directory through its handle
+        /// (`GetFileInformationByHandleEx` of a directory class).
+        Listing,
+        /// A disposition (`NtSetInformationFile`): the one call that
+        /// changes the file system.
+        Set,
+        /// A cancellation of the waiter's thread's call
+        /// (`CancelSynchronousIo`).
+        Cancel,
+    }
+
+    impl Call {
+        /// The kind of a query of the information class `class`: a listing
+        /// for the directory classes, a query for every other.
+        pub(in super::super::super) const fn of_query(class: i32) -> Self {
+            match class {
+                info::FILE_ID_BOTH_DIRECTORY_INFO
+                | info::FILE_ID_BOTH_DIRECTORY_RESTART_INFO
+                | info::FILE_FULL_DIRECTORY_INFO
+                | info::FILE_FULL_DIRECTORY_RESTART_INFO => Self::Listing,
+                _ => Self::Query,
+            }
+        }
+    }
+
+    thread_local! {
+        /// The journal of this thread, while a test keeps one.
+        static KEPT: RefCell<Option<Vec<Call>>> = const { RefCell::new(None) };
+    }
+
+    /// Notes `call` in the journal of this thread, if it keeps one.
+    pub(in super::super::super) fn note(call: Call) {
+        KEPT.with_borrow_mut(|kept| {
+            if let Some(calls) = kept {
+                calls.push(call);
+            }
+        });
+    }
+
+    /// Runs `run` on this thread, keeping its journal meanwhile: what `run`
+    /// returned, and the kind of every system call it made on this thread,
+    /// in order (dispositions handed to the waiter's thread included).
+    pub(in super::super::super) fn kept<T>(run: impl FnOnce() -> T) -> (T, Vec<Call>) {
+        KEPT.set(Some(Vec::new()));
+        let returned = run();
+        (returned, KEPT.take().unwrap_or_default())
+    }
+}
 
 // --- Opportunistic locks, as another program takes them (the tests alone) ---------
 

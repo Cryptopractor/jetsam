@@ -145,10 +145,18 @@
 //!    semantics (a network share, FAT, exFAT) and where the file system
 //!    turns out not to know the class or the flag (never after a refusal),
 //!    and never with `FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE`: a
-//!    read-only file or folder refuses its deletion, as the check predicts.
-//!    The call is made on a thread of its own, and cancelled if another
-//!    program's opportunistic lock holds it for longer than about a tenth
-//!    of a second (see "Opportunistic locks");
+//!    read-only file or folder refuses its deletion, as the check predicts
+//!    (by its attributes). A file that a running program has loaded as an
+//!    image (an executable, or a library that it runs) refuses it too, with
+//!    the same `STATUS_CANNOT_DELETE`; the attributes, read through the
+//!    deleting handle, tell the two apart, and the image is reported as
+//!    such (`backend::LOADED`, `ExecutableFileBusy`; see
+//!    `windows_info::cannot_delete`). The check cannot predict it (see "The
+//!    check"), so the removal stops there, part-way, having removed only
+//!    junk. The call is made on a thread of its own, and cancelled if
+//!    another program's opportunistic lock holds it for longer than the
+//!    limits of the volume allow (about a tenth of a second locally, five
+//!    seconds on a network share; see "Opportunistic locks");
 //! 4. for a directory, the handle is asked whether the deletion is now
 //!    pending (`FileStandardInfo`): success is proven, never assumed. A
 //!    directory that is not empty is refused at step 3 with
@@ -177,42 +185,55 @@
 //!
 //! # The check, and what it foresees
 //!
-//! `check_deletable` asks what the deletion will ask, and changes nothing
-//! that outlasts it:
+//! `check_deletable` asks what the deletion will ask, and **changes nothing
+//! at all**: it opens, reads and closes, and never asks the system to
+//! delete, to mark or to write anything (the owner's decision of 1st
+//! December 2026; a test keeps a journal of every system call that the
+//! check makes, and finds nothing but opens and queries: see
+//! `system::journal`). So a dry run, which is the check alone, changes
+//! nothing, whatever happens to it: killed, ended by Ctrl+C, or cut off
+//! from a network share in mid-check.
 //!
-//! 1. it opens the entry with the deletion's own access, sharing and
-//!    options, retried as the deletion's open is: a failure that foretells
-//!    a refusal (a denial of access, by the entry's list and its folder's
-//!    `FILE_DELETE_CHILD`, which Windows weighs together; a write-protected
-//!    medium; a read-only share; a sharing or lock violation: another
-//!    program's handle, which a console holds on its current folder) is a
-//!    predicted refusal, decided on the Windows code itself, from the one
-//!    list that the Python package shares (`windows_info::foreseen`;
-//!    findings RA7, RS2 and TP4);
-//! 2. through that handle it **marks the entry for deletion and clears the
-//!    mark again** (the classic disposition, without POSIX semantics, then
-//!    the same class with no flag; the owner's decisions of 1st December
-//!    2026, finding RW-3): the system then answers what the deletion would
-//!    meet, which no open can tell, above all that a running program has the
-//!    file loaded as an image (`STATUS_CANNOT_DELETE`), and that another
-//!    program keeps an opportunistic lock that the deletion would wait on.
-//!    Both are made on a waiter's thread (see "Opportunistic locks"): the
-//!    mark may be cancelled, but from the moment it has answered, its
-//!    clearing is neither cancelled nor abandoned, and the check waits for
-//!    it for as long as it takes, trying it again while it fails and the
-//!    entry stays marked (five times, 20 milliseconds apart, then every
-//!    second; `windows_info::until_unmarked`). The check's handle closes
-//!    only once the entry is unmarked. Meanwhile the entry is marked, so
-//!    that a program opening it is told that it is being deleted; only if
-//!    this process were killed (or ended) while the entry is marked would it
-//!    go, when its last handle closed, and it is junk that the check has
-//!    already judged;
-//! 3. on a volume where a deletion takes effect only once every handle has
+//! 1. It opens the entry with the deletion's own access, sharing and
+//!    options, retried as the deletion's open is, and closes it again at
+//!    once: a failure that foretells a refusal (a denial of access, by the
+//!    entry's list and its folder's `FILE_DELETE_CHILD`, which Windows
+//!    weighs together; a write-protected medium; a read-only share; a
+//!    sharing or lock violation: another program's handle, which a console
+//!    holds on its current folder) is a predicted refusal, decided on the
+//!    Windows code itself, from the one list that the Python package shares
+//!    (`windows_info::foreseen`; findings RA7, RS2 and TP4); an entry that
+//!    another program is deleting, and still holds, is refused as such.
+//! 2. On a volume where a deletion takes effect only once every handle has
 //!    closed, it opens a file once more, sharing nothing: another program
 //!    that holds the file with access to its data, or the right to delete
 //!    it, would make it linger, marked, and its folder could not go; that
 //!    is refused too (finding RW-2). A program that holds the file for its
 //!    attributes alone takes no part in sharing, and cannot be seen so.
+//!
+//! A read-only entry is foreseen by its attributes (see
+//! `windows_info::entry_meta`), before any of this.
+//!
+//! **What no open can tell, and the check therefore does not foresee:** a
+//! file that a running program has loaded as an image (finding RW-3 of the
+//! final review: an installer that runs what it extracted into a folder of
+//! temporary files), and another program's opportunistic lock that the
+//! deletion would have to break and that the program does not let go of
+//! (findings RW-1 and PW1). Only a disposition meets either; the check used
+//! to make one, marking each entry for deletion and clearing the mark at
+//! once, until the focused review of 1st December 2026 showed what that
+//! cost: over a network share a session lost between the mark and its
+//! clearing made the server delete the marked file, and the check then
+//! waited for ever on a dead handle (R1); a mark abandoned to its thread
+//! was left in effect when the program ended at once, as the command-line
+//! program does after an error (R2); and Ctrl+C, which ends a Rust program
+//! at once, deleted the entry being checked (R3). A dry run deleted junk.
+//! So the owner decided that the check makes no disposition at all, and
+//! both are met by the removal instead: the disposition is refused with
+//! `STATUS_CANNOT_DELETE` (reported as `backend::LOADED`), or waits until
+//! it is cancelled (`backend::WAITED`), and the removal stops part-way,
+//! having removed only junk. The README states it among the known
+//! limitations.
 //!
 //! # The flags, and why each is there
 //!
@@ -301,18 +322,13 @@
 //!   the deletion handle holds cannot be moved or renamed while it is held,
 //!   so the object deleted is the object examined, in its place in the
 //!   tree, under the name the removal judged junk.
-//! - **The check's mark.** From the moment the check's mark takes effect
-//!   until its clearing has answered (at once, as a rule; for as long as it
-//!   takes, if the clearing is held up or fails, since the check waits for
-//!   it and tries it again without end), a junk entry that the check has
-//!   judged is marked for deletion: a program that opens it meanwhile is
-//!   told that it is being deleted, and if this process were killed (or
-//!   ended: Ctrl+C ends it) meanwhile, the entry would go when its last
-//!   handle closed (see "The check"). A mark abandoned to its thread (a
-//!   wait that a second of cancelling did not end; none has been seen) is
-//!   cleared by that thread, should it take effect, before it lets go of its
-//!   share of the handle: only if the process ended before the system
-//!   answered could that entry go.
+//! - **Loaded images, and locks that are not let go of.** The check cannot
+//!   foresee a junk file that a running program has loaded as an image, nor
+//!   another program's opportunistic lock that the deletion would have to
+//!   break, since only a disposition meets either and the check makes none
+//!   (see "The check"). The removal meets them, and stops part-way, having
+//!   removed only junk, with the refusal `backend::LOADED` or
+//!   `backend::WAITED`.
 //! - **Opportunistic locks.** An open that conflicts with another program's
 //!   handle breaks that program's batch or handle oplock (a read-handle
 //!   oplock is the modern one, which any reader of a file, or lister of a
@@ -334,39 +350,40 @@
 //!   waited for, and one that keeps its handle is refused within about 100
 //!   milliseconds, as held open by another program.
 //!
-//!   The disposition itself, and the check's mark, also break a read-handle
-//!   or write-caching oplock and wait for its acknowledgement, and
-//!   `NtSetInformationFile` has no flag to complete at once (findings RW-1
-//!   and PW1 of the final review: a reader of one junk file, or a lister of
-//!   one junk folder, stalled a removal part-way, for as long as it
-//!   pleased). So every disposition, and the check's mark with its
-//!   clearing, is made on a thread of its own (`windows_info::Waiter`: one
-//!   for the dispositions and one for the marks, for the process), which
-//!   the walk's thread waits for about a tenth of a second, then cancels
-//!   (`CancelSynchronousIo`) every hundredth of a second until the call
-//!   returns. The call's own answer decides: done, it is done; cancelled,
-//!   the system is asked whether the entry is marked for deletion
-//!   (`FileStandardInfo`), and it is either done (the cancellation came
-//!   too late) or refused as held open by another program that did not let
-//!   go (`backend::WAITED`), never counted, never taken for deleted. A wait
-//!   that a second of cancelling does not end (none has been seen) is
-//!   abandoned to its thread, which keeps a handle on the entry until the
-//!   system answers, and the entry is reported as unanswered
-//!   (`backend::UNANSWERED`): it may yet be deleted. In the check, the
-//!   mark meets the same oplock, so a holder there at the check is a
-//!   predicted refusal, and nothing is removed; a mark abandoned so is
-//!   cleared by its thread, should it take effect, before that thread lets
-//!   go of its share of the check's handle (only if this process ended
-//!   first could the entry go). The clearing of the check's mark is the one
-//!   call that is never cancelled nor abandoned, and the one wait that is
-//!   not bounded, deliberately (the owner's rule of 1st December 2026: a
-//!   check that waits is slow, a check that deletes is wrong): the walk's
-//!   thread cancels a call, or abandons it, only while the call's gate is
-//!   open (`windows_info::Gate`), and the call closes it the moment the
-//!   mark has answered, before it asks the system anything else. The opens
-//!   that only examine (attributes alone, sharing everything) conflict with
-//!   no handle and break no oplock that they could wait for (measured: they
-//!   never wait), and the queries and listings break none.
+//!   The disposition itself also breaks a read-handle or write-caching
+//!   oplock and waits for its acknowledgement, and `NtSetInformationFile`
+//!   has no flag to complete at once (findings RW-1 and PW1 of the final
+//!   review: a reader of one junk file, or a lister of one junk folder,
+//!   stalled a removal part-way, for as long as it pleased). So every
+//!   disposition is made on a thread of its own (`windows_info::Waiter`,
+//!   one for the process), which the walk's thread waits for, then cancels
+//!   (`CancelSynchronousIo`) again and again until the call returns, within
+//!   the limits of the volume (`windows_info::limits`): on a local volume,
+//!   a tenth of a second, then a cancellation every hundredth; on a network
+//!   share, where every call is a round trip to a server that load can
+//!   slow, five seconds, then a cancellation every tenth (finding R2 of the
+//!   focused review of 1st December 2026: under the local limits, a slow
+//!   server was taken for another program's lock, or for a wait that could
+//!   not be cancelled). The call's own answer decides: done, it is done;
+//!   cancelled, the system is asked whether the entry is marked for
+//!   deletion (`FileStandardInfo`), and it is either done (the cancellation
+//!   came too late) or refused as held open by another program that did
+//!   not let go (`backend::WAITED`), never counted, never taken for
+//!   deleted. A wait that a second of cancelling does not end (ten seconds
+//!   on a network share; none has been seen on a local volume) is
+//!   abandoned to its thread, which keeps a
+//!   handle on the entry until the system answers, and the entry is
+//!   reported as unanswered (`backend::UNANSWERED`): it may yet be deleted,
+//!   and the removal stops there. The time spent inside a cancellation is
+//!   not counted towards that bound: over a network share the cancellation
+//!   returns only once the server has answered the call, which a program on
+//!   the server that holds the file can delay for as long as it holds it,
+//!   and the removal then waits as long (a limit of the system that the
+//!   README states). The check makes no disposition, and meets no such
+//!   lock. The opens that only examine (attributes alone, sharing
+//!   everything) conflict with no handle and break no oplock that they
+//!   could wait for (measured: they never wait), and the queries and
+//!   listings break none.
 //!
 //! # Unsafe code
 //!
@@ -391,8 +408,7 @@ use std::thread;
 
 use super::backend::{Backend, Identity, Meta};
 use super::windows_info::{
-    self as info, Checking, Deleting, Examined, Failure, Gate, Marked, Marking, Semantics, Waited,
-    Waiter,
+    self as info, Deleting, Examined, Failure, Limits, Semantics, Waited, Waiter,
 };
 use crate::is_junk::FileKind;
 
@@ -561,19 +577,13 @@ fn streams(handle: BorrowedHandle<'_>) -> io::Result<bool> {
     ))
 }
 
-/// The thread that makes the calls of deletions that may wait on another
-/// program's opportunistic lock (see `windows_info::Waiter`): started at
-/// the first, kept for the life of the process, replaced only after it had
-/// to abandon a call.
+/// The thread that makes the dispositions of deletions, which may wait on
+/// another program's opportunistic lock (see `windows_info::Waiter`):
+/// started at the first, kept for the life of the process, replaced only
+/// after it had to abandon a call. The check never uses it: it makes no
+/// call that could change anything, and so none that could wait on another
+/// program (see "The check" in the module docs).
 static WAITER: Mutex<Option<Waiter<Result<(), Failure>>>> = Mutex::new(None);
-
-/// The thread that makes the check's marks for deletion and clears them
-/// (see `windows_info::marked_then_cleared`): started at the first, kept for
-/// the life of the process, replaced only after it had to abandon a mark. A
-/// thread of its own, apart from [`WAITER`], because its calls answer what
-/// the mark came to ([`Marked`]), where a disposition answers its own
-/// outcome; the walk makes one call at a time on either.
-static MARKER: Mutex<Option<Waiter<Marked>>> = Mutex::new(None);
 
 /// Cancels the call that the waiter's thread `thread` is waiting in
 /// (`CancelSynchronousIo`; see `windows_info::Waiter`).
@@ -581,95 +591,69 @@ fn cancel(thread: &thread::JoinHandle<()>) {
     system::cancel_synchronous_io(thread.as_handle());
 }
 
-/// Whether the object that `handle` holds is marked for deletion
-/// (`FileStandardInfo`; see `windows_info::delete_pending`).
-fn pending_of(handle: BorrowedHandle<'_>) -> io::Result<bool> {
-    info::delete_pending(
-        &system::query(handle, info::FILE_STANDARD_INFO, info::STANDARD_INFO_SIZE)
-            .map_err(Failure::into_error)?,
-    )
-}
-
-/// The object of a deletion, or of the check's mark, held by the handle that
-/// examined it, as the decisions of `windows_info` see it (see
-/// [`Deleting`] and [`Checking`]).
+/// The object of a deletion, held by the handle that examined it, as the
+/// decisions of `windows_info` see it (see [`Deleting`]), with the limits
+/// of the waits of its dispositions, which depend on its volume (see
+/// `windows_info::limits`: seconds on a network share, a tenth of a second
+/// elsewhere).
 ///
 /// The handle is shared with the waiter's thread for each call: should a
 /// call be abandoned (see `windows_info::Waited`), the thread keeps its
-/// share of the handle until the system answers (and, for the check's
-/// mark, until the mark is cleared), and the handle closes only then, so
-/// that no call is ever left with a handle that has been closed (or whose
-/// number has been given to another object), and the check's handle never
-/// closes on a marked entry.
-struct Held(Arc<OwnedHandle>);
+/// share of the handle until the system answers, and the handle closes only
+/// then, so that no call is ever left with a handle that has been closed
+/// (or whose number has been given to another object).
+struct Held {
+    /// The handle, shared with the call under way, if any.
+    handle: Arc<OwnedHandle>,
+    /// The limits of each disposition's wait.
+    limits: Limits,
+}
 
 impl Held {
-    /// The object that `handle` holds.
-    fn new(handle: OwnedHandle) -> Self {
-        Self(Arc::new(handle))
+    /// The object that `handle` holds, on a network share or not
+    /// (`remote`).
+    fn new(handle: OwnedHandle, remote: bool) -> Self {
+        Self {
+            handle: Arc::new(handle),
+            limits: info::limits(remote),
+        }
     }
 
     /// Its handle, borrowed.
     fn handle(&self) -> BorrowedHandle<'_> {
-        self.0.as_handle()
+        self.handle.as_handle()
     }
 }
 
 impl Deleting for Held {
     fn set(&self, class: i32, value: u32) -> io::Result<Waited<Result<(), Failure>>> {
-        let handle = Arc::clone(&self.0);
-        // A disposition never closes its gate: it is cancelled, and
-        // abandoned, as the limits say.
+        // Noted on the walk's thread, which hands the call over: the tests'
+        // journal of what the walk asks of the system sees every
+        // disposition so, wherever it is made (see `system::journal`).
+        #[cfg(test)]
+        system::journal::note(system::journal::Call::Set);
+        let handle = Arc::clone(&self.handle);
         info::with_waiter(
             &WAITER,
             Box::new(move || system::set_information(handle.as_handle(), class, value)),
-            info::LIMITS,
-            &Gate::default(),
+            self.limits,
             cancel,
         )
     }
 
     fn pending(&self) -> io::Result<bool> {
-        pending_of(self.handle())
-    }
-}
-
-impl Checking for Held {
-    fn mark(&self, class: i32) -> io::Result<Waited<Marked>> {
-        // The gate is shared with the call, which closes it the moment the
-        // mark has answered; the call's share of the handle (in `Marks`) is
-        // let go of only once the mark is cleared, wherever the walk is by
-        // then (see `windows_info::marked_then_cleared`).
-        let gate = Arc::new(Gate::default());
-        let closing = Arc::clone(&gate);
-        let entry = Marks(Arc::clone(&self.0));
-        info::with_waiter(
-            &MARKER,
-            Box::new(move || info::marked_then_cleared(&entry, class, &closing, thread::sleep)),
-            info::LIMITS,
-            &gate,
-            cancel,
+        info::delete_pending(
+            &system::query(
+                self.handle(),
+                info::FILE_STANDARD_INFO,
+                info::STANDARD_INFO_SIZE,
+            )
+            .map_err(Failure::into_error)?,
         )
     }
 
     fn attributes(&self) -> io::Result<u32> {
         Ok(kind_of(self.handle())?.1)
-    }
-}
-
-/// The object of the check's mark as `windows_info::marked_then_cleared`
-/// sees it on the waiter's thread: a share of the check's handle, which
-/// the call holds until it has cleared the mark, so that the handle never
-/// closes while the entry is marked.
-struct Marks(Arc<OwnedHandle>);
-
-impl Marking for Marks {
-    fn set(&self, class: i32, value: u32) -> Result<(), Failure> {
-        system::set_information(self.0.as_handle(), class, value)
-    }
-
-    fn pending(&self) -> io::Result<bool> {
-        pending_of(self.0.as_handle())
     }
 }
 
@@ -824,7 +808,10 @@ impl Backend for WindowsBackend {
         // where the disposition was classic, the name is looked at once the
         // handle has closed, and a file that another program still holds is
         // not counted (it goes when that program closes it).
-        let held = Held::new(open_for_deletion(dir, name, info::FILE_NON_DIRECTORY_FILE)?);
+        let held = Held::new(
+            open_for_deletion(dir, name, info::FILE_NON_DIRECTORY_FILE)?,
+            dir.remote,
+        );
         let examined = examine(held.handle())?;
         info::verified(&examined, FileKind::RegularFile, expected)?;
         let semantics = info::dispose(&held, dir.classic)?;
@@ -839,7 +826,10 @@ impl Backend for WindowsBackend {
         // As unlink_at, for a plain directory without named data streams;
         // then the mark is proven, and the name looked at once the handle
         // has closed, whatever the semantics.
-        let held = Held::new(open_for_deletion(dir, name, info::FILE_DIRECTORY_FILE)?);
+        let held = Held::new(
+            open_for_deletion(dir, name, info::FILE_DIRECTORY_FILE)?,
+            dir.remote,
+        );
         let examined = examine(held.handle())?;
         info::verified(&examined, FileKind::Directory, expected)?;
         info::refuse_streams(streams(held.handle())?)?;
@@ -863,20 +853,18 @@ impl Backend for WindowsBackend {
 
     fn check_deletable(&self, dir: &Directory, name: &OsStr) -> io::Result<()> {
         // The deletion's own access and sharing (see "The check" in the
-        // module docs): a refusal of the open now is one then.
-        let held = match open_entry(dir, name, info::DELETING_ACCESS, 0, info::SHARE_KEEP) {
-            Ok(opened) => Held::new(opened),
+        // module docs): a refusal of the open now is one then. The handle
+        // is closed again at once: nothing is asked through it, and nothing
+        // is ever set (the check opens, reads and closes, and changes
+        // nothing at all; the owner's decision of 1st December 2026).
+        match open_entry(dir, name, info::DELETING_ACCESS, 0, info::SHARE_KEEP) {
+            Ok(opened) => drop(opened),
             Err(failed) => return info::deletion_check(failed),
-        };
-        // The mark for deletion, and its clearing, through that handle, on
-        // the waiter's thread: whatever this returns, the entry is unmarked
-        // by then, or the mark was abandoned and its thread holds a share of
-        // the handle until it has cleared it. So the handle closes here only
-        // on an entry that is not marked, on every path.
-        info::marked_and_unmarked(&held)?;
-        drop(held);
+        }
         // On a volume without POSIX deletion, a file that another program
-        // holds would linger: an open that shares nothing tells.
+        // holds would linger: an open that shares nothing tells (the
+        // check's own handle is closed by now, so it meets none of its
+        // own).
         if dir.classic {
             info::lingering(
                 open_entry(
@@ -907,7 +895,7 @@ mod tests {
     //! volume (a classic one, where a deletion waits for every handle).
 
     use super::*;
-    use crate::remove_empty::backend::{LINGERING, READ_ONLY, refusal};
+    use crate::remove_empty::backend::{LINGERING, refusal};
 
     /// The classic identity of an object agrees with the low 64 bits of
     /// `FileIdInfo` on NTFS, and the file index is the same number; a
@@ -1010,8 +998,10 @@ mod tests {
             ("a.temp", info::FILE_NON_DIRECTORY_FILE),
             ("d", info::FILE_DIRECTORY_FILE),
         ] {
-            let held =
-                Held::new(open_for_deletion(&dir, OsStr::new(name), options).expect("opened"));
+            let held = Held::new(
+                open_for_deletion(&dir, OsStr::new(name), options).expect("opened"),
+                false,
+            );
             let moved = fs::rename(root.join(name), root.join("away")).expect_err("not movable");
             assert_eq!(moved.raw_os_error(), Some(32), "{name}: {moved}");
             let deleted =
@@ -1036,42 +1026,69 @@ mod tests {
         by_path(path, access, info::SHARE_ALL).expect("held by another program")
     }
 
-    /// The check marks an entry for deletion and clears the mark again, on
-    /// the thread kept for the marks: the entry stays, unmarked, whether a
-    /// file, an empty folder or a folder with entries (whose mark the system
-    /// refuses, which foretells nothing); a read-only file is refused as
-    /// such, by its attributes, read through the check's own handle.
+    /// The check of an entry opens, reads and closes, and changes nothing
+    /// (the owner's decision of 1st December 2026, which removed the mark
+    /// for deletion that the check used to make and clear): every call it
+    /// makes of the system is an open or a query (the journal of the
+    /// system calls of this thread, `system::journal`, holds no
+    /// disposition, and nothing was handed to the waiter's thread), on a
+    /// volume with POSIX deletion and on a classic one (staged on NTFS by
+    /// taking the directory for one, which adds the check's last open),
+    /// for a file, an empty folder, a folder with entries and a file that
+    /// is refused (here, one that another program holds without sharing
+    /// its deletion, whose open fails); every entry stays, and none is left
+    /// marked (another program may open it for deletion at once). The
+    /// removal of a file, on the other hand, shows its disposition in the
+    /// journal, which proves that the journal would see one.
     #[test]
-    fn the_check_marks_and_unmarks() {
+    fn the_check_changes_nothing() {
+        use system::journal::{self, Call};
         let guard = tempfile::tempdir().expect("a temporary directory");
         let root = guard.path();
         fs::write(root.join("a.temp"), b"").expect("create a file");
         fs::create_dir(root.join("empty")).expect("create a folder");
         fs::create_dir(root.join("full")).expect("create a folder");
         fs::write(root.join("full").join("b.temp"), b"").expect("create a file");
-        fs::write(root.join("ro.temp"), b"").expect("create a file");
-        let writable = fs::metadata(root.join("ro.temp"))
-            .expect("its status")
-            .permissions();
-        let mut read_only = writable.clone();
-        read_only.set_readonly(true);
-        fs::set_permissions(root.join("ro.temp"), read_only).expect("read-only");
-        let dir = WindowsBackend.open_dir(root).expect("open");
-        for name in ["a.temp", "empty", "full"] {
-            WindowsBackend
-                .check_deletable(&dir, OsStr::new(name))
-                .expect(name);
-            assert!(root.join(name).exists(), "{name} stays");
-            // Not left marked: another program may open it for deletion.
-            drop(holder(&root.join(name), info::DELETE));
+        fs::write(root.join("held.temp"), b"").expect("create a file");
+        // A reader that shares no deletion (an open for attributes alone
+        // would take no part in sharing).
+        let held = by_path(&root.join("held.temp"), 0x8000_0000, info::SHARE_KEEP)
+            .expect("held by another program");
+        let mut dir = WindowsBackend.open_dir(root).expect("open");
+        for classic in [false, true] {
+            dir.classic = classic;
+            for name in ["a.temp", "empty", "full", "held.temp"] {
+                let (checked, calls) =
+                    journal::kept(|| WindowsBackend.check_deletable(&dir, OsStr::new(name)));
+                assert_eq!(checked.is_err(), name == "held.temp", "{name}: {checked:?}");
+                assert!(!calls.is_empty(), "{name}: the journal kept nothing");
+                assert!(
+                    calls
+                        .iter()
+                        .all(|call| *call == Call::Open || *call == Call::Query),
+                    "{name} {classic}: {calls:?}"
+                );
+                assert!(root.join(name).exists(), "{name} stays");
+                if name != "held.temp" {
+                    // Not left marked: another program may open it for
+                    // deletion.
+                    drop(holder(&root.join(name), info::DELETE));
+                }
+            }
         }
-        assert!(MARKER.lock().expect("the marker").is_some(), "kept");
-        let refused = WindowsBackend
-            .check_deletable(&dir, OsStr::new("ro.temp"))
-            .expect_err("read-only");
-        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(refused.to_string(), READ_ONLY);
-        fs::set_permissions(root.join("ro.temp"), writable).expect("writable again");
+        drop(held);
+        dir.classic = false;
+        let unknown = Identity {
+            device: None,
+            inode: None,
+        };
+        let ((), calls) = journal::kept(|| {
+            WindowsBackend
+                .unlink_at(&dir, OsStr::new("a.temp"), unknown)
+                .expect("deleted");
+        });
+        assert!(calls.contains(&Call::Set), "{calls:?}");
+        assert!(!root.join("a.temp").exists());
     }
 
     /// On a volume where a deletion takes effect only once every handle has

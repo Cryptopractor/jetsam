@@ -75,19 +75,26 @@ pub(crate) const IN_USE: &str = "another program holds it open in a way that the
 
 /// Another program holds the entry with an opportunistic lock (or the lease
 /// of a network client) that the deletion had to break, and did not let go
-/// of it within the bound the removal waits for (about a tenth of a
-/// second): the wait was cancelled, and the system confirmed that the entry
-/// was not marked for deletion. `ResourceBusy` (`EBUSY`).
+/// of it within the bound the removal waits for (about a tenth of a second
+/// on a local volume, five seconds on a network share): the wait was
+/// cancelled, and the system confirmed that the entry was not marked for
+/// deletion. Met only in the removal, since the check makes no deletion
+/// that could meet it. `ResourceBusy` (`EBUSY`).
 #[cfg(any(windows, test))]
 pub(crate) const WAITED: &str =
     "another program holds it open and did not let go of it when asked (an opportunistic lock)";
 
-/// The system did not answer a request to delete the entry (or to mark it,
-/// in the check) within a second, and its wait could not be cancelled: the
-/// request may yet take effect when the system answers it. A mark of the
-/// check that takes effect so is cleared by the thread that was left with
-/// it, before it lets go of the check's handle; only if the process ended
-/// first would the entry go. `TimedOut` (`ETIMEDOUT`).
+/// The system did not answer the removal's request to delete the entry,
+/// although the request was cancelled again and again (for a second after
+/// a tenth of a second on a local volume, or for ten seconds after five
+/// seconds on a network share), so it was left to the thread that made it:
+/// the request
+/// may yet take effect when the system answers it, and the entry may yet be
+/// deleted, whether or not this process still runs then. Met only in the
+/// removal, which stops there: the check asks the system to delete nothing
+/// (finding R6 of the focused review of 1st December 2026: these words
+/// were given to a dry run too, while the check marked entries for
+/// deletion). `TimedOut` (`ETIMEDOUT`).
 #[cfg(any(windows, test))]
 pub(crate) const UNANSWERED: &str = "the system did not answer the request to delete it, and its wait could not be cancelled: it may yet be deleted";
 
@@ -108,8 +115,10 @@ pub(crate) const LINGERING: &str = "another program holds it open, and on this v
 pub(crate) const BEING_DELETED: &str = "another program is deleting it and still holds it open";
 
 /// A running program has the file loaded as an image (an executable or a
-/// library that it runs), which Windows never lets anyone delete.
-/// `ExecutableFileBusy` (`ETXTBSY`).
+/// library that it runs), which Windows never lets anyone delete. Met only
+/// in the removal, by the disposition that the system refuses: no open
+/// tells it, and the check asks the system to delete nothing, so it cannot
+/// foresee it. `ExecutableFileBusy` (`ETXTBSY`).
 #[cfg(any(windows, test))]
 pub(crate) const LOADED: &str = "a running program has it loaded";
 
@@ -369,10 +378,18 @@ pub(crate) trait Backend {
     /// access control lists of macOS, which can deny the deletion of one
     /// entry, or of every entry of a directory), or with an error that
     /// carries a [`Refusal`], which says why in the words the walk reports
-    /// (Windows: a denial, another program's handle, its opportunistic lock,
-    /// a mapped image, a write-protected medium, a read-only share, an entry
-    /// that would linger). Any other failure is an answer the system could
-    /// not give, not a refusal. Never follows a symbolic link in `name`.
+    /// (Windows: a denial, another program's handle, an entry that another
+    /// program is deleting, a write-protected medium, a read-only share, an
+    /// entry that would linger). Any other failure is an answer the system
+    /// could not give, not a refusal. Never follows a symbolic link in
+    /// `name`.
+    ///
+    /// Changes nothing at all: a backend may open, read and close, and
+    /// never asks the system to delete, mark or write anything (the owner's
+    /// decision of 1st December 2026), so that a dry run changes nothing
+    /// whatever happens to it. What only an attempt to delete could learn
+    /// (Windows: a mapped image, an opportunistic lock not let go of) is
+    /// not foreseen; the removal meets it.
     fn check_deletable(&self, dir: &Self::Dir, name: &OsStr) -> io::Result<()>;
 
     /// The effective user of this process, where the platform has users.

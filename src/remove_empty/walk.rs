@@ -44,13 +44,17 @@
 //!    streams (Windows). The refusals that can be predicted are predicted
 //!    here too: directories this process may not modify, flags, sticky
 //!    directories, access control lists, and (Windows) entries that another
-//!    program holds open in a way the removal cannot share, holds with an
-//!    opportunistic lock that it does not let go of, or has loaded as a
-//!    running image, entries that would linger on a volume without POSIX
-//!    deletion, entries that another program is deleting, write-protected
-//!    media and read-only shares (see [`Backend::check_deletable`]). If
-//!    anything is refused, the error names the first offending entry and
-//!    nothing has been removed.
+//!    program holds open in a way the removal cannot share, entries that
+//!    would linger on a volume without POSIX deletion, entries that another
+//!    program is deleting, write-protected media and read-only shares (see
+//!    [`Backend::check_deletable`]). If anything is refused, the error names
+//!    the first offending entry and nothing has been removed. The check
+//!    changes nothing at all, so a dry run, which is the check alone,
+//!    changes nothing whatever happens to it; what only an attempt to
+//!    delete can learn (on Windows, a file that a running program has
+//!    loaded as an image, or another program's opportunistic lock that the
+//!    deletion would have to break and that it does not let go of) is met
+//!    in the removal, which then stops part-way, having removed only junk.
 //! 2. **Remove.** The tree is walked again, and every entry is checked
 //!    again at the moment it is removed: only junk is unlinked, and
 //!    directories are removed with `rmdir`, which refuses a directory that
