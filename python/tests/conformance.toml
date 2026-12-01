@@ -509,7 +509,9 @@ verdict = "junk"
 #                          between components (bytewise, depth-first order)
 #             reason       when refused: unlisted | unsafe | not-regular |
 #                          subdirectory | mount-point | accompanies |
-#                          inside-unsafe
+#                          inside-unsafe | named-streams (a folder that
+#                          carries named data streams; only Windows reports
+#                          them, so no portable case expects it)
 
 [[tree]]
 description = "An empty directory is removed."
