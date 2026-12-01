@@ -46,6 +46,11 @@ mod tests;
 mod walk;
 #[cfg(windows)]
 mod windows;
+// What the Windows system returns, read and judged in pure functions: used
+// by the Windows backend, and compiled for the tests on every platform, so
+// that every decision of that backend is tested everywhere.
+#[cfg(any(windows, test))]
+mod windows_info;
 
 /// The backend used on this platform: directory handles and the `*at`
 /// system calls.
@@ -117,7 +122,13 @@ impl fmt::Display for RemoveOutcome {
 /// not junk is ever removed**, even if the tree changes meanwhile, and on
 /// Unix and Windows, where every entry is opened relative to its open
 /// directory and no link or junction is ever followed, the removal can never
-/// be redirected outside the tree. If the tree
+/// be redirected outside the tree (on a Windows network share, where the
+/// server resolves each name afresh, every entry opened must be the one its
+/// folder's listing identified, and a share that identifies none is
+/// refused). On Windows the path given is read as Windows reads it (a
+/// trailing dot or space of a name is stripped) unless it is verbatim
+/// (`\\?\`), and a folder that carries named data streams is refused. If
+/// the tree
 /// does not change, the operation is all or nothing: either the whole tree
 /// is removed, or nothing is and the error names the first offending entry
 /// (entries are taken in bytewise order, depth first). If the tree changes

@@ -81,14 +81,22 @@ thiserror = "2.0.21"
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 
-# The same guarantee on Windows, in safe Rust: cap-std opens a name relative
-# to an open directory handle (NtCreateFile with a RootDirectory, which the
-# standard library cannot do), honouring the Windows open flags that the
-# removal needs; cap-fs-ext adds the volume serial number and file index of
-# an open object. jetsam itself keeps unsafe_code forbidden.
+# The same guarantee on Windows: the bindings of the few system calls that the
+# Windows backend makes itself, in one small audited module
+# (src/remove_empty/windows/system.rs, the only place where jetsam allows
+# unsafe code): NtOpenFile relative to a directory handle, NtSetInformationFile
+# for the disposition, and the queries of GetFileInformationByHandleEx. The
+# version is the one the lock file already holds (through clap's anstream), so
+# no second copy of the bindings is built; only the features named here are
+# compiled, and none of them brings another crate.
 [target.'cfg(windows)'.dependencies]
-cap-std = "4.0.3"
-cap-fs-ext = "4.0.3"
+windows-sys = { version = "0.61.2", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }
 
 # The data files are parsed and validated at build time only; the library
 # itself carries static tables and depends on neither crate.
@@ -108,14 +116,22 @@ toml = "1.2.3"
 # Every item, public or private, is documented (see also the Clippy lint
 # missing_docs_in_private_items below).
 missing_docs = "warn"
-# The crate is safe Rust throughout; system calls go through rustix.
-unsafe_code = "forbid"
+# The crate is safe Rust throughout but for one Windows-only module: the Unix
+# system calls go through rustix, and the Windows ones through
+# src/remove_empty/windows/system.rs, which alone allows unsafe code (deny,
+# not forbid, so that its inner #![allow] can take effect) and wraps each
+# call once in a safe function.
+unsafe_code = "deny"
 unreachable_pub = "warn"
 unused_qualifications = "warn"
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 missing_docs_in_private_items = "warn"
+# Every unsafe block, in the one module that may hold any, carries a SAFETY
+# comment that proves its preconditions, and makes exactly one unsafe call.
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
 
 [lints.rustdoc]
 broken_intra_doc_links = "deny"

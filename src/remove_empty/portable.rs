@@ -51,7 +51,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::backend::{Backend, Meta};
+use super::backend::{Backend, Identity, Meta};
 use crate::is_junk::FileKind;
 
 /// The backend that works through paths.
@@ -71,7 +71,9 @@ fn meta_of(metadata: &fs::Metadata) -> Meta {
         use std::os::unix::fs::MetadataExt;
         (
             Some(metadata.dev()),
-            Some(metadata.ino()),
+            // Widened without loss to the width of every identity (see
+            // Identity in backend.rs).
+            Some(u128::from(metadata.ino())),
             Some(metadata.uid()),
             metadata.mode() & 0o1000 != 0,
         )
@@ -143,6 +145,24 @@ impl Backend for PortableBackend {
         Ok(meta_of(&fs::metadata(dir)?))
     }
 
+    fn stat_path(&self, path: &Path) -> io::Result<Meta> {
+        // The same question as stat_dir, here: a "directory" is its path.
+        Ok(meta_of(&fs::metadata(path)?))
+    }
+
+    fn dir_path(&self, _dir: &PathBuf) -> Option<PathBuf> {
+        // A "directory" here is the path as given, not something opened:
+        // there is nothing to read a path back from. The walk compares the
+        // canonical path with the status of the path instead.
+        None
+    }
+
+    fn named_streams(&self, _dir: &PathBuf) -> io::Result<bool> {
+        // Paths give no portable way to enumerate the streams of a folder;
+        // this backend is never the one Windows uses (see the module docs).
+        Ok(false)
+    }
+
     fn list(&self, dir: &PathBuf) -> io::Result<Vec<OsString>> {
         // read_dir never yields "." or ".."; the first failing entry fails
         // the whole listing (collect stops at the first Err).
@@ -151,13 +171,13 @@ impl Backend for PortableBackend {
             .collect()
     }
 
-    fn unlink_at(&self, dir: &PathBuf, name: &OsStr) -> io::Result<()> {
+    fn unlink_at(&self, dir: &PathBuf, name: &OsStr, _expected: Identity) -> io::Result<()> {
         // remove_file never removes a directory, and removes a link rather
-        // than its target.
+        // than its target. A path cannot be bound to an identity.
         fs::remove_file(dir.join(name))
     }
 
-    fn rmdir_at(&self, dir: &PathBuf, name: &OsStr) -> io::Result<()> {
+    fn rmdir_at(&self, dir: &PathBuf, name: &OsStr, _expected: Identity) -> io::Result<()> {
         // remove_dir (not remove_dir_all): it refuses a directory that is not
         // empty, the last line of defence against a late arrival.
         fs::remove_dir(dir.join(name))

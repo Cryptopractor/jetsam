@@ -40,10 +40,13 @@
 //!
 //!    and anything else is refused: a file that is not junk, a directory
 //!    whose name is listed as unsafe (`.Trashes`), a symbolic link, a
-//!    special file, a mount point. The refusals that can be predicted are
-//!    predicted here too: directories this process may not modify, flags
-//!    and sticky directories. If anything is refused, the error names the
-//!    first offending entry and nothing has been removed.
+//!    special file, a mount point, a directory that carries named data
+//!    streams (Windows). The refusals that can be predicted are predicted
+//!    here too: directories this process may not modify, flags, sticky
+//!    directories, access control lists, and (Windows) entries that another
+//!    program holds open without sharing their deletion. If anything is
+//!    refused, the error names the first offending entry and nothing has
+//!    been removed.
 //! 2. **Remove.** The tree is walked again, and every entry is checked
 //!    again at the moment it is removed: only junk is unlinked, and
 //!    directories are removed with `rmdir`, which refuses a directory that
@@ -51,7 +54,14 @@
 //!    is listed again (a bounded number of times) and the newcomers are
 //!    dealt with like any other entry, so junk that a file manager writes
 //!    meanwhile does not stop the removal, while anything that is not junk
-//!    does.
+//!    does. A directory is listed again, or removed, only while it is still
+//!    the directory under its name in the directory that holds it: one moved
+//!    away is left alone, and one replaced under its name stops the removal
+//!    (finding RA2 of the review of the Windows engines).
+//!
+//! Before anything else, whether the target lies inside a folder listed as
+//! unsafe is decided on the path of the very folder opened as its parent,
+//! read back from its handle (see `located`).
 //!
 //! The invariant is that **nothing that is not junk is ever removed**.
 //! What cannot be promised on a live file system is that the removal is
@@ -98,13 +108,14 @@
 //! the same as the Python package reports. The removal keeps that order
 //! within each of its three groups.
 
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use super::RemoveOutcome;
-use super::backend::{Backend, Meta, removal_blocker};
+use super::backend::{Backend, Identity, MOVED, Meta, differ, removal_blocker, same};
 use crate::data::{self, Rule};
 use crate::error::{JetsamError, NonJunkReason, Result};
 use crate::is_junk::{
@@ -135,11 +146,6 @@ fn group(name: &[u8]) -> Group {
         NameVerdict::Describer(_) => Group::Describer,
         _ => Group::Ordinary,
     }
-}
-
-/// Whether two values are both known and equal.
-fn same(first: Option<u64>, second: Option<u64>) -> bool {
-    matches!((first, second), (Some(first), Some(second)) if first == second)
 }
 
 /// The unsafe directory rule whose exact name, looked up in `parent`, finds
@@ -216,16 +222,49 @@ fn split(path: &Path) -> Option<Target> {
     }
 }
 
+/// The path given, as Windows itself reads it: made absolute and
+/// normalised by `GetFullPathNameW` (which `std::path::absolute` calls on
+/// Windows), unless it is verbatim (`\\?\`), which Windows takes exactly and
+/// which is returned as given.
+///
+/// Every Win32 program reads `C:\x\album.` as `C:\x\album`: the normalisation
+/// strips a single trailing dot from every component, and trailing dots and
+/// spaces from the last one, and resolves `.` and `..` by text. The parent
+/// of the target is opened by path, through that very normalisation, but
+/// the name of the target is opened exactly, relative to the parent's
+/// handle; without this step, `album.` would name the folder literally
+/// called so (or nothing), not the folder that every other program means
+/// (finding PC6 of the review of the Windows engines). A name with a trailing
+/// dot or space is reached exactly through a verbatim path, as in Explorer's
+/// own tools.
+#[cfg(windows)]
+fn as_windows_reads(path: &Path) -> io::Result<Cow<'_, Path>> {
+    std::path::absolute(path).map(Cow::Owned)
+}
+
+/// Elsewhere a path names what its bytes say: nothing is normalised.
+#[cfg(not(windows))]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "the signature is that of the Windows function, which can fail"
+)]
+fn as_windows_reads(path: &Path) -> io::Result<Cow<'_, Path>> {
+    Ok(Cow::Borrowed(path))
+}
+
 /// Resolves the path given into the directory to remove.
 ///
 /// The last component is not followed if it is a symbolic link (a link is
-/// not a directory). A path that ends in `.`, `..` or a root is first made
-/// canonical, because those components name a directory only through
-/// another one; the root of a file system is refused.
+/// not a directory). On Windows the path is first read as Windows reads it
+/// (see [`as_windows_reads`]). A path that ends in `.`, `..` or a root is
+/// then made canonical, because those components name a directory only
+/// through another one; the root of a file system is refused.
 pub(crate) fn resolve(path: &Path) -> Result<Target> {
     if path.as_os_str().is_empty() {
         return Err(JetsamError::NotFound(path.to_path_buf()));
     }
+    let path = as_windows_reads(path).map_err(|cause| lstat_error(path, cause))?;
+    let path = path.as_ref();
     if let Some(target) = split(path) {
         return Ok(target);
     }
@@ -257,36 +296,65 @@ fn is_not_empty(error: &io::Error) -> bool {
     )
 }
 
-/// Whether two values are both known and differ.
-fn different_devices(first: Option<u64>, second: Option<u64>) -> bool {
-    matches!((first, second), (Some(first), Some(second)) if first != second)
-}
-
 /// Whether `child` lies on another file system than `parent`: another
 /// device, or (a bind mount of the same file system) another mount.
 fn crosses(parent: &Meta, child: &Meta) -> bool {
-    different_devices(parent.device, child.device) || different_devices(parent.mount, child.mount)
+    differ(parent.device, child.device) || differ(parent.mount, child.mount)
 }
 
+/// The reason of a predicted refusal that the system's denial of the
+/// deletion foretells (the same words as the Python package's).
+const DENIED: &str = "the system denies its deletion (an access control list, for example)";
+
+/// The reason of a predicted refusal that another program's handle without
+/// shared deletion foretells: Windows refuses every deletion of an object
+/// while such a handle is open, and a console holds its current folder so
+/// (the same words as the Python package's).
+const IN_USE: &str = "another program holds it open without sharing its deletion (a console's current folder, for example)";
+
 /// Turns the answer of [`Backend::check_deletable`] about the entry shown as
-/// `path` into the error of a predicted refusal. Only a refusal counts: a
-/// system that cannot answer the question is not taken to refuse.
+/// `path` into the error of a predicted refusal, each with its own reason.
+/// Only a refusal counts: a system that cannot answer the question is not
+/// taken to refuse.
 fn deletion_denied(path: &Path, answer: io::Result<()>) -> Result<()> {
-    match answer {
-        Err(cause) if cause.kind() == io::ErrorKind::PermissionDenied => Err(blocked(
-            path.to_path_buf(),
-            "the system denies its deletion (an access control list, for example)",
-        )),
-        _ => Ok(()),
-    }
+    // The kind of the refusal is kept: a denial is PermissionDenied, a
+    // handle without shared deletion ResourceBusy.
+    let kind = match answer {
+        Err(cause) => cause.kind(),
+        Ok(()) => return Ok(()),
+    };
+    let reason = match kind {
+        io::ErrorKind::PermissionDenied => DENIED,
+        io::ErrorKind::ResourceBusy => IN_USE,
+        _ => return Ok(()),
+    };
+    Err(blocked_as(path.to_path_buf(), kind, reason))
 }
 
 /// The error for an entry whose removal the check predicts will be refused.
 fn blocked(path: PathBuf, reason: &str) -> JetsamError {
+    blocked_as(path, io::ErrorKind::PermissionDenied, reason)
+}
+
+/// The error for an entry whose removal the check predicts will be refused,
+/// with the kind of error that the refusal would bring.
+fn blocked_as(path: PathBuf, kind: io::ErrorKind, reason: &str) -> JetsamError {
     JetsamError::Io {
         path,
-        source: io::Error::new(io::ErrorKind::PermissionDenied, reason.to_owned()),
+        source: io::Error::new(kind, reason.to_owned()),
     }
+}
+
+/// Where the directory of a frame lies now, as its container sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// Still under its name in its container (or the backend cannot tell
+    /// otherwise, having no identities), with this identity.
+    Here(Identity),
+    /// Nothing holds its name any more: someone else removed it, or moved
+    /// it away. Either way it is no longer part of the tree, and nothing in
+    /// it is touched again.
+    Gone,
 }
 
 /// One directory being walked.
@@ -455,7 +523,9 @@ impl<B: Backend> Walk<'_, B> {
             outcome.files_removed += 1;
             return Ok(());
         }
-        match self.backend.unlink_at(&frame.dir, name) {
+        // The file must still be the one just examined: a backend that can
+        // bind its deletion to an object (Windows) refuses any other.
+        match self.backend.unlink_at(&frame.dir, name, meta.identity()) {
             Ok(()) => outcome.files_removed += 1,
             // Removed by someone else meanwhile: not ours to count.
             Err(cause) if cause.kind() == io::ErrorKind::NotFound => {}
@@ -500,12 +570,74 @@ impl<B: Backend> Walk<'_, B> {
         }
     }
 
-    /// Lists the directory of `frame` again before its first describer is
-    /// removed. If only describers are left, the frame is marked gated and
-    /// they go; if anything else arrived meanwhile, it is dealt with first
-    /// (a bounded number of times), and the describers wait for the next
-    /// look.
-    fn gate(&self, frame: &mut Frame<B::Dir>) -> Result<()> {
+    /// Where the directory of `frame` lies now: what holds its name in
+    /// `container` must be the very directory the frame walks (the same
+    /// device and inode as the frame's own handle reports now), or the
+    /// removal stops with [`MOVED`]; nothing at all under the name is
+    /// [`Place::Gone`]. A backend without identities cannot tell, and is
+    /// taken at its word (the path-based backend, whose "handle" is the
+    /// name itself).
+    ///
+    /// This is what keeps a relisting inside the tree (finding RA2 of the
+    /// review of the Windows engines): a handle follows its directory
+    /// wherever it is moved, so a junk folder moved out of the tree in
+    /// mid-removal, listed again through its handle, would have whatever was
+    /// written there since deleted as junk.
+    fn place(&self, container: &B::Dir, frame: &Frame<B::Dir>) -> Result<Place> {
+        let io_error = |source: io::Error| JetsamError::Io {
+            path: self.shown(&frame.relative),
+            source,
+        };
+        let named = match self.backend.stat_at(container, &frame.name) {
+            Ok(meta) => meta.identity(),
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(Place::Gone),
+            Err(cause) => return Err(io_error(cause)),
+        };
+        let own = self
+            .backend
+            .stat_dir(&frame.dir)
+            .map_err(io_error)?
+            .identity();
+        if named.differs(own) {
+            return Err(io_error(io::Error::other(MOVED)));
+        }
+        Ok(Place::Here(own))
+    }
+
+    /// Refuses the directory at `relative` in the tree, open as `dir`, if it
+    /// carries named data streams, which would go with it and which no name
+    /// can judge (finding RA6 of the review of the Windows engines; the
+    /// owner's decision is to refuse them, junk folders included).
+    fn refuse_streams(&self, dir: &B::Dir, relative: &Path) -> Result<()> {
+        let shown = self.shown(relative);
+        match self.backend.named_streams(dir) {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(JetsamError::ContainsNonJunk {
+                path: shown,
+                reason: NonJunkReason::NamedStreams,
+            }),
+            Err(source) => Err(JetsamError::Io {
+                path: shown,
+                source,
+            }),
+        }
+    }
+
+    /// Lists the directory of `frame`, which `container` holds, again before
+    /// its first describer is removed. If only describers are left, the
+    /// frame is marked gated and they go; if anything else arrived
+    /// meanwhile, it is dealt with first (a bounded number of times), and
+    /// the describers wait for the next look. A directory that is no longer
+    /// in its place is never listed again: if it has gone, nothing more in
+    /// it is touched (its frame is left with nothing to do), and if
+    /// something else holds its name, the removal stops.
+    fn gate(&self, container: &B::Dir, frame: &mut Frame<B::Dir>) -> Result<()> {
+        if self.place(container, frame)? == Place::Gone {
+            frame.entries.clear();
+            frame.next = 0;
+            frame.gated = true;
+            return Ok(());
+        }
         let shown = self.shown(&frame.relative);
         let entries = self
             .list_ordered(&frame.dir, Phase::Remove, false)
@@ -589,12 +721,17 @@ impl<B: Backend> Walk<'_, B> {
         // Another directory than the one examined was opened: it was
         // replaced in between, and is refused rather than judged by a name
         // that no longer belongs to it.
-        if different_devices(meta.inode, opened.inode) {
+        if differ(meta.inode, opened.inode) {
             return Err(io_error(io::Error::other(
                 "it was replaced while it was being examined",
             )));
         }
         let meta = opened;
+        // Its own data streams, in both phases: in the check, so that the
+        // refusal comes before anything is removed, and again on entering it
+        // in the removal, so that a stream added since stops the removal
+        // before the directory is emptied.
+        self.refuse_streams(&child, &relative)?;
         let entries = self.list_ordered(&child, phase, junk).map_err(&io_error)?;
         // A directory with entries to remove must let this process remove
         // them; an empty one needs only its parent to be writable.
@@ -617,13 +754,23 @@ impl<B: Backend> Walk<'_, B> {
     /// Removes the directory of `frame`, whose entries are all dealt with,
     /// from `container`. Returns the frame, listed again, if something
     /// appeared in the directory meanwhile.
+    ///
+    /// The directory must still be in its place, before it is removed and
+    /// again before it is listed anew (see [`Self::place`]): one that has
+    /// gone is left alone, and one whose name something else holds stops
+    /// the removal. It must not carry named data streams either.
     fn finish(
         &self,
         container: &B::Dir,
         mut frame: Frame<B::Dir>,
         outcome: &mut RemoveOutcome,
     ) -> Result<Option<Frame<B::Dir>>> {
-        match self.backend.rmdir_at(container, &frame.name) {
+        // Removed (or moved away) by someone else meanwhile: nothing to do.
+        let Place::Here(identity) = self.place(container, &frame)? else {
+            return Ok(None);
+        };
+        self.refuse_streams(&frame.dir, &frame.relative)?;
+        match self.backend.rmdir_at(container, &frame.name, identity) {
             Ok(()) => {
                 outcome.directories_removed += 1;
                 Ok(None)
@@ -631,8 +778,13 @@ impl<B: Backend> Walk<'_, B> {
             // Removed by someone else meanwhile: nothing to do.
             Err(cause) if cause.kind() == io::ErrorKind::NotFound => Ok(None),
             // Not empty: something arrived after the listing. List again and
-            // let the loop deal with the newcomers like any other entry.
+            // let the loop deal with the newcomers like any other entry, but
+            // only a directory still in its place: "not empty" may describe
+            // a newcomer put under the name of one moved away.
             Err(cause) if is_not_empty(&cause) && frame.relists < MAX_RELISTS => {
+                if self.place(container, &frame)? == Place::Gone {
+                    return Ok(None);
+                }
                 frame.entries = self
                     .list_ordered(&frame.dir, Phase::Remove, frame.junk)
                     .map_err(|source| JetsamError::Io {
@@ -668,6 +820,8 @@ impl<B: Backend> Walk<'_, B> {
             path: self.shown(Path::new("")),
             source,
         };
+        // The target's own data streams, as any directory's.
+        self.refuse_streams(&root, Path::new(""))?;
         let entries = self
             .list_ordered(&root, phase, false)
             .map_err(&root_error)?;
@@ -694,13 +848,16 @@ impl<B: Backend> Walk<'_, B> {
         while let Some(mut frame) = stack.pop() {
             let step = if let Some(name) = frame.entries.get(frame.next).cloned() {
                 // Before the first describer of a directory is removed, the
-                // directory is listed again (see the module docs).
+                // directory is listed again (see the module docs), as seen
+                // from the directory below it on the stack (or the parent of
+                // the target), which holds it.
                 if phase == Phase::Remove
                     && !frame.junk
                     && !frame.gated
                     && group(name.as_encoded_bytes()) == Group::Describer
                 {
-                    if let Err(error) = self.gate(&mut frame) {
+                    let container = stack.last().map_or(parent, |below| &below.dir);
+                    if let Err(error) = self.gate(container, &mut frame) {
                         return Err(Self::interrupted(phase, error, outcome));
                     }
                     stack.push(frame);
@@ -734,9 +891,57 @@ impl<B: Backend> Walk<'_, B> {
     }
 }
 
+/// The message of the refusal of a target whose parent cannot be located
+/// (the same words as the Python package's).
+const UNLOCATED: &str = "the folder that holds it cannot be located, so it cannot be shown to lie outside the folders listed as not safe to delete";
+
+/// The path of the parent of the target (`parent`, open, with the status
+/// `parent_meta`), on which the walk decides whether the target lies inside
+/// an unsafe folder.
+///
+/// That decision must be taken on the very directory that was opened and
+/// will be walked from, never on a second resolution of the path given: a
+/// link on the way, swapped by someone who may write to a folder above the
+/// target, a path longer than 260 characters that a canonicalisation cannot
+/// follow, or an 8.3 short name (`TRASHE~1`) would otherwise let a removal
+/// run inside a Trash or a recycle bin (finding RA5 of the review of the
+/// Windows engines). So the path is read back from the open handle itself
+/// ([`Backend::dir_path`]), links and short names resolved by the system.
+/// Where the platform gives no such path, the parent's canonical path is
+/// taken instead, and its status, read after the open, must have the very
+/// identity of the directory opened (a swap in either direction shows as
+/// another identity, refused with [`MOVED`]; what no two looks can see is a
+/// swap and a swap back between them). If neither can be had, the removal
+/// is refused ([`UNLOCATED`]): the path given is never trusted in their
+/// place.
+fn located<B: Backend>(
+    backend: &B,
+    path: &Path,
+    target: &Target,
+    parent: &B::Dir,
+    parent_meta: &Meta,
+) -> Result<PathBuf> {
+    if let Some(opened) = backend.dir_path(parent) {
+        return Ok(opened);
+    }
+    let refused = |reason: &str| JetsamError::Io {
+        path: path.to_path_buf(),
+        source: io::Error::other(reason.to_owned()),
+    };
+    let canonical = fs::canonicalize(&target.parent).map_err(|_| refused(UNLOCATED))?;
+    let found = backend
+        .stat_path(&canonical)
+        .map_err(|_| refused(UNLOCATED))?;
+    if parent_meta.identity().differs(found.identity()) {
+        return Err(refused(MOVED));
+    }
+    Ok(canonical)
+}
+
 /// Opens the parent of the target, and reads the metadata of the parent
 /// and of the target, refusing a target that is not a directory, that is
-/// listed as an unsafe directory, or that is a mount point.
+/// listed as an unsafe directory, that lies inside one, or that is a mount
+/// point.
 fn open_target<B: Backend>(
     backend: &B,
     path: &Path,
@@ -757,10 +962,12 @@ fn open_target<B: Backend>(
                 source: cause,
             },
         })?;
-    let parent_meta = backend.stat_dir(&parent).map_err(|cause| JetsamError::Io {
+    let parent_error = |source: io::Error| JetsamError::Io {
         path: target.parent.clone(),
-        source: cause,
-    })?;
+        source,
+    };
+    let parent_meta = backend.stat_dir(&parent).map_err(parent_error)?;
+    let ancestors = located(backend, path, target, &parent, &parent_meta)?;
     // The target's own metadata, read without following it: a link to a
     // directory is a link, and is refused as not being a directory.
     let root_meta = backend
@@ -783,10 +990,8 @@ fn open_target<B: Backend>(
         });
     }
     // Nor is anything inside one: the folders of a volume's Trash hold
-    // files that people may still restore. The parent's canonical path
-    // names every directory above the target, links resolved; if it cannot
-    // be had, the path as given is the best there is.
-    let ancestors = fs::canonicalize(&target.parent).unwrap_or_else(|_| target.parent.clone());
+    // files that people may still restore. The path of the very directory
+    // opened decides (see located).
     let enclosing = ancestors
         .components()
         .find_map(|component| match component {
@@ -802,7 +1007,7 @@ fn open_target<B: Backend>(
     // A target on another device than its parent is a mount point: rmdir
     // would fail (EBUSY) after its contents were gone, so it is refused
     // before anything is touched.
-    if different_devices(parent_meta.device, root_meta.device) {
+    if differ(parent_meta.device, root_meta.device) {
         return Err(JetsamError::Io {
             path: path.to_path_buf(),
             source: io::Error::new(
@@ -883,7 +1088,7 @@ pub(crate) fn run<B: Backend>(
     let (root, opened) = open_root(backend, path, &parent, &parent_meta, &target)?;
     // The directory opened must be the one examined: a directory put in its
     // place in between is refused, not judged by a name that is not its own.
-    if different_devices(root_meta.inode, opened.inode) {
+    if differ(root_meta.inode, opened.inode) {
         return Err(JetsamError::Io {
             path: path.to_path_buf(),
             source: io::Error::other("it was replaced while it was being examined"),
@@ -909,10 +1114,12 @@ mod tests {
 
     use super::*;
 
-    /// A path ending in a normal name splits into its parent and name.
+    /// A path ending in a normal name splits into its parent and name; the
+    /// path given is split as it is outside Windows, and as Windows reads it
+    /// (made absolute) on Windows.
     #[test]
     fn normal_paths_split() {
-        let target = resolve(Path::new("a/b")).expect("splits");
+        let target = split(Path::new("a/b")).expect("splits");
         assert_eq!(
             target,
             Target {
@@ -920,10 +1127,10 @@ mod tests {
                 name: OsString::from("b")
             }
         );
-        let target = resolve(Path::new("b")).expect("splits");
+        let target = split(Path::new("b")).expect("splits");
         assert_eq!(target.parent, PathBuf::from("."));
         // Trailing separators and interior "." components are ignored.
-        let target = resolve(Path::new("a/./b/")).expect("splits");
+        let target = split(Path::new("a/./b/")).expect("splits");
         assert_eq!(
             target,
             Target {
@@ -931,8 +1138,18 @@ mod tests {
                 name: OsString::from("b")
             }
         );
-        let target = resolve(Path::new("/b")).expect("splits");
+        let target = split(Path::new("/b")).expect("splits");
         assert_eq!(target.parent, PathBuf::from("/"));
+        let resolved = resolve(Path::new("a/b")).expect("resolves");
+        // Each platform's expectation is compiled only there (#[cfg], not
+        // cfg!), so neither counts as an untested line on the other.
+        #[cfg(not(windows))]
+        assert_eq!(resolved, split(Path::new("a/b")).expect("splits"));
+        #[cfg(windows)]
+        assert!(
+            resolved.parent.is_absolute() && resolved.name == "b",
+            "{resolved:?}"
+        );
     }
 
     /// The empty path does not exist; the root cannot be removed.
@@ -957,7 +1174,11 @@ mod tests {
         fs::create_dir_all(&inner).expect("create directories");
         let target = resolve(&inner.join("..")).expect("resolves");
         let expected = fs::canonicalize(dir.path().join("x")).expect("canonical");
-        assert_eq!(target.parent.join(&target.name), expected);
+        // Windows resolves ".." by text, without making the result canonical
+        // (it keeps 8.3 short names and has no verbatim prefix), so the two
+        // are compared as the system resolves them.
+        let resolved = fs::canonicalize(target.parent.join(&target.name)).expect("canonical");
+        assert_eq!(resolved, expected);
         // Unix walks the path: nothing is there. Windows resolves ".." by
         // text, so "missing\.." names the folder that holds "missing".
         let missing = resolve(&dir.path().join("missing").join(".."));
@@ -992,14 +1213,37 @@ mod tests {
             matches!(through, Err(JetsamError::NotFound(_))),
             "{through:?}"
         );
-        assert!(same(Some(1), Some(1)));
-        assert!(!same(Some(1), Some(2)));
-        assert!(!same(None, None));
     }
 
-    /// Only a refusal of the system is a predicted refusal: an answer it
-    /// cannot give (the entry has gone, the question is not supported) is
-    /// not. Linux never refuses beforehand, so this is tested directly.
+    /// A target is read as Windows reads it: a trailing dot or space of a
+    /// name is no part of it, as every Win32 program strips it, unless the
+    /// path is verbatim (`\\?\`), where every name is taken exactly.
+    #[cfg(windows)]
+    #[test]
+    fn targets_are_read_as_windows_reads_them() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        for given in ["album.", "album ", "album. .", "album..."] {
+            let target = resolve(&dir.path().join(given)).expect("resolves");
+            assert_eq!(target.name, OsString::from("album"), "{given:?}");
+            assert_eq!(target.parent, dir.path(), "{given:?}");
+        }
+        // A single trailing dot of a folder above goes too.
+        let target = resolve(&dir.path().join("folder.").join("album")).expect("resolves");
+        assert_eq!(target.parent, dir.path().join("folder"));
+        let verbatim = fs::canonicalize(dir.path()).expect("a verbatim path");
+        for exact in ["album.", "album "] {
+            let target = resolve(&verbatim.join(exact)).expect("resolves");
+            assert_eq!(target.name, OsString::from(exact), "{exact:?}");
+            assert_eq!(target.parent, verbatim, "{exact:?}");
+        }
+    }
+
+    /// Only a refusal of the system is a predicted refusal, each with its
+    /// own reason: a denial (an access control list), and a handle that
+    /// another program holds without sharing the deletion. An answer the
+    /// system cannot give (the entry has gone, the question is not
+    /// supported) is no refusal. Linux never refuses beforehand, so this is
+    /// tested directly.
     #[test]
     fn only_refusals_are_predicted() {
         let path = Path::new("d/x.temp");
@@ -1007,13 +1251,23 @@ mod tests {
         for unanswered in [io::ErrorKind::NotFound, io::ErrorKind::Unsupported] {
             assert!(deletion_denied(path, Err(io::Error::from(unanswered))).is_ok());
         }
-        let refused = deletion_denied(path, Err(io::Error::from(io::ErrorKind::PermissionDenied)))
-            .expect_err("a refusal");
-        assert!(
-            matches!(&refused, JetsamError::Io { path: shown, source }
-                if shown == path && source.kind() == io::ErrorKind::PermissionDenied),
-            "{refused:?}"
-        );
+        for (kind, reason) in [
+            (
+                io::ErrorKind::PermissionDenied,
+                "the system denies its deletion (an access control list, for example)",
+            ),
+            (
+                io::ErrorKind::ResourceBusy,
+                "another program holds it open without sharing its deletion (a console's current folder, for example)",
+            ),
+        ] {
+            let refused = deletion_denied(path, Err(io::Error::from(kind))).expect_err("a refusal");
+            assert!(
+                matches!(&refused, JetsamError::Io { path: shown, source }
+                    if shown == path && source.kind() == kind && source.to_string() == reason),
+                "{refused:?}"
+            );
+        }
     }
 
     /// Both spellings of "not empty" are recognised, and nothing else is.
@@ -1026,14 +1280,5 @@ mod tests {
         assert!(!is_not_empty(&io::Error::from(
             io::ErrorKind::PermissionDenied
         )));
-    }
-
-    /// Devices differ only when both are known and unequal.
-    #[test]
-    fn devices_compare_only_when_known() {
-        assert!(different_devices(Some(1), Some(2)));
-        assert!(!different_devices(Some(1), Some(1)));
-        assert!(!different_devices(None, Some(1)));
-        assert!(!different_devices(Some(1), None));
     }
 }

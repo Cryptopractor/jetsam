@@ -2,10 +2,11 @@
  * jetsam — detect junk and temporary files by name, and remove directory
  * trees that contain nothing else
  *
- * The Windows backend of the removal, in safe Rust on cap-std: every
- * operation opens its entry relative to an open directory handle and never
- * follows a junction, a symbolic link or any other reparse point, so a tree
- * that changes during a removal cannot redirect it outside itself.
+ * The Windows backend of the removal: every operation opens its entry
+ * relative to an open directory handle and never follows a junction, a
+ * symbolic link or any other reparse point, lists a directory through its
+ * handle, and deletes an entry through the one handle that examined it, so
+ * a tree that changes during a removal cannot redirect it outside itself.
  *
  * Authors: Chris Morrison
  *
@@ -25,8 +26,8 @@
  * along with this program.  If not, see https://www.gnu.org/licenses/.
  * ************************************************************************* */
 
-//! The Windows backend: directory handles and relative opens, through
-//! cap-std.
+//! The Windows backend: directory handles, relative opens, listings through
+//! handles, and deletion through the handle that examined the object.
 //!
 //! # The threat
 //!
@@ -48,469 +49,480 @@
 //! target is opened once by path (following links, as a path through a
 //! linked folder still names that folder); from then on, every entry is
 //! opened by its single name **relative to the handle of the directory that
-//! holds it**. The standard library cannot do that on Windows; cap-std does
-//! (`Dir::open_with` and `Dir::symlink_metadata` call `NtCreateFile` with the
-//! directory's handle as the `RootDirectory` of the object attributes). A
-//! handle stays bound to the directory object it was opened on, wherever
-//! that directory is moved or renamed afterwards, so:
+//! holds it** (`NtOpenFile` with that handle as the `RootDirectory` of the
+//! object attributes, the name passed exactly as UTF-16), never following a
+//! reparse point (`FILE_OPEN_REPARSE_POINT`). A handle stays bound to the
+//! object it was opened on, wherever that object is moved or renamed
+//! afterwards, so:
 //!
 //! - an entry swapped for a junction or a link *before* it is opened is
-//!   opened itself, never followed (`FILE_FLAG_OPEN_REPARSE_POINT`), and is
-//!   then refused: it is reported as a symbolic link or a reparse point, no
-//!   directory handle is ever kept on it, and nothing is deleted through it;
+//!   opened itself, never followed, and is then refused: it is reported as a
+//!   symbolic link or a reparse point, no directory handle is ever kept on
+//!   it, and nothing is deleted through it;
 //! - a directory swapped for a junction *after* it was opened makes no
 //!   difference to anything inside it: its handle still names the original
-//!   directory, and every later operation within it happens there, never at
-//!   the junction's target.
+//!   directory, and every later operation within it (listing, examining,
+//!   opening, deleting) happens there, never at the junction's target.
 //!
-//! This is the technique of the standard library's `remove_dir_all` on
-//! Windows since CVE-2022-21658, and of the Unix backend (`fd.rs`), which
-//! uses `openat` with `O_NOFOLLOW`.
+//! The listing, too, goes through the handle (`GetFileInformationByHandleEx`
+//! with `FileIdBothDirectoryRestartInfo`, then `FileIdBothDirectoryInfo`,
+//! falling back to the `FileFullDirectory` classes), never through a path.
+//! cap-std, which this backend used before, listed a directory by the path
+//! the system gave back for its handle, without the verbatim prefix: Win32
+//! then stripped a trailing dot (a folder `album.` was listed as its sibling
+//! `album`), and on a network share the path became relative to the current
+//! directory (findings RA1 and RA3 of the review of the Windows engines).
+//!
+//! Names are exact: `album.`, `b.temp ` and `aux.temp` are the entries so
+//! named, never what Win32 would make of them; an open relative to a handle
+//! knows no DOS devices, so `CON` and `aux.temp` inside a tree are ordinary
+//! entries, judged by their names like any other. The target given by the
+//! user, on the other hand, is read as Win32 reads it (see `walk.rs`).
 //!
 //! # Deleting the object that was checked
 //!
-//! Safe Rust has one way to delete through a handle on Windows: an open with
-//! `FILE_FLAG_DELETE_ON_CLOSE`, after which the object goes when its last
-//! handle is closed. Such an open cannot be taken back, so whatever it opens
-//! is deleted; a check made after it could only report a wrong object, never
-//! spare it. So the deletion is done in two opens:
+//! A deletion is one handle, from first to last (finding RA4):
 //!
-//! 1. the entry is opened by name, relative to its directory, *without*
-//!    the right to delete it, and what was opened is checked: a plain file
-//!    for `unlink_at`, a plain directory for `rmdir_at` (a junction, a link,
-//!    a placeholder or any other reparse point is refused, and goes nowhere,
-//!    not even as a link: a link is never junk);
-//! 2. that very handle is then opened again under the empty name `.`, with
-//!    `FILE_FLAG_DELETE_ON_CLOSE`. An open relative to a handle under an
-//!    empty name resolves no name at all: it opens the object the handle
-//!    holds (cap-std passes the empty name straight to `NtCreateFile`). So
-//!    the object deleted is exactly the one that was checked, even if the
-//!    name was meanwhile given to something else.
+//! 1. the entry is opened by name, relative to its directory, with `DELETE`
+//!    and `FILE_READ_ATTRIBUTES` access, sharing reading and writing but
+//!    **not deletion**: while the handle is held, nobody can rename the
+//!    object out of its place, nor delete it, nor open it to do either
+//!    (verified on Windows 11: a rename attempted meanwhile fails with
+//!    `ERROR_SHARING_VIOLATION`); and the open succeeds only if no other
+//!    handle with `DELETE` access is open on it;
+//! 2. through that handle, the object is checked: a plain file for
+//!    `unlink_at`, a plain directory for `rmdir_at` (a junction, a link, a
+//!    placeholder or any other reparse point is refused, and goes nowhere,
+//!    not even as a link: a link is never junk), with the identity the walk
+//!    examined (anything else was moved or replaced in between, and is
+//!    refused); a directory must carry no named data stream;
+//! 3. through that same handle, the deletion is asked for:
+//!    `FileDispositionInformationEx` with `FILE_DISPOSITION_DELETE |
+//!    FILE_DISPOSITION_POSIX_SEMANTICS`, falling back to the classic
+//!    `FileDispositionInformation` only where the file system does not know
+//!    the class or the flag (never after a refusal), and never with
+//!    `FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE`: a read-only file or
+//!    folder refuses its deletion, as the check predicts;
+//! 4. for a directory, the handle is asked whether the deletion is now
+//!    pending (`FileStandardInfo`): success is proven, never assumed. A
+//!    directory that is not empty is refused at step 3 with
+//!    `ERROR_DIR_NOT_EMPTY`, which the walk takes for `DirectoryNotEmpty`
+//!    and on which it lists the directory again (verified on Windows 11
+//!    NTFS: the disposition is refused, and the mark is not set). Once the
+//!    handle is closed, the name is looked at once more: the very directory
+//!    still there, unmarked, was kept, and is reported as not empty; access
+//!    denied proves nothing and is reported as it is (an SMB server that
+//!    kept a folder answered so, and was taken for success; finding RA3).
 //!
-//! A directory that is not empty is never deleted: the file system refuses
-//! the delete-on-close open (`DirectoryNotEmpty`), or, if something arrives
-//! between that open and its close, silently keeps the directory at the
-//! close. `rmdir_at` therefore looks at the name again afterwards: if the
-//! same directory is still there, it reports `DirectoryNotEmpty`, on which
-//! the walk lists the directory again.
+//! **POSIX semantics, and why.** With the classic disposition an object is
+//! deleted only when the last handle to it closes: a junk file that another
+//! program (an antivirus scanner, the indexer) holds open, sharing its
+//! deletion, would linger, marked, its name still taken, and its folder
+//! could not be removed. With POSIX semantics the name leaves the folder the
+//! moment the deleting handle closes, whatever other handles remain (NTFS
+//! keeps the object, nameless, until they close); a directory goes while the
+//! walk's own handle to it is still open.
 //!
 //! # The flags, and why each is there
 //!
-//! | Operation         | Access requested                              | Flags                                         |
-//! |-------------------|-----------------------------------------------|-----------------------------------------------|
-//! | `open_dir_at`     | `FILE_LIST_DIRECTORY`, `FILE_READ_ATTRIBUTES` | `BACKUP_SEMANTICS`, `OPEN_REPARSE_POINT`      |
-//! | `stat_at`         | none beyond the attributes                    | `BACKUP_SEMANTICS`, `OPEN_REPARSE_POINT` (cap-std's `symlink_metadata`) |
-//! | `unlink_at`, 1    | `FILE_READ_ATTRIBUTES`                        | `OPEN_REPARSE_POINT`                          |
-//! | `unlink_at`, 2    | `FILE_READ_ATTRIBUTES` (`DELETE` is added)    | `OPEN_REPARSE_POINT`, `DELETE_ON_CLOSE`       |
-//! | `rmdir_at`, 1     | `FILE_READ_ATTRIBUTES`                        | `BACKUP_SEMANTICS`, `OPEN_REPARSE_POINT`      |
-//! | `rmdir_at`, 2     | `FILE_READ_ATTRIBUTES` (`DELETE` is added)    | `BACKUP_SEMANTICS`, `OPEN_REPARSE_POINT`, `DELETE_ON_CLOSE` |
-//! | `check_deletable` | `DELETE`, `FILE_READ_ATTRIBUTES`              | `BACKUP_SEMANTICS`, `OPEN_REPARSE_POINT`      |
+//! Every relative open passes `FILE_OPEN_REPARSE_POINT` and matches the name
+//! as `CreateFileW` does (`OBJ_CASE_INSENSITIVE`; a folder made
+//! case-sensitive matches exactly whatever is asked).
 //!
-//! - `FILE_FLAG_OPEN_REPARSE_POINT`: a reparse point (junction, symbolic
-//!   link, volume mount point, cloud placeholder, deduplicated file) is
-//!   opened itself, never followed or recalled.
-//! - `FILE_FLAG_BACKUP_SEMANTICS`: what lets a directory be opened at all.
-//!   Without it, cap-std asks for `FILE_NON_DIRECTORY_FILE`, so the open
-//!   of `unlink_at` fails on a directory (a directory link included) before
-//!   anything can happen to it. cap-std passes no `FILE_DIRECTORY_FILE`, so
-//!   a file opens under `BACKUP_SEMANTICS` too: that is why `rmdir_at`
-//!   checks what it opened before it asks for the deletion.
-//! - `FILE_FLAG_DELETE_ON_CLOSE`: the deletion (cap-std adds `DELETE` to the
-//!   access). The file system refuses it at once for a read-only file or
-//!   folder (`PermissionDenied`), which the check predicts through
-//!   [`Meta::immutable`]; nothing ever asks it to ignore the attribute.
-//! - Sharing of reading, writing **and deletion**, on every open, the
-//!   directory handles included. A removal never stops another program from
-//!   reading, writing, renaming or deleting anything. More to the point, the
-//!   walk holds each directory's handle open while it removes that
-//!   directory, and a delete-on-close open must be shared by every handle
-//!   already open on its object. cap-std's own `open_dir` and
-//!   `open_ambient_dir` withhold `FILE_SHARE_DELETE` (so that the paths its
-//!   other operations build from a handle stay valid), so this backend opens
-//!   directories itself, with `open_with`, and wraps the handles with
-//!   `Dir::from_std_file`. In return it uses none of cap-std's path-based
-//!   operations (`remove_file`, `remove_dir`, `rename` and the like) at all;
-//!   the one place where cap-std reaches through a path, the listing, is
-//!   covered below.
-//! - `check_deletable` asks for exactly the access that the deletion asks
-//!   for, and closes the handle at once, without the delete-on-close flag:
-//!   if the system denies `DELETE` now (by the entry's access control list,
-//!   and `FILE_DELETE_CHILD` on its directory, which it weighs together), it
-//!   will deny the deletion.
+//! | Operation         | Access                                        | Sharing     | Options |
+//! |-------------------|-----------------------------------------------|-------------|---------|
+//! | `open_dir`        | `FILE_LIST_DIRECTORY`, `FILE_READ_ATTRIBUTES` | all         | by path (`CreateFileW`, which adds `SYNCHRONIZE` and synchronous I/O), `FILE_FLAG_BACKUP_SEMANTICS`, following links |
+//! | `open_dir_at`     | `FILE_LIST_DIRECTORY`, `FILE_READ_ATTRIBUTES`, `SYNCHRONIZE` | all | `FILE_DIRECTORY_FILE`, `FILE_SYNCHRONOUS_IO_NONALERT` |
+//! | `stat_at`         | `FILE_READ_ATTRIBUTES`                        | all         | none |
+//! | `unlink_at`       | `DELETE`, `FILE_READ_ATTRIBUTES`              | read, write | `FILE_NON_DIRECTORY_FILE` |
+//! | `rmdir_at`        | `DELETE`, `FILE_READ_ATTRIBUTES`              | read, write | `FILE_DIRECTORY_FILE` |
+//! | `check_deletable` | `DELETE`, `FILE_READ_ATTRIBUTES`              | read, write | none |
+//!
+//! - `SYNCHRONIZE` with `FILE_SYNCHRONOUS_IO_NONALERT` only where a handle
+//!   is listed, which needs synchronous I/O: Windows grants `SYNCHRONIZE`
+//!   only by the entry's own access control list, whereas the folder's
+//!   `FILE_LIST_DIRECTORY` grants `FILE_READ_ATTRIBUTES` and its
+//!   `FILE_DELETE_CHILD` grants `DELETE`; asked for everywhere, it would
+//!   refuse junk that Windows lets the user delete (finding PC3). The
+//!   queries and the disposition need no synchronous handle: the system
+//!   waits for them itself.
+//! - `FILE_DIRECTORY_FILE` and `FILE_NON_DIRECTORY_FILE`: an object of the
+//!   wrong kind fails the open itself (`NotADirectory`; `IsADirectory`, as
+//!   the POSIX `unlinkat` reports `EISDIR`), so no file is ever opened with
+//!   `FILE_LIST_DIRECTORY` (for a file, the right to read its data, which
+//!   would draw an antivirus scan) and no directory is ever unlinked.
+//! - Sharing of everything on every open that examines or lists: a removal
+//!   never stops another program from reading, writing, renaming or
+//!   deleting anything, and the walk's own handle on a directory never
+//!   stops that directory's deletion. Sharing of reading and writing only on
+//!   the handle that deletes (see above), and on the check's open, which
+//!   stands for it.
+//! - No `FILE_OPEN_FOR_BACKUP_INTENT` on relative opens: with the backup or
+//!   restore privilege enabled it would grant what the access control lists
+//!   deny, and `check_deletable` must ask exactly what the deletion asks.
+//! - `check_deletable` asks for exactly the access and sharing of the
+//!   deletion, and closes the handle at once: a denial of access now (by
+//!   the entry's list and its folder's `FILE_DELETE_CHILD`, which Windows
+//!   weighs together) is a denial then, and so is a sharing or lock
+//!   violation (another program holds the entry open without sharing its
+//!   deletion; a console holds its current folder so): both are predicted
+//!   refusals, so that nothing is removed (findings RA7 and RS2).
+//!
+//! # Errors
+//!
+//! `NtOpenFile` and `NtSetInformationFile` report an `NTSTATUS`, which is
+//! kept: `STATUS_DELETE_PENDING` and `STATUS_FILE_DELETED` (an entry that
+//! someone else is deleting, or has deleted) are `NotFound`, an entry that
+//! has gone, never counted as removed by this removal;
+//! `STATUS_FILE_IS_A_DIRECTORY` is `IsADirectory`; every other status keeps
+//! its Windows error code (see `windows_info::Failure::into_error`).
+//!
+//! # Network shares
+//!
+//! Over SMB the redirector does not bind a relative open to its directory's
+//! handle: it sends the server the handle's path and the name, and the
+//! server resolves them afresh, through any junction put on the way since
+//! (finding C2, staged through `\\localhost\C$`, succeeds against an engine
+//! that trusts the open). So on a network share (a volume whose device is
+//! remote) every name that a listing gave is held to the file identifier
+//! that the directory's own listing (through its handle, which the server
+//! does bind to the directory) reported for it; an open that reaches any
+//! other object is refused ([`MOVED`](super::backend::MOVED)), before
+//! anything is asked of it. A share whose listings give no identifiers (the
+//! Parallels share `\\Mac\Home` refuses the `FileIdBothDirectory` classes)
+//! is refused altogether. Names that no listing gave (the target in its
+//! parent, a companion's file) are held to the walk's own comparisons of
+//! identities. On such a share the identity of every object reports the
+//! volume serial number 0, so a volume mounted inside it cannot be told
+//! apart by its device either; it is a reparse point, never entered.
 //!
 //! # What remains
 //!
-//! - **The listing goes by path.** cap-std lists a directory by asking the
-//!   system for the current path of its handle and reading that path. If
-//!   the directory is moved in the instant between the two, the listing may
-//!   name the entries of whatever is found at the old path. That cannot
-//!   redirect anything: every name listed is then opened relative to the
-//!   directory's own handle, where it is either the original entry or
-//!   nothing. At worst an entry is missed, and the directory, still holding
-//!   it, is then refused its removal. The path cap-std builds for a folder on
-//!   a network share (`\\?\UNC\...`) loses its prefix, so listing such a
-//!   folder probably fails; the removal is then refused, never misdirected.
-//! - **Names of devices.** cap-std refuses to open any name whose stem is a
-//!   device name of DOS (`CON`, `PRN`, `AUX`, `NUL`, `COM0` to `COM9`, `LPT0`
-//!   to `LPT9`, as in `aux.temp`), reporting it as not found, although it
-//!   examines and lists such names. Such an entry is reported as one that
-//!   cannot be deleted (see [`refine`]), so a tree holding one is refused in
-//!   the check, before anything is removed.
-//! - **Classic deletion.** A delete-on-close deletion takes effect when the
-//!   last handle to the object is closed: if another program (an antivirus
-//!   scanner, an indexer) holds a junk file open, the file lingers, marked
-//!   for deletion, until it lets go; meanwhile cap-std reports it as access
-//!   denied, and its directory cannot be removed, so the removal stops with
-//!   `Incomplete`. For the same reason, an entry that someone else is
-//!   deleting is taken for one that cannot be accessed: the removal is
-//!   refused, never misled.
 //! - **The last instant.** Between the moment the removal last looks at an
-//!   entry by name and the moment it opens it for the check of step 1,
-//!   someone may put another plain file (or empty directory) under the same
-//!   name, in the same directory; that one is then checked and deleted. It
-//!   lies in the tree, under a name the removal judged junk, which anyone
-//!   able to put it there could have deleted as well. This is the instant
-//!   that remains on Unix, and no program can close it on a live file
-//!   system.
-//! - **Network shares.** Over SMB, the redirector sends the server a path
-//!   built from the directory handle's own path and the name; the server,
-//!   not this process, resolves it.
+//!   entry by name and the moment it opens it to delete it, someone may put
+//!   another plain file (or empty directory) under the same name; its
+//!   identity is not the one examined, so it is refused, and stays. What
+//!   the deletion handle holds cannot be moved or renamed while it is held,
+//!   so the object deleted is the object examined, in its place in the
+//!   tree, under the name the removal judged junk.
+//! - **Opportunistic locks.** Every open with `DELETE` access breaks a batch
+//!   or handle oplock that another program holds on the entry, and waits
+//!   until that program acknowledges the break or closes its handle; a
+//!   local break has no timeout. So a writer of the tree can hold a check or
+//!   a removal for as long as it wishes (finding RS3). `FILE_COMPLETE_IF_OPLOCKED`
+//!   was measured on Windows 11 and not adopted: it returns at once
+//!   (`STATUS_OPLOCK_BREAK_IN_PROGRESS`) and the disposition then goes
+//!   through without waiting, but against a holder that does not share
+//!   deletion it fails with a sharing violation even when the holder would
+//!   have closed its handle on the break, turning a short wait into a
+//!   refusal, and nothing bounds the other waits of a removal (the breaks of
+//!   a folder's own leases). The stall ends when the process is
+//!   interrupted, and nothing is removed while it lasts.
 //!
-//! # No unsafe code
+//! # Unsafe code
 //!
-//! jetsam forbids unsafe code throughout. Everything here is safe Rust over
-//! cap-std, cap-fs-ext and the standard library; the few Windows constants
-//! that the open flags need are written out below, with the values of the
-//! Windows SDK.
+//! Every call into the system is made in `system.rs`, the one module of
+//! jetsam that may use unsafe code, and every decision on what the system
+//! returns is taken in `windows_info.rs`, which is compiled and tested on
+//! every platform. What is left here is safe glue between the two.
 
+mod system;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::windows::fs::OpenOptionsExt as _;
-use std::path::Path;
+use std::os::windows::io::{AsHandle as _, BorrowedHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
 
-use cap_fs_ext::MetadataExt as _;
-use cap_std::fs::{Dir, File, Metadata, MetadataExt as _, OpenOptions, OpenOptionsExt as _};
-
-use super::backend::{Backend, Meta};
-use crate::is_junk::{FileKind, windows_kind};
+use super::backend::{Backend, Identity, Meta};
+use super::windows_info::{self as info, Examined, Failure};
+use crate::is_junk::FileKind;
 
 /// The backend that works through open directory handles on Windows.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct WindowsBackend;
 
-/// `FILE_LIST_DIRECTORY` of `winnt.h`: the right to list a directory.
-const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
-/// `FILE_READ_ATTRIBUTES` of `winnt.h`: the right to read an object's
-/// attributes (cap-std adds it, with `SYNCHRONIZE`, to every open anyway).
-const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
-/// `DELETE` of `winnt.h`: the right to delete an object.
-const DELETE: u32 = 0x0001_0000;
-/// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` of `winnt.h`:
-/// the sharing of every open (see the module docs).
-const SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
-/// `FILE_FLAG_OPEN_REPARSE_POINT` of `WinBase.h`: open a reparse point
-/// itself, never what it leads to.
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-/// `FILE_FLAG_BACKUP_SEMANTICS` of `WinBase.h`: allow a directory to be
-/// opened (without it, cap-std requires a non-directory).
-const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-/// `FILE_FLAG_DELETE_ON_CLOSE` of `WinBase.h`: delete the object when its
-/// last handle is closed.
-const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
-/// `FILE_ATTRIBUTE_READONLY` of `winnt.h`.
-const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
-/// `FILE_ATTRIBUTE_DIRECTORY` of `winnt.h`.
-const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
-
-/// The access with which a directory is held open: listing its entries and
-/// reading its attributes and identity.
-const DIRECTORY_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
-
-/// The options of an open relative to a directory: `access`, the sharing
-/// of every open, and the flags `flags`; nothing is ever created, truncated
-/// or followed beyond what `flags` says.
-fn options(access: u32, flags: u32) -> OpenOptions {
-    let mut options = OpenOptions::new();
-    options
-        .access_mode(access)
-        .share_mode(SHARE_ALL)
-        .custom_flags(flags);
-    options
+/// An open directory of a removal.
+#[derive(Debug)]
+pub(crate) struct Directory {
+    /// The handle, which closes when the directory is dropped.
+    handle: OwnedHandle,
+    /// Whether it lies on a network share, where an open by name is not
+    /// bound to this handle (see "Network shares" in the module docs).
+    remote: bool,
+    /// The file identifiers of its latest listing, by name: kept on a
+    /// network share only, and empty elsewhere.
+    listed: RefCell<HashMap<Vec<u16>, u64>>,
 }
 
-/// `name`, checked to be a single path component that an open relative to
-/// a directory resolves inside that directory and nowhere else.
-///
-/// Refused, as invalid input: the empty name, `.` and `..`, and any name
-/// holding a separator (`\` or `/`), a colon (which would name an alternate
-/// data stream) or a NUL character. Names that a directory's own listing
-/// returns never hold any of these; names that are not valid UTF-16 are
-/// kept exactly.
-fn single_name(name: &OsStr) -> io::Result<&OsStr> {
-    /// The UTF-16 code of `.`.
-    const DOT: u16 = b'.' as u16;
-    /// The UTF-16 codes that may not appear in a single component.
-    const FORBIDDEN: [u16; 4] = [0, b'\\' as u16, b'/' as u16, b':' as u16];
-    let wide: Vec<u16> = name.encode_wide().collect();
-    if wide.is_empty()
-        || matches!(wide.as_slice(), [DOT] | [DOT, DOT])
-        || wide.iter().any(|unit| FORBIDDEN.contains(unit))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a single name: it is empty, \".\" or \"..\", or it holds a separator, a colon or a NUL character",
-        ));
+impl Directory {
+    /// The directory open as `handle`, on a share or not (`remote`).
+    fn new(handle: OwnedHandle, remote: bool) -> Self {
+        Self {
+            handle,
+            remote,
+            listed: RefCell::default(),
+        }
     }
-    Ok(name)
+
+    /// Its handle, borrowed.
+    fn handle(&self) -> BorrowedHandle<'_> {
+        self.handle.as_handle()
+    }
+
+    /// The identifier its latest listing gave the name `name`, if any.
+    fn listed_id(&self, name: &[u16]) -> Option<u64> {
+        self.listed.borrow().get(name).copied()
+    }
 }
 
-/// The kind of the object that `metadata` describes, decided by the same
-/// function as [`FileKind::of`] (cap-std's file type is the standard
-/// library's, except that it can tell a character device or a pipe apart
-/// through an open handle).
-fn kind_of(metadata: &Metadata) -> FileKind {
-    windows_kind(
-        metadata.file_type().is_symlink(),
-        metadata.file_attributes(),
-        metadata.is_dir(),
-        metadata.is_file(),
+/// The UTF-16 units of `name`, exactly (unpaired surrogates kept).
+fn units(name: &OsStr) -> Vec<u16> {
+    name.encode_wide().collect()
+}
+
+/// Opens `name` relative to the directory `dir`, never following it if it
+/// is a reparse point, with `access`, the open options `options` and the
+/// sharing `share` (see the module docs), without holding it to its
+/// directory's listing.
+fn open_named(
+    dir: &Directory,
+    name: &[u16],
+    access: u32,
+    options: u32,
+    share: u32,
+) -> io::Result<OwnedHandle> {
+    info::single_name(name)?;
+    system::open_relative(
+        dir.handle(),
+        name,
+        access,
+        share,
+        options | info::FILE_OPEN_REPARSE_POINT,
     )
+    .map_err(Failure::into_error)
 }
 
-/// The [`Meta`] of an object examined as an entry of its directory, whose
-/// own removal is then judged by it.
-///
-/// The device is the volume serial number and the inode the 64-bit file
-/// index, both from `GetFileInformationByHandle` through cap-fs-ext (whose
-/// `dev` and `ino` panic only on metadata not read from an open handle;
-/// every metadata here is). A read-only file or folder cannot be deleted
-/// (the file system refuses the delete-on-close open), so the attribute
-/// makes it immutable and the check predicts the refusal. Windows has no
-/// owners in the Unix sense, no sticky bit and no mount identity apart from
-/// the volume (a volume mounted on a folder is a reparse point, which is
-/// never entered).
-fn entry_meta(metadata: &Metadata) -> Meta {
-    let kind = kind_of(metadata);
-    Meta {
-        kind,
-        device: Some(metadata.dev()),
-        inode: Some(metadata.ino()),
-        mount: None,
-        owner: None,
-        sticky: false,
-        immutable: matches!(kind, FileKind::RegularFile | FileKind::Directory)
-            && metadata.file_attributes() & FILE_ATTRIBUTE_READONLY != 0,
-    }
+/// As [`open_named`], and on a network share the object opened must have
+/// the identifier that the directory's latest listing gave the name (see
+/// "Network shares" in the module docs); the handle of any other object is
+/// closed again at once.
+fn open_entry(
+    dir: &Directory,
+    name: &OsStr,
+    access: u32,
+    options: u32,
+    share: u32,
+) -> io::Result<OwnedHandle> {
+    let name = units(name);
+    let opened = open_named(dir, &name, access, options, share)?;
+    info::listed_matches(dir.listed_id(&name), || file_index(opened.as_handle()))?;
+    Ok(opened)
 }
 
-/// The [`Meta`] of an open directory, whose entries are then judged by it
-/// (the walk asks whether a directory lets its entries be removed with the
-/// [`Meta`] of [`Backend::stat_dir`], and whether the directory itself may
-/// be removed with that of [`Backend::stat_at`]).
-///
-/// Here the read-only attribute is not immutability: Windows does not
-/// honour it on a folder for the folder's contents, and Explorer sets it on
-/// every customised folder (Documents, Pictures, a folder with a
-/// `desktop.ini`) as a mere marker. A folder so marked lets its entries be
-/// removed; only its own removal is refused, which [`entry_meta`] reports.
-fn directory_meta(metadata: &Metadata) -> Meta {
-    Meta {
-        immutable: false,
-        ..entry_meta(metadata)
-    }
+/// The 64-bit file index of the object that `handle` holds (the number a
+/// listing's identifier is), widened.
+fn file_index(handle: BorrowedHandle<'_>) -> io::Result<u128> {
+    let raw = system::query_classic(handle).map_err(Failure::into_error)?;
+    Ok(info::by_handle(&raw)?.1)
 }
 
-/// The error for an object that is not what an operation expects: a
-/// junction, a symbolic link or another reparse point where a plain file or
-/// directory was examined (put there since).
-fn unexpected(what: &str) -> io::Error {
-    io::Error::other(format!(
-        "it is not a plain {what}: it is a junction, a link or another reparse point, which is never entered or removed"
+/// The kind and the attributes of the object that `handle` holds.
+fn kind_of(handle: BorrowedHandle<'_>) -> io::Result<(FileKind, u32)> {
+    let raw = system::query(
+        handle,
+        info::FILE_ATTRIBUTE_TAG_INFO,
+        info::ATTRIBUTE_TAG_SIZE,
+    )
+    .map_err(Failure::into_error)?;
+    let (attributes, tag) = info::attribute_tag(&raw)?;
+    Ok((
+        info::entry_kind(attributes, tag, system::file_type(handle)),
+        attributes,
     ))
 }
 
-/// Makes the error of an open of `name` in `dir` say what the walk needs to
-/// know, where cap-std's error alone would mislead it.
-///
-/// - "Not found" while the name is in fact there: cap-std refuses to open a
-///   name whose stem is a device name of DOS (`aux.temp`), and the walk
-///   would take the entry for one that has vanished. It is reported as an
-///   entry that cannot be deleted (`PermissionDenied`), which the check
-///   predicts before anything is removed.
-/// - "Access denied" from an open that excludes directories (`unlink_at`)
-///   while the name is a directory: `STATUS_FILE_IS_A_DIRECTORY` reaches
-///   the caller as `ERROR_ACCESS_DENIED`; it is reported as
-///   `IsADirectory`, as the Unix `unlinkat` reports `EISDIR`.
-fn refine(dir: &Dir, name: &OsStr, flags: u32, error: io::Error) -> io::Error {
-    match error.kind() {
-        io::ErrorKind::NotFound if dir.symlink_metadata(name).is_ok() => io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "it cannot be opened by its name, which begins with a device name of DOS (CON, PRN, AUX, NUL, COM or LPT and a digit)",
-        ),
-        io::ErrorKind::PermissionDenied
-            if flags & FILE_FLAG_BACKUP_SEMANTICS == 0
-                && dir.symlink_metadata(name).is_ok_and(|metadata| {
-                    metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0
-                }) =>
-        {
-            io::Error::new(io::ErrorKind::IsADirectory, "it is a directory")
-        }
-        _ => error,
-    }
+/// Everything the backend reads of the object that `handle` holds.
+fn examine(handle: BorrowedHandle<'_>) -> io::Result<Examined> {
+    let (kind, attributes) = kind_of(handle)?;
+    let (device, inode) = info::identity(
+        system::query(handle, info::FILE_ID_INFO, info::ID_INFO_SIZE),
+        || system::query_classic(handle),
+    )?;
+    Ok(Examined {
+        kind,
+        attributes,
+        device,
+        inode,
+    })
 }
 
-/// Opens the entry `name` relative to the open directory `dir`, never
-/// following it if it is a reparse point, with `access` and `flags` (see
-/// the module docs).
-fn open_entry(dir: &Dir, name: &OsStr, access: u32, flags: u32) -> io::Result<File> {
-    let name = single_name(name)?;
-    dir.open_with(name, &options(access, flags))
-        .map_err(|error| refine(dir, name, flags, error))
+/// Opens `path` with `access`, following links, by `CreateFileW` (through
+/// the standard library, which handles long paths), with the sharing of
+/// every examining open and `FILE_FLAG_BACKUP_SEMANTICS`, which lets a
+/// directory be opened at all.
+fn by_path(path: &Path, access: u32) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .access_mode(access)
+        .share_mode(info::SHARE_ALL)
+        .custom_flags(info::FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
 }
 
-/// Deletes the object that `opened` holds, and no other: the handle is
-/// opened again under the empty name `.` with `FILE_FLAG_DELETE_ON_CLOSE`
-/// (which resolves no name, and so reaches the very object `opened` holds),
-/// and both handles are closed, at which the object goes, once no other
-/// handle to it remains (see the module docs). `directory` says whether it
-/// is a directory, which the open must then allow.
-fn delete_opened(opened: File, directory: bool) -> io::Result<()> {
-    let flags = FILE_FLAG_OPEN_REPARSE_POINT
-        | FILE_FLAG_DELETE_ON_CLOSE
-        | if directory {
-            FILE_FLAG_BACKUP_SEMANTICS
-        } else {
-            0
-        };
-    // cap-std opens a name relative to a `Dir`; wrapped as one, the handle
-    // of the object is the base of the empty name.
-    let holder = Dir::from_std_file(opened.into_std());
-    let deleting = holder.open_with(".", &options(FILE_READ_ATTRIBUTES, flags))?;
-    // The deletion is asked for when the delete-on-close handle closes, and
-    // takes effect when the holder (and any other handle) closes as well.
-    drop(deleting);
-    drop(holder);
-    Ok(())
+/// Whether the object that `handle` holds carries named data streams.
+fn streams(handle: BorrowedHandle<'_>) -> io::Result<bool> {
+    info::named_streams(system::query(
+        handle,
+        info::FILE_STREAM_INFO,
+        info::LISTING_SIZE,
+    ))
+}
+
+/// Asks for the deletion of the object that `handle` holds (see the module
+/// docs and `windows_info::dispose`).
+fn dispose(handle: BorrowedHandle<'_>) -> io::Result<()> {
+    info::dispose(|class, value| system::set_information(handle, class, value))
+}
+
+/// Opens the entry `name` of `dir` for its deletion, as an object of the
+/// kind that the open option `options` requires (see the module docs).
+fn open_for_deletion(dir: &Directory, name: &OsStr, options: u32) -> io::Result<OwnedHandle> {
+    open_entry(dir, name, info::DELETING_ACCESS, options, info::SHARE_KEEP)
+}
+
+/// The identity of what holds the name `name` in `dir` now, looked at after
+/// a deletion (an entry still pending deletion is `NotFound`).
+fn identity_at(dir: &Directory, name: &OsStr) -> io::Result<Identity> {
+    let opened = open_named(
+        dir,
+        &units(name),
+        info::EXAMINING_ACCESS,
+        0,
+        info::SHARE_ALL,
+    )?;
+    Ok(examine(opened.as_handle())?.identity())
 }
 
 impl Backend for WindowsBackend {
-    type Dir = Dir;
+    type Dir = Directory;
 
-    fn open_dir(&self, path: &Path) -> io::Result<Dir> {
+    fn open_dir(&self, path: &Path) -> io::Result<Directory> {
         // Used only for the parent of the target, where following links is
-        // expected (a path through a linked folder is still that folder), so
-        // this one open goes by path, through the standard library, which
-        // handles long paths; BACKUP_SEMANTICS is what lets it open a
-        // directory, and the sharing is that of every handle of this
-        // backend.
-        let file = fs::OpenOptions::new()
-            .access_mode(DIRECTORY_ACCESS)
-            .share_mode(SHARE_ALL)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)?;
-        if file.metadata()?.is_dir() {
-            Ok(Dir::from_std_file(file))
-        } else {
-            Err(io::Error::new(
+        // expected (a path through a linked folder is still that folder),
+        // and by the tests.
+        let file = by_path(path, info::FILE_LIST_DIRECTORY | info::FILE_READ_ATTRIBUTES)?;
+        if !file.metadata()?.is_dir() {
+            return Err(io::Error::new(
                 io::ErrorKind::NotADirectory,
                 "it is not a directory",
-            ))
+            ));
         }
-    }
-
-    fn open_dir_at(&self, dir: &Dir, name: &OsStr) -> io::Result<Dir> {
-        // Relative to the directory's handle and never followed. Only a
-        // plain directory is ever entered; a file, a junction, a directory
-        // link or any other reparse point is closed again at once.
-        let opened = open_entry(
-            dir,
-            name,
-            DIRECTORY_ACCESS,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-        )?;
-        if kind_of(&opened.metadata()?) == FileKind::Directory {
-            Ok(Dir::from_std_file(opened.into_std()))
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::NotADirectory,
-                "it is not a plain directory (a file, a junction, a link or another reparse point), and is never entered",
-            ))
-        }
-    }
-
-    fn stat_at(&self, dir: &Dir, name: &OsStr) -> io::Result<Meta> {
-        // The entry itself, opened relative to the directory for its
-        // attributes alone: a junction or a link reports itself, never its
-        // target.
-        Ok(entry_meta(&dir.symlink_metadata(single_name(name)?)?))
-    }
-
-    fn stat_dir(&self, dir: &Dir) -> io::Result<Meta> {
-        // The very directory the handle holds, wherever it has been moved.
-        Ok(directory_meta(&dir.dir_metadata()?))
-    }
-
-    fn list(&self, dir: &Dir) -> io::Result<Vec<OsString>> {
-        // Names only (see "The listing goes by path" in the module docs);
-        // the standard library's listing never yields "." or "..".
-        dir.entries()?
-            .map(|entry| entry.map(|entry| entry.file_name()))
-            .collect()
-    }
-
-    fn unlink_at(&self, dir: &Dir, name: &OsStr) -> io::Result<()> {
-        // Opened by name without the right to delete, and without
-        // BACKUP_SEMANTICS, so that a directory fails the open itself; then
-        // checked to be a plain file (a link or other reparse point put in its
-        // place is refused, and stays); then deleted through that very
-        // handle.
-        let opened = open_entry(
-            dir,
-            name,
-            FILE_READ_ATTRIBUTES,
-            FILE_FLAG_OPEN_REPARSE_POINT,
-        )?;
-        if kind_of(&opened.metadata()?) != FileKind::RegularFile {
-            return Err(unexpected("file"));
-        }
-        delete_opened(opened, false)
-    }
-
-    fn rmdir_at(&self, dir: &Dir, name: &OsStr) -> io::Result<()> {
-        // As unlink_at, for a plain directory: a file opens too under
-        // BACKUP_SEMANTICS, and is refused here before anything is asked of
-        // it.
-        let opened = open_entry(
-            dir,
-            name,
-            FILE_READ_ATTRIBUTES,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-        )?;
-        let metadata = opened.metadata()?;
-        match kind_of(&metadata) {
-            FileKind::Directory => {}
-            FileKind::RegularFile => {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotADirectory,
-                    "it is not a directory",
-                ));
-            }
-            _ => return Err(unexpected("directory")),
-        }
-        let identity = (metadata.dev(), metadata.ino());
-        // A directory that is not empty fails here (DirectoryNotEmpty), or,
-        // if an entry arrives before the close, is kept at the close without
-        // a word: hence the look below.
-        delete_opened(opened, true)?;
-        after_removal(
-            dir.symlink_metadata(name).map(|now| (now.dev(), now.ino())),
-            identity,
+        let handle = OwnedHandle::from(file);
+        // Whether the whole tree lies on a network share: everything below
+        // is opened relative to this handle, on the same volume (a volume
+        // mounted inside is a reparse point, never entered).
+        let device = system::query_volume(
+            handle.as_handle(),
+            info::FILE_FS_DEVICE_INFORMATION,
+            info::DEVICE_INFO_SIZE,
         )
+        .map_err(Failure::into_error)?;
+        let remote = info::remote(&device)?;
+        Ok(Directory::new(handle, remote))
     }
 
-    fn check_writable(&self, _dir: &Dir) -> io::Result<()> {
+    fn open_dir_at(&self, dir: &Directory, name: &OsStr) -> io::Result<Directory> {
+        // Relative to the directory's handle and never followed. Only a
+        // plain directory is ever entered: a file fails the open itself,
+        // and a junction, a directory link or any other reparse point is
+        // closed again at once.
+        let handle = open_entry(
+            dir,
+            name,
+            info::LISTING_ACCESS,
+            info::FILE_DIRECTORY_FILE | info::FILE_SYNCHRONOUS_IO_NONALERT,
+            info::SHARE_ALL,
+        )?;
+        if kind_of(handle.as_handle())?.0 != FileKind::Directory {
+            return Err(info::not_entered());
+        }
+        Ok(Directory::new(handle, dir.remote))
+    }
+
+    fn stat_at(&self, dir: &Directory, name: &OsStr) -> io::Result<Meta> {
+        // The entry itself, opened for its attributes alone: a junction or
+        // a link reports itself, never its target.
+        let opened = open_entry(dir, name, info::EXAMINING_ACCESS, 0, info::SHARE_ALL)?;
+        Ok(info::entry_meta(&examine(opened.as_handle())?))
+    }
+
+    fn stat_dir(&self, dir: &Directory) -> io::Result<Meta> {
+        // The very directory the handle holds, wherever it has been moved.
+        Ok(info::directory_meta(&examine(dir.handle())?))
+    }
+
+    fn stat_path(&self, path: &Path) -> io::Result<Meta> {
+        let file = by_path(path, info::FILE_READ_ATTRIBUTES)?;
+        Ok(info::directory_meta(&examine(file.as_handle())?))
+    }
+
+    fn dir_path(&self, dir: &Directory) -> Option<PathBuf> {
+        // GetFinalPathNameByHandleW resolves every link and every 8.3 short
+        // name on the way, whatever its length; only the verbatim prefix is
+        // removed, so that the path's components are those of the folders.
+        let path = info::final_path(|capacity| system::final_path(dir.handle(), capacity))?;
+        Some(PathBuf::from(OsString::from_wide(&info::without_verbatim(
+            &path,
+        ))))
+    }
+
+    fn list(&self, dir: &Directory) -> io::Result<Vec<OsString>> {
+        let (entries, identified) =
+            info::listing(|class| system::query(dir.handle(), class, info::LISTING_SIZE))?;
+        info::require_identified(dir.remote, identified)?;
+        *dir.listed.borrow_mut() = info::identifiers(dir.remote, &entries);
+        Ok(entries
+            .into_iter()
+            .map(|entry| OsString::from_wide(&entry.name))
+            .collect())
+    }
+
+    fn named_streams(&self, dir: &Directory) -> io::Result<bool> {
+        streams(dir.handle())
+    }
+
+    fn unlink_at(&self, dir: &Directory, name: &OsStr, expected: Identity) -> io::Result<()> {
+        // One handle, from the check to the deletion (see the module docs).
+        let opened = open_for_deletion(dir, name, info::FILE_NON_DIRECTORY_FILE)?;
+        let handle = opened.as_handle();
+        info::verified(&examine(handle)?, FileKind::RegularFile, expected)?;
+        dispose(handle)
+    }
+
+    fn rmdir_at(&self, dir: &Directory, name: &OsStr, expected: Identity) -> io::Result<()> {
+        // As unlink_at, for a plain directory without named data streams;
+        // then the mark is proven, and the name looked at once the handle
+        // has closed.
+        let opened = open_for_deletion(dir, name, info::FILE_DIRECTORY_FILE)?;
+        let handle = opened.as_handle();
+        let examined = examine(handle)?;
+        info::verified(&examined, FileKind::Directory, expected)?;
+        info::refuse_streams(streams(handle)?)?;
+        dispose(handle)?;
+        info::proven_pending(system::query(
+            handle,
+            info::FILE_STANDARD_INFO,
+            info::STANDARD_INFO_SIZE,
+        ))?;
+        drop(opened);
+        info::after_removal(identity_at(dir, name), examined.identity())
+    }
+
+    fn check_writable(&self, _dir: &Directory) -> io::Result<()> {
         // Windows decides each deletion by the entry's own access control
         // list and its directory's FILE_DELETE_CHILD together, which
         // check_deletable asks about every entry; there is nothing about the
@@ -518,21 +530,12 @@ impl Backend for WindowsBackend {
         Ok(())
     }
 
-    fn check_deletable(&self, dir: &Dir, name: &OsStr) -> io::Result<()> {
-        // The deletion's own access, asked for and released at once (without
-        // the delete-on-close flag): a denial now is a denial then. Anything
-        // else (the entry has gone, another program has it open without
-        // sharing deletion) is not a refusal that can be predicted, and
-        // surfaces, if it lasts, when the removal is attempted.
-        match open_entry(
-            dir,
-            name,
-            DELETE | FILE_READ_ATTRIBUTES,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-        ) {
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Err(error),
-            _ => Ok(()),
-        }
+    fn check_deletable(&self, dir: &Directory, name: &OsStr) -> io::Result<()> {
+        // The deletion's own access and sharing, asked for and released at
+        // once: a denial or a sharing violation now is one then.
+        info::deletion_check(
+            open_entry(dir, name, info::DELETING_ACCESS, 0, info::SHARE_KEEP).map(drop),
+        )
     }
 
     fn effective_uid(&self) -> Option<u32> {
@@ -542,142 +545,62 @@ impl Backend for WindowsBackend {
     }
 }
 
-/// Judges the look taken at a directory's name after its deletion was asked
-/// for (see `rmdir_at`): `look` is the identity of what holds the name now,
-/// or why nothing could be read, and `identity` that of the directory
-/// deleted. In a function of its own so that every outcome is tested,
-/// including those no test can stage on a live file system.
-fn after_removal(look: io::Result<(u64, u64)>, identity: (u64, u64)) -> io::Result<()> {
-    match look {
-        // Gone.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        // Marked for deletion, waiting for the last handle to it (the
-        // walk's own) to close: cap-std reports STATUS_DELETE_PENDING as
-        // access denied. If it were denied for another reason and still
-        // there, its parent would refuse its own removal.
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(()),
-        Err(error) => Err(error),
-        // The same directory, still there and not marked: it was not empty
-        // at the close.
-        Ok(now) if now == identity => Err(io::Error::new(
-            io::ErrorKind::DirectoryNotEmpty,
-            "it was not empty when it was to be deleted",
-        )),
-        // Something else has taken the name; the directory that was checked
-        // went.
-        Ok(_) => Ok(()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     //! Tests of the pieces of the Windows backend that the scenarios of
-    //! `super::super::tests` cannot reach: the checking of names, and the
-    //! deletion of the object that was opened rather than of whatever holds
-    //! its name.
+    //! `super::super::tests` cannot reach through the walk.
 
     use super::*;
 
-    /// Only a single name can be opened relative to a directory.
+    /// The classic identity of an object agrees with the low 64 bits of
+    /// `FileIdInfo` on NTFS, and the file index is the same number; a
+    /// path's status is the open directory's.
     #[test]
-    fn names_must_be_single_components() {
-        for refused in ["", ".", "..", "a\\b", "a/b", "a:b", "a:$DATA", "a\0b"] {
-            let error = single_name(OsStr::new(refused)).expect_err(refused);
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{refused:?}");
-        }
-        for accepted in ["a.temp", "...", ".DS_Store", "@eaDir", "x.", "y "] {
-            assert!(single_name(OsStr::new(accepted)).is_ok(), "{accepted:?}");
-        }
+    fn identities_agree() {
+        let guard = tempfile::tempdir().expect("a temporary directory");
+        let dir = WindowsBackend.open_dir(guard.path()).expect("open");
+        let (device, inode) =
+            info::by_handle(&system::query_classic(dir.handle()).expect("the classic identity"))
+                .expect("read");
+        let examined = examine(dir.handle()).expect("examined");
+        assert_eq!(device, examined.device & 0xFFFF_FFFF);
+        assert_eq!(inode, examined.inode & u128::from(u64::MAX));
+        assert_eq!(file_index(dir.handle()).expect("the index"), inode);
+        let by_path = WindowsBackend.stat_path(guard.path()).expect("by path");
+        let opened = WindowsBackend.stat_dir(&dir).expect("opened");
+        assert_eq!(by_path.identity(), opened.identity());
+        assert!(!dir.remote);
     }
 
-    /// After a directory's deletion, what holds its name decides: nothing,
-    /// or the directory pending deletion, is success; the same directory
-    /// still there was not empty; another in its place means the one
-    /// checked went; any other failure is reported as it is.
+    /// Finding RA4, the inverse of what the engine did before: while the
+    /// handle that deletes an object is held, nobody can move the object out
+    /// of its place or delete it (a sharing violation), so the object
+    /// deleted through that handle is deleted where it was examined, and
+    /// nothing is deleted anywhere else.
     #[test]
-    fn removals_are_judged_by_what_holds_the_name() {
-        let identity = (7, 42);
-        let gone = io::Error::from(io::ErrorKind::NotFound);
-        assert!(after_removal(Err(gone), identity).is_ok());
-        let pending = io::Error::from(io::ErrorKind::PermissionDenied);
-        assert!(after_removal(Err(pending), identity).is_ok());
-        let failed = io::Error::from(io::ErrorKind::InvalidData);
-        let error = after_removal(Err(failed), identity).expect_err("reported");
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        let kept = after_removal(Ok(identity), identity).expect_err("not empty");
-        assert_eq!(kept.kind(), io::ErrorKind::DirectoryNotEmpty);
-        assert!(after_removal(Ok((7, 43)), identity).is_ok());
-    }
-
-    /// The deletion reaches the object that was opened, not the name: a
-    /// file renamed after it was opened is the one deleted, and the file
-    /// that took its old name stays; the same for a directory.
-    #[test]
-    fn deletion_reaches_the_opened_object() {
+    fn the_deleting_handle_holds_its_object() {
         let guard = tempfile::tempdir().expect("a temporary directory");
         let root = guard.path();
-        fs::write(root.join("a.temp"), b"opened").expect("create a file");
+        fs::write(root.join("a.temp"), b"examined").expect("create a file");
         fs::create_dir(root.join("d")).expect("create a directory");
         let dir = WindowsBackend.open_dir(root).expect("open the directory");
-        let file = open_entry(
-            &dir,
-            OsStr::new("a.temp"),
-            FILE_READ_ATTRIBUTES,
-            FILE_FLAG_OPEN_REPARSE_POINT,
-        )
-        .expect("open the file");
-        let folder = open_entry(
-            &dir,
-            OsStr::new("d"),
-            FILE_READ_ATTRIBUTES,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-        )
-        .expect("open the directory");
-        // Another program moves both away and puts others under their names.
-        fs::rename(root.join("a.temp"), root.join("moved.temp")).expect("move the file");
-        fs::write(root.join("a.temp"), b"newcomer").expect("a newcomer");
-        fs::rename(root.join("d"), root.join("moved")).expect("move the directory");
-        fs::create_dir(root.join("d")).expect("a new directory");
-        delete_opened(file, false).expect("delete the file");
-        delete_opened(folder, true).expect("delete the directory");
-        assert!(!root.join("moved.temp").exists(), "the opened file went");
-        assert!(!root.join("moved").exists(), "the opened directory went");
-        assert_eq!(fs::read(root.join("a.temp")).expect("stays"), b"newcomer");
-        assert!(root.join("d").is_dir(), "the new directory stays");
-    }
-
-    /// An entry that someone else is deleting (marked for deletion, a handle
-    /// to it still open) is reported as an error, never as junk that has
-    /// gone, and goes once the last handle is closed.
-    #[test]
-    fn entries_pending_deletion_are_errors() {
-        let guard = tempfile::tempdir().expect("a temporary directory");
-        fs::write(guard.path().join("p.temp"), b"").expect("create a file");
-        let dir = WindowsBackend
-            .open_dir(guard.path())
-            .expect("open the directory");
-        let name = OsStr::new("p.temp");
-        let kept = open_entry(
-            &dir,
-            name,
-            FILE_READ_ATTRIBUTES,
-            FILE_FLAG_OPEN_REPARSE_POINT,
-        )
-        .expect("keep a handle");
-        let marking = open_entry(
-            &dir,
-            name,
-            FILE_READ_ATTRIBUTES,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE,
-        )
-        .expect("open for deletion");
-        drop(marking);
-        let stat = WindowsBackend
-            .stat_at(&dir, name)
-            .expect_err("pending deletion");
-        assert_eq!(stat.kind(), io::ErrorKind::PermissionDenied, "{stat}");
-        drop(kept);
-        let gone = WindowsBackend.stat_at(&dir, name).expect_err("deleted");
-        assert_eq!(gone.kind(), io::ErrorKind::NotFound, "{gone}");
+        for (name, options) in [
+            ("a.temp", info::FILE_NON_DIRECTORY_FILE),
+            ("d", info::FILE_DIRECTORY_FILE),
+        ] {
+            let held = open_for_deletion(&dir, OsStr::new(name), options).expect("opened");
+            let moved = fs::rename(root.join(name), root.join("away")).expect_err("not movable");
+            assert_eq!(moved.raw_os_error(), Some(32), "{name}: {moved}");
+            let deleted =
+                fs::remove_file(root.join(name)).or_else(|_| fs::remove_dir(root.join(name)));
+            assert!(deleted.is_err(), "{name}: deleted by another program");
+            dispose(held.as_handle()).expect("disposed");
+            drop(held);
+            assert!(!root.join(name).exists(), "{name}: deleted in its place");
+            assert!(
+                !root.join("away").exists(),
+                "{name}: nothing went elsewhere"
+            );
+        }
     }
 }

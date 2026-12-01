@@ -65,6 +65,12 @@ pub enum NonJunkReason {
     /// The directory to remove lies inside a directory whose name a rule
     /// lists as not safe (a volume's `.Trashes`).
     InsideUnsafe(&'static Rule),
+    /// A directory that carries named data streams (`folder:notes.txt` on
+    /// Windows): data of the folder itself, which no listing shows, which
+    /// would go with the folder, and which no rule can judge by a name. Junk
+    /// folders are refused too. Only Windows reports them; the streams of a
+    /// junk file go with the file, as its contents do.
+    NamedStreams,
 }
 
 impl fmt::Display for NonJunkReason {
@@ -112,6 +118,10 @@ impl fmt::Display for NonJunkReason {
                     "it lies inside a directory listed as not safe to delete ({rule})"
                 ),
             },
+            // The same words as the Python package's.
+            Self::NamedStreams => formatter.write_str(
+                "it carries named data streams, which are not entries and may hold data that is not junk",
+            ),
         }
     }
 }
@@ -218,6 +228,10 @@ mod tests {
         assert_eq!(
             NonJunkReason::MountPoint.to_string(),
             "it is the mount point of another file system, which is never crossed"
+        );
+        assert_eq!(
+            NonJunkReason::NamedStreams.to_string(),
+            "it carries named data streams, which are not entries and may hold data that is not junk"
         );
     }
 

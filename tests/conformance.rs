@@ -253,6 +253,10 @@ fn reason_name(reason: NonJunkReason) -> &'static str {
         NonJunkReason::MountPoint => "mount-point",
         NonJunkReason::Accompanies(_) => "accompanies",
         NonJunkReason::InsideUnsafe(_) => "inside-unsafe",
+        // Only Windows reports named data streams, and no case can stage
+        // them portably; the word is in the vocabulary all the same, so that
+        // both implementations name the reason alike.
+        NonJunkReason::NamedStreams => "named-streams",
         // NonJunkReason is non-exhaustive; a new reason must be added to the
         // conformance vocabulary before a case can expect it.
         _ => "unknown",

@@ -35,9 +35,63 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::is_junk::FileKind;
+
+/// The message of the error that stops a removal when a directory (or an
+/// entry about to be deleted) is no longer the object the removal examined:
+/// it was moved out of its place, or something else was put under its name.
+/// The Python package reports the same words.
+pub(crate) const MOVED: &str = "it was moved or replaced while it was being removed";
+
+/// Whether two values are both known and equal.
+pub(crate) fn same<T: PartialEq>(first: Option<T>, second: Option<T>) -> bool {
+    matches!((first, second), (Some(first), Some(second)) if first == second)
+}
+
+/// Whether two values are both known and differ. A value that a platform
+/// does not report (`None`) never differs from anything: the comparisons
+/// built on it then pass rather than guess.
+pub(crate) fn differ<T: PartialEq>(first: Option<T>, second: Option<T>) -> bool {
+    matches!((first, second), (Some(first), Some(second)) if first != second)
+}
+
+/// The identity of a file system object: the device (file system) that
+/// holds it and its identity on that device, where the platform says. Two
+/// objects with the same known identity are the same object, whatever names
+/// they are reached by.
+///
+/// On Windows the device is the 64-bit volume serial number and the inode
+/// the 128-bit file identifier of `FileIdInfo`; `ReFS` needs all 128 bits (its
+/// 64-bit file index need not be unique), and identities decide whether the
+/// removal may go on, so they are never folded into fewer bits (two objects
+/// would then compare equal). The 64-bit inodes of Unix fit without loss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Identity {
+    /// The device, where the platform says.
+    pub(crate) device: Option<u64>,
+    /// The identity on that device, where the platform says.
+    pub(crate) inode: Option<u128>,
+}
+
+impl Identity {
+    /// No identity at all: whatever it is compared with, nothing differs
+    /// (as the path-based backend on Windows reports none). The tests pass
+    /// it where they do not want a comparison.
+    #[cfg(test)]
+    pub(crate) const UNKNOWN: Self = Self {
+        device: None,
+        inode: None,
+    };
+
+    /// Whether `self` and `other` are known to be different objects: their
+    /// devices, or their identities on the device, are both known and
+    /// differ.
+    pub(crate) fn differs(self, other: Self) -> bool {
+        differ(self.device, other.device) || differ(self.inode, other.inode)
+    }
+}
 
 /// What the algorithm needs to know about a file system object, read
 /// without following symbolic links.
@@ -47,11 +101,11 @@ pub(crate) struct Meta {
     pub(crate) kind: FileKind,
     /// The device (file system) that holds it, where the platform says.
     pub(crate) device: Option<u64>,
-    /// Its identity on that device (the inode on Unix, the file index on
-    /// Windows), where the platform
-    /// says: a directory replaced between its status and its opening shows
-    /// up as another inode.
-    pub(crate) inode: Option<u64>,
+    /// Its identity on that device (the inode on Unix, the 128-bit file
+    /// identifier on Windows), where the platform says: a directory replaced
+    /// between its status and its opening shows up as another inode (see
+    /// [`Identity`] for why it is 128 bits wide).
+    pub(crate) inode: Option<u128>,
     /// The mount that holds it, where the platform says (the mount ID of
     /// Linux, read from an open directory): a bind mount of the same file
     /// system has the same device as its parent, but another mount.
@@ -65,6 +119,16 @@ pub(crate) struct Meta {
     /// immutable or append-only flags of macOS, or the read-only attribute
     /// of a Windows file.
     pub(crate) immutable: bool,
+}
+
+impl Meta {
+    /// Its identity: the device and the inode together.
+    pub(crate) const fn identity(&self) -> Identity {
+        Identity {
+            device: self.device,
+            inode: self.inode,
+        }
+    }
 }
 
 /// The operations the removal algorithm performs.
@@ -89,25 +153,55 @@ pub(crate) trait Backend {
     /// Reads the metadata of an open directory.
     fn stat_dir(&self, dir: &Self::Dir) -> io::Result<Meta>;
 
+    /// Reads the metadata of what `path` names, following symbolic links
+    /// (used only where [`dir_path`](Self::dir_path) gives nothing, to
+    /// compare the parent of the target, opened by path, with what its
+    /// canonical path names afterwards).
+    fn stat_path(&self, path: &Path) -> io::Result<Meta>;
+
+    /// The path of the open directory `dir`, as the system reads it back
+    /// from the handle itself (`GetFinalPathNameByHandleW` on Windows,
+    /// `F_GETPATH` on macOS, `/proc/self/fd` on Linux), links resolved; or
+    /// `None` where the platform gives no such path (the path-based
+    /// backend, Linux without `/proc`). Used only for the parent of the
+    /// target, to decide whether the target lies inside an unsafe folder
+    /// on the very directory that was opened.
+    fn dir_path(&self, dir: &Self::Dir) -> Option<PathBuf>;
+
     /// Lists the names in `dir`, without `.` and `..`, in any order.
     fn list(&self, dir: &Self::Dir) -> io::Result<Vec<OsString>>;
 
-    /// Removes the non-directory `name` within `dir`.
-    fn unlink_at(&self, dir: &Self::Dir, name: &OsStr) -> io::Result<()>;
+    /// Whether the open directory `dir` carries named data streams: data
+    /// that belongs to the directory itself, is no entry of it, and goes
+    /// with it when it is removed. Only Windows has them (the extended
+    /// attributes of Unix are left out by design: see the README).
+    fn named_streams(&self, dir: &Self::Dir) -> io::Result<bool>;
 
-    /// Removes the empty directory `name` within `dir`.
-    fn rmdir_at(&self, dir: &Self::Dir, name: &OsStr) -> io::Result<()>;
+    /// Removes the non-directory `name` within `dir`, which the walk
+    /// examined as `expected`. A backend that can bind the deletion to the
+    /// object it examines (Windows) refuses, with [`MOVED`], an object of
+    /// another known identity; what is not known compares with nothing.
+    fn unlink_at(&self, dir: &Self::Dir, name: &OsStr, expected: Identity) -> io::Result<()>;
+
+    /// Removes the empty directory `name` within `dir`, which the walk
+    /// opened as `expected` (compared as [`unlink_at`](Self::unlink_at)
+    /// compares).
+    fn rmdir_at(&self, dir: &Self::Dir, name: &OsStr, expected: Identity) -> io::Result<()>;
 
     /// Fails if entries cannot be added to or removed from `dir` by this
     /// process, where the platform can say beforehand.
     fn check_writable(&self, dir: &Self::Dir) -> io::Result<()>;
 
-    /// Fails with [`io::ErrorKind::PermissionDenied`] if the system would
-    /// refuse to delete the entry `name` of `dir`, where the platform can
-    /// say beforehand beyond what [`check_writable`](Self::check_writable)
-    /// and the flags tell (the access control lists of macOS, which can deny
-    /// the deletion of one entry, or of every entry of a directory). Never
-    /// follows a symbolic link in `name`.
+    /// Fails if the system would refuse to delete the entry `name` of
+    /// `dir`, where the platform can say beforehand beyond what
+    /// [`check_writable`](Self::check_writable) and the flags tell: with
+    /// [`io::ErrorKind::PermissionDenied`] when it denies the deletion (the
+    /// access control lists of macOS and Windows, which can deny the
+    /// deletion of one entry, or of every entry of a directory), and with
+    /// [`io::ErrorKind::ResourceBusy`] when another program holds the entry
+    /// open without sharing its deletion (Windows). Any other failure is an
+    /// answer the system could not give, not a refusal. Never follows a
+    /// symbolic link in `name`.
     fn check_deletable(&self, dir: &Self::Dir, name: &OsStr) -> io::Result<()>;
 
     /// The effective user of this process, where the platform has users.
@@ -224,5 +318,49 @@ mod tests {
         );
         // Without owners (Windows), the sticky rule cannot apply.
         assert_eq!(removal_blocker(&dir, &entry, None), None);
+    }
+
+    /// Values are the same, or differ, only when both are known.
+    #[test]
+    fn values_compare_only_when_known() {
+        assert!(same(Some(1), Some(1)));
+        assert!(!same(Some(1), Some(2)));
+        assert!(!same::<u8>(None, None));
+        assert!(!same(Some(1), None));
+        assert!(differ(Some(1), Some(2)));
+        assert!(!differ(Some(1), Some(1)));
+        assert!(!differ(None, Some(1)));
+        assert!(!differ(Some(1), None));
+    }
+
+    /// Identities differ when their devices or their inodes are known and
+    /// differ, the full 128 bits of an inode included; an unknown identity
+    /// differs from nothing.
+    #[test]
+    fn identities_differ_only_by_what_is_known() {
+        let meta = meta(FileKind::Directory, 501);
+        let identity = meta.identity();
+        assert_eq!(
+            identity,
+            Identity {
+                device: Some(1),
+                inode: Some(2)
+            }
+        );
+        assert!(!identity.differs(identity));
+        assert!(!identity.differs(Identity::UNKNOWN));
+        assert!(!Identity::UNKNOWN.differs(identity));
+        let elsewhere = Identity {
+            device: Some(9),
+            ..identity
+        };
+        assert!(identity.differs(elsewhere));
+        // Two identifiers that agree in their low 64 bits are still two
+        // objects (ReFS).
+        let high = Identity {
+            inode: Some(2 | (1 << 64)),
+            ..identity
+        };
+        assert!(identity.differs(high));
     }
 }

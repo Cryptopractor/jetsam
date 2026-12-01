@@ -37,11 +37,11 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rustix::fs::{Access, AtFlags, FileType, Mode, OFlags, Stat};
 
-use super::backend::{Backend, Meta};
+use super::backend::{Backend, Identity, Meta};
 use crate::is_junk::FileKind;
 
 /// The backend that works through open directory handles.
@@ -97,9 +97,10 @@ fn meta_of(stat: &Stat) -> Meta {
     )]
     let device = stat.st_dev as u64;
     // The width of ino_t differs between systems too, and inodes are only
-    // compared for equality as well.
+    // compared for equality as well; they are widened, without loss, to the
+    // 128 bits that the file identifiers of Windows need (see Identity).
     #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
-    let inode = stat.st_ino as u64;
+    let inode = u128::from(stat.st_ino as u64);
     Meta {
         kind,
         device: Some(device),
@@ -132,6 +133,31 @@ fn mount_id(dir: &OwnedFd) -> Option<u64> {
 /// their own, which are compared instead.
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn mount_id(_dir: &OwnedFd) -> Option<u64> {
+    None
+}
+
+/// The path of the open directory `dir`, as the kernel of macOS reads it
+/// back from the descriptor (`fcntl` with `F_GETPATH`), links resolved.
+#[cfg(target_vendor = "apple")]
+fn open_path(dir: &OwnedFd) -> Option<PathBuf> {
+    rustix::fs::getpath(dir)
+        .ok()
+        .map(|path| PathBuf::from(OsStr::from_bytes(path.as_bytes())))
+}
+
+/// The path of the open directory `dir`, as Linux reads it back from the
+/// descriptor (the link `/proc/self/fd/N`); nothing where `/proc` is not
+/// mounted.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn open_path(dir: &OwnedFd) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).ok()
+}
+
+/// Other Unix systems give no path back from a descriptor; the walk then
+/// compares the canonical path of the parent with the open directory.
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+fn open_path(_dir: &OwnedFd) -> Option<PathBuf> {
     None
 }
 
@@ -204,6 +230,22 @@ impl Backend for FdBackend {
         Ok(meta)
     }
 
+    fn stat_path(&self, path: &Path) -> io::Result<Meta> {
+        // stat follows every link, the last one included: what the path
+        // names now, for the comparison with the parent opened by path.
+        Ok(meta_of(&rustix::fs::stat(path)?))
+    }
+
+    fn dir_path(&self, dir: &OwnedFd) -> Option<PathBuf> {
+        open_path(dir)
+    }
+
+    fn named_streams(&self, _dir: &OwnedFd) -> io::Result<bool> {
+        // Unix files have no named data streams; their extended attributes
+        // are left out by design (see the README).
+        Ok(false)
+    }
+
     fn list(&self, dir: &OwnedFd) -> io::Result<Vec<OsString>> {
         // read_from opens the directory afresh through the handle, so the
         // handle's own position is untouched and the listing can be redone.
@@ -221,14 +263,20 @@ impl Backend for FdBackend {
         Ok(names)
     }
 
-    fn unlink_at(&self, dir: &OwnedFd, name: &OsStr) -> io::Result<()> {
+    fn unlink_at(&self, dir: &OwnedFd, name: &OsStr, _expected: Identity) -> io::Result<()> {
         // unlinkat without REMOVEDIR never removes a directory (EISDIR or
         // EPERM), and removing a link removes only the link: the name that
-        // was checked is the only thing that can go.
+        // was checked is the only thing that can go. Unix has no way to bind
+        // the unlinking of a name to the object examined under it, so the
+        // expected identity cannot be held to; the walk examined the name
+        // just before (the last instant of the README).
         Ok(rustix::fs::unlinkat(dir, name, AtFlags::empty())?)
     }
 
-    fn rmdir_at(&self, dir: &OwnedFd, name: &OsStr) -> io::Result<()> {
+    fn rmdir_at(&self, dir: &OwnedFd, name: &OsStr, _expected: Identity) -> io::Result<()> {
+        // The walk compares the directory under the name with the one it
+        // walked just before this, and again before it lists it anew after
+        // ENOTEMPTY; rmdir itself cannot be bound to an identity.
         // REMOVEDIR is rmdir: it refuses (ENOTEMPTY) a directory that is not
         // empty, which is the atomic last line of defence if something
         // arrived after the directory's entries were dealt with.
