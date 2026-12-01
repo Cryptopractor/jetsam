@@ -53,7 +53,7 @@ else:
 | `classify_name(name)`, `is_junk_name(name)` | Decide a file name alone, without touching the file system. |
 | `classify_directory_name(name)` | Decide a folder name alone. |
 | `remove_empty_dir(path, recursive=False)` | Remove a directory, or a tree, that holds nothing but junk. |
-| `check_removable(path, recursive=False)` | What `remove_empty_dir` would remove; changes nothing that outlasts it (on Windows, see the check's mark below). |
+| `check_removable(path, recursive=False)` | What `remove_empty_dir` would remove; changes nothing at all (it opens, reads and closes). |
 | `extensions()`, `filenames()`, `directories()`, `patterns()`, `find_extension()`, `find_filename()`, `find_directory()` | The rules themselves. |
 
 ## How a name is decided
@@ -110,24 +110,20 @@ never junk.
   identify nothing (no file IDs, or only zeros) is refused. Refused before
   anything is removed, in the words of the Rust crate: a folder carrying
   named data streams; an entry that another program holds open in a way
-  that the removal cannot share, or is deleting and still holds; a file
-  that a running program has loaded; one that another program's
-  opportunistic lock would hold, never let go of; one on a write-protected
-  medium or a read-only share; and, on a network share, FAT or exFAT, where
-  a deletion takes effect only once every program has closed the file, a
-  file that another program has open. To learn of a loaded program or an
-  opportunistic lock, the check marks each entry for deletion and clears
-  the mark again. The mark may be cancelled, but its clearing never is: the
-  check waits for it for as long as it takes, tries it again while it fails
-  and the entry stays marked, keeps a Ctrl+C until it has answered, and
-  closes its handle only on an unmarked entry. The clearing takes no time
-  as a rule, but it may wait; while the entry is marked, a program that
-  opens it is told that it is being deleted, and should the process be
-  killed (or ended) then, the entry (junk already judged) would go once
-  every program had closed it (as it could, too, should a second interrupt
-  reach one of the few instructions that Python lets no guard cover, right
-  after a first). The path-based backend that Windows used before remains,
-  for the tests.
+  that the removal cannot share, or is deleting and still holds; one on a
+  write-protected medium or a read-only share; and, on a network share, FAT
+  or exFAT, where a deletion takes effect only once every program has
+  closed the file, a file that another program has open. **The check, and
+  so `check_removable`, changes nothing at all**: it opens each entry as
+  the deletion will, and closes it again, and never asks the system to
+  delete, to mark or to write anything, whatever interrupts it. What only
+  an attempt to delete can learn is therefore not foreseen: a junk file
+  that a running program has loaded (a DLL that an installer extracted),
+  and another program's opportunistic lock that the deletion would have to
+  break and that the program does not let go of. The removal meets them,
+  says so in the words of the Rust crate, and stops part-way
+  (`IncompleteRemovalError`), having removed only junk. The path-based
+  backend that Windows used before remains, for the tests.
 - No folder being emptied may leave its place: on Windows the removal pins
   every folder it holds, so that no other program can rename, move or
   delete it until the removal lets it go (a Samba server, which most NAS
@@ -137,9 +133,14 @@ never junk.
   under its name. A folder moved out of the tree is never emptied where it
   went. On Windows a file another program holds is waited for briefly, and
   a deletion that another program's opportunistic lock holds is made on a
-  thread of its own and cancelled after about a tenth of a second, so that
-  neither a lock nor Ctrl+C is ever kept waiting; only a deletion that has
-  taken effect is counted. Whether the target lies inside a folder listed
+  thread of its own and cancelled after about a tenth of a second (five
+  seconds on a network share, whose server may be slow), so that neither a
+  lock nor Ctrl+C is kept waiting, but by a program on a server, which the
+  cancellation of a deletion over the network waits for; the walk waits for
+  that thread through no lock written in Python, so that no Ctrl+C can ever
+  deadlock the two, and never closes a handle that a deletion may still be
+  using, however many interrupts arrive; only a deletion that has taken
+  effect is counted. Whether the target lies inside a folder listed
   as unsafe (a volume's Trash) is decided on the path the system reads back
   from the opened parent, or else on its canonical path once that is shown
   to be the parent's, never on the path as typed. On Windows the path given

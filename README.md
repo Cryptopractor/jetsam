@@ -176,10 +176,13 @@ Removes the directory `PATH` if it holds nothing but junk. With
 `-r`/`--recursive` it removes the whole tree if every directory in it holds
 only junk; without it, any ordinary subdirectory (even an empty one) blocks
 the removal. Junk folders such as `@eaDir` and `__pycache__` are removed
-whole either way. `-n`/`--dry-run` checks and reports, and removes nothing
-(on Windows the check marks each entry for deletion and clears the mark
-before it lets go of the entry; only a process killed or ended in between
-could lose one: see [Known limitations](#known-limitations)).
+whole either way. `-n`/`--dry-run` checks and reports, and changes nothing
+at all, whatever happens to it (interrupted, killed, or cut off from a
+network share): the check opens, reads and closes, and never asks the system
+to delete, mark or write anything. A tree that the dry run reports as
+removable can still stop the removal part-way on Windows, where only an
+attempt to delete can learn that a running program has a junk file loaded
+(see [Known limitations](#known-limitations)).
 
 ```console
 $ remove-empty-dir Holiday
@@ -221,7 +224,7 @@ panic status, 101.
 | `classify_name(name)`, `is_junk_name(name)`                  | `classify_name(name)`, `is_junk_name(name)`                 | Decide a file name alone, without touching the file system. |
 | `classify_directory_name(name)`                              | `classify_directory_name(name)`                             | Decide a folder name alone (junk, describer, unsafe or unlisted). |
 | `remove_empty_dir(path, recursive) -> Result<RemoveOutcome>` | `remove_empty_dir(path, recursive=False) -> RemoveOutcome`  | Remove a tree of junk. |
-| `check_removable(path, recursive)`                           | `check_removable(path, recursive=False)`                    | What `remove_empty_dir` would remove; changes nothing that outlasts it (on Windows, see the check's mark under [Known limitations](#known-limitations)). |
+| `check_removable(path, recursive)`                           | `check_removable(path, recursive=False)`                    | What `remove_empty_dir` would remove; changes nothing at all (it opens, reads and closes). |
 | `data::{extensions, filenames, directories, patterns}`, `data::{find_extension, find_filename, find_directory}` | the same functions at the top level | The rules themselves (`Rule`: kind, key, category, safe, companion, describer, note). |
 
 A verdict is `Junk`, `Unsafe`, `Companion`, `Describer` or `Unlisted` (Rust:
@@ -405,28 +408,23 @@ backups), `.goutputstream-*` (an interrupted save of GLib), `._sync_*.db*`
    folder that another program holds open in a way that the removal cannot
    share (a console's current folder, for example; a holder that steps
    aside when asked is waited for, briefly), one that another program is
-   deleting and still holds open, a file that a running program has loaded
-   (a DLL that an installer extracted and runs), one that another program's
-   opportunistic lock would hold and that it does not let go of, and, on a
-   volume where a deletion takes effect only once every program has closed
-   the file (a network share, FAT, exFAT), a file that another program has
-   open — so that if anything is refused, **nothing has been removed**, and
-   the error names the first offending entry (entries are taken depth
-   first, in bytewise order). Both libraries give each of these refusals in
-   the same words. To learn whether a loaded program, or an opportunistic
-   lock, would refuse the deletion, the check on Windows marks each entry
-   for deletion and clears the mark again, through a handle that nobody
-   else may use to delete it. The mark may be cancelled (after about a
-   tenth of a second, like a deletion), but its clearing never is: once
-   the mark has taken effect, the check waits for the clearing for as long
-   as it takes, tries it again for as long as it fails and the entry stays
-   marked, and closes its handle only once the entry is unmarked (in the
-   Python package a Ctrl+C meanwhile is kept, and raised once the clearing
-   has answered). The clearing takes no time as a rule, but it may wait;
-   while the entry is marked, a program that opens it is told that it is
-   being deleted, and should the check's own process be killed (or ended)
-   then, the entry (junk that the check has already judged) would go once
-   every program had closed it.
+   deleting and still holds open, and, on a volume where a deletion takes
+   effect only once every program has closed the file (a network share,
+   FAT, exFAT), a file that another program has open — so that if anything
+   is refused, **nothing has been removed**, and the error names the first
+   offending entry (entries are taken depth first, in bytewise order). Both
+   libraries give each of these refusals in the same words. **The check
+   changes nothing at all**: on Windows it opens each entry as the deletion
+   will, and closes it again, and never asks the system to delete, to mark
+   or to write anything (the tests record every system call that it makes,
+   and find nothing but opens, queries, listings and closes). So a dry run
+   changes nothing, whatever happens to it. What only an attempt to delete
+   can learn is therefore not foreseen on Windows: a junk file that a
+   running program has loaded (a DLL that an installer extracted and runs),
+   and another program's opportunistic lock that the deletion would have
+   to break and that the program does not let go of. The removal meets
+   them, and stops part-way, having removed only junk (see
+   [Known limitations](#known-limitations)).
 2. **Remove.** The tree is walked again and every entry is checked again at
    the moment it is removed. Within each folder, ordinary entries go first,
    then companions — each looked for once more just before it is unlinked,
@@ -564,8 +562,11 @@ proof that deleting a match loses user data or damages a system.
   long as it pleased, and kept Ctrl+C from reaching the Python package (the
   deletion is now made on a thread of its own, and cancelled after about a
   tenth of a second); a DLL loaded by a running program, which stopped a
-  removal part-way (the check now asks the system, by marking the entry for
-  deletion and clearing the mark at once); a file held open by another
+  removal part-way with a refusal that did not say why (the removal now
+  says that a running program has it loaded; for a while the check foresaw
+  it by marking the entry for deletion and clearing the mark at once, which
+  the focused review below showed could delete junk in a dry run, and
+  which is gone); a file held open by another
   program on a network share, which stayed, marked for deletion, and was
   counted as removed; the parent of the target, never looked at, so that a
   tree moved into a Trash was emptied there; describers that went on one
@@ -578,6 +579,38 @@ proof that deleting a match loses user data or damages a system.
   no server or file system to try them on (see
   [Known limitations](#known-limitations)): Samba's sharing, and Unicode
   case folding on Linux.
+- **The focused review of the waits.** A last review looked at the thread
+  that makes the deletions on Windows, and at the mark for deletion with
+  which the check then foresaw loaded programs and opportunistic locks (it
+  marked each entry and cleared the mark at once), in both libraries, its
+  findings again put to a skeptic who reproduced them on the Windows 11
+  guest. Over a network share, a session lost between a mark and its
+  clearing made the server delete the junk file, in a dry run, and the
+  check then waited for ever on a dead handle; a mark given up to its
+  thread was left in effect when the program ended at once after reporting
+  it; and Ctrl+C, which ends a Rust program at once, deleted the entry being
+  checked. The owner decided that the check makes no disposition at all:
+  it opens, reads and closes, and a dry run changes nothing, whatever
+  happens to it; a loaded program, or a lock not let go of, is met by the
+  removal instead (see [Known limitations](#known-limitations)). The other
+  findings are fixed in both libraries: on a network share a deletion is
+  now waited for five seconds before it is cancelled, not a tenth of one
+  (a slow server was taken for another program's lock), and the time spent
+  inside a cancellation, which over a share returns only once the server
+  has answered, no longer counts towards giving a deletion up; in the
+  Python package, one Ctrl+C inside the `threading.Event` through which the
+  walk waited for its deletions could deadlock the walk and that thread, in
+  every version from 3.11 to 3.14 (the walk now waits through no lock
+  written in Python, and the test of interrupts now tries every instant of
+  `threading` and `queue` that the walk reaches, which found the deadlock
+  in the code before), and a second interrupt could close a handle that a
+  deletion still used (it is now handed to that thread, which closes it
+  once the deletion has answered). One finding was ruled out: a deletion
+  that the system answers as cancelled is one that it did not carry out
+  (of 3,000 races on NTFS between the cancellation of a deletion and its
+  holder's letting go, the 1,391 deletions answered as cancelled all left
+  the file unmarked, and through `\\localhost\C$` none of 150 was answered
+  as cancelled at all).
 
 ## The Script Authoring Standards
 
@@ -763,7 +796,7 @@ Python package with its tools: `python3 -m pip install -e 'python[dev]'`.
 |----------------------------|--------------|
 | `make check`               | every gate below, in this order: `toolchain`, `check-data`, `fmt-check`, `lint`, `test`, `coverage`, `doc`, `msrv`, `publish-check`; what a release must pass |
 | `make toolchain`           | fails unless cargo is Rust 1.100 (current stable) or later |
-| `make test`                | both test suites (Rust: 249 tests on macOS; Python: 956 on macOS, 88 more that run only on Windows, 1 only on Linux, and 1 that macOS file systems cannot hold) |
+| `make test`                | both test suites (Rust: 248 tests on macOS; Python: 955 on macOS, 90 more that run only on Windows, 1 only on Linux, and 1 that macOS file systems cannot hold) |
 | `make coverage`            | coverage of both, each with a floor: Rust fails if any line is run by no test; Python fails below 100% of statements and branches |
 | `make lint`                | Clippy (pedantic, warnings as errors, with and without the `cli` feature), ruff, mypy (strict) |
 | `make fmt` / `fmt-check`   | rustfmt and ruff format |
@@ -885,17 +918,16 @@ The changes of the hostile review of 30th November 2026:
   it.
 - Removal, after the final review: on Windows every deletion is made on a
   thread of its own and cancelled when another program's opportunistic
-  lock holds it, so no lock stalls a removal; the check marks each entry
-  and clears the mark (a clearing that is never cancelled nor abandoned,
-  retried while it fails, and waited for for as long as it takes, so that a
-  check, or a dry run, never closes its handle on a marked entry, which
-  would delete it; before, a clearing cancelled after a tenth of a second,
-  or abandoned after a second, did; and, in the Python package, Ctrl+C is
-  kept until the clearing has answered), and predicts loaded programs,
-  opportunistic locks, entries
-  being deleted by others, write-protected media, read-only shares and, on
-  network shares and FAT, files that other programs hold; only deletions
-  that took effect are counted; the parent of the target looked at with the
+  lock holds it (after a tenth of a second on a local volume, five seconds
+  on a network share, whose server may be slow), so no lock stalls a
+  removal; the check predicts entries being deleted by others,
+  write-protected media, read-only shares and, on network shares and FAT,
+  files that other programs hold, and changes nothing at all (it opens,
+  reads and closes: a dry run can no longer delete anything, as the mark
+  for deletion that the check made for a while could, through a lost
+  network session, an abandoned mark or Ctrl+C); a file that a running
+  program has loaded stops the removal with a refusal that says so; only
+  deletions that took effect are counted; the parent of the target looked at with the
   rest of the chain where folders are not pinned; each describer after a
   fresh look; companions judged by stored names; the NT form of a path
   taken exactly by both libraries; Linux mount IDs read from
@@ -907,7 +939,11 @@ The changes of the hostile review of 30th November 2026:
   CLDR 48; ASCII separators outside UTF-8 locales; a complete `--help`.
 - Python: every finding of the review for the package (exceptions that
   pickle, Windows long paths, read-only file systems, data errors, names
-  given as bytes) and parity with the crate throughout.
+  given as bytes) and parity with the crate throughout. On Windows the walk
+  waits for the thread that makes its deletions through no lock written in
+  Python (one Ctrl+C inside `threading.Event` could deadlock both, in every
+  version from 3.11 to 3.14), and never closes a handle that a deletion may
+  still be using, however many interrupts arrive.
 - Tooling: `make check` adds coverage (complete in both languages), the
   toolchain check and the minimum supported Rust; `sync-data` 2.0.0 never
   rewrites `Cargo.lock` and keeps what it replaces; the extension assembler
@@ -1009,54 +1045,74 @@ at its own acceptance criteria. Each departure, and why:
   with it.
 - **Programs that hold files open.** On Windows a removal never waits
   long on another program's opportunistic lock, which a reader of a file or
-  a lister of a folder may take, and which a deletion must break: an open
-  that meets one completes at once, and is tried again for about a tenth of
-  a second while the holder does not share deletion (0.15 to 0.17 seconds
-  as measured on a Windows 11 guest, whose pauses of 20 milliseconds run
-  long); the deletion itself, which must wait for the holder to let go, is
-  made on a thread of its own and cancelled after about a tenth of a second
-  (every outcome came within five seconds in the tests, Ctrl+C included).
-  A holder that does not let go refuses the removal, as predicted when it
-  is there at the check, so nothing is removed; one that lets go when asked
-  is waited for. The system is asked whether a cancelled deletion took
-  effect, and only then is it counted; one whose cancellation the system
-  never answered (none has been seen) is reported as unanswered, since it
-  may yet take effect. The one call that is never cancelled, and waited for
-  without bound, is the clearing of the check's mark (see below).
+  a lister of a folder may take, and which a deletion must break, on a
+  local volume: an open that meets one completes at once, and is tried
+  again for about a tenth of a second while the holder does not share
+  deletion (0.15 to 0.17 seconds as measured on a Windows 11 guest, whose
+  pauses of 20 milliseconds run long); the deletion itself, which must wait
+  for the holder to let go, is made on a thread of its own and cancelled
+  after about a tenth of a second (every outcome came within five seconds
+  in the tests, Ctrl+C included). A holder that does not let go stops the
+  removal at that file, part-way, having removed only junk (the check
+  cannot see it: see below); one that lets go when asked is waited for. The
+  system is asked whether a cancelled deletion took effect, and only then
+  is it counted; one that a second of cancelling did not end (none has
+  been seen on a local volume) is reported as unanswered, since it may yet
+  take effect, and the removal stops there.
+- **Slow servers, and programs on a server.** On a network share every
+  call is a round trip to the server, which load can slow far beyond a
+  tenth of a second, so a deletion there is waited for five seconds before
+  it is first cancelled, then cancelled every tenth of a second, and given
+  up only after ten seconds of that (a slow server was otherwise taken for
+  another program's lock: found by the focused review of 1st December
+  2026). But a program that holds a junk file of a share, on the server
+  itself (and, untried, another client through its lease), can hold the
+  removal for as long as it holds the file: Windows' redirector does not
+  return from the cancellation of a deletion until the server has answered
+  it, and Windows' server answered only once that program let go (measured
+  through `\\localhost\C$`: 2.9 to 20 seconds). No client can cut that
+  short; the removal then goes on.
 - **Folders held during a removal.** On Windows other programs cannot
   rename, move or delete the folders being worked in, nor the parent of the
   target, until the removal is done with them: they meet a sharing
   violation. That is intended. A folder that another program holds open
   with the right to delete it (whether or not that program shares that
   right), or without sharing the right to read it, refuses the removal.
-- **The check's mark.** On Windows the check marks each entry for deletion
-  and clears the mark again (see above). The clearing is never cancelled
-  nor abandoned: the check waits for it for as long as it takes, and tries
-  it again while it fails and the entry stays marked (five times, 20
-  milliseconds apart, then once a second, without end), so a check, or a
-  dry run, can be slow, but its handle never closes on a marked entry. A
-  program that opens the entry while it is marked is told that it is being
-  deleted; should the check's own process be killed (or ended, as Ctrl+C
-  ends a Rust program) while the entry is marked, the entry (junk that the
-  check has already judged) would go once every program had closed it. A
-  mark whose wait a second of cancelling did not end (none has been seen)
-  is reported as unanswered and left to its thread, which clears it,
-  should it take effect, before it lets go of the entry; only if the
-  process ended before the system answered could that entry go.
+- **What the check cannot see.** The check, and so a dry run, changes
+  nothing at all, so on Windows it cannot learn what only an attempt to
+  delete reveals: a junk file that a running program has loaded as an
+  image (a DLL that an installer extracted into a folder of temporary
+  files, and runs), and another program's opportunistic lock that the
+  deletion would have to break and that the program does not let go of. A
+  tree holding one passes the check (and the dry run reports it as
+  removable); the removal then meets it, says so (`a running program has
+  it loaded`, or `another program holds it open and did not let go of it
+  when asked`), and stops part-way, with exit status 3 and only junk
+  removed. For a while the check marked each entry for deletion and
+  cleared the mark at once, to learn of both; the focused review of 1st
+  December 2026 showed that a network session lost between the two, a mark
+  abandoned to its thread when the program then ended, or Ctrl+C (which
+  ends a Rust program at once) left the mark in effect, and the entry was
+  deleted, in a dry run. The owner chose a check that never writes.
 - **The cost of keeping folders in place on Unix.** Every deletion looks
   again at each folder from the parent of the target down: measured on a
   Mac's own disk, about 37% more time (3.4 seconds instead of 2.5 in Rust,
   8.0 instead of 5.9 in Python, for 50,000 files ten levels deep), and on a
   network file system one round trip per folder level per file.
-- **Interrupts.** A Ctrl+C leaves no handle open in the Python package on
-  Windows, and one that arrives during the check's mark is kept until the
-  mark has been cleared; on POSIX, an interrupt delivered exactly as
-  `os.open` returns loses that one descriptor, which Python offers no way
-  to recover. Python offers no way to keep an interrupt out of every
-  instruction either: a second interrupt delivered at one of the few
-  instructions that no guard covers, right after a first, could end the
-  wait for that clearing early, as a kill would (a Ctrl+C pressed again a
-  human interval later is kept).
+- **Interrupts.** An interrupted dry run has changed nothing, in either
+  library, whenever the interrupt comes. A Ctrl+C leaves no handle open in
+  the Python package on Windows: a deletion under way is cancelled, and
+  answers, before the interrupt goes further. On POSIX, an interrupt
+  delivered exactly as `os.open` returns loses that one descriptor, which
+  Python offers no way to recover. Python offers no way to keep an
+  interrupt out of every instruction either: a second interrupt delivered
+  at one of the few instructions that no guard covers, right after a first,
+  ends that settling early; the deletion under way is then left to the
+  thread that makes it, which closes its handle once it answers (so no
+  handle is ever closed under it, nor left open), and it may still take
+  effect (a Ctrl+C pressed again a human interval later is kept). A Rust
+  program knows no such interrupt: Ctrl+C ends the process, and a deletion
+  under way with it, which takes effect or not as the system has it.
 - **Names only.** File contents are never examined, by design; an unusual
   file that happens to carry a safe name (`notes.temp`) is treated as junk,
   and everything inside a junk folder is treated as junk. Checking the
