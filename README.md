@@ -763,7 +763,7 @@ Python package with its tools: `python3 -m pip install -e 'python[dev]'`.
 |----------------------------|--------------|
 | `make check`               | every gate below, in this order: `toolchain`, `check-data`, `fmt-check`, `lint`, `test`, `coverage`, `doc`, `msrv`, `publish-check`; what a release must pass |
 | `make toolchain`           | fails unless cargo is Rust 1.100 (current stable) or later |
-| `make test`                | both test suites (Rust: 249 tests on macOS; Python: 955 on macOS, 88 more that run only on Windows, 1 only on Linux, and 1 that macOS file systems cannot hold) |
+| `make test`                | both test suites (Rust: 249 tests on macOS; Python: 956 on macOS, 88 more that run only on Windows, 1 only on Linux, and 1 that macOS file systems cannot hold) |
 | `make coverage`            | coverage of both, each with a floor: Rust fails if any line is run by no test; Python fails below 100% of statements and branches |
 | `make lint`                | Clippy (pedantic, warnings as errors, with and without the `cli` feature), ruff, mypy (strict) |
 | `make fmt` / `fmt-check`   | rustfmt and ruff format |

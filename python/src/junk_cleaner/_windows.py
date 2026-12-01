@@ -1497,8 +1497,9 @@ class _Call:
     Its state moves, under its lock, from ``waiting`` to ``running`` (the
     thread took it) and to ``done``; or from ``waiting`` to ``withdrawn``
     (the walk took it back before the thread did, after an interrupt), or
-    from ``running`` to ``orphaned`` (the walk gave up on it, and the thread
-    closes its handle once it returns). A call is given up only while its
+    from ``waiting`` or ``running`` to ``orphaned`` (the walk gave up on it:
+    the thread makes it all the same, if it had not yet, and closes its
+    handle once it returns). A call is given up only while its
     :class:`_Gate` is open.
     """
 
@@ -1594,7 +1595,13 @@ class _Waiter:
             with call.lock:
                 if call.state == "withdrawn":
                     continue
-                call.state = "running"
+                # A call that the walk gave up before this thread took it
+                # stays given up: it is made all the same (as the Rust
+                # crate's waiter makes a job left in its queue), and this
+                # thread closes its handle once it has returned (for the
+                # check's mark, once the mark is cleared).
+                if call.state == "waiting":
+                    call.state = "running"
             try:
                 call.answer = call.function()
             except BaseException as raised:  # noqa: BLE001 - handed to the walk, which raises it

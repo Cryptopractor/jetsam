@@ -3102,6 +3102,49 @@ def test_waiters_never_cancel_nor_abandon_a_call_whose_gate_is_closed() -> None:
     assert closed == []
 
 
+def test_calls_given_up_before_they_were_taken_are_made_then_closed() -> None:
+    """A call that the walk gives up while it waits in the queue is made, then its handle closed.
+
+    The thread stays busy with an earlier call; the walk gives the next one
+    up before the thread has taken it. The thread makes it all the same (as
+    the Rust crate's waiter makes a job left in its queue: for the check's
+    mark, so that a mark that takes effect is cleared), and then closes its
+    handle, which is the thread's: before, it took the call for one of its
+    own, and the handle was never closed.
+    """
+    waiter = _windows._Waiter()
+    gate = threading.Event()
+    made: list[str] = []
+    closed: list[int] = []
+
+    def busy() -> _SystemError | None:
+        """Hold the thread until the test lets it go."""
+        made.append("busy")
+        assert gate.wait(10), "the test let the thread go"
+        return None
+
+    def queued() -> _SystemError | None:
+        """Record that the thread made it."""
+        made.append("queued")
+        return None
+
+    first = _windows._Call(busy, _windows._Held(1), closed.append)
+    waiter._calls.put(first)
+    while not made:
+        time.sleep(0.001)
+    second = _windows._Call(queued, _windows._Held(2), closed.append)
+    waiter._calls.put(second)
+    assert waiter._abandoned(second)
+    assert (second.state, second.held.owned) == ("orphaned", False)
+    gate.set()
+    assert second.done.wait(10)
+    deadline = time.monotonic() + 10
+    while not closed and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert made == ["busy", "queued"]
+    assert closed == [2], "the thread closed the handle it was given, and only that"
+
+
 # --- The real system (Windows only) ---------------------------------------------------
 
 
