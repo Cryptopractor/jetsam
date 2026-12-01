@@ -862,7 +862,11 @@ at its own acceptance criteria. Each departure, and why:
   a share whose listings give no file IDs (the Parallels share
   `\\Mac\Home`, for example) is refused. Mount points cannot be detected
   on a share whose objects all report the volume serial number 0, as the
-  Parallels share's do.
+  Parallels share's do. Removal over SMB was tested through Windows' own
+  server (`\\localhost\C$`) and the Parallels share only: NAS shares
+  (Synology and others, where `@eaDir` and `.AppleDouble` live) are
+  untested. Most run Samba, which normally reports file IDs; a share that
+  reports none is refused, safely, with a message that says so.
 - **Streams and extended attributes.** On Windows a folder carrying named
   data streams is refused. On macOS and Linux the extended attributes of a
   folder are not examined, and go with a folder that is removed (Finder
