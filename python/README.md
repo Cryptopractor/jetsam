@@ -172,6 +172,16 @@ the safety policy and every safe rule, the removal algorithm and its
 guarantees, the data schema and how to contribute to it, the platforms
 tested, and the known limitations.
 
+## Supporting junk-cleaner
+
+junk-cleaner is free software in both senses of the word: free as in
+freedom, under the GNU General Public License, and free as in free beer, at
+no cost to anyone. If you find it useful, and would like to support its
+further development, a donation in Bitcoin is warmly welcomed, though never
+expected:
+
+`bc1q2uwxq38qy8430rk80w5qppg2zf8fug8684je54`
+
 ## Licence
 
 GNU General Public License, version 3 or later. See `LICENSE`.

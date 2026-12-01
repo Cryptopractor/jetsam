@@ -47,7 +47,8 @@ removal names first.
 15. [Changes](#changes)
 16. [Departures from the original brief](#departures-from-the-original-brief)
 17. [Known limitations](#known-limitations)
-18. [Licence](#licence)
+18. [Supporting jetsam](#supporting-jetsam)
+19. [Licence](#licence)
 
 ---
 
@@ -1124,6 +1125,20 @@ at its own acceptance criteria. Each departure, and why:
   handle; a tree deeper than the process's limit on open files fails in the
   check, before anything is removed.
 - **Number formatting** follows a snapshot of CLDR 48 (30th November 2026).
+
+## Supporting jetsam
+
+jetsam and junk-cleaner are free software in both senses of the word: free
+as in freedom, under the GNU General Public License, which lets you run,
+study, share and change them as you wish; and free as in free beer, at no
+cost to anyone. Nothing is asked of you to use them, and nothing ever will
+be.
+
+If you find them useful, and would like to support their further
+development, a donation in Bitcoin is warmly welcomed, though never
+expected:
+
+`bc1q2uwxq38qy8430rk80w5qppg2zf8fug8684je54`
 
 ## Licence
 
