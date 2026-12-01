@@ -93,7 +93,6 @@ from junk_cleaner._backend import (
     READ_ONLY,
     SHARE_DENIED,
     UNANSWERED,
-    UNCLEARED,
     WAITED,
     WRITE_PROTECTED,
     BeingDeletedError,
@@ -2385,42 +2384,39 @@ def test_the_check_foresees_loaded_images_read_only_files_and_oplocks() -> None:
 
     A mapped image (``STATUS_CANNOT_DELETE`` on an entry that is not
     read-only) is ``LOADED``; a read-only entry, ``READ_ONLY``; an oplock
-    not let go of, ``WAITED``; a mark that cannot be cleared, ``UNCLEARED``
-    (the entry then goes when its last handle closes); a denial, as an open
-    would be read. The handle is closed whatever happens.
+    not let go of, ``WAITED`` (the mark, cancelled before it took effect,
+    is neither set nor cleared); a denial, as an open would be read. A
+    clearing that fails once the mark has gone (the system says the entry is
+    unmarked) needs no other. No mark is left that could not be cleared: its
+    clearing is retried until the entry is unmarked (see the tests below).
+    The handle is closed whatever happens, and every entry stays.
     """
     model = Model()
     backend = WindowsBackend(model, limits=QUICK)
     model.file(model.root, "image.temp").image = True
     model.file(model.root, "read-only.temp", READONLY)
     model.file(model.root, "locked.temp").oplock = "held"
-    model.file(model.root, "kept.temp")
     model.file(model.root, "cleared.temp")
     model.file(model.root, "denied.temp")
     with no_leaks(model):
         parent = opened(backend)
+        seen = dispositions(model)
         for name, number, reason in [
             ("image.temp", errno.ETXTBSY, LOADED),
             ("read-only.temp", errno.EACCES, READ_ONLY),
             ("locked.temp", errno.EBUSY, WAITED),
         ]:
+            seen.clear()
             with pytest.raises(RefusalError) as refused:
                 backend.check_deletable(parent, name)
             assert (refused.value.errno, refused.value.strerror) == (number, reason), name
             assert not isinstance(refused.value, HeldOpenError)
-
-        def clearing_fails(method: str, arguments: tuple[Any, ...]) -> None:
-            """Fail every clearing of a mark."""
-            if method == "set_information" and arguments[2] == struct.pack("<I", 0):
-                raise _SystemError(ERROR_ACCESS_DENIED, "Injected.", STATUS_ACCESS_DENIED)
-
-        model.hook = clearing_fails
-        with pytest.raises(RefusalError) as uncleared:
-            backend.check_deletable(parent, "kept.temp")
-        assert (uncleared.value.errno, uncleared.value.strerror) == (errno.EIO, UNCLEARED)
+            # The mark alone: it never took effect, so it is never cleared.
+            assert seen == [(64, struct.pack("<I", 1))], name
 
         # The clearing failed, yet the mark is gone (another program cleared
-        # it, say): the system says so, and the check goes on.
+        # it, say): the system says so, and the check goes on, without
+        # another clearing.
         def clearing_fails_unmarked(method: str, arguments: tuple[Any, ...]) -> None:
             """Fail every clearing of a mark, the mark itself having gone."""
             if method == "set_information" and arguments[2] == struct.pack("<I", 0):
@@ -2428,7 +2424,11 @@ def test_the_check_foresees_loaded_images_read_only_files_and_oplocks() -> None:
                 raise _SystemError(ERROR_ACCESS_DENIED, "Injected.", STATUS_ACCESS_DENIED)
 
         model.hook = clearing_fails_unmarked
+        seen = dispositions(model)
         backend.check_deletable(parent, "cleared.temp")
+        assert [payload for _class, payload in seen] == [
+            struct.pack("<I", value) for value in (1, 0)
+        ]
         model.hook = failing(
             "set_information", ERROR_ACCESS_DENIED, STATUS_ACCESS_DENIED, info_class=64
         )
@@ -2442,9 +2442,16 @@ def test_the_check_foresees_loaded_images_read_only_files_and_oplocks() -> None:
         backend.check_deletable(parent, "denied.temp")
         model.hook = lambda _method, _arguments: None
         backend.close(parent)
-    # kept.temp went with the check's handle, as the refusal warns.
-    assert "kept.temp" not in (model.root.children or {})
-    assert "cleared.temp" in (model.root.children or {})
+    # The check deleted nothing, and left nothing marked.
+    children = model.root.children or {}
+    assert sorted(children) == [
+        "cleared.temp",
+        "denied.temp",
+        "image.temp",
+        "locked.temp",
+        "read-only.temp",
+    ]
+    assert not any(node.pending for node in children.values())
 
 
 def test_the_check_foresees_files_that_would_linger_on_classic_volumes() -> None:
@@ -2664,8 +2671,435 @@ def test_waiters_settle_every_call_before_an_interrupt_goes_further() -> None:
     assert again.state == "done"
     assert closed == []
     # Abandoned in the instant it answered: not abandoned.
-    assert waiter._abandoned(again)
+    assert not waiter._abandoned(again)
     assert not waiter.retired
+
+
+# --- The clearing of the check's mark (the owner's rule of 1st December 2026) ---------
+
+#: Limits under which a call is given up soon: waited for 10 milliseconds,
+#: cancelled every millisecond, and abandoned 300 milliseconds after its first
+#: cancellation (time enough for a thread that a cancellation has woken to
+#: answer, on a loaded computer).
+SOON = _windows._Limits(wait=0.010, pause=0.001, give_up=0.300)
+#: The payload of the clearing of a mark through the extended class.
+CLEARING = struct.pack("<I", _windows._FILE_DISPOSITION_DO_NOT_DELETE)
+
+
+def test_clears_that_answer_late_are_waited_for() -> None:
+    """A clearing that answers long after the limits is waited for, never cancelled nor abandoned.
+
+    The owner's rule of 1st December 2026. The mark takes effect as its
+    cancellation reaches it (an oplock let go of too late); its clearing
+    then takes 0.6 seconds, twice the give-up of these limits. The check
+    waits for it; no cancellation is made from the moment the clearing
+    begins; the waiter is not retired; and the check's handle is closed only
+    once the clearing has answered, on an unmarked entry, which stays.
+    Before, the clearing was cancelled and abandoned like any disposition,
+    and the handle closed on the marked entry, which deleted it, in a dry
+    run. As the Rust crate's ``checks_close_their_handle_only_once_unmarked``.
+    """
+    model = Model()
+    backend = WindowsBackend(model, limits=SOON)
+    file = model.file(model.root, "a.temp")
+    file.oplock = "late"
+    events: list[tuple[str, float, bool]] = []
+
+    def watch(method: str, arguments: tuple[Any, ...]) -> None:
+        """Record the cancellations, the clearing (made slow) and the check's close."""
+        now = time.monotonic()
+        if method == "cancel":
+            events.append(("cancel", now, file.pending))
+        elif method == "set_information" and arguments[2] == CLEARING:
+            events.append(("clearing", now, file.pending))
+            time.sleep(0.6)
+            events.append(("answering", time.monotonic(), file.pending))
+        elif method == "close" and model.handles.get(arguments[0]) is file:
+            events.append(("closed", now, file.pending))
+
+    with no_leaks(model):
+        parent = opened(backend)
+        model.hook = watch
+        started = time.monotonic()
+        backend.check_deletable(parent, "a.temp")
+        took = time.monotonic() - started
+        model.hook = lambda _method, _arguments: None
+        backend.close(parent)
+    names = [name for name, _when, _pending in events]
+    # The mark was cancelled (it waited on the oplock), and nothing after it.
+    assert names[-3:] == ["clearing", "answering", "closed"], names
+    assert names[:-3], "the mark waited until it was cancelled"
+    assert set(names[:-3]) == {"cancel"}, names
+    # The clearing began on a marked entry; the handle closed on an unmarked
+    # one, once the clearing had answered, and the check returned after.
+    assert [pending for _name, _when, pending in events[-3:]] == [True, True, False]
+    assert events[-1][1] >= events[-2][1]
+    assert took >= 0.6 > SOON.wait + SOON.give_up
+    assert _windows._WAITERS, "never abandoned: the waiter is kept"
+    assert "a.temp" in (model.root.children or {})
+    assert not file.pending
+
+
+def test_clears_that_fail_are_retried_until_the_entry_is_unmarked() -> None:
+    """A clearing that fails while the entry stays marked is tried again, and never given up.
+
+    Five times 20 milliseconds apart, then every second (the pauses are
+    recorded here, not slept), whatever the failure (a denial, a
+    cancellation that something else made, a device not ready), and whether
+    or not the system can say that the entry is still marked. The handle is
+    closed once a clearing has succeeded, on an unmarked entry, which stays.
+    As the Rust crate's ``clears_are_retried_until_unmarked``.
+    """
+    model = Model()
+    paused: list[float] = []
+    backend = WindowsBackend(model, limits=QUICK, pause=paused.append)
+    file = model.file(model.root, "a.temp")
+    failures = [
+        (ERROR_ACCESS_DENIED, STATUS_ACCESS_DENIED),
+        (995, _windows._STATUS_CANCELLED),
+        (21, 0xC000_00A3),
+        (ERROR_ACCESS_DENIED, STATUS_ACCESS_DENIED),
+        (ERROR_ACCESS_DENIED, STATUS_ACCESS_DENIED),
+        (995, _windows._STATUS_CANCELLED),
+        (ERROR_ACCESS_DENIED, STATUS_ACCESS_DENIED),
+    ]
+    unread = [False, True, False, False, True, False, False]
+    closes: list[bool] = []
+
+    def stubborn(method: str, arguments: tuple[Any, ...]) -> None:
+        """Fail the first clearings, and some of the looks at the mark; record the close."""
+        if method == "set_information" and arguments[2] == CLEARING and failures:
+            code, status = failures.pop(0)
+            raise _SystemError(code, "Injected.", status)
+        if method == "query" and arguments[1] == _windows._FILE_STANDARD_INFO and unread.pop(0):
+            raise _SystemError(ERROR_ACCESS_DENIED, "Injected.", STATUS_ACCESS_DENIED)
+        if method == "close" and model.handles.get(arguments[0]) is file:
+            closes.append(file.pending)
+
+    with no_leaks(model):
+        parent = opened(backend)
+        model.hook = stubborn
+        seen = dispositions(model)
+        backend.check_deletable(parent, "a.temp")
+        model.hook = lambda _method, _arguments: None
+        backend.close(parent)
+    assert seen == [(64, struct.pack("<I", 1)), *[(64, CLEARING)] * 8]
+    assert paused == [_windows._CLEAR_PAUSE] * 5 + [_windows._CLEAR_INTERVAL] * 2
+    assert (_windows._CLEAR_RETRIES, _windows._CLEAR_PAUSE, _windows._CLEAR_INTERVAL) == (
+        5,
+        0.020,
+        1.0,
+    )
+    assert not failures
+    assert not unread
+    assert closes == [False]
+    assert "a.temp" in (model.root.children or {})
+    assert not file.pending
+
+
+def test_interrupts_during_the_clearing_are_raised_once_it_has_answered() -> None:
+    """Ctrl+C while the check's clearing is held up is raised only once the clearing has answered.
+
+    A KeyboardInterrupt reaches the walk's thread while it waits for the
+    waiter; the clearing, held up, answers half a second later. The
+    interrupt is kept until then, and raised after the check's handle has
+    closed, on an unmarked entry, which stays. No cancellation is made once
+    the clearing has begun.
+    """
+    model = Model()
+    backend = WindowsBackend(model, limits=PATIENT)
+    file = model.file(model.root, "a.temp")
+    release = threading.Event()
+    events: list[tuple[str, float, bool]] = []
+
+    def held_up(method: str, arguments: tuple[Any, ...]) -> None:
+        """Hold the clearing until the test lets it go; record the cancellations and the close."""
+        if method == "cancel":
+            events.append(("cancel", time.monotonic(), file.pending))
+        elif method == "set_information" and arguments[2] == CLEARING:
+            events.append(("clearing", time.monotonic(), file.pending))
+            assert release.wait(30), "the test let the clearing go"
+            events.append(("answering", time.monotonic(), file.pending))
+        elif method == "close" and model.handles.get(arguments[0]) is file:
+            events.append(("closed", time.monotonic(), file.pending))
+
+    with no_leaks(model):
+        parent = opened(backend)
+        model.hook = held_up
+        interrupt = threading.Timer(0.1, _thread.interrupt_main)
+        letting_go = threading.Timer(0.5, release.set)
+        interrupt.start()
+        letting_go.start()
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                backend.check_deletable(parent, "a.temp")
+            raised = time.monotonic()
+        finally:
+            interrupt.cancel()
+            letting_go.cancel()
+        model.hook = lambda _method, _arguments: None
+        backend.close(parent)
+    names = [name for name, _when, _pending in events]
+    clearing = names.index("clearing")
+    assert names[clearing:] == ["clearing", "answering", "closed"], names
+    answered, closed = events[-2][1], events[-1][1]
+    assert raised >= closed >= answered
+    assert [pending for _name, _when, pending in events[-3:]] == [True, True, False]
+    assert "a.temp" in (model.root.children or {})
+    assert not file.pending
+
+
+def test_interrupts_during_a_late_mark_are_raised_once_it_is_cleared() -> None:
+    """Ctrl+C while the mark waits on an oplock is raised only once the mark is cleared.
+
+    The interrupt's own cancellation reaches the mark too late: it takes
+    effect, and is cleared before the interrupt goes further; the check's
+    handle closes on an unmarked entry, which stays.
+    """
+    model = Model()
+    backend = WindowsBackend(model, limits=PATIENT)
+    file = model.file(model.root, "a.temp")
+    file.oplock = "late"
+    closes: list[bool] = []
+
+    def watch(method: str, arguments: tuple[Any, ...]) -> None:
+        """Record the close of the check's handle."""
+        if method == "close" and model.handles.get(arguments[0]) is file:
+            closes.append(file.pending)
+
+    with no_leaks(model):
+        parent = opened(backend)
+        model.hook = watch
+        seen = dispositions(model)
+        interrupt = threading.Timer(0.1, _thread.interrupt_main)
+        interrupt.start()
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                backend.check_deletable(parent, "a.temp")
+        finally:
+            interrupt.cancel()
+        model.hook = lambda _method, _arguments: None
+        backend.close(parent)
+    assert model.cancelled, "the interrupt's cancellation reached the mark"
+    assert seen == [(64, struct.pack("<I", 1)), (64, CLEARING)]
+    assert closes == [False]
+    assert "a.temp" in (model.root.children or {})
+    assert not file.pending
+
+
+def test_marks_abandoned_are_cleared_before_their_thread_closes_the_handle() -> None:
+    """A mark that no cancellation ends is abandoned, and cleared by its thread before the close.
+
+    The check reports it as unanswered (``UNANSWERED``); the check's handle
+    is the waiter's thread's from then on, and stays open while the system
+    does not answer. When it does, the mark has taken effect: the thread
+    clears it, and only then closes the handle, so the entry stays,
+    unmarked. Before, the thread closed the handle on the marked entry,
+    which deleted it, in a dry run.
+    """
+    model = Model()
+    backend = WindowsBackend(model, limits=SOON)
+    file = model.file(model.root, "a.temp")
+    file.oplock = "stuck"
+    closes: list[bool] = []
+
+    def watch(method: str, arguments: tuple[Any, ...]) -> None:
+        """Record the close of the check's handle, and whether the entry was then marked."""
+        if method == "close" and model.handles.get(arguments[0]) is file:
+            closes.append(file.pending)
+
+    parent = opened(backend)
+    before = dict(model.handles)
+    model.hook = watch
+    seen = dispositions(model)
+    with pytest.raises(RefusalError) as unanswered:
+        backend.check_deletable(parent, "a.temp")
+    assert (unanswered.value.errno, unanswered.value.strerror) == (errno.ETIMEDOUT, UNANSWERED)
+    assert not _windows._WAITERS, "the waiter that abandoned the mark is retired"
+    # The check's handle is still open: the thread holds it, waiting.
+    assert len(model.handles) == len(before) + 1
+    assert closes == []
+    model.release.set()
+    deadline = time.monotonic() + 10
+    while len(model.handles) > len(before) and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert model.handles == before, "the thread closed the handle it was given"
+    assert seen == [(64, struct.pack("<I", 1)), (64, CLEARING)]
+    assert closes == [False], "closed on an unmarked entry"
+    assert "a.temp" in (model.root.children or {})
+    assert not file.pending
+    model.hook = lambda _method, _arguments: None
+    backend.close(parent)
+
+
+def test_clearings_end_only_when_the_system_says_the_mark_is_gone() -> None:
+    """``_until_unmarked`` ends on a clearing that succeeds, or a look that finds no mark.
+
+    Whatever a clearing raises, and whatever a look raises, the clearing is
+    tried again: five times 20 milliseconds apart, then every second.
+    """
+    calls: list[str] = []
+    clearings: list[BaseException] = [
+        _SystemError(ERROR_ACCESS_DENIED, "Denied."),
+        RuntimeError("a bug of a hook"),
+        *[_SystemError(21, "Not ready.")] * 5,
+    ]
+    looks: list[bool | BaseException] = [True, OSError(errno.EIO, "Unread."), *[True] * 5]
+
+    def clear() -> None:
+        """Fail while there are failures to give."""
+        calls.append("clear")
+        if clearings:
+            raise clearings.pop(0)
+
+    def marked() -> bool:
+        """Answer the next look, or raise it."""
+        calls.append("look")
+        look = looks.pop(0)
+        if isinstance(look, BaseException):
+            raise look
+        return look
+
+    paused: list[float] = []
+    _windows._until_unmarked(clear, marked, paused.append)
+    assert calls == ["clear", "look"] * 7 + ["clear"]
+    assert paused == [0.020] * 5 + [1.0] * 2
+
+    # A clearing that fails, the mark gone: done, without a pause.
+    def refused() -> None:
+        """Fail, as a clearing of a mark that has gone may."""
+        raise _SystemError(ERROR_ACCESS_DENIED, "Denied.")
+
+    _windows._until_unmarked(refused, lambda: False, paused.append)
+    assert len(paused) == 7
+
+
+def test_marks_close_their_gate_once_answered_and_clear_what_may_be_set() -> None:
+    """The mark is made with its gate open, which closes the moment it answers.
+
+    Every later call is made with the gate closed. A mark that took effect
+    (it succeeded, or its cancellation came too late) is cleared; one
+    cancelled before it took effect is neither set nor cleared, and its
+    failure returned; one cancelled whose state cannot be read is cleared,
+    then the reading's error raised; one refused is never cleared, its
+    failure returned; and one that raised anything but a failure of the
+    system is cleared, then that raised. As the Rust crate's
+    ``marks_are_made_then_cleared_on_their_thread``.
+    """
+    cancelled = _SystemError(995, "Cancelled.", _windows._STATUS_CANCELLED)
+
+    def run(
+        mark: BaseException | None, look: bool | BaseException | None
+    ) -> tuple[list[tuple[str, bool]], _SystemError | BaseException | None]:
+        """Mark (raising ``mark``, if given) and look (``look``): the calls, and the outcome."""
+        gate = _windows._Gate()
+        calls: list[tuple[str, bool]] = []
+
+        def call(name: str) -> None:
+            """Record a call, and whether the gate was open."""
+            calls.append((name, gate.while_open(lambda: None)))
+
+        def marking() -> None:
+            """The mark: raise ``mark``, if given."""
+            call("mark")
+            if mark is not None:
+                raise mark
+
+        def marked() -> bool:
+            """The look at the mark: answer ``look``, or raise it."""
+            call("look")
+            if isinstance(look, BaseException):
+                raise look
+            return bool(look)
+
+        try:
+            outcome: _SystemError | BaseException | None = _windows._marked_then_cleared(
+                marking, lambda: call("clear"), marked, gate, lambda _seconds: None
+            )
+        except BaseException as raised:  # noqa: BLE001 - the outcome under test
+            outcome = raised
+        assert not gate.while_open(lambda: None), "closed for good"
+        return calls, outcome
+
+    assert run(None, None) == ([("mark", True), ("clear", False)], None)
+    assert run(cancelled, True) == ([("mark", True), ("look", False), ("clear", False)], None)
+    assert run(cancelled, False) == ([("mark", True), ("look", False)], cancelled)
+    unread = OSError(errno.EIO, "Unread.")
+    assert run(cancelled, unread) == (
+        [("mark", True), ("look", False), ("clear", False)],
+        unread,
+    )
+    image = _SystemError(ERROR_ACCESS_DENIED, "Denied.", STATUS_CANNOT_DELETE)
+    assert run(image, None) == ([("mark", True)], image)
+    bug = RuntimeError("a bug of a hook")
+    assert run(bug, None) == ([("mark", True), ("clear", False)], bug)
+
+
+def test_waiters_never_cancel_nor_abandon_a_call_whose_gate_is_closed() -> None:
+    """A call whose gate is closed is waited for until it answers, uncancelled, never given up.
+
+    With limits that give a call up at the first chance (no give-up at
+    all), a call whose gate is closed, answering long after, is waited for:
+    no cancellation is made, and the waiter is not retired. A call that
+    closes its own gate once a cancellation has reached it is cancelled no
+    more from then on. ``_abandoned`` declines a running call whose gate is
+    closed, and gives up one whose gate is open. As the Rust crate's
+    ``waiters_never_cancel_nor_abandon_a_call_whose_gate_is_closed``.
+    """
+    eager = _windows._Limits(wait=0.010, pause=0.001, give_up=0.0)
+    waiter = _windows._Waiter()
+    closed: list[int] = []
+    gate = _windows._Gate()
+    gate.close()
+
+    def slow() -> _SystemError | None:
+        """Answer long after the limits."""
+        time.sleep(0.2)
+        return None
+
+    cancels: list[int] = []
+    call = _windows._Call(slow, _windows._Held(1), closed.append, gate)
+    started = time.monotonic()
+    assert waiter.run(call, eager, cancels.append)
+    assert time.monotonic() - started >= 0.2
+    assert cancels == []
+    assert not waiter.retired
+    assert call.held.owned
+
+    # Closed by the call once a cancellation reached it: none after that.
+    own = _windows._Gate()
+    woken = threading.Event()
+    at_closing: list[int] = []
+
+    def wakes(_thread: int) -> None:
+        """Count the cancellation, and wake the call."""
+        cancels.append(_thread)
+        woken.set()
+
+    def closes_its_gate() -> _SystemError | None:
+        """Wait to be cancelled, close the gate, then answer long after."""
+        assert woken.wait(30), "a cancellation reached the call"
+        own.close()
+        at_closing.append(len(cancels))
+        time.sleep(0.2)
+        return None
+
+    patient = _windows._Limits(wait=0.010, pause=0.001, give_up=30.0)
+    call = _windows._Call(closes_its_gate, _windows._Held(2), closed.append, own)
+    assert waiter.run(call, patient, wakes)
+    assert at_closing == [len(cancels)]
+    assert cancels
+
+    # The decision to give a call up.
+    kept = _windows._Call(slow, _windows._Held(3), closed.append, gate)
+    kept.state = "running"
+    assert not waiter._abandoned(kept)
+    assert (kept.state, kept.held.owned, waiter.retired) == ("running", True, False)
+    given_up = _windows._Call(slow, _windows._Held(4), closed.append)
+    given_up.state = "running"
+    assert waiter._abandoned(given_up)
+    assert (given_up.state, given_up.held.owned, waiter.retired) == ("orphaned", False, True)
+    assert closed == []
 
 
 # --- The real system (Windows only) ---------------------------------------------------

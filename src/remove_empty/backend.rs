@@ -84,8 +84,10 @@ pub(crate) const WAITED: &str =
 
 /// The system did not answer a request to delete the entry (or to mark it,
 /// in the check) within a second, and its wait could not be cancelled: the
-/// request may yet take effect when the system answers it. `TimedOut`
-/// (`ETIMEDOUT`).
+/// request may yet take effect when the system answers it. A mark of the
+/// check that takes effect so is cleared by the thread that was left with
+/// it, before it lets go of the check's handle; only if the process ended
+/// first would the entry go. `TimedOut` (`ETIMEDOUT`).
 #[cfg(any(windows, test))]
 pub(crate) const UNANSWERED: &str = "the system did not answer the request to delete it, and its wait could not be cancelled: it may yet be deleted";
 
@@ -121,13 +123,6 @@ pub(crate) const WRITE_PROTECTED: &str = "it lies on a write-protected medium";
 #[cfg(any(windows, test))]
 pub(crate) const SHARE_DENIED: &str =
     "the network share denies its deletion (a read-only share, for example)";
-
-/// The check of Windows marks a junk entry for deletion and unmarks it at
-/// once, to learn whether the system lets it go; this is the error for the
-/// one case in which the mark could not be cleared, so that the entry goes
-/// when its last handle closes. `Other` (`EIO`).
-#[cfg(any(windows, test))]
-pub(crate) const UNCLEARED: &str = "it was marked for deletion to learn whether the system allows it, and the mark could not be cleared: it goes when it is closed";
 
 /// A refusal of the system that a backend foresees, or meets, with the
 /// words that the walk reports for it and the kind of error it reports it
@@ -534,7 +529,6 @@ mod tests {
             LOADED,
             WRITE_PROTECTED,
             SHARE_DENIED,
-            UNCLEARED,
             MOVED,
         ];
         for (index, reason) in reasons.iter().enumerate() {

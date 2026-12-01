@@ -189,18 +189,24 @@
 //!    predicted refusal, decided on the Windows code itself, from the one
 //!    list that the Python package shares (`windows_info::foreseen`;
 //!    findings RA7, RS2 and TP4);
-//! 2. through that handle it **marks the entry for deletion and unmarks it
-//!    at once** (the classic disposition, without POSIX semantics, then the
-//!    same class with no flag; the owner's decision of 1st December 2026,
-//!    finding RW-3): the system then answers what the deletion would meet,
-//!    which no open can tell, above all that a running program has the file
-//!    loaded as an image (`STATUS_CANNOT_DELETE`), and that another program
-//!    keeps an opportunistic lock that the deletion would wait on. For that
-//!    instant the entry is marked, so that a program opening it then is
-//!    told that it is being deleted; only if this process were killed in
-//!    that very instant would the entry go, when its last handle closed, and
-//!    it is junk that the check has already judged. A mark that could not
-//!    be cleared stops the check, saying so;
+//! 2. through that handle it **marks the entry for deletion and clears the
+//!    mark again** (the classic disposition, without POSIX semantics, then
+//!    the same class with no flag; the owner's decisions of 1st December
+//!    2026, finding RW-3): the system then answers what the deletion would
+//!    meet, which no open can tell, above all that a running program has the
+//!    file loaded as an image (`STATUS_CANNOT_DELETE`), and that another
+//!    program keeps an opportunistic lock that the deletion would wait on.
+//!    Both are made on a waiter's thread (see "Opportunistic locks"): the
+//!    mark may be cancelled, but from the moment it has answered, its
+//!    clearing is neither cancelled nor abandoned, and the check waits for
+//!    it for as long as it takes, trying it again while it fails and the
+//!    entry stays marked (five times, 20 milliseconds apart, then every
+//!    second; `windows_info::until_unmarked`). The check's handle closes
+//!    only once the entry is unmarked. Meanwhile the entry is marked, so
+//!    that a program opening it is told that it is being deleted; only if
+//!    this process were killed (or ended) while the entry is marked would it
+//!    go, when its last handle closed, and it is junk that the check has
+//!    already judged;
 //! 3. on a volume where a deletion takes effect only once every handle has
 //!    closed, it opens a file once more, sharing nothing: another program
 //!    that holds the file with access to its data, or the right to delete
@@ -295,6 +301,18 @@
 //!   the deletion handle holds cannot be moved or renamed while it is held,
 //!   so the object deleted is the object examined, in its place in the
 //!   tree, under the name the removal judged junk.
+//! - **The check's mark.** From the moment the check's mark takes effect
+//!   until its clearing has answered (at once, as a rule; for as long as it
+//!   takes, if the clearing is held up or fails, since the check waits for
+//!   it and tries it again without end), a junk entry that the check has
+//!   judged is marked for deletion: a program that opens it meanwhile is
+//!   told that it is being deleted, and if this process were killed (or
+//!   ended: Ctrl+C ends it) meanwhile, the entry would go when its last
+//!   handle closed (see "The check"). A mark abandoned to its thread (a
+//!   wait that a second of cancelling did not end; none has been seen) is
+//!   cleared by that thread, should it take effect, before it lets go of its
+//!   share of the handle: only if the process ended before the system
+//!   answered could that entry go.
 //! - **Opportunistic locks.** An open that conflicts with another program's
 //!   handle breaks that program's batch or handle oplock (a read-handle
 //!   oplock is the modern one, which any reader of a file, or lister of a
@@ -321,9 +339,10 @@
 //!   `NtSetInformationFile` has no flag to complete at once (findings RW-1
 //!   and PW1 of the final review: a reader of one junk file, or a lister of
 //!   one junk folder, stalled a removal part-way, for as long as it
-//!   pleased). So every disposition, mark and unmark is made on a thread of
-//!   its own (`windows_info::Waiter`, one for the process), which the
-//!   walk's thread waits for about a tenth of a second, then cancels
+//!   pleased). So every disposition, and the check's mark with its
+//!   clearing, is made on a thread of its own (`windows_info::Waiter`: one
+//!   for the dispositions and one for the marks, for the process), which
+//!   the walk's thread waits for about a tenth of a second, then cancels
 //!   (`CancelSynchronousIo`) every hundredth of a second until the call
 //!   returns. The call's own answer decides: done, it is done; cancelled,
 //!   the system is asked whether the entry is marked for deletion
@@ -335,10 +354,19 @@
 //!   system answers, and the entry is reported as unanswered
 //!   (`backend::UNANSWERED`): it may yet be deleted. In the check, the
 //!   mark meets the same oplock, so a holder there at the check is a
-//!   predicted refusal, and nothing is removed. The opens that only examine
-//!   (attributes alone, sharing everything) conflict with no handle and
-//!   break no oplock that they could wait for (measured: they never wait),
-//!   and the queries and listings break none.
+//!   predicted refusal, and nothing is removed; a mark abandoned so is
+//!   cleared by its thread, should it take effect, before that thread lets
+//!   go of its share of the check's handle (only if this process ended
+//!   first could the entry go). The clearing of the check's mark is the one
+//!   call that is never cancelled nor abandoned, and the one wait that is
+//!   not bounded, deliberately (the owner's rule of 1st December 2026: a
+//!   check that waits is slow, a check that deletes is wrong): the walk's
+//!   thread cancels a call, or abandons it, only while the call's gate is
+//!   open (`windows_info::Gate`), and the call closes it the moment the
+//!   mark has answered, before it asks the system anything else. The opens
+//!   that only examine (attributes alone, sharing everything) conflict with
+//!   no handle and break no oplock that they could wait for (measured: they
+//!   never wait), and the queries and listings break none.
 //!
 //! # Unsafe code
 //!
@@ -362,7 +390,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use super::backend::{Backend, Identity, Meta};
-use super::windows_info::{self as info, Deleting, Examined, Failure, Semantics, Waited, Waiter};
+use super::windows_info::{
+    self as info, Checking, Deleting, Examined, Failure, Gate, Marked, Marking, Semantics, Waited,
+    Waiter,
+};
 use crate::is_junk::FileKind;
 
 /// The backend that works through open directory handles on Windows.
@@ -536,15 +567,40 @@ fn streams(handle: BorrowedHandle<'_>) -> io::Result<bool> {
 /// to abandon a call.
 static WAITER: Mutex<Option<Waiter<Result<(), Failure>>>> = Mutex::new(None);
 
+/// The thread that makes the check's marks for deletion and clears them
+/// (see `windows_info::marked_then_cleared`): started at the first, kept for
+/// the life of the process, replaced only after it had to abandon a mark. A
+/// thread of its own, apart from [`WAITER`], because its calls answer what
+/// the mark came to ([`Marked`]), where a disposition answers its own
+/// outcome; the walk makes one call at a time on either.
+static MARKER: Mutex<Option<Waiter<Marked>>> = Mutex::new(None);
+
+/// Cancels the call that the waiter's thread `thread` is waiting in
+/// (`CancelSynchronousIo`; see `windows_info::Waiter`).
+fn cancel(thread: &thread::JoinHandle<()>) {
+    system::cancel_synchronous_io(thread.as_handle());
+}
+
+/// Whether the object that `handle` holds is marked for deletion
+/// (`FileStandardInfo`; see `windows_info::delete_pending`).
+fn pending_of(handle: BorrowedHandle<'_>) -> io::Result<bool> {
+    info::delete_pending(
+        &system::query(handle, info::FILE_STANDARD_INFO, info::STANDARD_INFO_SIZE)
+            .map_err(Failure::into_error)?,
+    )
+}
+
 /// The object of a deletion, or of the check's mark, held by the handle that
 /// examined it, as the decisions of `windows_info` see it (see
-/// [`Deleting`]).
+/// [`Deleting`] and [`Checking`]).
 ///
 /// The handle is shared with the waiter's thread for each call: should a
 /// call be abandoned (see `windows_info::Waited`), the thread keeps its
-/// share of the handle until the system answers, and the handle closes only
-/// then, so that no call is ever left with a handle that has been closed
-/// (or whose number has been given to another object).
+/// share of the handle until the system answers (and, for the check's
+/// mark, until the mark is cleared), and the handle closes only then, so
+/// that no call is ever left with a handle that has been closed (or whose
+/// number has been given to another object), and the check's handle never
+/// closes on a marked entry.
 struct Held(Arc<OwnedHandle>);
 
 impl Held {
@@ -562,27 +618,58 @@ impl Held {
 impl Deleting for Held {
     fn set(&self, class: i32, value: u32) -> io::Result<Waited<Result<(), Failure>>> {
         let handle = Arc::clone(&self.0);
+        // A disposition never closes its gate: it is cancelled, and
+        // abandoned, as the limits say.
         info::with_waiter(
             &WAITER,
             Box::new(move || system::set_information(handle.as_handle(), class, value)),
             info::LIMITS,
-            |thread| system::cancel_synchronous_io(thread.as_handle()),
+            &Gate::default(),
+            cancel,
         )
     }
 
     fn pending(&self) -> io::Result<bool> {
-        info::delete_pending(
-            &system::query(
-                self.handle(),
-                info::FILE_STANDARD_INFO,
-                info::STANDARD_INFO_SIZE,
-            )
-            .map_err(Failure::into_error)?,
+        pending_of(self.handle())
+    }
+}
+
+impl Checking for Held {
+    fn mark(&self, class: i32) -> io::Result<Waited<Marked>> {
+        // The gate is shared with the call, which closes it the moment the
+        // mark has answered; the call's share of the handle (in `Marks`) is
+        // let go of only once the mark is cleared, wherever the walk is by
+        // then (see `windows_info::marked_then_cleared`).
+        let gate = Arc::new(Gate::default());
+        let closing = Arc::clone(&gate);
+        let entry = Marks(Arc::clone(&self.0));
+        info::with_waiter(
+            &MARKER,
+            Box::new(move || info::marked_then_cleared(&entry, class, &closing, thread::sleep)),
+            info::LIMITS,
+            &gate,
+            cancel,
         )
     }
 
     fn attributes(&self) -> io::Result<u32> {
         Ok(kind_of(self.handle())?.1)
+    }
+}
+
+/// The object of the check's mark as `windows_info::marked_then_cleared`
+/// sees it on the waiter's thread: a share of the check's handle, which
+/// the call holds until it has cleared the mark, so that the handle never
+/// closes while the entry is marked.
+struct Marks(Arc<OwnedHandle>);
+
+impl Marking for Marks {
+    fn set(&self, class: i32, value: u32) -> Result<(), Failure> {
+        system::set_information(self.0.as_handle(), class, value)
+    }
+
+    fn pending(&self) -> io::Result<bool> {
+        pending_of(self.0.as_handle())
     }
 }
 
@@ -781,7 +868,11 @@ impl Backend for WindowsBackend {
             Ok(opened) => Held::new(opened),
             Err(failed) => return info::deletion_check(failed),
         };
-        // The mark for deletion, and its clearing, through that handle.
+        // The mark for deletion, and its clearing, through that handle, on
+        // the waiter's thread: whatever this returns, the entry is unmarked
+        // by then, or the mark was abandoned and its thread holds a share of
+        // the handle until it has cleared it. So the handle closes here only
+        // on an entry that is not marked, on every path.
         info::marked_and_unmarked(&held)?;
         drop(held);
         // On a volume without POSIX deletion, a file that another program
@@ -945,11 +1036,11 @@ mod tests {
         by_path(path, access, info::SHARE_ALL).expect("held by another program")
     }
 
-    /// The check marks an entry for deletion and unmarks it at once: the
-    /// entry stays, unmarked, whether a file, an empty folder or a folder
-    /// with entries (whose mark the system refuses, which foretells
-    /// nothing); a read-only file is refused as such, by its attributes,
-    /// read through the check's own handle.
+    /// The check marks an entry for deletion and clears the mark again, on
+    /// the thread kept for the marks: the entry stays, unmarked, whether a
+    /// file, an empty folder or a folder with entries (whose mark the system
+    /// refuses, which foretells nothing); a read-only file is refused as
+    /// such, by its attributes, read through the check's own handle.
     #[test]
     fn the_check_marks_and_unmarks() {
         let guard = tempfile::tempdir().expect("a temporary directory");
@@ -974,6 +1065,7 @@ mod tests {
             // Not left marked: another program may open it for deletion.
             drop(holder(&root.join(name), info::DELETE));
         }
+        assert!(MARKER.lock().expect("the marker").is_some(), "kept");
         let refused = WindowsBackend
             .check_deletable(&dir, OsStr::new("ro.temp"))
             .expect_err("read-only");

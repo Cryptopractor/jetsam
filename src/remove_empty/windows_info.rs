@@ -68,7 +68,7 @@ use std::time::{Duration, Instant};
 
 use super::backend::{
     DENIED, IN_USE, Identity, LINGERING, LOADED, MOVED, Meta, READ_ONLY, Refusal, SHARE_DENIED,
-    UNANSWERED, UNCLEARED, WAITED, WRITE_PROTECTED, being_deleted, refusal, refused,
+    UNANSWERED, WAITED, WRITE_PROTECTED, being_deleted, refusal, refused,
 };
 use crate::is_junk::{FileKind, windows_kind};
 
@@ -319,6 +319,24 @@ pub(crate) const HELD_OPEN_RETRIES: usize = 5;
 /// attempt (see [`retrying`]): with [`HELD_OPEN_RETRIES`], about 100
 /// milliseconds in all.
 pub(crate) const HELD_OPEN_PAUSE: Duration = Duration::from_millis(20);
+
+// --- Clearing the check's mark ----------------------------------------------------
+
+/// How many further attempts to clear the check's mark for deletion are made
+/// [`CLEAR_PAUSE`] apart, once a clearing has failed while the entry stayed
+/// marked (or while whether it did could not be read), before the attempts
+/// slow to one every [`CLEAR_INTERVAL`] (see [`until_unmarked`]).
+pub(crate) const CLEAR_RETRIES: usize = 5;
+/// The pause before each of the first [`CLEAR_RETRIES`] further attempts to
+/// clear the check's mark: short, since a clearing that fails at all has
+/// met something transient (a network share reconnecting, say).
+pub(crate) const CLEAR_PAUSE: Duration = Duration::from_millis(20);
+/// The pause before every further attempt to clear the check's mark after
+/// those: a modest interval, kept for as long as the mark stays, since the
+/// check never lets go of an entry that is marked (the owner's rule of 1st
+/// December 2026: a check that waits is slow, a check that deletes is
+/// wrong).
+pub(crate) const CLEAR_INTERVAL: Duration = Duration::from_secs(1);
 
 // --- Error codes (winerror.h) and statuses (ntstatus.h) -------------------------
 
@@ -1109,7 +1127,9 @@ pub(crate) struct Limits {
 /// another program's opportunistic lock is waited for about a tenth of a
 /// second, then cancelled every hundredth of a second until it returns, and
 /// abandoned only if a whole second of that does not end it (a wait that
-/// the system cannot cancel, which no file system at hand has shown).
+/// the system cannot cancel, which no file system at hand has shown). They
+/// bound a call only while its [`Gate`] is open: the clearing of the
+/// check's mark, which closes it, is bound by none of them.
 pub(crate) const LIMITS: Limits = Limits {
     wait: Duration::from_millis(100),
     pause: Duration::from_millis(10),
@@ -1130,6 +1150,51 @@ pub(crate) enum Waited<T> {
 
 /// One call, made on a [`Waiter`]'s thread.
 pub(crate) type Job<T> = Box<dyn FnOnce() -> T + Send>;
+
+/// Whether the call that a [`Waiter`] makes may still be cancelled, or
+/// abandoned: open from the start, until the call itself closes it, on the
+/// waiter's thread, the moment it reaches a part that must never be stopped
+/// (the clearing of the check's mark for deletion, once the mark has
+/// answered; see [`marked_then_cleared`]). The dispositions of a removal
+/// never close theirs.
+///
+/// Why a lock, and not a flag: `CancelSynchronousIo` cancels whatever
+/// synchronous call the waiter's thread is in at that moment. The walk's
+/// thread cancels only while it holds the gate open (see [`Gate::while_open`]),
+/// and the call closes it only by taking the same lock, so every
+/// cancellation has been made, and has returned, before the call can go on
+/// to its next system call; and once the gate is closed none is made again.
+/// `CancelSynchronousIo` acts on the calls under way when it is made, and on
+/// none made afterwards, so no cancellation can ever reach a call made after
+/// the gate has closed. The abandonment of a call is decided under the same
+/// lock: a call whose gate has closed is waited for until it answers.
+#[derive(Debug, Default)]
+pub(crate) struct Gate {
+    /// Whether the call has closed the gate.
+    closed: Mutex<bool>,
+}
+
+impl Gate {
+    /// Closes the gate: from now on the call is neither cancelled nor
+    /// abandoned, and the walk's thread waits for its answer for as long as
+    /// it takes. Waits for a cancellation under way (which the walk's thread
+    /// makes holding the gate open) to have been made, and returned.
+    pub(crate) fn close(&self) {
+        *self.closed.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    }
+
+    /// Runs `action` if the gate is open, holding it open until `action`
+    /// has returned, so that the call cannot close it meanwhile; whether it
+    /// was open.
+    fn while_open(&self, action: impl FnOnce()) -> bool {
+        let closed = self.closed.lock().unwrap_or_else(PoisonError::into_inner);
+        if *closed {
+            return false;
+        }
+        action();
+        true
+    }
+}
 
 /// A thread that makes, one at a time, the calls that may wait on another
 /// program, so that the walk's own thread never waits on one for more than
@@ -1154,12 +1219,18 @@ pub(crate) type Job<T> = Box<dyn FnOnce() -> T + Send>;
 /// walk's thread stops cancelling as soon as it has the answer, and sends
 /// the next call only after that, no cancellation can ever reach a later
 /// call. What a cancelled call did is then read from the system, never
-/// assumed (see [`settled`]).
+/// assumed (see [`settled`], and [`marked_then_cleared`]).
+///
+/// A call may close its [`Gate`]: from then on it is never cancelled nor
+/// abandoned, and its answer is waited for for as long as it takes (the
+/// clearing of the check's mark, which must never be stopped while the
+/// entry is marked; the owner's rule of 1st December 2026).
 ///
 /// The thread lives until the waiter is dropped (the walk keeps one for the
-/// whole process; see `windows.rs`); a waiter whose call it had to abandon
-/// is dropped at once, so that its thread, once the call returns, finds
-/// nobody to answer and ends, dropping the answer.
+/// dispositions and one for the check's marks, for the whole process; see
+/// `windows.rs`); a waiter whose call it had to abandon is dropped at once,
+/// so that its thread, once the call returns, finds nobody to answer and
+/// ends, dropping the answer.
 pub(crate) struct Waiter<T> {
     /// Where the calls are sent to the thread.
     jobs: mpsc::Sender<Job<T>>,
@@ -1195,7 +1266,10 @@ impl<T: Send + 'static> Waiter<T> {
     /// Makes the call `job` on the waiter's thread and waits for its answer:
     /// for `limits.wait`, then, calling `cancel` with the thread before each
     /// further pause of `limits.pause`, until it answers or `limits.give_up`
-    /// has passed since the first cancellation, when it is abandoned.
+    /// has passed since the first cancellation, when it is abandoned; but
+    /// only while `gate` is open (see [`Gate`]). Once the call has closed
+    /// its gate, it is neither cancelled nor abandoned again, and its answer
+    /// is waited for until it comes, without bound.
     ///
     /// `cancel` is `CancelSynchronousIo` on Windows; the tests pass their
     /// own, which stands for a wait that ends, or one that never does. A
@@ -1205,6 +1279,7 @@ impl<T: Send + 'static> Waiter<T> {
         &self,
         job: Job<T>,
         limits: Limits,
+        gate: &Gate,
         mut cancel: impl FnMut(&thread::JoinHandle<()>),
     ) -> Waited<T> {
         if self.jobs.send(job).is_err() {
@@ -1218,26 +1293,44 @@ impl<T: Send + 'static> Waiter<T> {
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Waited::Abandoned,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
-            if cancelling.get_or_insert_with(Instant::now).elapsed() >= limits.give_up {
+            let giving_up = cancelling.get_or_insert_with(Instant::now).elapsed() >= limits.give_up;
+            // The gate is held open while the call is cancelled, or while
+            // it is decided to abandon it: a call that has closed its gate
+            // is neither, and is waited for until it answers (a thread that
+            // has died answers nothing, and is abandoned).
+            let open = gate.while_open(|| {
+                if !giving_up {
+                    cancel(&self.thread);
+                }
+            });
+            if !open {
+                return self
+                    .answers
+                    .recv()
+                    .map_or(Waited::Abandoned, Waited::Answered);
+            }
+            if giving_up {
                 return Waited::Abandoned;
             }
-            cancel(&self.thread);
             patience = limits.pause;
         }
     }
 }
 
 /// Makes the call `job` through the waiter kept in `slot`, starting one if
-/// there is none (see [`Waiter::run`] for `limits` and `cancel`). A waiter
-/// that abandons its call is dropped, never used again: its thread may be
-/// stuck in that call for as long as the system pleases.
+/// there is none (see [`Waiter::run`] for `limits`, `gate` and `cancel`). A
+/// waiter that abandons its call is dropped, never used again: its thread
+/// may be stuck in that call for as long as the system pleases.
 ///
-/// The slot is held for the whole call, so that two removals running at
-/// once in two threads of one process take turns.
+/// The slot is held for the whole call (the clearing of the check's mark
+/// included, for as long as it takes), so that two removals running at
+/// once in two threads of one process take turns, and no other call's
+/// cancellation can reach the waiter's thread meanwhile.
 pub(crate) fn with_waiter<T: Send + 'static>(
     slot: &Mutex<Option<Waiter<T>>>,
     job: Job<T>,
     limits: Limits,
+    gate: &Gate,
     cancel: impl FnMut(&thread::JoinHandle<()>),
 ) -> io::Result<Waited<T>> {
     let mut kept = slot.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1245,7 +1338,7 @@ pub(crate) fn with_waiter<T: Send + 'static>(
         Some(serving) => serving,
         None => Waiter::start()?,
     };
-    let outcome = serving.run(job, limits, cancel);
+    let outcome = serving.run(job, limits, gate, cancel);
     if matches!(outcome, Waited::Answered(_)) {
         *kept = Some(serving);
     }
@@ -1279,9 +1372,134 @@ pub(crate) trait Deleting {
     /// Whether the object is going now (`FileStandardInfo`; see
     /// [`delete_pending`]).
     fn pending(&self) -> io::Result<bool>;
+}
+
+/// The object of the check, held open by the check's handle (which shares
+/// no deletion), as [`marked_and_unmarked`] needs it: the backend's own
+/// (`windows.rs`), and the tests', which stand for answers that no file
+/// system at hand gives, and for calls that answer late.
+pub(crate) trait Checking {
+    /// Marks the object for deletion through the information class `class`
+    /// and clears the mark again, on a [`Waiter`]'s thread, as
+    /// [`marked_then_cleared`] does: while the mark has not answered, its
+    /// gate is open (the mark is cancelled after [`LIMITS`], and abandoned
+    /// after a second of cancelling); from its answer on, the gate is
+    /// closed, and the clearing is neither cancelled nor abandoned, and is
+    /// waited for for as long as it takes. The waiter's thread holds a share
+    /// of the check's handle until the mark is cleared, so that the handle
+    /// never closes while the object is marked, even after an abandonment.
+    /// What the mark came to, or its abandonment; fails only if no thread
+    /// could be started to make it.
+    fn mark(&self, class: i32) -> io::Result<Waited<Marked>>;
 
     /// The attributes of the object (`FileAttributeTagInfo`).
     fn attributes(&self) -> io::Result<u32>;
+}
+
+/// The object of the check's mark as [`marked_then_cleared`] sees it, on
+/// the waiter's thread: every call is made at once, on that very thread
+/// (the thread that a cancellation reaches, while the call's [`Gate`] is
+/// open). The backend's own (`windows.rs`) holds a share of the check's
+/// handle; the tests' stand for answers that no file system at hand gives.
+pub(crate) trait Marking {
+    /// Sets the information class `class` of the object to the 32-bit
+    /// `value` (`NtSetInformationFile`), on this thread.
+    fn set(&self, class: i32, value: u32) -> Result<(), Failure>;
+
+    /// Whether the object is marked for deletion now (`FileStandardInfo`;
+    /// see [`delete_pending`]), on this thread.
+    fn pending(&self) -> io::Result<bool>;
+}
+
+/// What the check's mark came to, as its thread reports it once the mark
+/// has answered and, wherever the mark may have taken effect, once the mark
+/// has been cleared (see [`marked_then_cleared`]).
+#[derive(Debug)]
+pub(crate) enum Marked {
+    /// The mark took effect (the call succeeded, or its cancellation came
+    /// too late), and has been cleared: the system lets the object go.
+    Cleared,
+    /// The mark was cancelled before it took effect (the system says that
+    /// the object is not marked): another program keeps an opportunistic
+    /// lock that the deletion would wait on, and did not let go of it
+    /// ([`WAITED`]). Nothing was set, and nothing was cleared.
+    Waited,
+    /// The mark was cancelled, and whether it had taken effect could not be
+    /// read: the error of that reading. It has been cleared all the same.
+    Unread(io::Error),
+    /// The system refused the mark, which never took effect: its failure.
+    Refused(Failure),
+}
+
+/// The check's mark and its clearing, made one after the other on the
+/// waiter's thread, through the object `entry` (the owner's rule of 1st
+/// December 2026; the defect it ends: a clearing cancelled, or abandoned,
+/// left the check's handle to close on a marked entry, which deleted it).
+///
+/// 1. The mark: `class` set to `FILE_DISPOSITION_DELETE` (the classic
+///    class's `BOOLEAN` true is the same 1), while `gate` is open, so that
+///    the walk's thread may cancel it after [`LIMITS`].
+/// 2. The gate is closed the moment the mark has answered, whatever it
+///    answered, before anything else is asked of the system: from then on
+///    nothing on this thread is cancelled, and the call is never abandoned.
+/// 3. What the mark did: success is a mark that took effect; a cancellation
+///    is judged by what the system says of the object (marked: it took
+///    effect, the cancellation came too late; not marked: [`Marked::Waited`];
+///    unreadable: [`Marked::Unread`], and cleared all the same, since the
+///    mark may stay); any other failure is a refusal, and nothing was set.
+/// 4. Wherever the mark may have taken effect, it is cleared, for as long as
+///    that takes, by [`until_unmarked`], before this returns: the caller's
+///    share of the check's handle, and this thread's, are let go of only
+///    then, so the handle never closes while the object is marked.
+///
+/// `pause` is the thread's sleep (see [`until_unmarked`]); nothing here
+/// panics, so the thread never lets go of its share of the handle (which
+/// closes on an unwinding) before the mark is cleared.
+pub(crate) fn marked_then_cleared(
+    entry: &impl Marking,
+    class: i32,
+    gate: &Gate,
+    pause: impl FnMut(Duration),
+) -> Marked {
+    let answer = entry.set(class, FILE_DISPOSITION_DELETE);
+    gate.close();
+    let marked = match answer {
+        Ok(()) => Marked::Cleared,
+        Err(failure) if failure.status == Some(STATUS_CANCELLED) => match entry.pending() {
+            Ok(true) => Marked::Cleared,
+            Ok(false) => return Marked::Waited,
+            Err(error) => Marked::Unread(error),
+        },
+        Err(failure) => return Marked::Refused(failure),
+    };
+    until_unmarked(entry, class, pause);
+    marked
+}
+
+/// Clears the mark for deletion that `class` set on the object of `entry`,
+/// on this thread, until the system says that it is cleared: a clearing
+/// that succeeds, or a look (`FileStandardInfo`) that finds the object
+/// unmarked. Nothing else ends it, by design: a clearing that fails (a
+/// failure of any kind, a cancellation that something else made included)
+/// while the object stays marked, or while whether it does cannot be read,
+/// is tried again, [`CLEAR_RETRIES`] times [`CLEAR_PAUSE`] apart, then
+/// every [`CLEAR_INTERVAL`], for as long as it takes; `pause` waits each
+/// pause (the thread's sleep; the tests pass their own, which does not
+/// sleep). The clearing is the same class with no flag
+/// (`FILE_DISPOSITION_DO_NOT_DELETE`, the same 0 as the classic class's
+/// `BOOLEAN` false), as the class that set the mark clears it.
+pub(crate) fn until_unmarked(entry: &impl Marking, class: i32, mut pause: impl FnMut(Duration)) {
+    let mut failed: usize = 0;
+    while entry.set(class, FILE_DISPOSITION_DO_NOT_DELETE).is_err()
+        && !matches!(entry.pending(), Ok(false))
+    {
+        failed = failed.saturating_add(1);
+        pause(if failed <= CLEAR_RETRIES {
+            CLEAR_PAUSE
+        } else {
+            CLEAR_INTERVAL
+        });
+    }
 }
 
 /// Sets the class `class` of the object of `deletion` to `value`, and
@@ -1351,24 +1569,30 @@ pub(crate) fn dispose(deletion: &impl Deleting, classic: bool) -> io::Result<Sem
     Ok(Semantics::Classic)
 }
 
-/// Learns, in the check, whether the system will let the object of
-/// `deletion` go, by marking it for deletion and unmarking it at once,
-/// through the check's own handle, which shares no deletion (finding RW-3 of
-/// the final review; the owner's decision of 1st December 2026).
+/// Learns, in the check, whether the system will let the object of `check`
+/// go, by marking it for deletion and clearing the mark again, through the
+/// check's own handle, which shares no deletion (finding RW-3 of the final
+/// review; the owner's decisions of 1st December 2026).
 ///
 /// The mark is the classic one, without POSIX semantics:
 /// `FileDispositionInformationEx` with `FILE_DISPOSITION_DELETE`, or, where
 /// the file system does not know that class, `FileDispositionInformation`;
-/// the unmark is the same class with no flag (`FILE_DISPOSITION_DO_NOT_DELETE`,
-/// or the `BOOLEAN` false). Between the two, the object is marked for an
-/// instant, so that another program opening it then is told that it is
-/// being deleted; only if this process were killed in that very instant
-/// would the object go, when its last handle closed, and it is a junk entry
-/// that the check has already judged.
+/// the clearing is the same class with no flag
+/// (`FILE_DISPOSITION_DO_NOT_DELETE`, or the `BOOLEAN` false). Both are made
+/// on a waiter's thread, one after the other (see [`Checking::mark`] and
+/// [`marked_then_cleared`]): the mark may be cancelled, but once it has
+/// answered, its clearing is never cancelled nor abandoned, and is waited
+/// for for as long as it takes, retried while it fails and the object stays
+/// marked (see [`until_unmarked`]). The check's handle closes only once the
+/// object is unmarked. Meanwhile the object is marked, so that another
+/// program opening it then is told that it is being deleted; only if this
+/// process were killed (or ended) while the object is marked would it go,
+/// when its last handle closed, and it is a junk entry that the check has
+/// already judged.
 ///
-/// What the mark answers:
+/// What the mark came to:
 ///
-/// - accepted: the object can go; it is unmarked (see [`unmarked`]);
+/// - accepted (and cleared): the object can go;
 /// - `STATUS_CANNOT_DELETE`: a read-only object ([`READ_ONLY`], read from
 ///   its `attributes`, which the walk saw already unless it was made
 ///   read-only since), or a mapped image, which no one may delete while a
@@ -1376,47 +1600,37 @@ pub(crate) fn dispose(deletion: &impl Deleting, classic: bool) -> io::Result<Sem
 ///   both predicted refusals, where before the refusal surfaced only in the
 ///   removal, part-way;
 /// - cancelled and not marked: another program keeps an opportunistic lock
-///   that the deletion would have to break ([`WAITED`], see [`settled`]),
-///   or a wait that could not be cancelled ([`UNANSWERED`]);
+///   that the deletion would have to break ([`WAITED`]); cancelled and
+///   unreadable: the error of the reading (the mark has been cleared all the
+///   same);
+/// - abandoned, its wait not ended by a second of cancelling (none has been
+///   seen): [`UNANSWERED`]. The mark may yet take effect when the system
+///   answers it; the waiter's thread, which holds a share of the check's
+///   handle, then clears it before that share is let go of, so the handle
+///   never closes on a marked entry while this process lives;
 /// - anything else, as the open's failure would be read (see
 ///   [`deletion_check`]): a folder that is not empty, an entry that has
 ///   gone, and every failure that foretells nothing, are no refusals.
-pub(crate) fn marked_and_unmarked(deletion: &impl Deleting) -> io::Result<()> {
-    let mut class = FILE_DISPOSITION_INFORMATION_EX;
-    let mut marked = settled(deletion, class, FILE_DISPOSITION_DELETE)?;
-    if matches!(marked, Err(failure) if failure.unsupported()) {
-        class = FILE_DISPOSITION_INFORMATION;
-        marked = settled(deletion, class, 1)?;
+pub(crate) fn marked_and_unmarked(check: &impl Checking) -> io::Result<()> {
+    let mut marked = check.mark(FILE_DISPOSITION_INFORMATION_EX)?;
+    if matches!(&marked, Waited::Answered(Marked::Refused(failure)) if failure.unsupported()) {
+        marked = check.mark(FILE_DISPOSITION_INFORMATION)?;
     }
     match marked {
-        Ok(()) => unmarked(deletion, class),
-        Err(failure) if failure.status == Some(STATUS_CANNOT_DELETE) => {
-            Err(if deletion.attributes()? & FILE_ATTRIBUTE_READONLY == 0 {
+        Waited::Answered(Marked::Cleared) => Ok(()),
+        Waited::Answered(Marked::Waited) => Err(refused(io::ErrorKind::ResourceBusy, WAITED)),
+        Waited::Answered(Marked::Unread(error)) => Err(error),
+        Waited::Answered(Marked::Refused(failure))
+            if failure.status == Some(STATUS_CANNOT_DELETE) =>
+        {
+            Err(if check.attributes()? & FILE_ATTRIBUTE_READONLY == 0 {
                 refused(io::ErrorKind::ExecutableFileBusy, LOADED)
             } else {
                 refused(io::ErrorKind::PermissionDenied, READ_ONLY)
             })
         }
-        Err(failure) => deletion_check(failure.into_error()),
-    }
-}
-
-/// Clears the mark for deletion that [`marked_and_unmarked`] set through
-/// the class `class`: with no flag (the same 0 for both classes), through a
-/// waiter like any disposition. A clearing that does not answer at once is
-/// judged by what the system says of the object: no longer marked, it was
-/// cleared; still marked, or abandoned, the error [`UNCLEARED`] stops the
-/// check, and the junk entry goes when its last handle closes.
-fn unmarked(deletion: &impl Deleting, class: i32) -> io::Result<()> {
-    let cleared = match deletion.set(class, FILE_DISPOSITION_DO_NOT_DELETE)? {
-        Waited::Answered(Ok(())) => true,
-        Waited::Answered(Err(_)) => !deletion.pending()?,
-        Waited::Abandoned => false,
-    };
-    if cleared {
-        Ok(())
-    } else {
-        Err(refused(io::ErrorKind::Other, UNCLEARED))
+        Waited::Answered(Marked::Refused(failure)) => deletion_check(failure.into_error()),
+        Waited::Abandoned => Err(refused(io::ErrorKind::TimedOut, UNANSWERED)),
     }
 }
 
@@ -1642,6 +1856,8 @@ mod tests {
     //! that no file system at hand can be made to give.
 
     use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, MutexGuard};
 
     use super::*;
 
@@ -1732,7 +1948,7 @@ mod tests {
     /// A deletion staged by hand, as no file system at hand answers: each
     /// call of `set` takes the next of its answers and records what it was
     /// asked; `pending` says what the system would say of the mark (`None`:
-    /// it cannot be read), and `attributes` what attributes it has.
+    /// it cannot be read).
     struct Staged {
         /// The answers still to give, in order.
         answers: RefCell<Vec<Answer>>,
@@ -1740,31 +1956,22 @@ mod tests {
         asked: RefCell<Vec<(i32, u32)>>,
         /// Whether the entry is marked, or `None` if that cannot be read.
         marked: Option<bool>,
-        /// Its attributes.
-        attributes: u32,
     }
 
     impl Staged {
         /// A deletion whose calls answer `answers`, in order, marked if
-        /// asked, with no attribute.
+        /// asked.
         fn new(answers: Vec<Answer>) -> Self {
             Self {
                 answers: RefCell::new(answers),
                 asked: RefCell::default(),
                 marked: Some(true),
-                attributes: 0,
             }
         }
 
         /// The same, marked as `marked` says (or unreadable).
         fn marked(mut self, marked: Option<bool>) -> Self {
             self.marked = marked;
-            self
-        }
-
-        /// The same, with the attributes `attributes`.
-        fn attributes(mut self, attributes: u32) -> Self {
-            self.attributes = attributes;
             self
         }
 
@@ -1788,9 +1995,130 @@ mod tests {
         fn pending(&self) -> io::Result<bool> {
             self.marked.ok_or_else(|| io::Error::from_raw_os_error(6))
         }
+    }
+
+    /// What a staged mark of the check ([`Checking::mark`]) answers.
+    enum MarkAnswer {
+        /// What the mark came to, on its thread.
+        Came(Marked),
+        /// The mark was abandoned to its thread.
+        Abandoned,
+        /// No thread could be started to make it.
+        NoThread,
+    }
+
+    /// A check staged by hand: each mark takes the next of its answers and
+    /// records the class it was asked through; `attributes` says what
+    /// attributes the entry has.
+    struct StagedCheck {
+        /// The answers still to give, in order.
+        answers: RefCell<Vec<MarkAnswer>>,
+        /// The class of each mark asked for.
+        asked: RefCell<Vec<i32>>,
+        /// The entry's attributes.
+        attributes: u32,
+    }
+
+    impl StagedCheck {
+        /// A check whose marks answer `answers`, in order, of an entry
+        /// without attributes.
+        fn new(answers: Vec<MarkAnswer>) -> Self {
+            Self {
+                answers: RefCell::new(answers),
+                asked: RefCell::default(),
+                attributes: 0,
+            }
+        }
+
+        /// The same, with the attributes `attributes`.
+        fn attributes(mut self, attributes: u32) -> Self {
+            self.attributes = attributes;
+            self
+        }
+    }
+
+    impl Checking for StagedCheck {
+        fn mark(&self, class: i32) -> io::Result<Waited<Marked>> {
+            self.asked.borrow_mut().push(class);
+            match self.answers.borrow_mut().remove(0) {
+                MarkAnswer::Came(marked) => Ok(Waited::Answered(marked)),
+                MarkAnswer::Abandoned => Ok(Waited::Abandoned),
+                MarkAnswer::NoThread => Err(io::Error::other("no thread")),
+            }
+        }
 
         fn attributes(&self) -> io::Result<u32> {
             Ok(self.attributes)
+        }
+    }
+
+    /// One call of a [`StagedMarks`]: the class and the value of a `set`
+    /// (`None` for a `pending`), and whether the call's gate was open then.
+    type StagedCall = (Option<(i32, u32)>, bool);
+
+    /// The object of a mark staged by hand, as the mark's own thread sees it
+    /// ([`Marking`]): each call of `set` takes the next of its answers, and
+    /// each call of `pending` the next of its own (`None`: unreadable);
+    /// every call records, with what it asked, whether the call's gate was
+    /// open at that moment. The gate is the staged object's own, which the
+    /// test hands to [`marked_then_cleared`].
+    struct StagedMarks {
+        /// The answers of `set` still to give, in order.
+        sets: RefCell<Vec<Result<(), Failure>>>,
+        /// The answers of `pending` still to give, in order.
+        pendings: RefCell<Vec<Option<bool>>>,
+        /// Every call, in order.
+        calls: RefCell<Vec<StagedCall>>,
+        /// The gate of the call.
+        gate: Gate,
+    }
+
+    impl StagedMarks {
+        /// An object whose sets answer `sets` and whose looks answer
+        /// `pendings`, in order.
+        fn new(sets: Vec<Result<(), Failure>>, pendings: Vec<Option<bool>>) -> Self {
+            Self {
+                sets: RefCell::new(sets),
+                pendings: RefCell::new(pendings),
+                calls: RefCell::default(),
+                gate: Gate::default(),
+            }
+        }
+
+        /// Whether the gate is open now.
+        fn open(&self) -> bool {
+            self.gate.while_open(|| ())
+        }
+
+        /// The class and value of every `set` so far, in order.
+        fn asked(&self) -> Vec<(i32, u32)> {
+            self.calls
+                .borrow()
+                .iter()
+                .filter_map(|(set, _)| *set)
+                .collect()
+        }
+
+        /// Whether the gate was open at each call so far, in order.
+        fn gates(&self) -> Vec<bool> {
+            self.calls.borrow().iter().map(|(_, open)| *open).collect()
+        }
+    }
+
+    impl Marking for StagedMarks {
+        fn set(&self, class: i32, value: u32) -> Result<(), Failure> {
+            self.calls
+                .borrow_mut()
+                .push((Some((class, value)), self.open()));
+            self.sets.borrow_mut().remove(0)
+        }
+
+        fn pending(&self) -> io::Result<bool> {
+            self.calls.borrow_mut().push((None, self.open()));
+            self.pendings
+                .borrow_mut()
+                .remove(0)
+                .ok_or_else(|| io::Error::from_raw_os_error(6))
         }
     }
 
@@ -2733,51 +3061,54 @@ mod tests {
         assert_eq!(unanswered.to_string(), UNANSWERED);
     }
 
-    /// The check marks an entry and clears the mark at once, through the
-    /// same class (the extended one, or the classic one where that is
-    /// unknown), and foresees from the mark what the deletion would meet: a
-    /// mapped image, a read-only entry (by its attributes), an oplock that
-    /// is not let go, a wait that cannot be cancelled, a denial; a folder
-    /// that is not empty, or an entry that has gone, foretells nothing. A
-    /// mark that cannot be cleared stops the check, unless the system says
-    /// that it is cleared after all.
+    /// The check marks an entry and clears the mark (the extended class, or
+    /// the classic one where that is unknown), and foresees from what the
+    /// mark came to what the deletion would meet: a mapped image, a
+    /// read-only entry (by its attributes), an oplock that is not let go, a
+    /// wait that cannot be cancelled, a denial; a folder that is not empty,
+    /// or an entry that has gone, foretells nothing. A cancelled mark whose
+    /// state could not be read is the error of that reading. There is no
+    /// mark that could not be cleared any more: its thread clears it for as
+    /// long as that takes (see the tests below).
     #[test]
     fn marks_are_cleared_and_their_refusals_foreseen() {
-        let plain = Staged::new(vec![Answer::Done, Answer::Done]);
+        let plain = StagedCheck::new(vec![MarkAnswer::Came(Marked::Cleared)]);
         marked_and_unmarked(&plain).expect("marked and cleared");
-        assert_eq!(plain.asked(), [(64, 1), (64, 0)]);
+        assert_eq!(*plain.asked.borrow(), [64]);
 
-        let older = Staged::new(vec![
-            Answer::Failed(failure(ERROR_INVALID_PARAMETER)),
-            Answer::Done,
-            Answer::Done,
+        let unknown = Marked::Refused(failure(ERROR_INVALID_PARAMETER));
+        let older = StagedCheck::new(vec![
+            MarkAnswer::Came(unknown),
+            MarkAnswer::Came(Marked::Cleared),
         ]);
         marked_and_unmarked(&older).expect("marked and cleared classically");
-        assert_eq!(older.asked(), [(64, 1), (13, 1), (13, 0)]);
+        assert_eq!(*older.asked.borrow(), [64, 13]);
 
         let image = Failure::native(STATUS_CANNOT_DELETE.cast_signed(), 5);
-        let loaded = Staged::new(vec![Answer::Failed(image)]);
+        let loaded = StagedCheck::new(vec![MarkAnswer::Came(Marked::Refused(image))]);
         let refused = marked_and_unmarked(&loaded).expect_err("loaded");
         assert_eq!(refused.kind(), io::ErrorKind::ExecutableFileBusy);
         assert_eq!(refused.to_string(), LOADED);
-        let read_only =
-            Staged::new(vec![Answer::Failed(image)]).attributes(FILE_ATTRIBUTE_READONLY);
+        let read_only = StagedCheck::new(vec![MarkAnswer::Came(Marked::Refused(image))])
+            .attributes(FILE_ATTRIBUTE_READONLY);
         let refused = marked_and_unmarked(&read_only).expect_err("read-only");
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(refused.to_string(), READ_ONLY);
 
-        let cancelled = Answer::Failed(Failure::native(STATUS_CANCELLED.cast_signed(), 995));
-        let held = Staged::new(vec![cancelled]).marked(Some(false));
-        assert_eq!(
-            marked_and_unmarked(&held).expect_err("held").to_string(),
-            WAITED
-        );
-        let stuck = Staged::new(vec![Answer::Abandoned]);
-        assert_eq!(
-            marked_and_unmarked(&stuck).expect_err("stuck").to_string(),
-            UNANSWERED
-        );
-        let denied = Staged::new(vec![Answer::Failed(failure(5))]);
+        let held = StagedCheck::new(vec![MarkAnswer::Came(Marked::Waited)]);
+        let waited = marked_and_unmarked(&held).expect_err("held");
+        assert_eq!(waited.kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(waited.to_string(), WAITED);
+        let unread = StagedCheck::new(vec![MarkAnswer::Came(Marked::Unread(
+            io::Error::from_raw_os_error(6),
+        ))]);
+        let error = marked_and_unmarked(&unread).expect_err("unread");
+        assert_eq!(error.raw_os_error(), Some(6));
+        let stuck = StagedCheck::new(vec![MarkAnswer::Abandoned]);
+        let unanswered = marked_and_unmarked(&stuck).expect_err("stuck");
+        assert_eq!(unanswered.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(unanswered.to_string(), UNANSWERED);
+        let denied = StagedCheck::new(vec![MarkAnswer::Came(Marked::Refused(failure(5)))]);
         assert_eq!(
             marked_and_unmarked(&denied)
                 .expect_err("denied")
@@ -2789,30 +3120,151 @@ mod tests {
             Failure::native(STATUS_FILE_DELETED.cast_signed(), 5),
             failure(1117),
         ] {
-            let staged = Staged::new(vec![Answer::Failed(nothing)]);
+            let staged = StagedCheck::new(vec![MarkAnswer::Came(Marked::Refused(nothing))]);
             marked_and_unmarked(&staged).expect("nothing foretold");
         }
-        let pending = Staged::new(vec![Answer::Failed(Failure::native(
+        let pending = StagedCheck::new(vec![MarkAnswer::Came(Marked::Refused(Failure::native(
             STATUS_DELETE_PENDING.cast_signed(),
             5,
-        ))]);
+        )))]);
         let refused = marked_and_unmarked(&pending).expect_err("being deleted");
         assert!(refusal(&refused).is_some());
 
-        // The clearing: refused but cleared after all; refused and still
-        // marked; abandoned.
-        let cleared =
-            Staged::new(vec![Answer::Done, Answer::Failed(failure(5))]).marked(Some(false));
-        marked_and_unmarked(&cleared).expect("cleared after all");
-        for staged in [
-            Staged::new(vec![Answer::Done, Answer::Failed(failure(5))]).marked(Some(true)),
-            Staged::new(vec![Answer::Done, Answer::Abandoned]),
-        ] {
-            let kept = marked_and_unmarked(&staged).expect_err("still marked");
-            assert_eq!(kept.to_string(), UNCLEARED);
-        }
-        let no_thread = Staged::new(vec![Answer::Done, Answer::NoThread]);
+        // No thread to make the mark, at the first or the second class:
+        // nothing was marked, and the error stands.
+        let no_thread = StagedCheck::new(vec![MarkAnswer::NoThread]);
         assert!(marked_and_unmarked(&no_thread).is_err());
+        let no_second = StagedCheck::new(vec![
+            MarkAnswer::Came(Marked::Refused(failure(ERROR_NOT_SUPPORTED))),
+            MarkAnswer::NoThread,
+        ]);
+        assert!(marked_and_unmarked(&no_second).is_err());
+    }
+
+    /// On its own thread, the mark is made with its gate open (so that the
+    /// walk may cancel it), and the gate is closed the moment it has
+    /// answered, before anything else is asked: every later call is made
+    /// with the gate closed. A mark that took effect (the call succeeded,
+    /// or its cancellation came too late) is cleared through the class that
+    /// set it; one cancelled before it took effect is neither set nor
+    /// cleared; one cancelled whose state cannot be read is cleared all the
+    /// same, and the error is reported; one refused is never cleared.
+    #[test]
+    fn marks_are_made_then_cleared_on_their_thread() {
+        let cancelled = Failure::native(STATUS_CANCELLED.cast_signed(), 995);
+
+        let plain = StagedMarks::new(vec![Ok(()), Ok(())], vec![]);
+        let marked = marked_then_cleared(&plain, 64, &plain.gate, |_| ());
+        assert!(matches!(marked, Marked::Cleared), "{marked:?}");
+        assert_eq!(plain.asked(), [(64, 1), (64, 0)]);
+        assert_eq!(plain.gates(), [true, false]);
+        assert!(!plain.open(), "closed for good");
+
+        let classic = StagedMarks::new(vec![Ok(()), Ok(())], vec![]);
+        let marked = marked_then_cleared(&classic, 13, &classic.gate, |_| ());
+        assert!(matches!(marked, Marked::Cleared), "{marked:?}");
+        assert_eq!(classic.asked(), [(13, 1), (13, 0)]);
+
+        // Cancelled too late: it took effect, and is cleared.
+        let late = StagedMarks::new(vec![Err(cancelled), Ok(())], vec![Some(true)]);
+        let marked = marked_then_cleared(&late, 64, &late.gate, |_| ());
+        assert!(matches!(marked, Marked::Cleared), "{marked:?}");
+        assert_eq!(late.asked(), [(64, 1), (64, 0)]);
+        assert_eq!(late.gates(), [true, false, false]);
+
+        // Cancelled in time: nothing to clear.
+        let held = StagedMarks::new(vec![Err(cancelled)], vec![Some(false)]);
+        let marked = marked_then_cleared(&held, 64, &held.gate, |_| ());
+        assert!(matches!(marked, Marked::Waited), "{marked:?}");
+        assert_eq!(held.asked(), [(64, 1)]);
+        assert_eq!(held.gates(), [true, false]);
+
+        // Cancelled, and unreadable: cleared all the same.
+        let unread = StagedMarks::new(vec![Err(cancelled), Ok(())], vec![None]);
+        let marked = marked_then_cleared(&unread, 64, &unread.gate, |_| ());
+        assert!(
+            matches!(&marked, Marked::Unread(error) if error.raw_os_error() == Some(6)),
+            "{marked:?}"
+        );
+        assert_eq!(unread.asked(), [(64, 1), (64, 0)]);
+
+        // Refused: never set, never cleared, and the gate closed all the
+        // same.
+        let image = Failure::native(STATUS_CANNOT_DELETE.cast_signed(), 5);
+        let refused = StagedMarks::new(vec![Err(image)], vec![]);
+        let marked = marked_then_cleared(&refused, 64, &refused.gate, |_| ());
+        assert!(
+            matches!(marked, Marked::Refused(failure) if failure == image),
+            "{marked:?}"
+        );
+        assert_eq!(refused.asked(), [(64, 1)]);
+        assert!(!refused.open());
+    }
+
+    /// A clearing that fails while the entry stays marked (or while whether
+    /// it does cannot be read) is tried again, never given up: five times
+    /// 20 milliseconds apart, then every second, until one succeeds or the
+    /// system says that the entry is no longer marked. A failure of any
+    /// kind counts, a cancellation that something else made included.
+    #[test]
+    fn clears_are_retried_until_unmarked() {
+        assert_eq!(CLEAR_RETRIES, 5);
+        assert_eq!(CLEAR_PAUSE, Duration::from_millis(20));
+        assert_eq!(CLEAR_INTERVAL, Duration::from_secs(1));
+        let cancelled = Failure::native(STATUS_CANCELLED.cast_signed(), 995);
+        // Eight failures (a denial, a cancellation, a device not ready),
+        // each with the entry still marked or unreadable, then success.
+        let failures = [
+            failure(5),
+            cancelled,
+            failure(21),
+            failure(5),
+            failure(5),
+            failure(5),
+            cancelled,
+            failure(5),
+        ];
+        let mut sets: Vec<Result<(), Failure>> = failures.iter().copied().map(Err).collect();
+        sets.push(Ok(()));
+        let stubborn = StagedMarks::new(
+            sets,
+            vec![
+                Some(true),
+                None,
+                Some(true),
+                Some(true),
+                None,
+                Some(true),
+                Some(true),
+                Some(true),
+            ],
+        );
+        stubborn.gate.close();
+        let mut paused = Vec::new();
+        until_unmarked(&stubborn, 64, |pause| paused.push(pause));
+        assert_eq!(stubborn.asked(), [(64, 0); 9]);
+        assert_eq!(
+            paused,
+            [
+                CLEAR_PAUSE,
+                CLEAR_PAUSE,
+                CLEAR_PAUSE,
+                CLEAR_PAUSE,
+                CLEAR_PAUSE,
+                CLEAR_INTERVAL,
+                CLEAR_INTERVAL,
+                CLEAR_INTERVAL
+            ]
+        );
+        assert!(
+            stubborn.gates().iter().all(|open| !open),
+            "never cancellable"
+        );
+
+        // A clearing that fails, the entry no longer marked: done.
+        let gone = StagedMarks::new(vec![Err(cancelled)], vec![Some(false)]);
+        until_unmarked(&gone, 13, |_| panic!("no pause"));
+        assert_eq!(gone.asked(), [(13, 0)]);
     }
 
     /// On a classic volume, a sharing violation of the check's last open
@@ -2855,10 +3307,12 @@ mod tests {
         assert_eq!(LIMITS.wait, Duration::from_millis(100));
         assert_eq!(LIMITS.pause, Duration::from_millis(10));
         assert_eq!(LIMITS.give_up, Duration::from_secs(1));
+        // A gate that no call closes, as a disposition's.
+        let open = Gate::default();
         let waiter = Waiter::<u32>::start().expect("a thread");
         let mut cancels = 0;
         assert_eq!(
-            waiter.run(Box::new(|| 7), patient, |_| cancels += 1),
+            waiter.run(Box::new(|| 7), patient, &open, |_| cancels += 1),
             Waited::Answered(7)
         );
         assert_eq!(cancels, 0);
@@ -2871,6 +3325,7 @@ mod tests {
                     .map_or(0, |()| 995)
             }),
             limits,
+            &open,
             |thread| {
                 assert_eq!(thread.thread().name(), Some("jetsam-waiter"));
                 cancels += 1;
@@ -2884,7 +3339,7 @@ mod tests {
         assert!(started.elapsed() >= limits.wait);
         // The waiter serves the next call.
         assert_eq!(
-            waiter.run(Box::new(|| 8), patient, |_| ()),
+            waiter.run(Box::new(|| 8), patient, &open, |_| ()),
             Waited::Answered(8)
         );
         // A call that no cancellation ends: abandoned, after the wait and a
@@ -2899,6 +3354,7 @@ mod tests {
                 1
             }),
             limits,
+            &open,
             |_| cancels += 1,
         );
         assert_eq!(abandoned, Waited::Abandoned);
@@ -2913,11 +3369,15 @@ mod tests {
             dead.run(
                 Box::new(|| std::panic::resume_unwind(Box::new("the call failed"))),
                 limits,
+                &open,
                 |_| ()
             ),
             Waited::Abandoned
         );
-        assert_eq!(dead.run(Box::new(|| 9), limits, |_| ()), Waited::Abandoned);
+        assert_eq!(
+            dead.run(Box::new(|| 9), limits, &open, |_| ()),
+            Waited::Abandoned
+        );
     }
 
     /// The process keeps one waiter, started at its first call and used for
@@ -2937,6 +3397,7 @@ mod tests {
             pause: Duration::from_millis(5),
             give_up: Duration::from_secs(30),
         };
+        let open = Gate::default();
         let slot: Mutex<Option<Waiter<u32>>> = Mutex::new(None);
         let thread_of = |slot: &Mutex<Option<Waiter<u32>>>| {
             slot.lock()
@@ -2944,11 +3405,11 @@ mod tests {
                 .as_ref()
                 .map(|waiter| waiter.thread.thread().id())
         };
-        let answered = with_waiter(&slot, Box::new(|| 1), patient, |_| ()).expect("started");
+        let answered = with_waiter(&slot, Box::new(|| 1), patient, &open, |_| ()).expect("started");
         assert_eq!(answered, Waited::Answered(1));
         let first = thread_of(&slot).expect("kept");
         assert_eq!(
-            with_waiter(&slot, Box::new(|| 2), patient, |_| ()).expect("kept"),
+            with_waiter(&slot, Box::new(|| 2), patient, &open, |_| ()).expect("kept"),
             Waited::Answered(2)
         );
         assert_eq!(thread_of(&slot), Some(first));
@@ -2960,6 +3421,7 @@ mod tests {
                 3
             }),
             limits,
+            &open,
             |_| (),
         )
         .expect("run");
@@ -2967,9 +3429,358 @@ mod tests {
         assert_eq!(thread_of(&slot), None);
         drop(release);
         assert_eq!(
-            with_waiter(&slot, Box::new(|| 4), patient, |_| ()).expect("another"),
+            with_waiter(&slot, Box::new(|| 4), patient, &open, |_| ()).expect("another"),
             Waited::Answered(4)
         );
         assert_ne!(thread_of(&slot), Some(first));
+    }
+
+    /// A call whose gate is closed is neither cancelled nor abandoned, and
+    /// is waited for until it answers, however long that takes: with limits
+    /// that abandon a call at the first chance (no give-up at all), a call
+    /// whose gate is closed answers long after them. A call that closes its
+    /// gate itself, once a cancellation has reached it, is cancelled no more
+    /// from that moment (the count of cancellations it reads as it closes
+    /// the gate is the count at the end). A thread that dies once its gate
+    /// is closed answers nothing, and its call is abandoned.
+    #[test]
+    fn waiters_never_cancel_nor_abandon_a_call_whose_gate_is_closed() {
+        let eager = Limits {
+            wait: Duration::from_millis(10),
+            pause: Duration::from_millis(1),
+            give_up: Duration::ZERO,
+        };
+        let long = Duration::from_millis(200);
+        let waiter = Waiter::<usize>::start().expect("a thread");
+
+        // Closed before the walk's thread looks: it waits, without bound.
+        let closed = Gate::default();
+        closed.close();
+        let mut cancels = 0;
+        let started = Instant::now();
+        let answered = waiter.run(
+            Box::new(move || {
+                thread::sleep(long);
+                1
+            }),
+            eager,
+            &closed,
+            |_| cancels += 1,
+        );
+        assert_eq!(answered, Waited::Answered(1));
+        assert_eq!(cancels, 0);
+        assert!(started.elapsed() >= long);
+
+        // Closed by the call, once cancelled: cancelled no more. A give-up
+        // that a loaded computer never reaches, so that the test proves the
+        // gate, not the scheduler.
+        let cancelling = Limits {
+            give_up: Duration::from_secs(30),
+            ..eager
+        };
+        let gate = Arc::new(Gate::default());
+        let closing = Arc::clone(&gate);
+        let cancels = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&cancels);
+        let (wake, woken) = mpsc::channel::<()>();
+        let answered = waiter.run(
+            Box::new(move || {
+                woken
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("a cancellation reached the call");
+                closing.close();
+                let then = counted.load(Ordering::SeqCst);
+                thread::sleep(long);
+                then
+            }),
+            cancelling,
+            &gate,
+            |_| {
+                cancels.fetch_add(1, Ordering::SeqCst);
+                wake.send(()).expect("the call is waiting");
+            },
+        );
+        assert!(cancels.load(Ordering::SeqCst) >= 1);
+        assert_eq!(answered, Waited::Answered(cancels.load(Ordering::SeqCst)));
+
+        // A thread that dies with its gate closed: abandoned.
+        let dying = Gate::default();
+        dying.close();
+        let answered = waiter.run(
+            Box::new(move || {
+                thread::sleep(Duration::from_millis(100));
+                std::panic::resume_unwind(Box::new("the call failed"))
+            }),
+            eager,
+            &dying,
+            |_| (),
+        );
+        assert_eq!(answered, Waited::Abandoned);
+    }
+
+    /// The lock of `mutex`, whether or not a thread panicked holding it.
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The log of a [`Probe`], shared with the test.
+    type Log = Arc<Mutex<Vec<&'static str>>>;
+
+    /// A stand-in for the check's handle, shared as the backend shares it
+    /// (the walk holds one share, the call on the waiter's thread another):
+    /// the entry's mark, the log of what happens to it, and how its calls
+    /// behave. When its last share is let go of, the handle closes, and the
+    /// probe logs it, saying whether the entry was then marked (the deletion
+    /// of a dry run, which must never happen).
+    struct Probe {
+        /// What happened, in order; the test keeps a share of it, and reads
+        /// it once the probe has gone.
+        log: Log,
+        /// Whether the entry is marked.
+        marked: Mutex<bool>,
+        /// What the mark waits for before it answers, if anything: woken by
+        /// a cancellation (an oplock), or by the test alone (a wait that no
+        /// cancellation ends), which drops the sender.
+        stuck: Mutex<Option<mpsc::Receiver<()>>>,
+        /// Whether the mark takes effect, and what it answers.
+        mark: (bool, Result<(), Failure>),
+        /// How long each clearing takes.
+        clearing: Duration,
+        /// How many clearings fail, the entry staying marked, before one
+        /// succeeds.
+        failing: Mutex<usize>,
+        /// Whether a clearing has begun: a cancellation from then on is
+        /// logged, and must never come.
+        clearing_begun: AtomicBool,
+    }
+
+    impl Probe {
+        /// An entry whose mark answers `answer` (and takes effect if
+        /// `takes`), after waiting on `stuck` if given; whose clearings take
+        /// `clearing` each, the first `failing` of them failing.
+        fn new(
+            stuck: Option<mpsc::Receiver<()>>,
+            (takes, answer): (bool, Result<(), Failure>),
+            clearing: Duration,
+            failing: usize,
+        ) -> (Arc<Self>, Log) {
+            let log = Log::default();
+            let probe = Self {
+                log: Arc::clone(&log),
+                marked: Mutex::new(false),
+                stuck: Mutex::new(stuck),
+                mark: (takes, answer),
+                clearing,
+                failing: Mutex::new(failing),
+                clearing_begun: AtomicBool::new(false),
+            };
+            (Arc::new(probe), log)
+        }
+
+        /// Logs `what`.
+        fn note(&self, what: &'static str) {
+            lock(&self.log).push(what);
+        }
+    }
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            let marked = *self
+                .marked
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.note(if marked { "closed marked" } else { "closed" });
+        }
+    }
+
+    /// The call's share of a [`Probe`], as the backend's `Marks` holds a
+    /// share of the check's handle.
+    struct Share(Arc<Probe>);
+
+    impl Marking for Share {
+        fn set(&self, _class: i32, value: u32) -> Result<(), Failure> {
+            let probe = &self.0;
+            if value == FILE_DISPOSITION_DELETE {
+                // The mark: it waits, if it is to, then takes effect or not.
+                if let Some(stuck) = lock(&probe.stuck).take() {
+                    let _woken = stuck.recv();
+                }
+                let (takes, answer) = probe.mark;
+                if takes {
+                    *lock(&probe.marked) = true;
+                    probe.note("marked");
+                }
+                return answer;
+            }
+            probe.clearing_begun.store(true, Ordering::SeqCst);
+            thread::sleep(probe.clearing);
+            let mut failing = lock(&probe.failing);
+            if *failing > 0 {
+                *failing -= 1;
+                probe.note("clearing failed");
+                return Err(Failure::win32(ERROR_ACCESS_DENIED));
+            }
+            *lock(&probe.marked) = false;
+            probe.note("cleared");
+            Ok(())
+        }
+
+        fn pending(&self) -> io::Result<bool> {
+            Ok(*lock(&self.0.marked))
+        }
+    }
+
+    /// The check of a [`Probe`], as the backend's `Held` makes it: each
+    /// mark through a waiter of its own slot, with `limits`, its gate shared
+    /// with the call, the call holding a share of the probe. A cancellation
+    /// wakes the mark if `wake` is given (an oplock), and nothing otherwise
+    /// (a wait that no cancellation ends).
+    struct ProbedCheck {
+        /// The walk's share of the probe.
+        probe: Arc<Probe>,
+        /// The waiter of the marks.
+        slot: Mutex<Option<Waiter<Marked>>>,
+        /// The limits of each mark.
+        limits: Limits,
+        /// What a cancellation wakes, if anything.
+        wake: Option<mpsc::Sender<()>>,
+    }
+
+    impl Checking for ProbedCheck {
+        fn mark(&self, class: i32) -> io::Result<Waited<Marked>> {
+            let gate = Arc::new(Gate::default());
+            let closing = Arc::clone(&gate);
+            let entry = Share(Arc::clone(&self.probe));
+            with_waiter(
+                &self.slot,
+                Box::new(move || marked_then_cleared(&entry, class, &closing, |_| ())),
+                self.limits,
+                &gate,
+                |_| {
+                    if self.probe.clearing_begun.load(Ordering::SeqCst) {
+                        self.probe.note("cancelled while clearing");
+                    }
+                    if let Some(wake) = &self.wake {
+                        let _sent = wake.send(());
+                    }
+                },
+            )
+        }
+
+        fn attributes(&self) -> io::Result<u32> {
+            Ok(0)
+        }
+    }
+
+    /// Waits, for 10 seconds at most, until `log` holds `entries` entries,
+    /// and returns what it holds.
+    fn logged(log: &Log, entries: usize) -> Vec<&'static str> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lock(log).len() < entries && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        lock(log).clone()
+    }
+
+    /// The owner's rule of 1st December 2026, from the walk's thread to the
+    /// closing of the handle, through a real waiter: the check's handle
+    /// closes only once the entry is unmarked, whatever the mark and its
+    /// clearing do.
+    ///
+    /// - A mark that takes effect as its cancellation reaches it (an oplock
+    ///   let go of too late), and a clearing that answers long after the
+    ///   limits (half a second, past the wait and the give-up): the
+    ///   clearing is waited for, never cancelled, and the check answers
+    ///   only once the entry is unmarked; the handle closes after that.
+    /// - Clearings that fail, the entry staying marked: retried until one
+    ///   succeeds, never given up; the handle closes after that.
+    /// - A mark that no cancellation ends: abandoned, as unanswered; the
+    ///   walk lets go of its share, and the handle stays open, the call
+    ///   holding its own; once the system answers, the mark (which took
+    ///   effect) is cleared on the call's thread, and only then does the
+    ///   handle close.
+    /// - A mark refused (a mapped image): never set, never cleared; the
+    ///   handle closes on an entry that was never marked.
+    #[test]
+    fn checks_close_their_handle_only_once_unmarked() {
+        let cancelled = Failure::native(STATUS_CANCELLED.cast_signed(), 995);
+        let quick = Limits {
+            wait: Duration::from_millis(10),
+            pause: Duration::from_millis(1),
+            give_up: Duration::from_millis(200),
+        };
+        let patient = Limits {
+            wait: Duration::from_secs(30),
+            ..quick
+        };
+
+        // Late, and waited for.
+        let (wake, woken) = mpsc::channel();
+        let clearing = Duration::from_millis(500);
+        let (probe, log) = Probe::new(Some(woken), (true, Err(cancelled)), clearing, 0);
+        let check = ProbedCheck {
+            probe,
+            slot: Mutex::default(),
+            limits: quick,
+            wake: Some(wake),
+        };
+        let started = Instant::now();
+        marked_and_unmarked(&check).expect("marked, then cleared");
+        assert!(started.elapsed() >= clearing);
+        assert_eq!(*lock(&log), ["marked", "cleared"], "still open");
+        drop(check);
+        assert_eq!(*lock(&log), ["marked", "cleared", "closed"]);
+
+        // Failing, and retried.
+        let (probe, log) = Probe::new(None, (true, Ok(())), Duration::ZERO, 3);
+        let check = ProbedCheck {
+            probe,
+            slot: Mutex::default(),
+            limits: patient,
+            wake: None,
+        };
+        marked_and_unmarked(&check).expect("marked, then cleared at last");
+        drop(check);
+        assert_eq!(
+            *lock(&log),
+            [
+                "marked",
+                "clearing failed",
+                "clearing failed",
+                "clearing failed",
+                "cleared",
+                "closed"
+            ]
+        );
+
+        // Abandoned, and cleared by its thread before the handle closes.
+        let (release, stuck) = mpsc::channel::<()>();
+        let (probe, log) = Probe::new(Some(stuck), (true, Ok(())), Duration::ZERO, 0);
+        let check = ProbedCheck {
+            probe,
+            slot: Mutex::default(),
+            limits: quick,
+            wake: None,
+        };
+        let unanswered = marked_and_unmarked(&check).expect_err("abandoned");
+        assert_eq!(unanswered.to_string(), UNANSWERED);
+        drop(check);
+        assert!(lock(&log).is_empty(), "the call's share keeps it open");
+        drop(release);
+        assert_eq!(logged(&log, 3), ["marked", "cleared", "closed"]);
+
+        // Refused: never marked.
+        let image = Failure::native(STATUS_CANNOT_DELETE.cast_signed(), 5);
+        let (probe, log) = Probe::new(None, (false, Err(image)), Duration::ZERO, 0);
+        let check = ProbedCheck {
+            probe,
+            slot: Mutex::default(),
+            limits: patient,
+            wake: None,
+        };
+        let loaded = marked_and_unmarked(&check).expect_err("loaded");
+        assert_eq!(loaded.to_string(), LOADED);
+        drop(check);
+        assert_eq!(*lock(&log), ["closed"]);
     }
 }

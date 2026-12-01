@@ -74,7 +74,7 @@
 //! | [`query`]            | `GetFileInformationByHandleEx`     | attributes and reparse tag, identity, streams, pending deletion, and the listing through the handle |
 //! | [`query_classic`]    | `GetFileInformationByHandle`       | the identity where `FileIdInfo` is unknown, and the 64-bit file index that a listing's identifier is compared with |
 //! | [`file_type`]        | `GetFileType`                      | tells a file on a disk from a device or a pipe |
-//! | [`set_information`]  | `NtSetInformationFile`             | the disposition (deletion), and the check's mark and unmark, through the handle that examined the object; keeps the `NTSTATUS` |
+//! | [`set_information`]  | `NtSetInformationFile`             | the disposition (deletion), and the check's mark and its clearing, through the handle that examined the object; keeps the `NTSTATUS` |
 //! | [`cancel_synchronous_io`] | `CancelSynchronousIo`         | ends the wait of the waiter's thread on another program's opportunistic lock (see `windows_info::Waiter`) |
 //! | [`query_volume`]     | `NtQueryVolumeInformationFile`     | the characteristics of the volume's device, which tell a network share, and the attributes of its file system, which tell whether it knows POSIX deletion |
 //! | [`final_path`]       | `GetFinalPathNameByHandleW`        | the path of the open parent of the target, read back from its handle |

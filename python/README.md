@@ -53,7 +53,7 @@ else:
 | `classify_name(name)`, `is_junk_name(name)` | Decide a file name alone, without touching the file system. |
 | `classify_directory_name(name)` | Decide a folder name alone. |
 | `remove_empty_dir(path, recursive=False)` | Remove a directory, or a tree, that holds nothing but junk. |
-| `check_removable(path, recursive=False)` | What `remove_empty_dir` would remove; changes nothing. |
+| `check_removable(path, recursive=False)` | What `remove_empty_dir` would remove; changes nothing that outlasts it (on Windows, see the check's mark below). |
 | `extensions()`, `filenames()`, `directories()`, `patterns()`, `find_extension()`, `find_filename()`, `find_directory()` | The rules themselves. |
 
 ## How a name is decided
@@ -117,11 +117,17 @@ never junk.
   a deletion takes effect only once every program has closed the file, a
   file that another program has open. To learn of a loaded program or an
   opportunistic lock, the check marks each entry for deletion and clears
-  the mark at once: for that instant a program that opens the entry is told
-  that it is being deleted, and should the process be killed in that very
-  instant, the entry (junk already judged) would go once every program had
-  closed it. The path-based backend that Windows used before remains, for
-  the tests.
+  the mark again. The mark may be cancelled, but its clearing never is: the
+  check waits for it for as long as it takes, tries it again while it fails
+  and the entry stays marked, keeps a Ctrl+C until it has answered, and
+  closes its handle only on an unmarked entry. The clearing takes no time
+  as a rule, but it may wait; while the entry is marked, a program that
+  opens it is told that it is being deleted, and should the process be
+  killed (or ended) then, the entry (junk already judged) would go once
+  every program had closed it (as it could, too, should a second interrupt
+  reach one of the few instructions that Python lets no guard cover, right
+  after a first). The path-based backend that Windows used before remains,
+  for the tests.
 - No folder being emptied may leave its place: on Windows the removal pins
   every folder it holds, so that no other program can rename, move or
   delete it until the removal lets it go (a Samba server, which most NAS

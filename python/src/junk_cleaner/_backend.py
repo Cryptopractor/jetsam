@@ -90,7 +90,10 @@ WAITED: Final = (
 )
 #: The system did not answer a request to delete the entry (or to mark it,
 #: in the check) within a second, and its wait could not be cancelled: the
-#: request may yet take effect. ``ETIMEDOUT`` (``TimedOut``).
+#: request may yet take effect. A mark of the check that takes effect so is
+#: cleared by the thread that was left with it, before it closes the check's
+#: handle; only if the process ended first would the entry go.
+#: ``ETIMEDOUT`` (``TimedOut``).
 UNANSWERED: Final = (
     "the system did not answer the request to delete it, and its wait could not be "
     "cancelled: it may yet be deleted"
@@ -117,14 +120,6 @@ LOADED: Final = "a running program has it loaded"
 WRITE_PROTECTED: Final = "it lies on a write-protected medium"
 #: The network share denies the deletion. ``EACCES`` (``PermissionDenied``).
 SHARE_DENIED: Final = "the network share denies its deletion (a read-only share, for example)"
-#: The check of Windows marks a junk entry for deletion and unmarks it at
-#: once; this is the error for the one case in which the mark could not be
-#: cleared, so that the entry goes when its last handle closes. ``EIO``
-#: (``Other``).
-UNCLEARED: Final = (
-    "it was marked for deletion to learn whether the system allows it, and the mark "
-    "could not be cleared: it goes when it is closed"
-)
 
 
 class RefusalError(OSError):
