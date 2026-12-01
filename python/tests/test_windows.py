@@ -2394,14 +2394,20 @@ def test_access_control_lists_are_predicted(tmp_path: Path) -> None:
 def test_files_whose_lists_grant_nothing_are_removed(tmp_path: Path) -> None:
     """A junk file whose own list grants nothing goes, as Explorer and del delete it (PC3).
 
-    Its list made empty (inheritance removed), in a folder that grants the
-    user full control: an open that asks for SYNCHRONIZE, which only the
-    file's own list could grant, is denied; the backend asks for it only on
-    the handles it lists, and removes the tree, as DeleteFileW would.
+    Its list made empty (inheritance removed) and denying SYNCHRONIZE to
+    everyone, in a folder that grants the user full control: an open that
+    asks for SYNCHRONIZE, which only the file's own list could grant, is
+    denied; the backend asks for it only on the handles it lists, and
+    removes the tree, as DeleteFileW would. The explicit denial makes the
+    staging hold on any machine: removing inheritance alone left the file
+    readable on the pipeline's runner, which works as an elevated
+    administrator, and a denial outranks every grant.
     """
     root = tree(tmp_path, ["a.temp", "bare.temp"])
     bare = root / "bare.temp"
     icacls(bare, "/inheritance:r")
+    # *S-1-1-0 is Everyone; (S) is SYNCHRONIZE.
+    icacls(bare, "/deny", "*S-1-1-0:(S)")
     try:
         system = real_system()
         parent = system.open_path(
