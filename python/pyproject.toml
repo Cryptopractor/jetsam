@@ -59,6 +59,14 @@ classifiers = [
     "Typing :: Typed",
 ]
 
+# The links PyPI shows on the project's page.
+[project.urls]
+Homepage = "https://github.com/xanagobe/jetsam"
+Repository = "https://github.com/xanagobe/jetsam"
+Documentation = "https://github.com/xanagobe/jetsam/blob/main/python/README.md"
+Issues = "https://github.com/xanagobe/jetsam/issues"
+Changelog = "https://github.com/xanagobe/jetsam/blob/main/README.md#changes"
+
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-cov>=5", "ruff>=0.6", "mypy>=1.10"]
 
@@ -74,7 +82,17 @@ junk_cleaner = ["py.typed", "data/*.toml"]
 [tool.pytest.ini_options]
 # The examples in the docstrings of the package are run as tests too.
 testpaths = ["src", "tests"]
-addopts = ["-ra", "--strict-markers", "--strict-config", "--doctest-modules"]
+# The coverage plugin (tests/coverage_platforms.py) is a plugin of coverage,
+# not a module of tests: it is never collected, so that the tests run where
+# coverage is not installed (as against the wheel of a release); coverage
+# still finds it through pythonpath below.
+addopts = [
+    "-ra",
+    "--strict-markers",
+    "--strict-config",
+    "--doctest-modules",
+    "--ignore-glob=*/coverage_platforms.py",
+]
 # The folder of the tests is on the import path before coverage loads its
 # plugins, so that coverage_platforms (below) is found however pytest is run.
 pythonpath = ["tests"]

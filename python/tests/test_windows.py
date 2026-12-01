@@ -3687,17 +3687,23 @@ def test_files_held_open_without_sharing_are_predicted(tmp_path: Path) -> None:
     at least.
     """
     root = tree(tmp_path, ["a.temp", "m.temp", "z.temp"])
+    # The retry's pauses, all of them: the refusal takes at least that long.
+    # Measured with perf_counter (the high-resolution counter of Windows), not
+    # monotonic, which Windows advances in steps of about 15.6 milliseconds:
+    # the pipeline's runner once read the five pauses of 20 milliseconds as
+    # 0.094 seconds. A twentieth is allowed for the two clocks' drift.
+    least = _windows._HELD_OPEN_RETRIES * _windows._HELD_OPEN_PAUSE * 0.95
     with open(root / "m.temp", "rb"):
         for run in (check_removable, remove_empty_dir):
-            started = time.monotonic()
+            started = time.perf_counter()
             with pytest.raises(JunkCleanerIOError) as caught:
                 run(root)
-            waited = time.monotonic() - started
+            waited = time.perf_counter() - started
             assert (caught.value.strerror, caught.value.filename) == (
                 HELD_OPEN,
                 str(root / "m.temp"),
             )
-            assert waited >= 0.1, f"refused after {waited:.3f} s, without the retry"
+            assert waited >= least, f"refused after {waited:.3f} s, without the retry"
     assert sorted(os.listdir(root)) == ["a.temp", "m.temp", "z.temp"]
     assert counts(remove_empty_dir(root)) == (1, 3)
 
