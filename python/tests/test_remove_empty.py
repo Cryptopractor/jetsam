@@ -80,11 +80,13 @@ from junk_cleaner._remove_empty import (
     _meta_of,
     _mount_id,
     _parent_location,
+    _Place,
     _removal_blocker,
     _resolve,
     _run,
     _split,
     _verify_identity,
+    _Walk,
     _without_verbatim,
 )
 
@@ -1694,6 +1696,41 @@ class LocatingBackend:
         if isinstance(found, OSError):
             raise found
         return found
+
+
+def test_parents_are_looked_at_where_they_were_located() -> None:
+    """The walk's look at the parent of the target: by the path at which it was located.
+
+    What that path names must be a directory with the parent's identity:
+    nothing there, a file, or another directory is the parent moved or
+    replaced, reported for the parent; a failure to look is reported as it
+    is, for the parent (findings WALK-5 and TP9 of the final review). The
+    moved-parent scenarios stage this on the descriptor backend; here every
+    answer is injected, so that it is tested on every platform (on Windows
+    the backend pins, and the path backend's own verification answers
+    first).
+    """
+    parent = Meta(FileKind.DIRECTORY, 1, 2, None, None, sticky=False, immutable=False)
+    place = _Place("/where/it/lies", 1, 2, "/the/parent")
+    cases: list[tuple[Meta | OSError, tuple[int | None, str] | None]] = [
+        (parent, None),
+        (FileNotFoundError(errno.ENOENT, "gone"), (None, MOVED)),
+        (builtins.NotADirectoryError(errno.ENOTDIR, "a file above"), (None, MOVED)),
+        (PermissionError(errno.EACCES, "denied"), (errno.EACCES, "denied")),
+        (dataclasses.replace(parent, inode=3), (None, MOVED)),
+        (dataclasses.replace(parent, kind=FileKind.REGULAR_FILE), (None, MOVED)),
+    ]
+    for named, expected in cases:
+        backend: Any = LocatingBackend("/where/it/lies", named, pins=False, at=None)
+        walk: Any = _Walk(backend, "/the/parent/t", False, place)
+        if expected is None:
+            walk._parent_in_place()
+            assert backend.asked == ["/where/it/lies"]
+            continue
+        with pytest.raises(JunkCleanerIOError) as caught:
+            walk._parent_in_place()
+        assert (caught.value.errno, caught.value.strerror) == expected, named
+        assert caught.value.filename == "/the/parent"
 
 
 def test_parents_are_located_where_they_lie(tmp_path: Path) -> None:

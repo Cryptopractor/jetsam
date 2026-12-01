@@ -81,7 +81,7 @@ from junk_cleaner import (
     _is_junk,
     _windows,
     check_removable,
-    classify_name,
+    classify,
     remove_empty_dir,
 )
 from junk_cleaner._backend import (
@@ -343,7 +343,10 @@ def test_errors_keep_their_meaning(
         assert error.strerror == _windows._STATUS_TEXT[status]
     else:
         assert error.strerror == f"described (NTSTATUS 0x{status:08X})"
-    if WINDOWS and status not in _windows._STATUS_ERRNO and code not in _windows._REJECTED_NAMES:
+    # An entry being deleted, and a name refused, are built without the code,
+    # from which CPython would derive another meaning.
+    built_alone = status == _windows._STATUS_DELETE_PENDING or code in _windows._REJECTED_NAMES
+    if WINDOWS and status not in _windows._STATUS_ERRNO and not built_alone:
         assert getattr(error, "winerror", None) == code
 
 
@@ -383,6 +386,24 @@ def test_deletion_checks_refuse_denials_and_violations() -> None:
     for status in (STATUS_FILE_DELETED, _windows._STATUS_FILE_IS_A_DIRECTORY):
         failure = _SystemError(ERROR_ACCESS_DENIED, "described", status)
         assert _windows._deletion_check(failure, "x") is None
+
+
+@windows_only
+def test_cancellations_of_ended_threads_cancel_nothing() -> None:
+    """The cancellation of a thread that has ended opens nothing, and closes nothing.
+
+    ``NtOpenThread`` refuses an identifier that names no thread: nothing is
+    cancelled, and no handle is closed (finding RW-1's cancellation, on the
+    real system, where a waiter's thread may have ended).
+    """
+    ended = threading.Thread(target=lambda: None)
+    ended.start()
+    ended.join()
+    assert ended.native_id is not None
+    tracking = Tracking(fresh_system())
+    tracking.system.cancel(ended.native_id)
+    tracking.system.cancel(threading.get_native_id())  # One waiting on nothing.
+    assert tracking.live == set()
 
 
 def test_system_errors_are_errors_of_the_system() -> None:
@@ -3211,9 +3232,10 @@ def test_access_control_lists_are_predicted(tmp_path: Path) -> None:
         try:
             directory = backend.open_dir(str(root))
             try:
-                with pytest.raises(PermissionError) as refused:
+                with pytest.raises(RefusalError) as refused:
                     backend.check_deletable(directory, "b.temp")
                 assert not isinstance(refused.value, HeldOpenError)
+                assert (refused.value.errno, refused.value.strerror) == (errno.EACCES, DENIED)
                 backend.check_deletable(directory, "a.temp")
             finally:
                 # Given up before the removal: this handle pins the folder,
@@ -3538,9 +3560,13 @@ def test_entries_held_for_deletion_cannot_be_renamed_or_deleted(tmp_path: Path) 
     attempts: dict[str, object] = {}
 
     def rivals(method: str, arguments: tuple[Any, ...]) -> None:
-        """At the disposition, try what another program could."""
-        del arguments
-        if method != "set_information" or attempts:
+        """At the deletion's disposition, try what another program could.
+
+        The deletion's own (POSIX semantics), not the check's mark and its
+        clearing, which come first, through the check's own handle.
+        """
+        deletion = (_windows._FILE_DISPOSITION_INFORMATION_EX, struct.pack("<I", 3))
+        if method != "set_information" or arguments[1:] != deletion or attempts:
             return
         tries: list[tuple[str, Callable[[], object]]] = [
             ("rename", lambda: os.rename(root / "x.crdownload", outside / "download.zip")),
@@ -3793,16 +3819,25 @@ def test_current_folders_are_predicted(tmp_path: Path) -> None:
     the removal of a tree holding one is refused before anything goes.
     """
     root = tree(tmp_path, ["a.temp", "sub/", "sub/b.temp"])
+    # The console says where it is once it runs: its current folder is held
+    # from then on (a process sets it as it starts, after CreateProcess has
+    # returned, so a removal made at once could come first).
     console = subprocess.Popen(
-        ["cmd", "/c", "ping -n 30 127.0.0.1 >nul"],  # noqa: S607
+        ["cmd", "/c", "cd & ping -n 30 127.0.0.1 >nul"],  # noqa: S607
         cwd=root / "sub",
+        stdout=subprocess.PIPE,
+        text=True,
     )
     try:
+        assert console.stdout is not None
+        assert console.stdout.readline().strip().lower() == str(root / "sub").lower()
         with pytest.raises(JunkCleanerIOError) as caught:
             remove_empty_dir(root, recursive=True)
     finally:
         console.kill()
         console.wait()
+        if console.stdout is not None:
+            console.stdout.close()
     assert (caught.value.strerror, caught.value.filename) == (HELD_OPEN, str(root / "sub"))
     assert (root / "a.temp").exists()
     assert (root / "sub" / "b.temp").exists()
@@ -3857,7 +3892,9 @@ def test_posix_semantics_remove_files_others_hold_open(tmp_path: Path) -> None:
     with held(root, "a.temp"):
         with pytest.raises(IncompleteRemovalError) as caught:
             _run(classic, root, False, remove=True)
-        assert counts(caught.value.removed) == (0, 2)
+        # b.temp went; a.temp, marked and still held, is not counted (finding
+        # RW-2 of the final review: it was counted as removed).
+        assert counts(caught.value.removed) == (0, 1)
         assert "a.temp" in os.listdir(root)
         directory = classic.open_dir(str(root))
         try:
@@ -4038,6 +4075,32 @@ class Tracking:
         system._close_handle = close_handle
         system.close = close_handle
 
+    def leaked(self, within: Path) -> set[int]:
+        """The handles still recorded that are open on an object within ``within``.
+
+        The wrappers above are Python functions, so an interrupt that the
+        interpreter delivers at random (``_thread.interrupt_main``) can land
+        in their bookkeeping, between a close and its record, where the
+        binding itself has no such instant: such a handle is recorded but
+        closed, and its number either names nothing (``GetFileType`` answers
+        ``FILE_TYPE_UNKNOWN``) or has been given to an object elsewhere.
+        Neither is a leak of the removal; a handle still open on an object
+        of the tree (or on one that has no path left, deleted under it) is.
+        """
+        prefix = os.path.normcase(os.path.realpath(within))
+        found: set[int] = set()
+        for handle in set(self.live):
+            if self.system.file_type(handle) != 1:  # FILE_TYPE_DISK
+                continue
+            try:
+                where = str(self.system.final_path(handle)).removeprefix("\\\\?\\")
+            except OSError:
+                found.add(handle)
+                continue
+            if os.path.normcase(where).startswith(prefix):
+                found.add(handle)
+        return found
+
 
 #: The functions of the binding that call the system: each is wrapped in a
 #: Python function by the test of interrupts, so that an interrupt can be
@@ -4178,19 +4241,32 @@ def test_no_interrupt_at_a_random_instant_leaks_a_handle(tmp_path: Path) -> None
                 chooser.uniform(0, span),
             )
         )
-        if tracking.live:
-            leaks.append((index, set(tracking.live)))
-            tracking.live.clear()
+        leaked = tracking.leaked(tmp_path)
+        if leaked:
+            leaks.append((index, leaked))
+        tracking.live.clear()
     assert leaks == []
     assert outcomes.count("interrupted") >= 20, outcomes
 
 
 @windows_only
 def test_relists_give_up_on_entries_that_linger(tmp_path: Path) -> None:
-    """An entry someone else is deleting (classic) lingers; the walk gives up after its relists."""
+    """An entry someone else is deleting (classic) lingers; the walk gives up after its relists.
+
+    Marked before the check, it is refused by the check, and nothing goes
+    (finding TP2 of the final review; see
+    ``test_entries_being_deleted_are_refused_beforehand``). Marked between
+    the phases (as the removal reopens the target), it has gone as far as
+    the removal is concerned, and is not counted; but its name stays, so
+    the target refuses its own removal, the walk lists it again until it
+    gives up, and the removal stops part-way. Once the holder closes its
+    handle, the file has gone.
+    """
     root = tree(tmp_path, ["a.temp"])
     system = real_system()
-    with held(root, "a.temp"):
+
+    def mark() -> None:
+        """Mark a.temp for deletion (the classic disposition), as another program would."""
         parent = system.open_path(
             str(root), _windows._DIRECTORY_ACCESS, _windows._SHARE_ALL, _windows._LISTED
         )
@@ -4206,16 +4282,26 @@ def test_relists_give_up_on_entries_that_linger(tmp_path: Path) -> None:
             system.close(marking)
         finally:
             system.close(parent)
-        attempts = 0
 
-        def count(op: str, _name: str) -> OSError | None:
-            """Count the attempts to remove the target."""
-            nonlocal attempts
+    with held(root, "a.temp"):
+        attempts = 0
+        opened = 0
+
+        def between(op: str, name: str) -> OSError | None:
+            """Mark a.temp as the removal reopens the target; count the removals of the target."""
+            nonlocal attempts, opened
+            if op == "open_dir_at" and name == "t":
+                opened += 1
+                if opened == 2:
+                    mark()
             attempts += op == "rmdir"
             return None
 
+        # Nothing was removed (a.temp is not counted), so the error is the
+        # plain one, not an incomplete removal.
         with pytest.raises(JunkCleanerIOError) as caught:
-            _run(Faulty(real_backend(), count), root, False, remove=True)
+            _run(Faulty(real_backend(), between), root, False, remove=True)
+        assert not isinstance(caught.value, IncompleteRemovalError)
         assert caught.value.errno == errno.ENOTEMPTY
         assert attempts == MAX_RELISTS + 1
     assert counts(_run(real_backend(), root, False, remove=True)) == (1, 0)
@@ -5013,9 +5099,10 @@ def test_companions_of_names_that_are_not_valid_utf16(tmp_path: Path) -> None:
     crate's test of the same name.
     """
     companion = "._\ud800x.jpg"
-    assert classify_name(companion).is_junk
     root = tree(tmp_path / "1", ["a.temp"])
     (root / companion).write_bytes(b"metadata")
+    # Alone, it is junk, as classify finds it beside nothing it accompanies.
+    assert classify(root / companion).is_junk
     assert counts(check_removable(root)) == (1, 2)
     assert counts(remove_empty_dir(root)) == (1, 2)
     assert not root.exists()
