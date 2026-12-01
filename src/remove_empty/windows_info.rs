@@ -3458,16 +3458,14 @@ mod tests {
         closed.close();
         let mut cancels = 0;
         let started = Instant::now();
-        let answered = waiter.run(
-            Box::new(move || {
-                thread::sleep(long);
-                1
-            }),
-            eager,
-            &closed,
-            |_| cancels += 1,
+        let job: Job<usize> = Box::new(move || {
+            thread::sleep(long);
+            1
+        });
+        assert_eq!(
+            waiter.run(job, eager, &closed, |_| cancels += 1),
+            Waited::Answered(1)
         );
-        assert_eq!(answered, Waited::Answered(1));
         assert_eq!(cancels, 0);
         assert!(started.elapsed() >= long);
 
@@ -3550,7 +3548,7 @@ mod tests {
         /// succeeds.
         failing: Mutex<usize>,
         /// Whether a clearing has begun: a cancellation from then on is
-        /// logged, and must never come.
+        /// counted (see [`ProbedCheck`]), and must never come.
         clearing_begun: AtomicBool,
     }
 
@@ -3644,6 +3642,28 @@ mod tests {
         limits: Limits,
         /// What a cancellation wakes, if anything.
         wake: Option<mpsc::Sender<()>>,
+        /// How many cancellations came once a clearing had begun: never
+        /// any.
+        late: AtomicUsize,
+    }
+
+    impl ProbedCheck {
+        /// The check of `probe`, each mark with `limits`, a cancellation
+        /// waking `wake` if given.
+        fn new(probe: Arc<Probe>, limits: Limits, wake: Option<mpsc::Sender<()>>) -> Self {
+            Self {
+                probe,
+                slot: Mutex::default(),
+                limits,
+                wake,
+                late: AtomicUsize::new(0),
+            }
+        }
+
+        /// How many cancellations came once a clearing had begun.
+        fn late(&self) -> usize {
+            self.late.load(Ordering::SeqCst)
+        }
     }
 
     impl Checking for ProbedCheck {
@@ -3657,9 +3677,9 @@ mod tests {
                 self.limits,
                 &gate,
                 |_| {
-                    if self.probe.clearing_begun.load(Ordering::SeqCst) {
-                        self.probe.note("cancelled while clearing");
-                    }
+                    // Counted if a clearing has begun: which must never be.
+                    let late = self.probe.clearing_begun.load(Ordering::SeqCst);
+                    self.late.fetch_add(usize::from(late), Ordering::SeqCst);
                     if let Some(wake) = &self.wake {
                         let _sent = wake.send(());
                     }
@@ -3718,28 +3738,20 @@ mod tests {
         let (wake, woken) = mpsc::channel();
         let clearing = Duration::from_millis(500);
         let (probe, log) = Probe::new(Some(woken), (true, Err(cancelled)), clearing, 0);
-        let check = ProbedCheck {
-            probe,
-            slot: Mutex::default(),
-            limits: quick,
-            wake: Some(wake),
-        };
+        let check = ProbedCheck::new(probe, quick, Some(wake));
         let started = Instant::now();
         marked_and_unmarked(&check).expect("marked, then cleared");
         assert!(started.elapsed() >= clearing);
         assert_eq!(*lock(&log), ["marked", "cleared"], "still open");
+        assert_eq!(check.late(), 0, "no cancellation once the clearing began");
         drop(check);
         assert_eq!(*lock(&log), ["marked", "cleared", "closed"]);
 
         // Failing, and retried.
         let (probe, log) = Probe::new(None, (true, Ok(())), Duration::ZERO, 3);
-        let check = ProbedCheck {
-            probe,
-            slot: Mutex::default(),
-            limits: patient,
-            wake: None,
-        };
+        let check = ProbedCheck::new(probe, patient, None);
         marked_and_unmarked(&check).expect("marked, then cleared at last");
+        assert_eq!(check.late(), 0);
         drop(check);
         assert_eq!(
             *lock(&log),
@@ -3756,14 +3768,10 @@ mod tests {
         // Abandoned, and cleared by its thread before the handle closes.
         let (release, stuck) = mpsc::channel::<()>();
         let (probe, log) = Probe::new(Some(stuck), (true, Ok(())), Duration::ZERO, 0);
-        let check = ProbedCheck {
-            probe,
-            slot: Mutex::default(),
-            limits: quick,
-            wake: None,
-        };
+        let check = ProbedCheck::new(probe, quick, None);
         let unanswered = marked_and_unmarked(&check).expect_err("abandoned");
         assert_eq!(unanswered.to_string(), UNANSWERED);
+        assert_eq!(check.late(), 0);
         drop(check);
         assert!(lock(&log).is_empty(), "the call's share keeps it open");
         drop(release);
@@ -3772,12 +3780,7 @@ mod tests {
         // Refused: never marked.
         let image = Failure::native(STATUS_CANNOT_DELETE.cast_signed(), 5);
         let (probe, log) = Probe::new(None, (false, Err(image)), Duration::ZERO, 0);
-        let check = ProbedCheck {
-            probe,
-            slot: Mutex::default(),
-            limits: patient,
-            wake: None,
-        };
+        let check = ProbedCheck::new(probe, patient, None);
         let loaded = marked_and_unmarked(&check).expect_err("loaded");
         assert_eq!(loaded.to_string(), LOADED);
         drop(check);
