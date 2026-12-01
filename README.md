@@ -178,8 +178,8 @@ only junk; without it, any ordinary subdirectory (even an empty one) blocks
 the removal. Junk folders such as `@eaDir` and `__pycache__` are removed
 whole either way. `-n`/`--dry-run` checks and reports, and removes nothing
 (on Windows the check marks each entry for deletion and clears the mark
-before it lets go of the entry; only a process killed in between could
-lose one: see [Known limitations](#known-limitations)).
+before it lets go of the entry; only a process killed or ended in between
+could lose one: see [Known limitations](#known-limitations)).
 
 ```console
 $ remove-empty-dir Holiday
