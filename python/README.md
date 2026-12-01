@@ -107,23 +107,43 @@ never junk.
   junction during the removal cannot send it outside the tree. On a network
   share, where the server resolves names by path, every entry opened must be
   the object its folder's listing identified, and a share whose listings
-  identify nothing is refused. A folder carrying named data streams, and an
-  entry another program holds open without sharing its deletion, are
-  refused before anything is removed. The path-based backend that Windows
-  used before remains, for the tests.
+  identify nothing (no file IDs, or only zeros) is refused. Refused before
+  anything is removed, in the words of the Rust crate: a folder carrying
+  named data streams; an entry that another program holds open in a way
+  that the removal cannot share, or is deleting and still holds; a file
+  that a running program has loaded; one that another program's
+  opportunistic lock would hold, never let go of; one on a write-protected
+  medium or a read-only share; and, on a network share, FAT or exFAT, where
+  a deletion takes effect only once every program has closed the file, a
+  file that another program has open. To learn of a loaded program or an
+  opportunistic lock, the check marks each entry for deletion and clears
+  the mark at once: for that instant a program that opens the entry is told
+  that it is being deleted, and should the process be killed in that very
+  instant, the entry (junk already judged) would go once every program had
+  closed it. The path-based backend that Windows used before remains, for
+  the tests.
 - No folder being emptied may leave its place: on Windows the removal pins
   every folder it holds, so that no other program can rename, move or
-  delete it until the removal lets it go; elsewhere, before every deletion,
-  every folder from the parent of the target down must still be the folder
+  delete it until the removal lets it go (a Samba server, which most NAS
+  devices run, holds the folders against its other SMB clients only);
+  elsewhere, before every deletion, the parent of the target must still lie
+  where it was found, and every folder below it must still be the folder
   under its name. A folder moved out of the tree is never emptied where it
   went. On Windows a file another program holds is waited for briefly, and
-  an opportunistic lock never stalls a removal. Whether the target lies inside a folder
-  listed as unsafe (a volume's Trash) is decided on the path the system
-  reads back from the opened parent, never on the path as typed.
+  a deletion that another program's opportunistic lock holds is made on a
+  thread of its own and cancelled after about a tenth of a second, so that
+  neither a lock nor Ctrl+C is ever kept waiting; only a deletion that has
+  taken effect is counted. Whether the target lies inside a folder listed
+  as unsafe (a volume's Trash) is decided on the path the system reads back
+  from the opened parent, or else on its canonical path once that is shown
+  to be the parent's, never on the path as typed. On Windows the path given
+  is read as Win32 reads it, unless it is verbatim (`\\?\`) or in the form
+  of the NT namespace (`\??\`).
 - Without `recursive`, any ordinary subdirectory, even an empty one, blocks
   the removal; junk folders are removed whole either way.
-- A removal that is interrupted part-way (the tree changed, or the system
-  refused something that could not be predicted) raises
+- A removal that is interrupted part-way (the tree changed, another
+  program opened one of its entries in a way that the removal cannot share,
+  or the system refused something that could not be predicted) raises
   `IncompleteRemovalError` with the count of what was removed, all of it
   junk.
 

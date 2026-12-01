@@ -397,30 +397,50 @@ backups), `.goutputstream-*` (an interrupted save of GLib), `._sync_*.db*`
    here too — a directory this process may not modify, the macOS immutable
    and append-only flags, a sticky directory owned by someone else, an access
    control list that denies deletion (macOS puts one on `~/Desktop`;
-   Windows ones are predicted too), a read-only file or folder on Windows,
-   a file or folder that another program holds open without sharing its
-   deletion (Windows; a console's current folder, for example; a holder
-   that steps aside when asked is waited for, briefly) — so that if anything
-   is refused, **nothing has been removed**, and the error names the first
-   offending entry (entries are taken depth first, in bytewise order).
+   Windows ones are predicted too), and on Windows: a read-only file or
+   folder, a write-protected medium, a read-only network share, a file or
+   folder that another program holds open in a way that the removal cannot
+   share (a console's current folder, for example; a holder that steps
+   aside when asked is waited for, briefly), one that another program is
+   deleting and still holds open, a file that a running program has loaded
+   (a DLL that an installer extracted and runs), one that another program's
+   opportunistic lock would hold and that it does not let go of, and, on a
+   volume where a deletion takes effect only once every program has closed
+   the file (a network share, FAT, exFAT), a file that another program has
+   open — so that if anything is refused, **nothing has been removed**, and
+   the error names the first offending entry (entries are taken depth
+   first, in bytewise order). Both libraries give each of these refusals in
+   the same words. To learn whether a loaded program, or an opportunistic
+   lock, would refuse the deletion, the check on Windows marks each entry
+   for deletion and clears the mark at once, through a handle that nobody
+   else may use to delete it: for that instant a program that opens the
+   entry is told that it is being deleted, and should the check's own
+   process be killed in that very instant, the entry (junk that the check
+   has already judged) would go once every program had closed it.
 2. **Remove.** The tree is walked again and every entry is checked again at
    the moment it is removed. Within each folder, ordinary entries go first,
-   then companions — each looked for once more just before it is unlinked:
-   if the file it accompanies has arrived meanwhile, the companion stays and
-   the removal stops — then describers, after the folder has been listed
-   again, so that a describer goes only when nothing it could describe is
-   left. Directories are removed with `rmdir`, which refuses a directory
-   that is not empty. Junk that appears meanwhile (Finder writing a
-   `.DS_Store` while the removal runs) is removed after a bounded relisting;
-   anything else stops the removal. No folder being emptied may leave its
-   place. On Windows every folder the removal holds, from the parent of the
-   target down, is opened so that no other program can rename, move or
-   delete it until the removal lets it go, just before removing it.
-   Elsewhere, before every deletion, every relisting and every removal of a
-   folder, each folder from the parent of the target down must still be the
-   folder under its name. Either way a folder moved out of the tree is never
-   emptied where it went, and one that leaves its place or is replaced stops
-   the removal.
+   then companions — each looked for once more just before it is unlinked,
+   and judged by the name its folder stores (on a case-insensitive volume,
+   `._Thumbs.db` finds a `THUMBS.DB`): if the file it accompanies has
+   arrived meanwhile, and is not junk, the companion stays and the removal
+   stops — then describers, each after the folder has been listed again, so
+   that a describer goes only when nothing it could describe is left.
+   Directories are removed with `rmdir`, which refuses a directory that is
+   not empty. Junk that appears meanwhile (Finder writing a `.DS_Store`
+   while the removal runs) is removed after a bounded relisting; anything
+   else stops the removal. No folder being emptied may leave its place. On
+   Windows every folder the removal holds, from the parent of the target
+   down, is opened so that no other program can rename, move or delete it
+   until the removal lets it go, just before removing it (Windows enforces
+   this against every program of the computer, and a Windows server against
+   every client of a share; a Samba server, which most NAS devices run,
+   enforces it among its own clients only, so programs on the NAS itself
+   are not held back). Elsewhere, before every deletion, every relisting and
+   every removal of a folder, the parent of the target must still lie where
+   it was found (looked at by its path), and each folder below it must still
+   be the folder under its name. Either way a folder moved out of the tree
+   is never emptied where it went, and one that leaves its place or is
+   replaced stops the removal.
 
 The target itself is refused if it is a folder listed as unsafe in **any
 spelling** — case-insensitive volumes open `.Trashes` for `.trashes`, and
@@ -433,10 +453,13 @@ exist. Whether the target lies inside an unsafe folder is decided where its
 opened parent really is, by the path the system reads back from the open
 folder (`GetFinalPathNameByHandleW` on Windows, `F_GETPATH` on macOS,
 `/proc/self/fd` on Linux), never by the path as typed, which a junction,
-an 8.3 short name or a path longer than 260 characters could mislead;
-where that path cannot be read, the removal is refused. On Windows the path
-given is read as Win32 reads it (trailing dots and spaces dropped from every
-name) unless it is verbatim (`\\?\`), when it is taken name for name.
+an 8.3 short name or a path longer than 260 characters could mislead.
+Where that path cannot be read (or, on macOS and Linux, does not lead back
+to the parent opened), the canonical path of the parent serves, once its
+identity is shown to be the parent's; where neither can be had, the removal
+is refused. On Windows the path given is read as Win32 reads it (trailing
+dots and spaces dropped from every name) unless it is verbatim (`\\?\`) or
+in the form of the NT namespace (`\??\`), when it is taken name for name.
 
 The invariant is that **nothing that is not junk is ever removed** — even if
 the tree changes during the removal. On Unix every operation is made
@@ -453,21 +476,26 @@ replacing a directory with a link or a junction in mid-removal cannot
 redirect the removal outside the tree. On a network share the server
 resolves names by path, so there every entry opened must be the very object
 its folder's listing identified (by its file ID), and a share whose
-listings identify nothing is refused. Each directory opened is also
-compared with the status read before opening it, so one replaced in between
-is refused. What no program can close on a live file system is the instant
-between the last look at an entry and its removal: on Unix, a folder moved
-out of the tree in that instant can still have the one entry being unlinked
-deleted where it went. On Windows that instant does not exist for folders,
-which the removal pins, and ends for an entry when the deletion opens it,
-after which it cannot move.
+listings identify nothing (no file IDs, or only zeros) is refused. Each
+directory opened is also compared with the status read before opening it,
+so one replaced in between is refused. What no program can close on a live
+file system is the instant between the last look at an entry and its
+removal: on Unix, a folder moved out of the tree in that instant can still
+have the one entry being unlinked deleted where it went. On Windows that
+instant does not exist for folders, which the removal pins (against the
+programs that the server of a share holds to its sharing: see above), and
+ends for an entry when the deletion opens it, after which it cannot move.
 
 A tree that does not change is removed all or nothing. What no program can
 promise on a live file system is all-or-nothing in the face of *changes*:
-if the tree changes, or the system refuses something that could not be
+if the tree changes, another program opens one of its entries in a way that
+the removal cannot share, or the system refuses something that could not be
 predicted, after removal has begun, some junk may already be gone. That is
 reported as `Incomplete` (Rust), `IncompleteRemovalError` (Python) or exit
-status 3, with the count of what was removed.
+status 3, with the count of what was removed. Only a deletion that has taken
+effect is counted: on a volume where a deletion waits for every program to
+close the file, one that another program still holds is not counted, though
+it goes when that program closes it.
 
 ## The hostile review of 30th November 2026
 
@@ -516,6 +544,30 @@ proof that deleting a match loses user data or damages a system.
   that escaped the recycle-bin refusal, and the junction swap succeeding
   over a network share. The Rust engine now calls the Windows system itself,
   in one audited module, the only place where the crate allows unsafe code.
+- **The final review.** Both engines then had a last hostile review, in
+  which every finding was again put to a skeptic who reproduced it on the
+  Windows 11 guest where it could: 40 findings, 33 confirmed, 6 plausible
+  and 1 refuted. Every confirmed finding is fixed, in both libraries alike,
+  and every plausible one that could be settled. Among them: a reader of
+  one junk file, or a lister of one junk folder, holding an opportunistic
+  lock that it never let go of, which stalled a removal part-way, for as
+  long as it pleased, and kept Ctrl+C from reaching the Python package (the
+  deletion is now made on a thread of its own, and cancelled after about a
+  tenth of a second); a DLL loaded by a running program, which stopped a
+  removal part-way (the check now asks the system, by marking the entry for
+  deletion and clearing the mark at once); a file held open by another
+  program on a network share, which stayed, marked for deletion, and was
+  counted as removed; the parent of the target, never looked at, so that a
+  tree moved into a Trash was emptied there; describers that went on one
+  look at their folder; a companion judged by the name it was given rather
+  than the name its folder stores; differences between the two libraries
+  (the NT form of a path, names that are not valid UTF-16, the mount IDs of
+  Linux before 5.8, which Windows codes foretell a refusal); tests that
+  passed without staging what they claimed; and statements of this README
+  that were not true. Two plausible findings could not be settled, having
+  no server or file system to try them on (see
+  [Known limitations](#known-limitations)): Samba's sharing, and Unicode
+  case folding on Linux.
 
 ## The Script Authoring Standards
 
@@ -701,7 +753,7 @@ Python package with its tools: `python3 -m pip install -e 'python[dev]'`.
 |----------------------------|--------------|
 | `make check`               | every gate below, in this order: `toolchain`, `check-data`, `fmt-check`, `lint`, `test`, `coverage`, `doc`, `msrv`, `publish-check`; what a release must pass |
 | `make toolchain`           | fails unless cargo is Rust 1.100 (current stable) or later |
-| `make test`                | both test suites (Rust: 227 tests on macOS; Python: 890 on macOS, 76 more that run only on Windows, 1 only on Linux, and 1 that macOS file systems cannot hold) |
+| `make test`                | both test suites (Rust: 245 tests on macOS; Python: 946 on macOS, 87 more that run only on Windows, 1 only on Linux, and 1 that macOS file systems cannot hold) |
 | `make coverage`            | coverage of both, each with a floor: Rust fails if any line is run by no test; Python fails below 100% of statements and branches |
 | `make lint`                | Clippy (pedantic, warnings as errors, with and without the `cli` feature), ruff, mypy (strict) |
 | `make fmt` / `fmt-check`   | rustfmt and ruff format |
@@ -738,10 +790,15 @@ system call and carries a `SAFETY` argument that proves its preconditions
 reject any other); every decision on what those calls return is taken in
 `windows_info.rs`, in pure functions tested on every platform. Since a
 crate-wide `forbid` admits no exception, the limit to one module is enforced
-by a test, `tests/unsafe_policy.rs`, which fails if any other source of the
-package holds unsafe code or an attribute allowing it, or if the manifest
-loosens the lints. The Python package calls the Windows system through
-ctypes.
+by a test, `tests/unsafe_policy.rs`, which fails if any other Rust source of
+the package (every `.rs` file in its folder, hidden folders and `target/`
+aside), or the tables that the build script generates, holds unsafe code or
+an attribute allowing it; if a module named by `#[path]`, or code pulled in
+by `include!`, is anything it does not read; or if the manifest loosens the
+lints. Two of the unsafe blocks exist for the tests alone (compiled only
+for them): the request of an opportunistic lock, and the loading of a DLL,
+with which the tests stage, on the real system, another program that holds
+a file. The Python package calls the Windows system through ctypes.
 
 The digit grouping of the programs comes from a table derived from CLDR 48
 through ICU; `.agent/scripts/cldr-grouping` holds the programs that derive
@@ -758,7 +815,15 @@ that breaks the build is found even when nothing is committed):
   stable Rust: every test, with and without the command-line programs, and
   Clippy with warnings as errors on the stable runs; on Ubuntu and Windows
   the stable runs also measure coverage, and fail if any line is run by no
-  test (macOS is measured by `make check`);
+  test (macOS is measured by `make check`). A Windows test that cannot
+  stage its case (a symbolic link without the privilege to create one, a
+  network share that cannot be reached, a volume without short 8.3 names)
+  fails, unless the environment variable `JETSAM_ALLOW_SKIP` names the case
+  (`links`, `smb`, `short-names`), when it says on its standard error that
+  it skipped it; the pipeline names `smb` and `short-names` on Windows,
+  which a hosted runner may not offer, and every case is run in full on a
+  Windows computer before a release (the Python tests skip such cases with
+  `pytest.skip`, which `pytest -ra` lists);
 - **Python** on the same three systems with Python 3.11, 3.12, 3.13 and
   3.14: every test with coverage, which must be 100% of statements and
   branches on each, and mypy in strict mode;
@@ -803,11 +868,24 @@ The changes of the hostile review of 30th November 2026:
 - Removal, after the review of the Windows engines: folders kept in their
   place, pinned on Windows and elsewhere looked at again before each
   deletion, relisting and removal; on Windows a file another program holds
-  is waited for briefly, and an opportunistic lock never stalls a removal;
-  the recycle-bin
-  refusal decided on the path read back from the opened parent, and refused
-  when it cannot be read; on Windows the path given read as Win32 reads it.
-- `tests/unsafe_policy.rs` enforces that unsafe code lives in one module.
+  is waited for briefly; the recycle-bin refusal decided on the path read
+  back from the opened parent, or else on its canonical path once it is
+  shown to be the parent's; on Windows the path given read as Win32 reads
+  it.
+- Removal, after the final review: on Windows every deletion is made on a
+  thread of its own and cancelled when another program's opportunistic
+  lock holds it, so no lock stalls a removal; the check marks and unmarks
+  each entry, and predicts loaded programs, opportunistic locks, entries
+  being deleted by others, write-protected media, read-only shares and, on
+  network shares and FAT, files that other programs hold; only deletions
+  that took effect are counted; the parent of the target looked at with the
+  rest of the chain where folders are not pinned; each describer after a
+  fresh look; companions judged by stored names; the NT form of a path
+  taken exactly by both libraries; Linux mount IDs read from
+  `/proc/self/fdinfo` where `statx` does not give them.
+- `tests/unsafe_policy.rs` enforces that unsafe code lives in one module,
+  reading every Rust source of the package and the generated tables, and
+  refusing a module or an inclusion that it could not read.
 - Command-line programs: no panic on a closed pipe; digit grouping after
   CLDR 48; ASCII separators outside UTF-8 locales; a complete `--help`.
 - Python: every finding of the review for the package (exceptions that
@@ -869,34 +947,76 @@ at its own acceptance criteria. Each departure, and why:
   (`chattr +i`) is invisible to `stat`, so a removal meeting it stops with
   `Incomplete` rather than being refused up front; so does any other
   refusal that cannot be seen beforehand.
+- **Unicode case folding on Linux.** Whether the target lies inside an
+  unsafe folder is decided on the path read back from the opened parent,
+  whose names are compared with the unsafe ones without regard to ASCII
+  case. On Linux that path keeps the spelling used to open each folder, so
+  on a case-folding file system (ext4 or f2fs with casefolding, or a CIFS
+  mount of a server that folds case) a spelling that folds to an unsafe
+  name only through Unicode (`.Traſh-1000`, with a long s) is not seen as
+  that folder (found plausible by the final review, and not tried, having
+  no such file system at hand). The target itself is compared by identity,
+  and is refused under any spelling.
+- **Mount IDs on Linux.** Both libraries read the mount ID of every folder
+  (from `statx` on Linux 5.8 and later, and from `/proc/self/fdinfo` where
+  `statx` does not give it); where neither is available (a kernel before
+  3.15, or `/proc` absent), a bind mount of the same file system cannot be
+  told apart, and only the device is compared.
 - **Network shares.** The server resolves every name by path, so each name
   a listing gave must open the object of the file ID that listing reported;
-  a share whose listings give no file IDs (the Parallels share
-  `\\Mac\Home`, for example) is refused. Mount points cannot be detected
-  on a share whose objects all report the volume serial number 0, as the
-  Parallels share's do. Removal over SMB was tested through Windows' own
-  server (`\\localhost\C$`) and the Parallels share only: NAS shares
-  (Synology and others, where `@eaDir` and `.AppleDouble` live) are
-  untested. Most run Samba, which normally reports file IDs; a share that
-  reports none is refused, safely, with a message that says so.
+  a share whose listings give no file IDs, or only zeros (the Parallels
+  share `\\Mac\Home`, for example), is refused. The file IDs compared are
+  the 64-bit ones that a listing gives: on a share served from ReFS, whose
+  64-bit file IDs need not be unique, two objects could share one, and the
+  check could take one for the other (no ReFS share was at hand to try).
+  Mount points cannot be detected on a share whose objects all report the
+  volume serial number 0, as the Parallels share's do. Removal over SMB was
+  tested through Windows' own server (`\\localhost\C$`) and the Parallels
+  share only: NAS shares (Synology and others, where `@eaDir` and
+  `.AppleDouble` live) are untested. Most run Samba, which normally reports
+  file IDs; a share that reports none is refused, safely, with a message
+  that says so. Samba holds a folder that the removal has open against its
+  other SMB clients only, not against the programs of the NAS itself (its
+  indexer, which writes `@eaDir`) or its NFS clients, and on a network
+  share the removal relies on that hold rather than looking at each folder
+  again: a program on the NAS that moved a folder during a removal could
+  not be seen (found plausible by the final review, and not tried, having no
+  Samba server). On a network share, as on FAT and exFAT, a file is deleted
+  only once every program has closed it, so the check refuses a junk file
+  that another program has open there.
 - **Streams and extended attributes.** On Windows a folder carrying named
   data streams is refused. On macOS and Linux the extended attributes of a
   folder are not examined, and go with a folder that is removed (Finder
   sets them on ordinary folders, so refusing them would refuse almost
   every folder a Mac has opened). A junk file's streams and attributes go
   with it.
-- **Programs that hold files open.** On Windows a removal never waits on
-  another program's opportunistic lock: a holder that does not share
-  deletion and does not let go within about a tenth of a second (0.15 to
-  0.17 seconds as measured on a Windows 11 guest, whose pauses of 20
-  milliseconds run long) refuses the removal, as predicted, so nothing is
-  removed; one that steps aside when asked is waited for.
+- **Programs that hold files open.** On Windows a removal never waits
+  long on another program's opportunistic lock, which a reader of a file or
+  a lister of a folder may take, and which a deletion must break: an open
+  that meets one completes at once, and is tried again for about a tenth of
+  a second while the holder does not share deletion (0.15 to 0.17 seconds
+  as measured on a Windows 11 guest, whose pauses of 20 milliseconds run
+  long); the deletion itself, which must wait for the holder to let go, is
+  made on a thread of its own and cancelled after about a tenth of a second
+  (every outcome came within five seconds in the tests, Ctrl+C included).
+  A holder that does not let go refuses the removal, as predicted when it
+  is there at the check, so nothing is removed; one that lets go when asked
+  is waited for. The system is asked whether a cancelled deletion took
+  effect, and only then is it counted; one whose cancellation the system
+  never answered (none has been seen) is reported as unanswered, since it
+  may yet take effect.
 - **Folders held during a removal.** On Windows other programs cannot
   rename, move or delete the folders being worked in, nor the parent of the
   target, until the removal is done with them: they meet a sharing
   violation. That is intended. A folder that another program holds open
-  with the right to delete it, without sharing that right, refuses the
-  removal.
+  with the right to delete it (whether or not that program shares that
+  right), or without sharing the right to read it, refuses the removal.
+- **The check's mark.** On Windows the check marks each entry for deletion
+  and clears the mark at once (see above). A program that opens the entry
+  in that instant is told that it is being deleted; should the check's own
+  process be killed in that very instant, the entry (junk that the check
+  has already judged) would go once every program had closed it. A mark
+  that the system would not clear stops the check, saying so.
 - **The cost of keeping folders in place on Unix.** Every deletion looks
   again at each folder from the parent of the target down: measured on a
   Mac's own disk, about 37% more time (3.4 seconds instead of 2.5 in Rust,
