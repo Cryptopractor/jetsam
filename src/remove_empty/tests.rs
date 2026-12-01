@@ -1439,6 +1439,41 @@ both_backends!(
     entries_being_deleted_by_others_are_refused_beforehand => being_deleted_by_others
 );
 
+/// A backend that does not pin its folders looks at the parent of the target
+/// by its path before each deletion, and finds there something else than the
+/// folder it opened: here a file. The removal stops, as moved, before
+/// anything is removed. Staged through what the look reports, since on a
+/// backend that pins its folders the parent cannot be moved at all (the
+/// claim not to pin makes the walk look all the same), so that the look's
+/// answer is tested on every platform.
+fn relocated_parents<B: Backend + Copy>(backend: B) {
+    let (_guard, root) = tree(&["a.temp"]);
+    let lying = Faulty::new(Claiming::<_, false>(backend)).meta(|op, _, mut meta| {
+        if op == Op::StatPath {
+            meta.kind = FileKind::RegularFile;
+        }
+        meta
+    });
+    let result = run(&lying, &root, false, true);
+    let stopped = match &result {
+        Err(JetsamError::Incomplete { removed, source }) => {
+            assert_eq!(counts(*removed), (0, 0), "{result:?}");
+            &**source
+        }
+        Err(error) => error,
+        Ok(outcome) => panic!("removed {outcome}"),
+    };
+    assert!(
+        matches!(stopped, JetsamError::Io { source, .. } if source.to_string() == MOVED),
+        "{result:?}"
+    );
+    assert!(root.join("a.temp").exists());
+}
+both_backends!(
+    /// A parent found replaced by its path stops the removal.
+    parents_found_replaced_stop_the_removal => relocated_parents
+);
+
 /// Findings WALK-5 and TP9 of the final review of the Windows engines: the
 /// parent of the target, moved during the removal (here into a volume's
 /// Trash, a folder above it along), is noticed before the next deletion,
@@ -4269,7 +4304,7 @@ mod windows {
             .custom_flags(OVERLAPPED_IO | BACKUP_SEMANTICS)
             .open(path)
             .expect("open as the holder");
-        let oplock = oplocks::request(file.as_handle(), level).expect("the oplock is granted");
+        let oplock = oplocks::request(file.as_handle(), level);
         (file, oplock)
     }
 
@@ -4386,7 +4421,7 @@ mod windows {
             let _ = sender.send(run(&WindowsBackend, &path, false, true));
         });
         // The holder steps aside on the break: it closes its handle.
-        oplocks::broken(holder.as_handle(), &oplock).expect("the break comes");
+        oplocks::broken(holder.as_handle(), &oplock);
         drop(holder);
         let result = receiver.recv_timeout(BOUND).expect("the removal ends");
         assert_eq!(counts(result.expect("removed")), (1, 2));
@@ -4462,10 +4497,14 @@ mod windows {
     #[ignore = "run by images_loaded_by_programs_are_refused_beforehand, as a running program"]
     fn image_holder() {
         if let Some(image) = std::env::var_os("JETSAM_IMAGE") {
-            images::load(Path::new(&image)).expect("load the DLL");
+            images::load(Path::new(&image));
             println!("loaded");
         }
-        std::thread::sleep(Duration::from_secs(60));
+        // Held until the test that runs this program closes its input, or
+        // ends: the program then ends normally, so that what it ran is
+        // counted by the pipeline's coverage (a program that is killed
+        // writes none).
+        let _ = io::Read::read_to_end(&mut io::stdin(), &mut Vec::new());
     }
 
     /// Finding RW-3 of the final review: a junk file that a running program
@@ -4501,6 +4540,7 @@ mod windows {
                     "--nocapture",
                     "remove_empty::tests::windows::image_holder",
                 ])
+                .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .spawn()
@@ -4529,8 +4569,9 @@ mod windows {
                     "{dll} {remove}: {result:?}"
                 );
             }
-            let _ = running.kill();
-            let _ = running.wait();
+            // Its input closed, the holder ends, normally (see image_holder).
+            drop(running.stdin.take());
+            running.wait().expect("the holder ends");
             assert!(root.join("a.temp").exists(), "{dll}: nothing removed");
             assert_eq!(
                 counts(run(&WindowsBackend, &root, false, true).expect("removed")),

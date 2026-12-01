@@ -399,9 +399,14 @@ mod tests {
             rustix::fs::open(".", directory_flags(), Mode::empty()).expect("open a directory");
         let from_fdinfo = fdinfo_mount_id(&dir);
         assert!(from_fdinfo.is_some(), "/proc gives the mount ID");
-        if let Some(from_statx) = statx_mount_id(&dir) {
-            assert_eq!(Some(from_statx), from_fdinfo);
-        }
+        // Where statx gives no mount ID (the pipeline's runner gives none),
+        // there is nothing to compare; written as one assertion, so that no
+        // line runs only where it gives one.
+        let from_statx = statx_mount_id(&dir);
+        assert!(
+            from_statx.is_none() || from_statx == from_fdinfo,
+            "{from_statx:?}"
+        );
         assert_eq!(mount_id(&dir), from_fdinfo);
     }
 

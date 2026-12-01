@@ -564,10 +564,7 @@ pub(in super::super) mod oplocks {
     /// been closed and the test has ended, and memory that is never freed
     /// can never be written once something else lives there. A test leaks
     /// a few dozen bytes per oplock.
-    pub(in super::super::super) fn request(
-        handle: BorrowedHandle<'_>,
-        level: u32,
-    ) -> io::Result<Oplock> {
+    pub(in super::super::super) fn request(handle: BorrowedHandle<'_>, level: u32) -> Oplock {
         let mut input = [0_u8; 12];
         // StructureVersion 1, StructureLength 12, the level, and
         // REQUEST_OPLOCK_INPUT_FLAG_REQUEST (1).
@@ -616,23 +613,19 @@ pub(in super::super) mod oplocks {
             )
         };
         let error = io::Error::last_os_error();
-        if granted == 0 && error.raw_os_error() == i32::try_from(ERROR_IO_PENDING).ok() {
-            Ok(Oplock(leaked))
-        } else {
-            Err(io::Error::other(format!(
-                "the oplock was not granted: {granted}, {error}"
-            )))
-        }
+        // An assertion, not an error returned: every caller expects success,
+        // and a helper of the tests whose failure is a panic leaves no line
+        // that only a failure would run (the pipeline measures every line).
+        let pending = granted == 0 && error.raw_os_error() == i32::try_from(ERROR_IO_PENDING).ok();
+        assert!(pending, "the oplock was not granted: {granted}, {error}");
+        Oplock(leaked)
     }
 
     /// Waits until the request of `oplock`, made through `handle`, completes:
     /// the oplock is broken (another open, or a disposition, asked for what
     /// it covered), or the handle was closed. The holder that steps aside
     /// closes its handle when this returns.
-    pub(in super::super::super) fn broken(
-        handle: BorrowedHandle<'_>,
-        oplock: &Oplock,
-    ) -> io::Result<()> {
+    pub(in super::super::super) fn broken(handle: BorrowedHandle<'_>, oplock: &Oplock) {
         let mut transferred = 0_u32;
         let overlapped = oplock
             .0
@@ -648,11 +641,11 @@ pub(in super::super) mod oplocks {
         let completed = unsafe {
             GetOverlappedResult(handle.as_raw_handle(), overlapped, &raw mut transferred, 1)
         };
-        if completed == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
+        let error = io::Error::last_os_error();
+        // An assertion, not an error returned: every caller expects success,
+        // and a helper of the tests whose failure is a panic leaves no line
+        // that only a failure would run (the pipeline measures every line).
+        assert!(completed != 0, "the request did not complete: {error}");
     }
 }
 
@@ -673,7 +666,7 @@ pub(in super::super) mod images {
     /// Loads the DLL at `path` into this process, and keeps it loaded for
     /// as long as the process runs (it is never freed: the process that
     /// calls this exists only to hold it).
-    pub(in super::super::super) fn load(path: &Path) -> io::Result<()> {
+    pub(in super::super::super) fn load(path: &Path) {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         // SAFETY: `wide` is a NUL-terminated UTF-16 string that lives until
         // the call returns, which reads it and nothing else. The module
@@ -682,10 +675,10 @@ pub(in super::super) mod images {
         // system's own, whose initialisation does nothing to this process
         // that its loading by the system would not.
         let module = unsafe { LoadLibraryW(wide.as_ptr()) };
-        if module.is_null() {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
+        let error = io::Error::last_os_error();
+        // An assertion, not an error returned: every caller expects success,
+        // and a helper of the tests whose failure is a panic leaves no line
+        // that only a failure would run (the pipeline measures every line).
+        assert!(!module.is_null(), "the DLL was not loaded: {error}");
     }
 }
