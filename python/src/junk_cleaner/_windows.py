@@ -5,8 +5,9 @@
 # The Windows backend of the removal, through ctypes: every operation opens
 # its entry relative to an open directory handle and never follows a
 # junction, a symbolic link or any other reparse point, so a tree that
-# changes during a removal cannot redirect it outside itself. The
-# counterpart of src/remove_empty/windows.rs.
+# changes during a removal cannot redirect it outside itself; and an entry
+# is examined and deleted through one handle that no one else can use to
+# rename or delete it. The counterpart of src/remove_empty/windows.rs.
 #
 # Authors: Chris Morrison
 #
@@ -42,19 +43,25 @@ folder that the user running the removal may write to. That is what a
 backend that resolves a path afresh for every operation does (finding C2 of
 the hostile review of 30th November 2026, the class of CVE-2022-21658); the
 path backend's verification of each directory before each operation narrows
-the window, but cannot close it.
+the window, but cannot close it. The review of the Windows engines that
+followed found more: an entry renamed out of the tree, in the instant
+between its examination and its deletion, was deleted where it went (RA4);
+a junk folder moved out of the tree was listed again, and emptied, where it
+lay (RA2); and over a network share the server, not this process, resolves
+each name, so a junction swapped in on the server still redirected it.
 
 How it is met
 -------------
 
 This backend never resolves a path inside the tree. The parent of the
-target is opened once by path (``CreateFileW``, following links, as a path
-through a linked folder still names that folder); from then on, every entry
-is opened by its single name **relative to the handle of the directory that
-holds it** (``NtOpenFile`` with that handle as the ``RootDirectory`` of the
-object attributes), never following a reparse point
-(``FILE_OPEN_REPARSE_POINT``). A handle stays bound to the object it was
-opened on, wherever that object is moved or renamed afterwards, so:
+target is opened once by path (``NtOpenFile`` on the NT form of the path,
+following links, as a path through a linked folder still names that
+folder); from then on, every entry is opened by its single name **relative
+to the handle of the directory that holds it** (``NtOpenFile`` with that
+handle as the ``RootDirectory`` of the object attributes), never following a
+reparse point (``FILE_OPEN_REPARSE_POINT``). A handle stays bound to the
+object it was opened on, wherever that object is moved or renamed
+afterwards, so:
 
 - an entry swapped for a junction or a link *before* it is opened is opened
   itself, never followed, and is then refused: it is reported as a symbolic
@@ -65,48 +72,63 @@ opened on, wherever that object is moved or renamed afterwards, so:
   directory, and every later operation within it (listing, examining,
   opening, deleting) happens there, never at the junction's target.
 
+Whether that original directory is still where the removal found it is the
+walk's question, which it asks before it deletes anything in it, relists
+it or removes it (see :mod:`junk_cleaner._remove_empty`); this backend asks
+it at the moment that makes the answer hold (below).
+
 The listing, too, goes through the handle (``GetFileInformationByHandleEx``
-with the directory classes), not through a path, as cap-std's does in the
-Rust crate.
+with the directory classes), not through a path: a listing by path, as
+cap-std's in the Rust crate, applies Win32's rewriting of names (a folder
+``album.`` would be listed as its sibling ``album``) and resolves the path
+again.
 
-Deleting the object that was checked
-------------------------------------
+Deleting the object that was checked, through one handle
+--------------------------------------------------------
 
-Python can ask for the deletion of an open object explicitly, through
-``SetFileInformationByHandle``, rather than at the close of a handle opened
-with ``FILE_FLAG_DELETE_ON_CLOSE`` as the Rust crate must (it forbids
-unsafe code, and safe Rust has no other way). So a deletion is three steps,
-and nothing is deleted until the last of them:
+An entry is deleted through **one handle**, opened, examined and deleted
+before it is closed:
 
-1. the entry is opened by name, relative to its directory, *without* the
-   right to delete it, and what was opened is examined: a plain file for
-   ``unlink_at``, a plain directory for ``rmdir_at`` (a junction, a link, a
-   placeholder or any other reparse point is refused, and goes nowhere, not
-   even as a link: a link is never junk);
-2. that very object is opened again, with ``DELETE`` access, relative to
-   the handle of step 1 under the **empty name**. An open relative to a
-   handle under an empty name resolves no name at all: it opens the object
-   the handle holds (the open that ``ReOpenFile`` makes). The new handle is examined
-   in turn, and must hold the same kind of object with the same identity
-   (volume serial number and file identifier) as step 1's: a reparse point
-   set on the object in between, or any other surprise, is refused before
-   anything is asked of it. The access check of this open is the one an
-   open by name makes, the parent's ``FILE_DELETE_CHILD`` included
-   (verified on Windows 11: a file whose own list denies ``DELETE`` is
-   reopened for deletion when its folder grants ``FILE_DELETE_CHILD``, and
-   refused when the folder denies it too);
-3. the deletion is asked for on that handle: ``FileDispositionInfoEx`` with
-   ``FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS``,
-   and, where the file system does not know the class or the flag (FAT,
-   exFAT, older releases of Windows: ``ERROR_INVALID_PARAMETER``,
-   ``ERROR_NOT_SUPPORTED``, ``ERROR_INVALID_FUNCTION`` or
-   ``ERROR_INVALID_LEVEL``), the classic ``FileDispositionInfo``.
-   ``FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE`` is never passed: a
-   read-only file or folder refuses its deletion (``ERROR_ACCESS_DENIED``),
-   which the check predicts through :attr:`Meta.immutable`.
+1. the entry is opened by name, relative to its directory, with ``DELETE``
+   and ``FILE_READ_ATTRIBUTES`` access, sharing reading and writing **but not
+   deletion**. While that handle is open, no other program can open the
+   entry to rename or delete it (the open fails with a sharing violation),
+   and NTFS refuses to rename any folder above an entry that is open
+   (verified on Windows 11: both fail while the handle is held);
+2. through that handle the entry is examined: it must be a plain file for
+   ``unlink_at`` or a plain directory for ``rmdir_at`` (a junction, a link,
+   a placeholder or any other reparse point is refused, and goes nowhere,
+   not even as a link: a link is never junk), with the identity (volume
+   serial number and file identifier) of the status the walk judged, and
+   it must not be marked for deletion already (another program's deletion,
+   never counted as this removal's). A folder that carries named data
+   streams is refused (:class:`~junk_cleaner._backend.NamedStreamsError`).
+   Then the walk confirms, while the entry is held, that the folder holding
+   it is still where the removal found it;
+3. the deletion is asked for through that same handle
+   (``NtSetInformationFile``, which reports the ``NTSTATUS`` itself):
+   ``FileDispositionInformationEx`` with ``FILE_DISPOSITION_DELETE |
+   FILE_DISPOSITION_POSIX_SEMANTICS``, and, only where the file system does
+   not know the class or the flag (FAT, exFAT, network redirectors, older
+   releases of Windows: ``ERROR_INVALID_PARAMETER``, ``ERROR_NOT_SUPPORTED``,
+   ``ERROR_INVALID_FUNCTION`` or ``ERROR_INVALID_LEVEL``), the classic
+   ``FileDispositionInformation``; never after a denial of access or a
+   sharing violation. ``FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE`` is
+   never passed: a read-only file or folder refuses its deletion
+   (``STATUS_CANNOT_DELETE``), which the check predicts through
+   :attr:`Meta.immutable`. For a directory, success is then proven, never
+   assumed: ``FileStandardInfo`` read through the handle must show the
+   deletion pending, or the directory is reported as not empty; and once
+   the handle is closed, the name is looked at again (the very directory
+   still there, unmarked, is not empty either; a denial of access is never
+   taken for success).
 
-So the object deleted is exactly the one that was checked, even if its name
-was meanwhile given to something else.
+So the object deleted is exactly the one that was checked, at the place
+where it was checked: it cannot be renamed away, and nothing else can take
+its name, between its examination and its deletion. (Before this design, an
+entry was examined through one handle and deleted through a second one
+opened under the empty name, which reached the object wherever it had been
+renamed to, even outside the tree, finding RA4.)
 
 **POSIX semantics, and why.** With the classic disposition an object is
 deleted only when the last handle to it closes: a junk file that another
@@ -118,40 +140,42 @@ keeps the object, nameless, until they close). Verified on Windows 11 ARM64
 on NTFS: a file deleted so while another handle to it stays open is gone
 from its folder at once, and so is a directory while the walk's own handle
 to it stays open; with the classic disposition the same file stays listed,
-and opening it fails with ``STATUS_DELETE_PENDING``. Both refuse a directory
-that is not empty (``ERROR_DIR_NOT_EMPTY``) and a read-only object
-(``ERROR_ACCESS_DENIED``).
+and opening it fails with ``STATUS_DELETE_PENDING``. Both refuse a
+directory that is not empty (``STATUS_DIRECTORY_NOT_EMPTY``, reported as
+``errno.ENOTEMPTY``, on which the walk lists the directory again) and a
+read-only object.
 
-A directory that is not empty is never deleted: the disposition is refused
-at once, with ``ERROR_DIR_NOT_EMPTY``, reported as ``errno.ENOTEMPTY``, on
-which the walk lists the directory again. As a last line of defence,
-``rmdir_at`` looks at the name once more after the deletion: if the very
-directory it deleted (the same identity) is still there, not marked for
-deletion, it reports ``errno.ENOTEMPTY`` too.
+**Entries deleted by someone else.** An entry that another program deletes
+first is gone: the open by name finds nothing, or a name whose deletion is
+pending (``STATUS_DELETE_PENDING``), or, should the object be deleted under
+the handle by some file system that allows it, the disposition meets
+``STATUS_FILE_DELETED``; each is reported as :class:`FileNotFoundError`, an
+entry that has gone, which the walk skips and never counts as removed by
+this removal. (Before this design, ``STATUS_FILE_DELETED`` reached the walk
+as a denial of access, through ``SetFileInformationByHandle``, which keeps
+only the Win32 code, and stopped it: finding PC1.)
 
 The flags, and why each is there
 --------------------------------
 
-Every access below is asked for with ``SYNCHRONIZE``, and every relative
-open (all but ``open_dir``) with ``FILE_OPEN_REPARSE_POINT`` and
-``FILE_SYNCHRONOUS_IO_NONALERT``, sharing reading, writing and deletion:
+==================  ========================  =====================  ============================
+Operation           Access                    Sharing                Options
+==================  ========================  =====================  ============================
+``open_dir``        list, read attributes,    read, write, delete    by path, following links;
+                    ``SYNCHRONIZE``                                  directory, synchronous I/O
+``open_dir_at``     list, read attributes,    read, write, delete    directory, synchronous I/O
+                    ``SYNCHRONIZE``
+``stat_at``         read attributes           read, write, delete    none
+``stat_path``       read attributes           read, write, delete    by path, following links
+``unlink_at``       ``DELETE``, read attr.    read, write            not a directory,
+                                                                     complete if oplocked
+``rmdir_at``        ``DELETE``, read attr.    read, write            directory, complete if
+                                                                     oplocked
+``check_deletable`` ``DELETE``, read attr.    read, write            complete if oplocked
+==================  ========================  =====================  ============================
 
-==================  ======================  ===================================
-Operation           Access                  Options
-==================  ======================  ===================================
-``open_dir``        list, read attributes   by path (``CreateFileW``),
-                                            ``FILE_FLAG_BACKUP_SEMANTICS``,
-                                            following links
-``open_dir_at``     list, read attributes   ``FILE_DIRECTORY_FILE``
-``stat_at``         read attributes         none
-``unlink_at``, 1    read attributes         ``FILE_NON_DIRECTORY_FILE``
-``unlink_at``, 2    ``DELETE``, read attr.  ``FILE_NON_DIRECTORY_FILE``, the
-                                            empty name, relative to step 1
-``rmdir_at``, 1     read attributes         ``FILE_DIRECTORY_FILE``
-``rmdir_at``, 2     ``DELETE``, read attr.  ``FILE_DIRECTORY_FILE``, the empty
-                                            name, relative to step 1
-``check_deletable`` ``DELETE``, read attr.  none
-==================  ======================  ===================================
+Every relative open (all but ``open_dir`` and ``stat_path``) adds
+``FILE_OPEN_REPARSE_POINT``.
 
 - ``FILE_OPEN_REPARSE_POINT``: a reparse point (junction, symbolic link,
   volume mount point, cloud placeholder, deduplicated file) is opened
@@ -165,76 +189,190 @@ Operation           Access                  Options
   directory is ever unlinked. A directory link or junction is a directory
   to both.
 - ``FILE_READ_ATTRIBUTES`` alone for examining: no data access, so no
-  sharing conflict with any other program, and no scan.
-- Sharing of reading, writing **and deletion**, on every open, the directory
-  handles included: a removal never stops another program from reading,
-  writing, renaming or deleting anything, and the walk holds each
-  directory's handle open while it deletes that directory, which a handle
-  that withheld ``FILE_SHARE_DELETE`` would forbid.
-- ``SYNCHRONIZE`` with ``FILE_SYNCHRONOUS_IO_NONALERT``: synchronous I/O,
-  which listing a directory through its handle needs.
+  sharing conflict with any other program, no scan, and no oplock broken
+  (measured: an open for attributes alone never waits on one).
+- ``SYNCHRONIZE`` and ``FILE_SYNCHRONOUS_IO_NONALERT`` **only on the handles
+  that are listed**: listing a directory through its handle is the one
+  operation that needs synchronous I/O. Queries and the disposition do not
+  (the system completes them before returning, on any handle), and
+  ``SYNCHRONIZE`` is a right that only the entry's own access control list
+  can grant, where ``FILE_READ_ATTRIBUTES`` is granted by the folder's
+  ``FILE_LIST_DIRECTORY`` and ``DELETE`` by its ``FILE_DELETE_CHILD``. So a
+  junk file whose own list grants this user nothing, in a folder that
+  grants the user full control, is examined and deleted, as
+  ``DeleteFileW`` (Explorer, ``del``) deletes it (finding PC3: asking for
+  ``SYNCHRONIZE`` on every open refused such files).
+- Sharing reading, writing **and deletion** on every open that only
+  examines or lists, the directory handles included: an examination never
+  stops another program from reading, writing, renaming or deleting
+  anything, and the walk holds each directory's handle open while it
+  deletes that directory, which a handle that withheld
+  ``FILE_SHARE_DELETE`` would forbid.
+- Sharing reading and writing **but not deletion** on the deletion's own
+  handle, and on ``check_deletable``'s, which asks exactly what the
+  deletion asks: while it is held, the entry can be neither renamed nor
+  deleted by anyone else (finding RA4).
+- ``FILE_COMPLETE_IF_OPLOCKED`` on every open that asks for ``DELETE``: such
+  an open breaks an opportunistic lock that another program holds on the
+  entry (a batch, or a read-handle one), and without the flag it waits for
+  that program to acknowledge the break, for as long as the program likes
+  (finding RS3: a writer of the tree could stall a check or a removal
+  indefinitely). With the flag the open completes at once
+  (``STATUS_OPLOCK_BREAK_IN_PROGRESS``, a success), and the disposition
+  through it completes at once too, while the break proceeds. Measured on
+  Windows 11 ARM64 (NTFS): with an unacknowledged batch or read-handle
+  oplock held for 4 seconds by a program that shares deletion, the open
+  without the flag waited 4.0 seconds and with it under 1 millisecond, the
+  file being deleted either way; with a holder that does not share
+  deletion, the open fails at once with a sharing violation, with or
+  without the flag, except for a legacy batch oplock, where without the
+  flag the open waits until the holder closes (and then succeeds) and with
+  it fails at once, which the check predicts as a refusal. Folders take
+  only read oplocks on NTFS, which never make an open wait, and the opens
+  that only examine or list break no oplock (measured: they never wait).
+  No guarantee is weakened: the handle, its examination and the
+  disposition are the same, and a refusal the flag causes is predicted in
+  phase 1 like any other, nothing removed. What changes is one outcome: a
+  holder of a legacy batch oplock that does not share deletion (an SMB1
+  client, through the server) refuses the removal where, without the
+  flag, the removal would wait for it to close, as long as it pleases;
+  modern leases (read-handle) refuse it either way. The Rust crate measured
+  the same and kept the wait, documenting the stall instead.
 - ``OBJ_CASE_INSENSITIVE``: names are resolved as ``CreateFileW`` resolves
   them (it sets the same flag), so the object this backend examines under a
   name is the one ``os.lstat`` reaches under it. The names opened are those
   the listing returned, exactly as stored.
-- No ``FILE_OPEN_FOR_BACKUP_INTENT`` on relative opens: with the backup
-  or restore privilege enabled it would grant what the access control lists
-  deny, and ``check_deletable`` must ask the same question the deletion
-  asks. Only the parent of the target, which is merely listed, is opened
-  with ``FILE_FLAG_BACKUP_SEMANTICS`` (which ``CreateFileW`` needs to open
-  a directory at all).
-- ``check_deletable`` asks for exactly the access that the deletion asks
-  for, and closes the handle at once: if the system denies ``DELETE`` now
-  (by the entry's access control list and ``FILE_DELETE_CHILD`` on its
-  directory, which it weighs together), it will deny the deletion. A
-  denial of access (``STATUS_ACCESS_DENIED``, or any status that Windows
-  reports as access denied) counts as such a refusal; a sharing violation,
-  an entry being deleted by someone else or one that has gone are not
-  refusals that can be predicted.
+- No ``FILE_OPEN_FOR_BACKUP_INTENT``: with the backup or restore privilege
+  enabled it would grant what the access control lists deny, and
+  ``check_deletable`` must ask the same question the deletion asks.
+  ``NtOpenFile`` opens a directory by path without it, as ``CreateFileW``
+  cannot.
+- ``check_deletable`` asks for exactly the access, the sharing and the
+  options that the deletion asks for, and closes the handle at once: if the
+  system refuses now, it will refuse the deletion. A denial of access
+  (``STATUS_ACCESS_DENIED``, or any status that Windows reports as access
+  denied: the entry's access control list and ``FILE_DELETE_CHILD`` on its
+  directory, which it weighs together) is one such refusal; a sharing or a
+  lock violation (another program holds the entry open without sharing its
+  deletion: a console whose current folder it is, a program that opened a
+  file with CPython's ``open``) is another, reported as
+  :class:`~junk_cleaner._backend.HeldOpenError` (finding PC2: it used to be
+  discarded, so that a tree that never changed was removed half-way). An
+  entry being deleted by someone else, or one that has gone, is no refusal
+  that can be predicted.
+
+Remote volumes
+--------------
+
+Over a network share (SMB, the Parallels share), an open relative to a
+directory handle is sent to the server as a path, built from the handle's
+own path and the name; the server resolves it, through whatever junction is
+there at that moment (the parity check of the review staged finding C2
+through ``\\localhost\C$``, and the victim's files were deleted). A volume is
+remote when its device has ``FILE_REMOTE_DEVICE`` among its characteristics
+(``FileFsDeviceInformation``; ``FileRemoteProtocolInfo`` is not answered by
+every redirector). On a remote volume, each entry opened by a name that the
+directory's own listing returned must have the file identifier that the
+listing gave for that name (``FileIdBothDirectoryInfo``'s ``FileId``,
+compared with the 64-bit file index of the handle opened); otherwise it is
+refused as moved or replaced (the identifiers of a listing are kept with
+the directory for a remote volume alone). A remote directory whose listing gives no
+file identifiers (the ``FileFullDirectory`` fallback, which the Parallels
+share forces, as it refuses the classes with identifiers) is refused
+outright: what a name opens there could not be verified. Names that no
+listing returned (the target, the file a companion accompanies) rely on the
+identity comparisons that the walk makes anyway. Local volumes need none of
+this: the kernel binds a relative open to the handle.
 
 Errors
 ------
 
-``NtOpenFile`` reports an ``NTSTATUS``, which ``RtlNtStatusToDosError``
-turns into a Windows error code; the Win32 functions report one through
-``GetLastError``. Both become :class:`OSError` as CPython's own functions
-make them (``OSError(errno, message, filename, winerror)``, so ``errno``,
-``winerror`` and the subclass are CPython's), except for three statuses
-whose meaning the code alone would lose: ``STATUS_DELETE_PENDING`` (an
-entry that someone is deleting: reported as :class:`FileNotFoundError`, an
-entry that has gone, never as junk that this removal removed, and the walk
-skips it; if it lingers, its directory refuses its own removal),
-``STATUS_FILE_IS_A_DIRECTORY`` (:class:`IsADirectoryError`) and
-``STATUS_SHARING_VIOLATION`` (``errno.EBUSY``, not a refusal of access).
+``NtOpenFile``, ``NtSetInformationFile`` and ``NtQueryVolumeInformationFile``
+report an ``NTSTATUS``, which ``RtlNtStatusToDosError`` turns into a Windows
+error code; the Win32 functions report one through ``GetLastError``. Both
+become :class:`OSError` as CPython's own functions make them
+(``OSError(errno, message, filename, winerror)``, so ``errno``,
+``winerror`` and the subclass are CPython's), except for four statuses
+whose meaning the code alone would lose: ``STATUS_DELETE_PENDING`` and
+``STATUS_FILE_DELETED`` (an entry that someone is deleting or has deleted:
+reported as :class:`FileNotFoundError`, an entry that has gone, never as
+junk that this removal removed, and the walk skips it; if it lingers, its
+directory refuses its own removal), ``STATUS_FILE_IS_A_DIRECTORY``
+(:class:`IsADirectoryError`) and ``STATUS_SHARING_VIOLATION``
+(``errno.EBUSY``, not a refusal of access).
+
+Interrupts
+----------
+
+A ``KeyboardInterrupt`` (Ctrl+C) is delivered by CPython right after a call
+into C returns, or as a Python function is entered: so it can arrive just
+after ``NtOpenFile`` has opened a handle and before anything holds it. No
+handle may leak so (finding PC4: in a long-lived interpreter, a leaked
+handle with ``DELETE`` access, or one on a folder, keeps a deletion pending
+or a folder from being renamed). So: ``NtOpenFile`` writes the handle into
+an out-parameter, and whatever is raised between the call and the return of
+the handle closes it (both opens, relative and by path, go through
+``NtOpenFile``; ``CreateFileW`` returns its handle, which an interrupt
+would lose); every method that opens a handle holds it in ``try`` from the
+very next instruction; the walk does the same with every directory it
+opens; and the handles are closed by ``CloseHandle`` called directly, with
+no Python function between the caller and the system, so that no interrupt
+can arrive between the decision to close a handle and its closing.
 
 What remains
 ------------
 
-- **The last instant.** Between the moment the removal last looks at an
-  entry by name and the moment it opens it for step 1, someone may put
-  another plain file (or empty directory) under the same name, in the same
-  directory; that one is then checked and deleted. It lies in the tree,
-  under a name the removal judged junk, which anyone able to put it there
-  could have deleted as well. This is the instant that remains on Unix, and
-  no program can close it on a live file system.
-- **Network shares.** Over SMB, the redirector sends the server a path built
-  from the directory handle's own path and the name; the server, not this
-  process, resolves it.
+- **The last instant.** The walk looks at an entry by name, then the
+  deletion opens it by name. In between, someone may rename the entry away
+  (the open then finds nothing, or another object, and the identity
+  comparison refuses that) or delete it (the open finds nothing): either
+  way nothing outside the tree is touched. Once the deletion's handle is
+  open, nothing can change the entry's place or name until it is deleted.
+  What the entry *holds* is never examined, by design (names alone
+  decide), so a program that rewrites a junk file under its junk name, in
+  the tree, has it deleted, as anyone able to write it could have deleted
+  it.
+- **Network shares.** Over SMB and other redirectors, the server resolves
+  names; see "Remote volumes". Folders that hold an open entry cannot be
+  renamed on NTFS; on other file systems, local or remote, this is not
+  promised, and the walk's confirmation then narrows, rather than closes,
+  the window in which the folder holding an entry is moved between the
+  confirmation and the deletion. Mount points cannot be told apart on a
+  share whose objects all report the volume serial number 0 (the Parallels
+  share); removals there are refused anyway, as above.
+- **An interrupt at the very entry of a function of the caller's own** that
+  closes a handle (a test's wrapper, not this backend) can still leave that
+  handle open: Python offers no way to make a call atomic with respect to
+  ``KeyboardInterrupt``.
 
 Where it differs from the Rust crate
 ------------------------------------
 
-The Rust crate (cap-std, safe Rust) deletes through ``FILE_FLAG_DELETE_ON_CLOSE``
-(classic semantics), lists a directory by its path, cannot open names whose
-stem is a DOS device name (``aux.temp``) and refuses trees holding one, and
-reads an entry being deleted by someone else as access denied. This backend
-deletes with POSIX semantics where the file system has them, lists through
-the handle, opens such names exactly (an open relative to a handle knows no
-DOS devices), and reads an entry being deleted as one that has gone. Its
-identities are those that ``os.stat`` gives on Windows (the 64-bit volume
-serial number and the 128-bit file identifier of ``FileIdInfo``, falling
-back to the 32-bit serial number and 64-bit file index of
-``GetFileInformationByHandle``), where cap-std gives the latter.
+After the review of the Windows engines, the Rust crate's engine calls the
+system itself, through one audited module (``windows/system.rs``), with
+the design of this backend: names opened relative to handles, listings
+through handles, deletion through one handle that shares no deletion,
+dispositions through ``NtSetInformationFile``, the proof of a folder's
+deletion, the identities of ``FileIdInfo``, the refusal of named streams,
+and the verification of names on remote volumes. Where the two still
+differ, by decision of each engine's own measurements:
+
+- ``FILE_COMPLETE_IF_OPLOCKED``: this backend asks for it on every open
+  that asks for ``DELETE`` (see the flags above); the Rust crate does not,
+  and documents the stall of an unacknowledged oplock as a limitation.
+- The walk's confirmation: here the walk confirms, before every deletion
+  (while the backend holds the entry) and not only before a folder is
+  listed again or removed, that every folder from the parent of the target
+  down is still where the removal found it; and a folder found gone before
+  it is listed again stops the removal. The Rust crate's walk checks the
+  folder alone, before it is listed again or removed, and leaves alone a
+  folder found gone.
+- The in-use refusal: ``errno.EBUSY`` here, ``ErrorKind::ResourceBusy``
+  there; the same words.
+
+``os.stat`` gives the same identities as this backend from Python 3.12 on;
+Python 3.11's gives the 32-bit serial number and the 64-bit file index,
+which this backend never compares with its own (finding PC5).
 
 Portability, and how it is tested
 ---------------------------------
@@ -243,9 +381,9 @@ Everything above is portable Python, written against :class:`_Native`, a
 protocol with one method for each system call; it runs, and is tested to
 the last branch, on every platform, against a model of the Windows system
 in the tests. Only :class:`_System`, which makes those calls through
-ctypes, and :func:`native`, which builds it, exist on Windows alone; they
-are measured on Windows, where the whole backend runs against the real
-system (see ``exclude_also`` in ``pyproject.toml``).
+ctypes, and :func:`native` and :func:`full_path_name`, which use it, exist
+on Windows alone; they are measured on Windows, where the whole backend
+runs against the real system (see ``tests/coverage_platforms.py``).
 """
 
 from __future__ import annotations
@@ -253,10 +391,11 @@ from __future__ import annotations
 import errno
 import struct
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final, NewType, Protocol
 
-from ._backend import Meta
+from ._backend import MOVED, HeldOpenError, Meta, NamedStreamsError
 from ._is_junk import _NAME_SURROGATE, FileKind, _os_path
 
 #: A Windows handle, as an integer.
@@ -265,27 +404,32 @@ Handle = NewType("Handle", int)
 # --- Constants of the Windows SDK ----------------------------------------------
 #
 # Written out with the values of the Windows SDK (winnt.h, winternl.h,
-# ntifs.h, fileapi.h, minwinbase.h, winerror.h, ntstatus.h), so that the
-# portable part of the backend needs no Windows header and no Windows module.
+# ntifs.h, wdm.h, fileapi.h, minwinbase.h, winerror.h, ntstatus.h), so that
+# the portable part of the backend needs no Windows header and no Windows
+# module.
 
 #: ``FILE_LIST_DIRECTORY``: the right to list a directory (for a file, the
 #: right to read its data, which is why files are never opened with it).
 _FILE_LIST_DIRECTORY: Final = 0x0000_0001
 #: ``FILE_READ_ATTRIBUTES``: the right to read an object's attributes.
 _FILE_READ_ATTRIBUTES: Final = 0x0000_0080
-#: ``DELETE``: the right to delete an object.
+#: ``DELETE``: the right to delete (or rename) an object.
 _DELETE: Final = 0x0001_0000
-#: ``SYNCHRONIZE``: the right that synchronous I/O needs.
+#: ``SYNCHRONIZE``: the right that synchronous I/O needs; asked for only on
+#: the handles that are listed (see the module docs).
 _SYNCHRONIZE: Final = 0x0010_0000
-#: The access with which a directory is held open: listing its entries and
-#: reading its attributes and identity.
-_DIRECTORY_ACCESS: Final = _FILE_LIST_DIRECTORY | _FILE_READ_ATTRIBUTES
-#: The access with which an object about to be deleted is reopened.
+#: The access with which a directory is held open to be listed: listing its
+#: entries, reading its attributes and identity, and synchronous I/O.
+_DIRECTORY_ACCESS: Final = _FILE_LIST_DIRECTORY | _FILE_READ_ATTRIBUTES | _SYNCHRONIZE
+#: The access with which an entry is opened to be examined and deleted.
 _DELETE_ACCESS: Final = _DELETE | _FILE_READ_ATTRIBUTES
 
 #: ``FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE``: the sharing of
-#: every open (see the module docs).
+#: every open that only examines or lists.
 _SHARE_ALL: Final = 0x0000_0001 | 0x0000_0002 | 0x0000_0004
+#: ``FILE_SHARE_READ | FILE_SHARE_WRITE``: the sharing of the deletion's own
+#: handle, which no one else may use to rename or delete the entry.
+_SHARE_KEEP: Final = 0x0000_0001 | 0x0000_0002
 
 #: The open options of ``NtOpenFile``: the object must be a directory...
 _FILE_DIRECTORY_FILE: Final = 0x0000_0001
@@ -293,16 +437,15 @@ _FILE_DIRECTORY_FILE: Final = 0x0000_0001
 _FILE_SYNCHRONOUS_IO_NONALERT: Final = 0x0000_0020
 #: ...the object must not be a directory...
 _FILE_NON_DIRECTORY_FILE: Final = 0x0000_0040
+#: ...an open that breaks an oplock completes at once rather than waiting...
+_FILE_COMPLETE_IF_OPLOCKED: Final = 0x0000_0100
 #: ...and a reparse point is opened itself, never followed.
 _FILE_OPEN_REPARSE_POINT: Final = 0x0020_0000
+#: The options of a handle that is listed: a directory, with synchronous I/O.
+_LISTED: Final = _FILE_DIRECTORY_FILE | _FILE_SYNCHRONOUS_IO_NONALERT
 
 #: ``OBJ_CASE_INSENSITIVE``: names are matched as Win32 matches them.
 _OBJ_CASE_INSENSITIVE: Final = 0x0000_0040
-#: ``OPEN_EXISTING`` of ``CreateFileW``: open, never create.
-_OPEN_EXISTING: Final = 3
-#: ``FILE_FLAG_BACKUP_SEMANTICS`` of ``CreateFileW``: what lets it open a
-#: directory at all.
-_FILE_FLAG_BACKUP_SEMANTICS: Final = 0x0200_0000
 
 #: The attributes of a file this backend reads.
 _FILE_ATTRIBUTE_READONLY: Final = 0x0000_0001
@@ -315,30 +458,49 @@ _FILE_TYPE_DISK: Final = 1
 _FILE_TYPE_CHAR: Final = 2
 _FILE_TYPE_PIPE: Final = 3
 
-#: The classes of ``FILE_INFO_BY_HANDLE_CLASS`` this backend uses.
-_FILE_DISPOSITION_INFO: Final = 4
+#: The classes of ``FILE_INFO_BY_HANDLE_CLASS`` this backend reads.
+_FILE_STANDARD_INFO: Final = 1
+_FILE_STREAM_INFO: Final = 7
 _FILE_ATTRIBUTE_TAG_INFO: Final = 9
 _FILE_ID_BOTH_DIRECTORY_INFO: Final = 10
 _FILE_ID_BOTH_DIRECTORY_RESTART_INFO: Final = 11
 _FILE_FULL_DIRECTORY_INFO: Final = 14
 _FILE_FULL_DIRECTORY_RESTART_INFO: Final = 15
 _FILE_ID_INFO: Final = 18
-_FILE_DISPOSITION_INFO_EX: Final = 21
 
-#: The flags of ``FILE_DISPOSITION_INFO_EX``: delete, with POSIX semantics.
-#: ``FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE`` (0x10) is never used.
-_FILE_DISPOSITION_FLAG_DELETE: Final = 0x0000_0001
-_FILE_DISPOSITION_FLAG_POSIX_SEMANTICS: Final = 0x0000_0002
+#: The classes of ``FILE_INFORMATION_CLASS`` (the native classes, which
+#: ``NtSetInformationFile`` takes) of a disposition: the classic one and the
+#: extended one, which knows POSIX semantics.
+_FILE_DISPOSITION_INFORMATION: Final = 13
+_FILE_DISPOSITION_INFORMATION_EX: Final = 64
+
+#: The flags of ``FILE_DISPOSITION_INFORMATION_EX``: delete, with POSIX
+#: semantics. ``FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE`` (0x10) is never
+#: used.
+_FILE_DISPOSITION_DELETE: Final = 0x0000_0001
+_FILE_DISPOSITION_POSIX_SEMANTICS: Final = 0x0000_0002
+
+#: ``FileFsDeviceInformation`` of ``FS_INFORMATION_CLASS``, and the
+#: characteristic of a device that a network redirector serves.
+_FILE_FS_DEVICE_INFORMATION: Final = 4
+_FILE_REMOTE_DEVICE: Final = 0x0000_0010
 
 #: Windows error codes this backend decides on.
 _ERROR_INVALID_FUNCTION: Final = 1
 _ERROR_FILE_NOT_FOUND: Final = 2
 _ERROR_NO_MORE_FILES: Final = 18
+_ERROR_SHARING_VIOLATION: Final = 32
+_ERROR_LOCK_VIOLATION: Final = 33
+#: ``ERROR_HANDLE_EOF``: what ``FileStreamInfo`` reports for an object that
+#: has no data stream at all (a folder without named streams).
+_ERROR_HANDLE_EOF: Final = 38
 _ERROR_NOT_SUPPORTED: Final = 50
 _ERROR_INVALID_PARAMETER: Final = 87
 _ERROR_INVALID_LEVEL: Final = 124
 #: ``ERROR_FILENAME_EXCED_RANGE``: a name longer than the system takes.
 _ERROR_FILENAME_EXCED_RANGE: Final = 206
+#: ``ERROR_MORE_DATA``: more streams than the buffer holds.
+_ERROR_MORE_DATA: Final = 234
 
 #: The codes with which a file system says that it does not know an
 #: information class or a flag: the cue to fall back to an older one.
@@ -346,14 +508,21 @@ _UNSUPPORTED: Final = frozenset(
     {_ERROR_INVALID_FUNCTION, _ERROR_NOT_SUPPORTED, _ERROR_INVALID_PARAMETER, _ERROR_INVALID_LEVEL}
 )
 
+#: The codes of an open refused because another program holds the entry
+#: open in a way that excludes the deletion: a sharing violation, or a lock
+#: violation (``STATUS_FILE_LOCK_CONFLICT``, ``STATUS_LOCK_NOT_GRANTED``).
+_HELD_OPEN: Final = frozenset({_ERROR_SHARING_VIOLATION, _ERROR_LOCK_VIOLATION})
+
 #: ``NTSTATUS`` codes whose meaning their Windows error code would lose (each
 #: becomes ``ERROR_ACCESS_DENIED`` or ``ERROR_SHARING_VIOLATION``), with the
 #: ``errno`` that keeps it (see "Errors" in the module docs).
 _STATUS_DELETE_PENDING: Final = 0xC000_0056
+_STATUS_FILE_DELETED: Final = 0xC000_0123
 _STATUS_FILE_IS_A_DIRECTORY: Final = 0xC000_00BA
 _STATUS_SHARING_VIOLATION: Final = 0xC000_0043
 _STATUS_ERRNO: Final = {
     _STATUS_DELETE_PENDING: errno.ENOENT,
+    _STATUS_FILE_DELETED: errno.ENOENT,
     _STATUS_FILE_IS_A_DIRECTORY: errno.EISDIR,
     _STATUS_SHARING_VIOLATION: errno.EBUSY,
 }
@@ -369,8 +538,10 @@ _DOS_ERRNO: Final = {
     5: errno.EACCES,  # ERROR_ACCESS_DENIED
     6: errno.EBADF,  # ERROR_INVALID_HANDLE
     _ERROR_NO_MORE_FILES: errno.ENOENT,
-    32: errno.EACCES,  # ERROR_SHARING_VIOLATION
+    _ERROR_SHARING_VIOLATION: errno.EACCES,
+    _ERROR_LOCK_VIOLATION: errno.EACCES,
     145: errno.ENOTEMPTY,  # ERROR_DIR_NOT_EMPTY
+    _ERROR_FILENAME_EXCED_RANGE: errno.ENOENT,
     267: errno.ENOTDIR,  # ERROR_DIRECTORY
 }
 
@@ -390,19 +561,44 @@ _ID_INFO: Final = struct.Struct("<Q16s")
 #: 32-bit volume serial number, the size (high, low), the number of links and
 #: the file index (high, low).
 _BY_HANDLE: Final = struct.Struct("<I24xIIIIII")
+#: ``FILE_STANDARD_INFO``: the sizes allocated and used (skipped), the number
+#: of links, whether a deletion is pending, and whether it is a directory.
+_STANDARD: Final = struct.Struct("<16xIBB2x")
+#: The head of an entry of ``FILE_STREAM_INFO``: the offset of the next entry
+#: (0 for the last) and the length of the name in bytes; the size and the
+#: allocation (skipped) follow, then the name.
+_STREAM_ENTRY: Final = struct.Struct("<II16x")
+#: The name of the unnamed data stream, the only stream that is no more than
+#: the file itself.
+_UNNAMED_STREAM: Final = "::$DATA"
+#: The size of the buffer of ``FileStreamInfo``: enough for a hundred named
+#: streams; more report ``ERROR_MORE_DATA``, which is answer enough.
+_STREAMS_SIZE: Final = 16 * 1024
+#: ``FILE_FS_DEVICE_INFORMATION``: the type of the device and its
+#: characteristics.
+_DEVICE: Final = struct.Struct("<II")
 #: The head of every entry of a directory listing: the offset of the next
 #: entry (0 for the last) and, at offset 60 in both classes used, the length
 #: of the name in bytes.
 _DIRECTORY_ENTRY: Final = struct.Struct("<I56xI")
+#: The file identifier of a ``FILE_ID_BOTH_DIR_INFO``: 64 bits at offset 96.
+_FILE_ID: Final = struct.Struct("<Q")
+_ID_BOTH_FILE_ID_OFFSET: Final = 96
 #: Where the name begins in a ``FILE_ID_BOTH_DIR_INFO`` (after the short name
 #: and the 64-bit file ID) and in a ``FILE_FULL_DIR_INFO``.
 _ID_BOTH_NAME_OFFSET: Final = 104
 _FULL_NAME_OFFSET: Final = 68
 #: The classes of a listing, in the order they are tried: the class that
-#: restarts the listing, the class that continues it, and where the name is.
+#: restarts the listing, the class that continues it, where the name is, and
+#: where the file identifier is (None: the class gives none).
 _LISTING_CLASSES: Final = (
-    (_FILE_ID_BOTH_DIRECTORY_RESTART_INFO, _FILE_ID_BOTH_DIRECTORY_INFO, _ID_BOTH_NAME_OFFSET),
-    (_FILE_FULL_DIRECTORY_RESTART_INFO, _FILE_FULL_DIRECTORY_INFO, _FULL_NAME_OFFSET),
+    (
+        _FILE_ID_BOTH_DIRECTORY_RESTART_INFO,
+        _FILE_ID_BOTH_DIRECTORY_INFO,
+        _ID_BOTH_NAME_OFFSET,
+        _ID_BOTH_FILE_ID_OFFSET,
+    ),
+    (_FILE_FULL_DIRECTORY_RESTART_INFO, _FILE_FULL_DIRECTORY_INFO, _FULL_NAME_OFFSET, None),
 )
 #: The size of the buffer of each call of a listing: 64 KiB, the most that
 #: some network redirectors accept in one call (larger buffers are refused).
@@ -419,6 +615,13 @@ _NOT_PLAIN: Final = (
 )
 _CHANGED: Final = "it changed between its examination and its deletion"
 _NOT_EMPTY: Final = "it was not empty when it was to be deleted"
+_PENDING: Final = "another program is deleting it"
+_STREAMS: Final = "it carries named data streams"
+#: The refusal of a remote directory whose listing identifies no entries.
+_UNIDENTIFIED: Final = (
+    "it lies on a network share that does not identify its entries, "
+    "so what a name opens cannot be verified"
+)
 
 
 # --- Errors ---------------------------------------------------------------------
@@ -447,7 +650,7 @@ class _SystemError(OSError):
 def _os_error(failure: _SystemError, filename: str | None) -> OSError:
     """The :class:`OSError` for ``failure``, as CPython would raise it, about ``filename``.
 
-    Three statuses keep their own meaning through the ``errno`` of
+    Four statuses keep their own meaning through the ``errno`` of
     ``_STATUS_ERRNO``; every other failure is built as CPython builds the
     errors of its own Windows functions, from the Windows error code.
     """
@@ -575,34 +778,88 @@ def _directory_meta(examined: _Examined) -> Meta:
     )
 
 
-# --- Listings ---------------------------------------------------------------------
+def _listable(attributes: int, tag: int, path: str) -> None:
+    """Refuse an object opened by path that is no directory to list (see :func:`_is_directory`)."""
+    if not _is_directory(attributes, tag):
+        raise NotADirectoryError(errno.ENOTDIR, "it is not a directory", path)
 
 
-def _malformed() -> OSError:
-    """The error for a listing that the system returned but that cannot be read."""
-    return OSError(errno.EIO, "the system returned a directory listing that cannot be read")
+def _plain_directory(kind: FileKind, name: str) -> None:
+    """Refuse an entry opened as a directory that is no plain one (a junction, a link...)."""
+    if kind is not FileKind.DIRECTORY:
+        raise NotADirectoryError(errno.ENOTDIR, _NOT_PLAIN.format("directory"), name)
 
 
-def _names(raw: bytes, name_offset: int) -> list[str]:
-    """The names of one buffer of a listing whose entries hold their names at ``name_offset``.
+def _another(expected: Meta | None, examined: _Examined) -> bool:
+    """Whether ``examined`` is known not to be the object whose status ``expected`` is.
+
+    Only a status with an identity can say so: a status read by another
+    backend, or none at all, compares with nothing.
+    """
+    if expected is None or expected.device is None or expected.inode is None:
+        return False
+    return (expected.device, expected.inode) != (examined.device, examined.inode)
+
+
+# --- Listings and streams -----------------------------------------------------------
+
+
+def _malformed(what: str) -> OSError:
+    """The error for an answer of the system (``what`` it describes) that cannot be read."""
+    return OSError(errno.EIO, f"the system returned {what} that cannot be read")
+
+
+def _entries(raw: bytes, name_offset: int, id_offset: int | None) -> list[tuple[str, int]]:
+    """The names and file identifiers of one buffer of a listing.
 
     The entries are chained by the offset of the next one, 0 ending the
-    chain; each name is UTF-16, decoded exactly (an unpaired surrogate is
-    kept as it is, so that the name opens the same entry again). ``.`` and
-    ``..`` are left out. A chain or a name that runs past the buffer is an
-    error, never a guess.
+    chain; each name, at ``name_offset``, is UTF-16, decoded exactly (an
+    unpaired surrogate is kept as it is, so that the name opens the same
+    entry again); each identifier, at ``id_offset``, is 64 bits, and 0 where
+    the class gives none (``id_offset`` None) or the file system gave none.
+    ``.`` and ``..`` are left out. A chain or a name that runs past the
+    buffer is an error, never a guess.
+    """
+    found: list[tuple[str, int]] = []
+    offset = 0
+    while True:
+        if offset + max(_DIRECTORY_ENTRY.size, name_offset) > len(raw):
+            raise _malformed("a directory listing")
+        following, length = _DIRECTORY_ENTRY.unpack_from(raw, offset)
+        start = offset + name_offset
+        if start + length > len(raw) or length % 2:
+            raise _malformed("a directory listing")
+        name = raw[start : start + length].decode("utf-16-le", "surrogatepass")
+        identifier = 0
+        if id_offset is not None:
+            (identifier,) = _FILE_ID.unpack_from(raw, offset + id_offset)
+        if name not in (".", ".."):
+            found.append((name, identifier))
+        if following == 0:
+            return found
+        offset += following
+
+
+def _named_streams(raw: bytes) -> list[str]:
+    """The named data streams in a buffer of ``FILE_STREAM_INFO``.
+
+    The unnamed stream (``::$DATA``, the file's own data, which a folder
+    does not have) is no named stream; nor is an empty name, which no
+    stream has (a buffer the system left untouched holds one). Everything
+    else is: a stream of any other type is not something to remove
+    unseen either. A chain or a name that runs past the buffer is an error.
     """
     names: list[str] = []
     offset = 0
     while True:
-        if offset + _DIRECTORY_ENTRY.size > len(raw):
-            raise _malformed()
-        following, length = _DIRECTORY_ENTRY.unpack_from(raw, offset)
-        start = offset + name_offset
+        start = offset + _STREAM_ENTRY.size
+        if start > len(raw):
+            raise _malformed("a list of streams")
+        following, length = _STREAM_ENTRY.unpack_from(raw, offset)
         if start + length > len(raw) or length % 2:
-            raise _malformed()
+            raise _malformed("a list of streams")
         name = raw[start : start + length].decode("utf-16-le", "surrogatepass")
-        if name not in (".", ".."):
+        if name not in ("", _UNNAMED_STREAM):
             names.append(name)
         if following == 0:
             return names
@@ -616,29 +873,58 @@ class _Native(Protocol):
     """The system calls of the backend, one method for each.
 
     Every method raises :class:`_SystemError` when its call fails; nothing
-    else is decided here.
+    else is decided here. Handles are taken as plain integers, which a
+    :class:`_Directory` is too.
     """
 
-    def open_at(self, root: Handle, name: str, access: int, options: int) -> Handle:
-        """``NtOpenFile``: open ``name`` relative to ``root`` (the empty name: its own object)."""
+    def open_at(self, root: int, name: str, access: int, share: int, options: int) -> Handle:
+        """``NtOpenFile``: open ``name`` relative to ``root`` (never the empty name here)."""
 
-    def open_path(self, path: str, access: int, flags: int) -> Handle:
-        """``CreateFileW``: open an existing object by path, following links."""
+    def open_path(self, path: str, access: int, share: int, options: int) -> Handle:
+        """``NtOpenFile`` on the NT form of ``path``: open an existing object, following links."""
 
-    def query(self, handle: Handle, info_class: int, size: int) -> bytes:
+    def query(self, handle: int, info_class: int, size: int) -> bytes:
         """``GetFileInformationByHandleEx``: the ``size`` bytes of ``info_class``."""
 
-    def query_classic(self, handle: Handle) -> bytes:
+    def query_classic(self, handle: int) -> bytes:
         """``GetFileInformationByHandle``: the bytes of a ``BY_HANDLE_FILE_INFORMATION``."""
 
-    def file_type(self, handle: Handle) -> int:
+    def query_volume(self, handle: int, info_class: int, size: int) -> bytes:
+        """``NtQueryVolumeInformationFile``: the ``size`` bytes of ``info_class``."""
+
+    def file_type(self, handle: int) -> int:
         """``GetFileType``: the type of the object (0 when it cannot be told)."""
 
-    def set_information(self, handle: Handle, info_class: int, payload: bytes) -> None:
-        """``SetFileInformationByHandle``: set ``info_class`` to ``payload``."""
+    def final_path(self, handle: int) -> str:
+        """``GetFinalPathNameByHandleW``: the path at which the object lies now."""
 
-    def close(self, handle: Handle) -> None:
+    def set_information(self, handle: int, info_class: int, payload: bytes) -> None:
+        """``NtSetInformationFile``: set the native ``info_class`` to ``payload``."""
+
+    def close(self, handle: int) -> None:
         """``CloseHandle``."""
+
+
+class _Directory(int):
+    """An open directory of this backend: its handle, with what is known of its folder.
+
+    An integer, so that it is the handle itself to every system call, and
+    so that closing it needs no Python function of this module between the
+    caller and ``CloseHandle`` (see "Interrupts" in the module docs).
+    """
+
+    remote: bool
+    """Whether the folder lies on a remote volume (see "Remote volumes")."""
+    listed: dict[str, int] | None
+    """The file identifier of each name of its latest listing, or None before
+    any listing, or when the listing gave no identifiers."""
+
+    def __new__(cls, handle: int, *, remote: bool) -> _Directory:
+        """The directory of ``handle``, not listed yet, on a remote volume or not."""
+        directory = super().__new__(cls, handle)
+        directory.remote = remote
+        directory.listed = None
+        return directory
 
 
 # --- The backend ------------------------------------------------------------------
@@ -652,37 +938,51 @@ class WindowsBackend:
     guarantees.
     """
 
+    close: Callable[[int], None]
+    """Close a directory handle: the system's own ``CloseHandle``, called
+    directly, so that no interrupt can come between a caller's decision to
+    close a handle and its closing (see "Interrupts" in the module docs)."""
+
     def __init__(self, native: _Native) -> None:
         """Use the system calls of ``native``."""
         self._native = native
+        self.close = native.close
 
     # --- Calls, with their failures turned into the errors of CPython ----------
 
-    def _open(self, root: Handle, name: str, access: int, options: int, shown: str) -> Handle:
-        """Open ``name`` relative to ``root`` (see the flags in the module docs)."""
+    def _open(  # noqa: PLR0913, PLR0917 - the arguments of NtOpenFile, and a name to show
+        self, root: int, name: str, access: int, share: int, options: int, shown: str
+    ) -> Handle:
+        """Open ``name`` relative to ``root``, never following it (see the module docs)."""
         try:
             return self._native.open_at(
-                root,
-                name,
-                access | _SYNCHRONIZE,
-                options | _FILE_OPEN_REPARSE_POINT | _FILE_SYNCHRONOUS_IO_NONALERT,
+                root, name, access, share, options | _FILE_OPEN_REPARSE_POINT
             )
         except _SystemError as failure:
             raise _os_error(failure, shown) from None
 
-    def _query(self, handle: Handle, info_class: int, size: int, shown: str | None) -> bytes:
+    def _query(self, handle: int, info_class: int, size: int, shown: str | None) -> bytes:
         """Read ``size`` bytes of ``info_class`` about the object of ``handle``."""
         try:
             return self._native.query(handle, info_class, size)
         except _SystemError as failure:
             raise _os_error(failure, shown) from None
 
-    def _identity(self, handle: Handle, shown: str | None) -> tuple[int, int]:
+    def _index(self, handle: int, shown: str | None) -> tuple[int, int]:
+        """The 32-bit volume serial number and the 64-bit file index of the object of ``handle``."""
+        try:
+            raw = self._native.query_classic(handle)
+        except _SystemError as failure:
+            raise _os_error(failure, shown) from None
+        _attributes, serial, _high_size, _low_size, _links, high, low = _BY_HANDLE.unpack(raw)
+        return serial, (high << 32) | low
+
+    def _identity(self, handle: int, shown: str | None) -> tuple[int, int]:
         """The volume serial number and the file identifier of the object of ``handle``.
 
         ``FileIdInfo`` gives the 128-bit identifier that ReFS needs (its
-        64-bit file index need not be unique) and that ``os.stat`` gives; a
-        file system that does not know the class gives the 64-bit index of
+        64-bit file index need not be unique); a file system that does not
+        know the class gives the 64-bit index of
         ``GetFileInformationByHandle`` instead.
         """
         try:
@@ -694,14 +994,9 @@ class WindowsBackend:
                 raise _os_error(failure, shown) from None
         else:
             return serial, int.from_bytes(file_id, "little")
-        try:
-            raw = self._native.query_classic(handle)
-        except _SystemError as failure:
-            raise _os_error(failure, shown) from None
-        _attributes, serial, _high_size, _low_size, _links, high, low = _BY_HANDLE.unpack(raw)
-        return serial, (high << 32) | low
+        return self._index(handle, shown)
 
-    def _kind_of(self, handle: Handle, shown: str | None) -> tuple[FileKind, int]:
+    def _kind_of(self, handle: int, shown: str | None) -> tuple[FileKind, int]:
         """The kind and the attributes of the object of ``handle``.
 
         A type that ``GetFileType`` cannot tell (0) is no file on a disk:
@@ -711,23 +1006,83 @@ class WindowsBackend:
         attributes, tag = _ATTRIBUTE_TAG.unpack(raw)
         return _kind(attributes, tag, self._native.file_type(handle)), attributes
 
-    def _examine(self, handle: Handle, shown: str | None) -> _Examined:
+    def _examine(self, handle: int, shown: str | None) -> _Examined:
         """Everything the backend reads of the object of ``handle``."""
         kind, attributes = self._kind_of(handle, shown)
         device, inode = self._identity(handle, shown)
         return _Examined(kind, attributes, device, inode)
 
+    def _pending(self, handle: int, shown: str) -> bool:
+        """Whether the object of ``handle`` is marked for deletion, or has no name left.
+
+        ``FileStandardInfo``: its deletion pending (by anyone's disposition,
+        this removal's included), or no link left (a deleted object that a
+        handle keeps alive).
+        """
+        links, pending, _directory = _STANDARD.unpack(
+            self._query(handle, _FILE_STANDARD_INFO, _STANDARD.size, shown)
+        )
+        return bool(pending) or links == 0
+
+    def _carries_streams(self, handle: int, shown: str | None) -> bool:
+        """Whether the object of ``handle`` has named data streams.
+
+        ``FileStreamInfo``: no data stream at all (``ERROR_HANDLE_EOF``, a
+        plain folder) is none; more streams than the buffer holds
+        (``ERROR_MORE_DATA``) are named ones; a file system that knows no
+        streams (FAT, exFAT, some redirectors: an unsupported class) has
+        none that anything could hold.
+        """
+        try:
+            raw = self._native.query(handle, _FILE_STREAM_INFO, _STREAMS_SIZE)
+        except _SystemError as failure:
+            if failure.code == _ERROR_HANDLE_EOF or failure.code in _UNSUPPORTED:
+                return False
+            if failure.code == _ERROR_MORE_DATA:
+                return True
+            raise _os_error(failure, shown) from None
+        return bool(_named_streams(raw))
+
+    def _remote(self, handle: int, shown: str) -> bool:
+        """Whether the object of ``handle`` lies on a remote volume (``FILE_REMOTE_DEVICE``)."""
+        try:
+            raw = self._native.query_volume(handle, _FILE_FS_DEVICE_INFORMATION, _DEVICE.size)
+        except _SystemError as failure:
+            raise _os_error(failure, shown) from None
+        _device_type, characteristics = _DEVICE.unpack(raw)
+        return bool(characteristics & _FILE_REMOTE_DEVICE)
+
+    def _verify_listed(self, directory: _Directory, name: str, handle: int) -> None:
+        """On a remote volume, refuse what ``name`` opened unless the listing identified it so.
+
+        The server resolved the name; the object it opened must be the one
+        the directory's own listing gave for that name (see "Remote volumes"
+        in the module docs). A name that no listing returned is not
+        compared here.
+        """
+        if not directory.remote or directory.listed is None:
+            return
+        listed = directory.listed.get(name)
+        if listed is None:
+            return
+        _serial, index = self._index(handle, name)
+        if index != listed:
+            raise OSError(None, MOVED, name)
+
     # --- Deletion -------------------------------------------------------------
 
-    def _dispose(self, handle: Handle, shown: str) -> None:
-        """Ask for the deletion of the object of ``handle``: POSIX semantics, else classic."""
+    def _dispose(self, handle: int, shown: str) -> None:
+        """Ask for the deletion of the object of ``handle``: POSIX semantics, else classic.
+
+        Through ``NtSetInformationFile``, which keeps the ``NTSTATUS``: an
+        object that someone else deleted under the handle reports
+        ``STATUS_FILE_DELETED``, which :func:`_os_error` reads as gone.
+        """
         try:
             self._native.set_information(
                 handle,
-                _FILE_DISPOSITION_INFO_EX,
-                struct.pack(
-                    "<I", _FILE_DISPOSITION_FLAG_DELETE | _FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
-                ),
+                _FILE_DISPOSITION_INFORMATION_EX,
+                struct.pack("<I", _FILE_DISPOSITION_DELETE | _FILE_DISPOSITION_POSIX_SEMANTICS),
             )
         except _SystemError as failure:
             if failure.code not in _UNSUPPORTED:
@@ -738,175 +1093,266 @@ class WindowsBackend:
         # classic disposition (a BOOLEAN DeleteFile), which takes effect when
         # the last handle to the object closes.
         try:
-            self._native.set_information(handle, _FILE_DISPOSITION_INFO, struct.pack("<B", 1))
+            self._native.set_information(
+                handle, _FILE_DISPOSITION_INFORMATION, struct.pack("<B", 1)
+            )
         except _SystemError as failure:
             raise _os_error(failure, shown) from None
 
-    def _delete(self, checked: Handle, shown: str, kind: FileKind, options: int) -> tuple[int, int]:
-        """Delete the object that ``checked`` holds, once it is known to be a plain ``kind``.
+    def _delete(  # noqa: PLR0913, PLR0917 - what to delete, how to open it, and the walk's say
+        self,
+        directory: _Directory,
+        name: str,
+        kind: FileKind,
+        options: int,
+        expected: Meta | None,
+        confirm: Callable[[], None] | None,
+    ) -> tuple[int, int]:
+        """Open ``name`` once, examine it, and delete it through that one handle.
 
-        Steps 1 to 3 of "Deleting the object that was checked" in the module
-        docs: ``checked`` was opened without the right to delete; the object
-        is reopened under the empty name with it, examined again, and only
-        then deleted. Returns the identity of the object deleted.
+        The steps of "Deleting the object that was checked, through one
+        handle" in the module docs: the handle shares no deletion, so the
+        entry stays what and where it is until the handle closes. Returns
+        the identity of the object deleted.
         """
-        before = self._examine(checked, shown)
-        if before.kind is not kind:
-            raise OSError(None, _NOT_PLAIN.format(kind), shown)
-        deleting = self._open(checked, "", _DELETE_ACCESS, options, shown)
+        handle = self._open(
+            directory,
+            _single_name(name),
+            _DELETE_ACCESS,
+            _SHARE_KEEP,
+            options | _FILE_COMPLETE_IF_OPLOCKED,
+            name,
+        )
         try:
-            after = self._examine(deleting, shown)
-            if after.kind is not kind or (after.device, after.inode) != (
-                before.device,
-                before.inode,
-            ):
-                raise OSError(None, _CHANGED, shown)
-            self._dispose(deleting, shown)
+            examined = self._examine(handle, name)
+            if examined.kind is not kind:
+                raise OSError(None, _NOT_PLAIN.format(kind), name)
+            # On a remote volume, first what the server opened for the name
+            # (decision 6), then, everywhere, whether it is what was judged.
+            self._verify_listed(directory, name, handle)
+            if _another(expected, examined):
+                raise OSError(None, _CHANGED, name)
+            if self._pending(handle, name):
+                # Someone else's deletion: gone, and never counted as ours.
+                raise FileNotFoundError(errno.ENOENT, _PENDING, name)
+            if kind is FileKind.DIRECTORY and self._carries_streams(handle, name):
+                raise NamedStreamsError(None, _STREAMS, name)
+            if confirm is not None:
+                # The walk's own check, made while nothing can move the entry.
+                confirm()
+            self._dispose(handle, name)
+            if kind is FileKind.DIRECTORY and not self._pending(handle, name):
+                # Accepted and not carried out: the directory stays, and says so.
+                raise OSError(errno.ENOTEMPTY, _NOT_EMPTY, name)
         finally:
-            self._native.close(deleting)
-        return before.device, before.inode
+            self._native.close(handle)
+        return examined.device, examined.inode
 
     # --- The operations of the backend ----------------------------------------
 
-    def open_dir(self, path: str) -> Handle:
+    def open_dir(self, path: str) -> _Directory:
         """Open a directory by path, following links (only ever the parent of the target)."""
         # A NUL would end the path early, in the system's eyes, and open
         # another folder; the os functions refuse it alike.
         if "\0" in path:
             raise ValueError("embedded null character in path")
         try:
-            handle = self._native.open_path(
-                _os_path(path), _DIRECTORY_ACCESS | _SYNCHRONIZE, _FILE_FLAG_BACKUP_SEMANTICS
-            )
+            handle = self._native.open_path(_os_path(path), _DIRECTORY_ACCESS, _SHARE_ALL, _LISTED)
         except _SystemError as failure:
             raise _os_error(failure, path) from None
+        # From here on nothing else would close it: it is closed on any
+        # failure, an interrupt included, until it is returned.
         try:
             attributes, tag = _ATTRIBUTE_TAG.unpack(
                 self._query(handle, _FILE_ATTRIBUTE_TAG_INFO, _ATTRIBUTE_TAG.size, path)
             )
+            _listable(attributes, tag, path)
+            return _Directory(handle, remote=self._remote(handle, path))
         except BaseException:
-            # Nothing else would close it: it never reaches the walk.
             self._native.close(handle)
             raise
-        if not _is_directory(attributes, tag):
-            self._native.close(handle)
-            raise NotADirectoryError(errno.ENOTDIR, "it is not a directory", path)
-        return handle
 
-    def open_dir_at(self, directory: Handle, name: str) -> Handle:
+    def open_dir_at(self, directory: _Directory, name: str) -> _Directory:
         """Open a subdirectory relative to its directory, never following it.
 
         Only a plain directory is ever entered: a file fails the open itself,
         and a junction, a directory link or any other reparse point is closed
-        again at once.
+        again at once. It lies on the volume of its directory (a volume
+        mounted on a folder is a reparse point, never entered).
         """
         handle = self._open(
-            directory, _single_name(name), _DIRECTORY_ACCESS, _FILE_DIRECTORY_FILE, name
+            directory, _single_name(name), _DIRECTORY_ACCESS, _SHARE_ALL, _LISTED, name
         )
         try:
             kind, _attributes = self._kind_of(handle, name)
+            _plain_directory(kind, name)
+            self._verify_listed(directory, name, handle)
+            return _Directory(handle, remote=directory.remote)
         except BaseException:
-            # Nothing else would close it: it never reaches the walk.
             self._native.close(handle)
             raise
-        if kind is not FileKind.DIRECTORY:
-            self._native.close(handle)
-            raise NotADirectoryError(errno.ENOTDIR, _NOT_PLAIN.format("directory"), name)
-        return handle
 
-    def stat_at(self, directory: Handle, name: str) -> Meta:
+    def stat_at(self, directory: _Directory, name: str) -> Meta:
         """Read the metadata of an entry, opened for its attributes alone, never followed."""
-        handle = self._open(directory, _single_name(name), _FILE_READ_ATTRIBUTES, 0, name)
+        handle = self._open(
+            directory, _single_name(name), _FILE_READ_ATTRIBUTES, _SHARE_ALL, 0, name
+        )
         try:
-            return _entry_meta(self._examine(handle, name))
+            meta = _entry_meta(self._examine(handle, name))
+            self._verify_listed(directory, name, handle)
+            return meta
         finally:
             self._native.close(handle)
 
-    def stat_dir(self, directory: Handle) -> Meta:
+    def stat_dir(self, directory: _Directory) -> Meta:
         """Read the metadata of an open directory: the very one its handle holds."""
         return _directory_meta(self._examine(directory, None))
 
-    def list(self, directory: Handle) -> list[str]:
+    def stat_path(self, path: str) -> Meta:
+        """Read the metadata of what ``path`` names, links followed, through a handle on it."""
+        if "\0" in path:
+            raise ValueError("embedded null character in path")
+        try:
+            handle = self._native.open_path(_os_path(path), _FILE_READ_ATTRIBUTES, _SHARE_ALL, 0)
+        except _SystemError as failure:
+            raise _os_error(failure, path) from None
+        try:
+            return _entry_meta(self._examine(handle, path))
+        finally:
+            self._native.close(handle)
+
+    def path_of(self, directory: _Directory) -> str | None:
+        r"""The path at which the open directory lies now (``GetFinalPathNameByHandleW``).
+
+        In its verbatim form (``\\?\C:\...``, ``\\?\UNC\server\share\...``).
+        None if the system cannot give one (a volume without a drive letter
+        or a path of its own), which the caller falls back from.
+        """
+        try:
+            return self._native.final_path(directory)
+        except _SystemError:
+            return None
+
+    def named_streams(self, directory: _Directory) -> bool:
+        """Whether the open directory carries named data streams (``FileStreamInfo``)."""
+        return self._carries_streams(directory, None)
+
+    def list(self, directory: _Directory) -> list[str]:
         """List a directory through its handle, from its first entry on every call.
 
         The class that restarts the listing is asked first, then the class
         that continues it, until the system has no more entries. A file
         system that lacks the ``FileIdBothDirectory`` classes is listed with
-        the ``FileFullDirectory`` ones.
+        the ``FileFullDirectory`` ones, which identify no entries: on a
+        remote volume that is refused (see "Remote volumes" in the module
+        docs). The identifiers of the listing are kept with the directory.
         """
-        for restart, following, name_offset in _LISTING_CLASSES:
+        for restart, following, name_offset, id_offset in _LISTING_CLASSES:
             try:
                 first = self._native.query(directory, restart, _LISTING_SIZE)
             except _SystemError as failure:
                 if failure.code in _UNSUPPORTED:
                     continue
-                if failure.code in (_ERROR_NO_MORE_FILES, _ERROR_FILE_NOT_FOUND):
-                    # An empty directory without "." and ".." (the root of
-                    # a FAT volume): nothing at all to list.
-                    return []
-                raise _os_error(failure, None) from None
-            names = _names(first, name_offset)
-            while True:
-                try:
-                    more = self._native.query(directory, following, _LISTING_SIZE)
-                except _SystemError as failure:
-                    if failure.code == _ERROR_NO_MORE_FILES:
-                        return names
+                if failure.code not in (_ERROR_NO_MORE_FILES, _ERROR_FILE_NOT_FOUND):
                     raise _os_error(failure, None) from None
-                names.extend(_names(more, name_offset))
+                # An empty directory without "." and ".." (the root of a FAT
+                # volume): nothing at all to list.
+                found: list[tuple[str, int]] = []
+            else:
+                found = _entries(first, name_offset, id_offset)
+                while True:
+                    try:
+                        more = self._native.query(directory, following, _LISTING_SIZE)
+                    except _SystemError as failure:
+                        if failure.code == _ERROR_NO_MORE_FILES:
+                            break
+                        raise _os_error(failure, None) from None
+                    found.extend(_entries(more, name_offset, id_offset))
+            identified = id_offset is not None and all(identifier for _name, identifier in found)
+            if directory.remote and not identified:
+                raise OSError(None, _UNIDENTIFIED)
+            # Kept for a remote volume alone, the only one that needs them.
+            directory.listed = dict(found) if identified and directory.remote else None
+            return [name for name, _identifier in found]
         raise OSError(errno.EINVAL, "the file system offers no way to list a directory by handle")
 
-    def unlink_at(self, directory: Handle, name: str) -> None:
-        """Remove a plain file: opened, checked and deleted through a handle to it."""
-        checked = self._open(
-            directory, _single_name(name), _FILE_READ_ATTRIBUTES, _FILE_NON_DIRECTORY_FILE, name
+    def unlink_at(
+        self,
+        directory: _Directory,
+        name: str,
+        expected: Meta | None = None,
+        confirm: Callable[[], None] | None = None,
+    ) -> None:
+        """Remove a plain file: opened, examined and deleted through one handle to it."""
+        self._delete(
+            directory, name, FileKind.REGULAR_FILE, _FILE_NON_DIRECTORY_FILE, expected, confirm
         )
-        try:
-            self._delete(checked, name, FileKind.REGULAR_FILE, _FILE_NON_DIRECTORY_FILE)
-        finally:
-            self._native.close(checked)
 
-    def rmdir_at(self, directory: Handle, name: str) -> None:
-        """Remove an empty plain directory: opened, checked and deleted through a handle to it.
+    def rmdir_at(self, directory: _Directory, name: str, expected: Meta | None = None) -> None:
+        """Remove an empty plain directory: opened, examined and deleted through one handle to it.
 
         A directory that is not empty is refused by the system with
-        ``ERROR_DIR_NOT_EMPTY`` (``errno.ENOTEMPTY``); should the very
-        directory deleted still be there afterwards, unmarked, the same is
-        reported (see the module docs).
+        ``STATUS_DIRECTORY_NOT_EMPTY`` (``errno.ENOTEMPTY``); one whose
+        deletion the system accepted and did not mark pending is reported
+        alike; one that carries named data streams is kept
+        (:class:`~junk_cleaner._backend.NamedStreamsError`).
+
+        Once the handle is closed, the name is looked at again, as the Rust
+        crate does: should the very directory deleted be there still, not
+        marked for deletion (a classic deletion cancelled meanwhile by a
+        program holding it), it is reported as not empty. Only "gone" (or
+        "being deleted", until the walk's own handle closes) or another
+        object under the name counts as success; any failure of the look,
+        a denial of access included, is an error.
         """
-        checked = self._open(
-            directory, _single_name(name), _FILE_READ_ATTRIBUTES, _FILE_DIRECTORY_FILE, name
+        identity = self._delete(
+            directory, name, FileKind.DIRECTORY, _FILE_DIRECTORY_FILE, expected, None
         )
         try:
-            identity = self._delete(checked, name, FileKind.DIRECTORY, _FILE_DIRECTORY_FILE)
-        finally:
-            self._native.close(checked)
-        try:
-            now = self.stat_at(directory, name)
+            handle = self._open(directory, name, _FILE_READ_ATTRIBUTES, _SHARE_ALL, 0, name)
         except FileNotFoundError:
-            return  # Gone, or marked for deletion until the walk's handle closes.
+            return
+        try:
+            now = self._examine(handle, name)
+        finally:
+            self._native.close(handle)
         if (now.device, now.inode) == identity:
             raise OSError(errno.ENOTEMPTY, _NOT_EMPTY, name)
-        # Something else has taken the name; the directory that was checked went.
+        # Something else has taken the name; the directory deleted went.
 
-    def check_writable(self, directory: Handle) -> None:
+    def check_writable(self, directory: _Directory) -> None:
         """Do nothing: Windows decides each deletion by the entry (see check_deletable)."""
 
-    def check_deletable(self, directory: Handle, name: str) -> None:
-        """Raise PermissionError if the system denies the deletion of ``name`` now.
+    def check_deletable(self, directory: _Directory, name: str) -> None:
+        """Raise PermissionError if the system refuses the deletion of ``name`` now.
 
-        The deletion's own access is asked for and released at once: a
-        denial now is a denial then. Anything else (the entry has gone,
-        someone else is deleting it, another program holds it without
-        sharing its deletion, a name that cannot be opened) is not a refusal
-        that can be predicted, and surfaces, if it lasts, when the removal
-        is attempted.
+        The deletion's own open (access, sharing and options) is made and
+        released at once: a refusal now is a refusal then. A denial of
+        access is a :class:`PermissionError`; another program that holds
+        the entry open without sharing its deletion is a
+        :class:`~junk_cleaner._backend.HeldOpenError`. Anything else (the
+        entry has gone, someone else is deleting it, a name that cannot be
+        opened) is not a refusal that can be predicted, and surfaces, if it
+        lasts, when the removal is attempted.
         """
         try:
-            handle = self._open(directory, _single_name(name), _DELETE_ACCESS, 0, name)
-        except OSError as error:
+            checked = _single_name(name)
+        except OSError:
+            return
+        try:
+            handle = self._native.open_at(
+                directory,
+                checked,
+                _DELETE_ACCESS,
+                _SHARE_KEEP,
+                _FILE_OPEN_REPARSE_POINT | _FILE_COMPLETE_IF_OPLOCKED,
+            )
+        except _SystemError as failure:
+            if failure.code in _HELD_OPEN:
+                raise HeldOpenError(errno.EBUSY, failure.text, name) from None
+            error = _os_error(failure, name)
             if isinstance(error, PermissionError):
-                raise
+                raise error from None
             return
         self._native.close(handle)
 
@@ -914,19 +1360,13 @@ class WindowsBackend:
         """No user number: Windows has security identifiers, and no sticky directories."""
         return None
 
-    def close(self, directory: Handle) -> None:
-        """Close a directory handle."""
-        self._native.close(directory)
-
 
 # --- The system itself (Windows only) --------------------------------------------
 
 if sys.platform == "win32":  # pragma: windows only
     import ctypes
     import functools
-
-    #: ``INVALID_HANDLE_VALUE``, as ctypes returns it for a ``HANDLE``.
-    _INVALID_HANDLE_VALUE: Final = ctypes.c_void_p(-1).value
+    from typing import Any
 
     class _UnicodeString(ctypes.Structure):
         """``UNICODE_STRING``: a counted UTF-16 string, its lengths in bytes."""
@@ -950,12 +1390,17 @@ if sys.platform == "win32":  # pragma: windows only
         )
 
     class _IoStatusBlock(ctypes.Structure):
-        """``IO_STATUS_BLOCK``, which ``NtOpenFile`` fills and the backend never reads."""
+        """``IO_STATUS_BLOCK``, which the native calls fill and the backend never reads."""
 
         _fields_ = (("Status", ctypes.c_void_p), ("Information", ctypes.c_size_t))
 
     class _System:
-        """The system calls of the backend, through ctypes: one method, one call."""
+        """The system calls of the backend, through ctypes: one method, one call.
+
+        ``close`` is ``CloseHandle`` itself, with a check of its result run
+        after it, so that closing a handle passes through no Python function
+        before the system has closed it (see "Interrupts" in the module docs).
+        """
 
         def __init__(self) -> None:
             """Bind the functions of ntdll and kernel32, with their exact signatures.
@@ -967,16 +1412,25 @@ if sys.platform == "win32":  # pragma: windows only
             """
             ntdll = ctypes.WinDLL("ntdll")
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            pointer, u32 = ctypes.c_void_p, ctypes.c_uint32
+            pointer, u32, status = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int32
             self._nt_open_file = ntdll.NtOpenFile
             self._nt_open_file.argtypes = (pointer, u32, pointer, pointer, u32, u32)
-            self._nt_open_file.restype = ctypes.c_int32
+            self._nt_open_file.restype = status
+            self._nt_set_information = ntdll.NtSetInformationFile
+            self._nt_set_information.argtypes = (pointer, pointer, pointer, u32, ctypes.c_int)
+            self._nt_set_information.restype = status
+            self._nt_query_volume = ntdll.NtQueryVolumeInformationFile
+            self._nt_query_volume.argtypes = (pointer, pointer, pointer, u32, ctypes.c_int)
+            self._nt_query_volume.restype = status
             self._to_dos_error = ntdll.RtlNtStatusToDosError
-            self._to_dos_error.argtypes = (ctypes.c_int32,)
+            self._to_dos_error.argtypes = (status,)
             self._to_dos_error.restype = u32
-            self._create_file = kernel32.CreateFileW
-            self._create_file.argtypes = (ctypes.c_wchar_p, u32, u32, pointer, u32, u32, pointer)
-            self._create_file.restype = pointer
+            self._to_nt_path = ntdll.RtlDosPathNameToNtPathName_U_WithStatus
+            self._to_nt_path.argtypes = (ctypes.c_wchar_p, pointer, pointer, pointer)
+            self._to_nt_path.restype = status
+            self._free_string = ntdll.RtlFreeUnicodeString
+            self._free_string.argtypes = (pointer,)
+            self._free_string.restype = None
             self._get_information_ex = kernel32.GetFileInformationByHandleEx
             self._get_information_ex.argtypes = (pointer, ctypes.c_int, pointer, u32)
             self._get_information_ex.restype = ctypes.c_int
@@ -986,97 +1440,221 @@ if sys.platform == "win32":  # pragma: windows only
             self._get_file_type = kernel32.GetFileType
             self._get_file_type.argtypes = (pointer,)
             self._get_file_type.restype = u32
-            self._set_information = kernel32.SetFileInformationByHandle
-            self._set_information.argtypes = (pointer, ctypes.c_int, pointer, u32)
-            self._set_information.restype = ctypes.c_int
+            self._get_final_path = kernel32.GetFinalPathNameByHandleW
+            self._get_final_path.argtypes = (pointer, ctypes.c_wchar_p, u32, u32)
+            self._get_final_path.restype = u32
             self._close_handle = kernel32.CloseHandle
             self._close_handle.argtypes = (pointer,)
             self._close_handle.restype = ctypes.c_int
+            self._close_handle.errcheck = self._closed
+            self.close = self._close_handle
 
         @staticmethod
         def _failure(code: int, status: int | None = None) -> _SystemError:
             """The failure with the Windows error ``code``, described by the system."""
             return _SystemError(code, ctypes.FormatError(code).strip(), status)
 
+        def _status_failure(self, status: int) -> _SystemError:
+            """The failure of a native call that returned the (negative) ``status``."""
+            return self._failure(int(self._to_dos_error(status)), status & 0xFFFF_FFFF)
+
         def _last_failure(self) -> _SystemError:
             """The failure of the kernel32 call just made."""
             return self._failure(ctypes.get_last_error())
 
-        def open_at(self, root: Handle, name: str, access: int, options: int) -> Handle:
-            """``NtOpenFile``, relative to ``root``, the name passed exactly as UTF-16."""
-            encoded = name.encode("utf-16-le", "surrogatepass")
-            if len(encoded) > _MAX_NAME_BYTES:
-                raise self._failure(_ERROR_FILENAME_EXCED_RANGE)
-            # The name is counted, not terminated; its buffer, the string and
-            # the attributes live in this frame until the call returns.
-            characters = ctypes.create_string_buffer(encoded, len(encoded) + 2)
-            text = _UnicodeString(
-                len(encoded), len(encoded), ctypes.addressof(characters) if encoded else None
-            )
+        # The signature of ctypes' errcheck, whose arguments typeshed types
+        # loosely; the result is CloseHandle's BOOL, as an int.
+        def _closed(self, result: Any, _function: Any, _arguments: Any) -> Any:  # noqa: ANN401
+            """Check the result of ``CloseHandle``, which has closed the handle by now."""
+            if not result:
+                raise self._last_failure()
+            return result
+
+        def _nt_open(  # noqa: PLR0913, PLR0917 - the arguments of NtOpenFile
+            self,
+            opened: ctypes.c_void_p,
+            root: int | None,
+            name: _UnicodeString,
+            access: int,
+            share: int,
+            options: int,
+        ) -> None:
+            """``NtOpenFile`` of ``name`` (relative to ``root``) into ``opened``.
+
+            The system writes the handle into ``opened`` when it succeeds;
+            the caller holds ``opened`` and closes the handle on anything
+            raised before it is returned.
+            """
             attributes = _ObjectAttributes(
                 ctypes.sizeof(_ObjectAttributes),
                 root,
-                ctypes.addressof(text),
+                ctypes.addressof(name),
                 _OBJ_CASE_INSENSITIVE,
                 None,
                 None,
             )
             status_block = _IoStatusBlock()
-            opened = ctypes.c_void_p()
             status = int(
                 self._nt_open_file(
                     ctypes.addressof(opened),
                     access,
                     ctypes.addressof(attributes),
                     ctypes.addressof(status_block),
-                    _SHARE_ALL,
+                    share,
                     options,
                 )
             )
-            # NT_SUCCESS: a negative NTSTATUS is an error or a warning.
+            # NT_SUCCESS: a negative NTSTATUS is an error; a positive one
+            # (STATUS_OPLOCK_BREAK_IN_PROGRESS) is a success.
             if status < 0:
-                raise self._failure(int(self._to_dos_error(status)), status & 0xFFFF_FFFF)
-            return Handle(opened.value or 0)
+                raise self._status_failure(status)
 
-        def open_path(self, path: str, access: int, flags: int) -> Handle:
-            """``CreateFileW`` with ``OPEN_EXISTING`` and the sharing of every open."""
-            opened = self._create_file(path, access, _SHARE_ALL, None, _OPEN_EXISTING, flags, None)
-            if opened is None or opened == _INVALID_HANDLE_VALUE:
-                raise self._last_failure()
-            return Handle(int(opened))
+        def open_at(self, root: int, name: str, access: int, share: int, options: int) -> Handle:
+            """``NtOpenFile``, relative to ``root``, the name passed exactly as UTF-16."""
+            encoded = name.encode("utf-16-le", "surrogatepass")
+            if len(encoded) > _MAX_NAME_BYTES:
+                raise self._failure(_ERROR_FILENAME_EXCED_RANGE)
+            # The name is counted, not terminated; its buffer and the string
+            # live in this frame until the call returns.
+            characters = ctypes.create_string_buffer(encoded, len(encoded) + 2)
+            text = _UnicodeString(
+                len(encoded), len(encoded), ctypes.addressof(characters) if encoded else None
+            )
+            opened = ctypes.c_void_p()
+            try:
+                self._nt_open(opened, root, text, access, share, options)
+                return Handle(opened.value or 0)
+            except BaseException:
+                # An interrupt delivered as NtOpenFile returns, or anything
+                # else raised once it has opened the handle: nothing else
+                # would ever close it.
+                if opened.value:
+                    self._close_handle(opened.value)
+                raise
 
-        def query(self, handle: Handle, info_class: int, size: int) -> bytes:
+        def open_path(self, path: str, access: int, share: int, options: int) -> Handle:
+            """``NtOpenFile`` on the NT form of ``path``, following links.
+
+            The NT form is ``RtlDosPathNameToNtPathName_U_WithStatus``'s,
+            which applies Win32's rules to the path, as
+            ``CreateFileW`` would; its buffer, from the process heap, is
+            freed before the handle is returned, and the handle is closed if
+            anything is raised before it is.
+            """
+            name = _UnicodeString()
+            opened = ctypes.c_void_p()
+            try:
+                try:
+                    status = int(self._to_nt_path(path, ctypes.addressof(name), None, None))
+                    if status < 0:
+                        raise self._status_failure(status)
+                    self._nt_open(opened, None, name, access, share, options)
+                finally:
+                    # RtlFreeUnicodeString frees the buffer, if the conversion
+                    # allocated one, and zeroes the string; given a string
+                    # still zero (a failed conversion) it does nothing
+                    # (verified on Windows 11). Called directly, a single call
+                    # into the system, so that nothing can come between.
+                    self._free_string(ctypes.addressof(name))
+                return Handle(opened.value or 0)
+            except BaseException:
+                if opened.value:
+                    self._close_handle(opened.value)
+                raise
+
+        def query(self, handle: int, info_class: int, size: int) -> bytes:
             """``GetFileInformationByHandleEx`` into a buffer of ``size`` bytes."""
             buffer = ctypes.create_string_buffer(size)
             if not self._get_information_ex(handle, info_class, ctypes.addressof(buffer), size):
                 raise self._last_failure()
             return buffer.raw
 
-        def query_classic(self, handle: Handle) -> bytes:
+        def query_classic(self, handle: int) -> bytes:
             """``GetFileInformationByHandle`` into a ``BY_HANDLE_FILE_INFORMATION``."""
             buffer = ctypes.create_string_buffer(_BY_HANDLE.size)
             if not self._get_information(handle, ctypes.addressof(buffer)):
                 raise self._last_failure()
             return buffer.raw
 
-        def file_type(self, handle: Handle) -> int:
+        def query_volume(self, handle: int, info_class: int, size: int) -> bytes:
+            """``NtQueryVolumeInformationFile`` into a buffer of ``size`` bytes."""
+            buffer = ctypes.create_string_buffer(size)
+            status_block = _IoStatusBlock()
+            status = int(
+                self._nt_query_volume(
+                    handle,
+                    ctypes.addressof(status_block),
+                    ctypes.addressof(buffer),
+                    size,
+                    info_class,
+                )
+            )
+            if status < 0:
+                raise self._status_failure(status)
+            return buffer.raw
+
+        def file_type(self, handle: int) -> int:
             """``GetFileType`` (``FILE_TYPE_UNKNOWN``, 0, when it cannot tell)."""
             return int(self._get_file_type(handle))
 
-        def set_information(self, handle: Handle, info_class: int, payload: bytes) -> None:
-            """``SetFileInformationByHandle`` with ``payload`` as the structure."""
-            buffer = ctypes.create_string_buffer(payload, len(payload))
-            if not self._set_information(
-                handle, info_class, ctypes.addressof(buffer), len(payload)
-            ):
-                raise self._last_failure()
+        def final_path(self, handle: int) -> str:
+            """``GetFinalPathNameByHandleW``, normalised, with the volume's DOS name."""
+            size = 512
+            while True:
+                buffer = ctypes.create_unicode_buffer(size)
+                length = int(self._get_final_path(handle, buffer, size, 0))
+                if length == 0:
+                    raise self._last_failure()
+                if length < size:
+                    return ctypes.wstring_at(ctypes.addressof(buffer), length)
+                # Too small: the length returned is the size needed.
+                size = length + 1
 
-        def close(self, handle: Handle) -> None:
-            """``CloseHandle``."""
-            if not self._close_handle(handle):
-                raise self._last_failure()
+        def set_information(self, handle: int, info_class: int, payload: bytes) -> None:
+            """``NtSetInformationFile`` with ``payload`` as the structure of the native class."""
+            buffer = ctypes.create_string_buffer(payload, len(payload))
+            status_block = _IoStatusBlock()
+            status = int(
+                self._nt_set_information(
+                    handle,
+                    ctypes.addressof(status_block),
+                    ctypes.addressof(buffer),
+                    len(payload),
+                    info_class,
+                )
+            )
+            if status < 0:
+                raise self._status_failure(status)
 
     @functools.cache
     def native() -> _Native:
         """The system calls of this process, bound once and shared by every backend."""
         return _System()
+
+    @functools.cache
+    def _full_path_function() -> Callable[..., int]:
+        """``GetFullPathNameW`` of a private instance of kernel32, bound once."""
+        function = ctypes.WinDLL("kernel32", use_last_error=True).GetFullPathNameW
+        function.argtypes = (ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_wchar_p, ctypes.c_void_p)
+        function.restype = ctypes.c_uint32
+        return function
+
+    def full_path_name(path: str) -> str:
+        """``GetFullPathNameW``: ``path`` as Win32 resolves it.
+
+        Absolute, ``.`` and ``..`` resolved by text, separators made
+        backslashes, and the trailing dots and spaces that Win32 strips from
+        a path's names stripped (all of them from the last name, a single
+        dot from the others). Raises OSError, as CPython would, on failure.
+        """
+        function = _full_path_function()
+        size = 512
+        while True:
+            buffer = ctypes.create_unicode_buffer(size)
+            length = int(function(path, size, buffer, None))
+            if length == 0:
+                raise ctypes.WinError(ctypes.get_last_error())
+            if length < size:
+                return ctypes.wstring_at(ctypes.addressof(buffer), length)
+            # Too small: the length returned is the size needed, with the NUL.
+            size = length

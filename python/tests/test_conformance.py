@@ -43,6 +43,7 @@ import pytest
 from junk_cleaner import (
     ContainsNonJunkError,
     NameVerdict,
+    NonJunkReason,
     classify,
     classify_directory_name,
     classify_name,
@@ -99,6 +100,29 @@ def check_name(case: dict[str, str], classify_with: Callable[[str], NameVerdict]
     assert actual == (case["verdict"], case.get("rule"), case.get("key"))
 
 
+#: The words of the shared vocabulary of reasons, as the Rust crate's
+#: conformance harness writes them (tests/conformance.rs): every one must be
+#: a reason the package knows, ``named-streams`` (Windows only) included.
+REASONS = [
+    "unlisted",
+    "unsafe",
+    "not-regular",
+    "subdirectory",
+    "mount-point",
+    "accompanies",
+    "inside-unsafe",
+    "named-streams",
+]
+
+
+def test_the_vocabulary_of_reasons_is_shared() -> None:
+    """The package knows every word of the vocabulary, and no other; every case uses one."""
+    assert sorted(reason.value for reason in NonJunkReason) == sorted(REASONS)
+    for case in CONFORMANCE["tree"]:
+        if case["expect"] != "removed":
+            assert NonJunkReason(case["reason"]).value in REASONS
+
+
 @pytest.mark.parametrize("case", CONFORMANCE["name"], ids=lambda case: repr(case["name"]))
 def test_names_classify_as_specified(case: dict[str, str]) -> None:
     """Every file-name case classifies as the file says."""
@@ -143,6 +167,8 @@ def test_trees_remove_as_specified(case: dict[str, Any], tmp_path: Path) -> None
     # the directory to remove itself is the empty entry, as in the Rust harness.
     relative = Path(caught.value.path).relative_to(root)
     entry = "" if relative == Path() else relative.as_posix()
-    assert (entry, caught.value.reason.value) == (case["entry"], case["reason"])
+    # The reason is read as a word of the shared vocabulary, so that a word
+    # the package does not know fails here rather than passing unnoticed.
+    assert (entry, caught.value.reason) == (case["entry"], NonJunkReason(case["reason"]))
     for listed in case["entries"]:
         assert (root / listed.rstrip("/")).exists(), "a refused tree must be untouched"

@@ -66,22 +66,26 @@ from junk_cleaner import (
     find_directory,
     remove_empty_dir,
 )
-from junk_cleaner._backend import Meta
+from junk_cleaner._backend import HeldOpenError, Meta
 from junk_cleaner._remove_empty import (
     MAX_RELISTS,
     FdBackend,
     PathBackend,
+    _as_win32_names,
     _canonical,
     _deletion_denied,
+    _descriptor_path,
     _enclosing_unsafe,
     _Identity,
     _meta_of,
     _mount_id,
+    _parent_location,
     _removal_blocker,
     _resolve,
     _run,
     _split,
     _verify_identity,
+    _without_verbatim,
 )
 
 POSIX = os.name == "posix"
@@ -237,20 +241,41 @@ class Faulty:
         self._before("stat_dir", "")
         return self.meta_hook("stat_dir", "", self.inner.stat_dir(directory))
 
+    def stat_path(self, path: str) -> Meta:
+        """Read the metadata of a path, once the hook has run, through the metadata hook."""
+        self._before("stat_path", path)
+        return self.meta_hook("stat_path", path, self.inner.stat_path(path))
+
+    def path_of(self, directory: Any) -> str | None:
+        """Read the path of an open directory back, once the hook has run."""
+        self._before("path_of", "")
+        return self.inner.path_of(directory)  # type: ignore[no-any-return]
+
+    def named_streams(self, directory: Any) -> bool:
+        """Ask whether a directory carries named streams, once the hook has run."""
+        self._before("streams", "")
+        return self.inner.named_streams(directory)  # type: ignore[no-any-return]
+
     def list(self, directory: Any) -> list[str]:
         """List a directory, once the hook has run."""
         self._before("list", "")
         return self.inner.list(directory)  # type: ignore[no-any-return]
 
-    def unlink_at(self, directory: Any, name: str) -> None:
+    def unlink_at(
+        self,
+        directory: Any,
+        name: str,
+        expected: Meta | None = None,
+        confirm: Callable[[], None] | None = None,
+    ) -> None:
         """Remove a file, once the hook has run."""
         self._before("unlink", name)
-        self.inner.unlink_at(directory, name)
+        self.inner.unlink_at(directory, name, expected, confirm)
 
-    def rmdir_at(self, directory: Any, name: str) -> None:
+    def rmdir_at(self, directory: Any, name: str, expected: Meta | None = None) -> None:
         """Remove an empty directory, once the hook has run."""
         self._before("rmdir", name)
-        self.inner.rmdir_at(directory, name)
+        self.inner.rmdir_at(directory, name, expected)
 
     def check_writable(self, directory: Any) -> None:
         """Check a directory for writing, once the hook has run."""
@@ -924,9 +949,22 @@ def test_deletion_checks_ignore_what_they_cannot_answer(backend: Any, tmp_path: 
         _deletion_denied(broken, "shown", directory, "a.temp")
         with pytest.raises(JunkCleanerIOError) as refused:
             _deletion_denied(inject(backend, "deletable", "", 1, denied()), "s", directory, "x")
+        held = HeldOpenError(errno.EBUSY, "The process cannot access the file")
+        with pytest.raises(JunkCleanerIOError) as in_use:
+            _deletion_denied(inject(backend, "deletable", "", 1, held), "s", directory, "x")
     finally:
         backend.close(directory)
     assert (refused.value.errno, refused.value.filename) == (errno.EACCES, "s")
+    assert refused.value.strerror == (
+        "the system denies its deletion (an access control list, for example)"
+    )
+    # Each predicted refusal says why, in the words of the Rust crate, and
+    # one that another program causes is busy (ResourceBusy in Rust).
+    assert (in_use.value.errno, in_use.value.filename) == (errno.EBUSY, "s")
+    assert in_use.value.strerror == (
+        "another program holds it open without sharing its deletion "
+        "(a console's current folder, for example)"
+    )
 
 
 @pytest.mark.skipif(not Path("/dev/fd").is_dir(), reason="needs /dev/fd to count descriptors")
@@ -1241,12 +1279,396 @@ def test_refused_targets_name_the_entry(tmp_path: Path, suffix: str) -> None:
     assert caught.value.path == path
 
 
-def test_enclosing_unsafe_directories_are_found_without_a_canonical_path() -> None:
-    """When the parent's canonical path cannot be had, the path as given is searched."""
-    rule = _enclosing_unsafe(os.path.join(os.sep, "nowhere", ".Spotlight-V100", "x", ".."))
+def test_enclosing_unsafe_directories_are_found_in_the_location() -> None:
+    """Every name of the location of the parent is searched, in any ASCII case."""
+    rule = _enclosing_unsafe(os.path.join(os.sep, "nowhere", ".spotlight-v100", "x", ".."))
     assert rule is not None
     assert rule.key == ".Spotlight-V100"
     assert _enclosing_unsafe(os.path.join(os.sep, "nowhere", "fine")) is None
+    assert _enclosing_unsafe(os.path.join(os.sep, "nowhere", "$RECYCLE.BIN-not")) is None
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [
+        ("\\\\?\\C:\\x\\$RECYCLE.BIN", "C:\\x\\$RECYCLE.BIN"),
+        ("\\\\?\\UNC\\server\\share\\x", "\\\\server\\share\\x"),
+        ("\\\\?\\unc\\server\\share", "\\\\server\\share"),
+        ("\\??\\C:\\x", "C:\\x"),
+        ("\\??\\UNC\\server\\share\\x", "\\\\server\\share\\x"),
+        ("C:\\x", "C:\\x"),
+        ("/private/var/x", "/private/var/x"),
+        ("\\\\server\\share", "\\\\server\\share"),
+    ],
+)
+def test_verbatim_prefixes_are_dropped(given: str, expected: str) -> None:
+    """A path read back from Windows loses its verbatim prefix, and nothing else."""
+    assert _without_verbatim(given) == expected
+
+
+def test_targets_are_named_as_win32_names_them() -> None:
+    """On Windows the target is named as Win32 names it, unless it is verbatim (decision 5).
+
+    The full-path function stands for GetFullPathNameW, which the guest
+    tests run for real; here the decision alone is tested, everywhere.
+    """
+    calls: list[str] = []
+
+    def full_path(path: str) -> str:
+        """Record the call, and strip the trailing dots and spaces as Win32 would."""
+        calls.append(path)
+        return "C:\\" + "\\".join(part.rstrip(". ") for part in path[3:].split("\\"))
+
+    assert _as_win32_names("C:\\par.\\bar. .", full_path) == "C:\\par\\bar"
+    assert calls == ["C:\\par.\\bar. ."]
+    for exact in ["\\\\?\\C:\\x\\bar.", "\\??\\C:\\x\\bar ", "C:\\x\\a\0b."]:
+        assert _as_win32_names(exact, full_path) is exact
+    assert len(calls) == 1, "verbatim paths and paths holding a NUL are never rewritten"
+
+
+@pytest.mark.skipif(WINDOWS, reason="descriptors are POSIX's; the function is never used there")
+def test_descriptor_paths_are_read_back(tmp_path: Path) -> None:
+    """The path of an open descriptor comes from /proc/self/fd on Linux, F_GETPATH on macOS.
+
+    The Linux form is staged in a folder of links like /proc/self/fd, so
+    that it is tested everywhere; a link that is not absolute, one to a
+    deleted directory, and one that is not there give no path, and neither
+    does a platform that has no way to read one.
+    """
+    fd_folder = tmp_path / "fd"
+    fd_folder.mkdir()
+    (fd_folder / "7").symlink_to("/home/user/folder")
+    (fd_folder / "8").symlink_to("relative")
+    (fd_folder / "9").symlink_to("/home/user/gone (deleted)")
+    assert _descriptor_path(7, "linux", str(fd_folder)) == "/home/user/folder"
+    assert _descriptor_path(7, "android", str(fd_folder)) == "/home/user/folder"
+    for missing in [8, 9, 10]:
+        assert _descriptor_path(missing, "linux", str(fd_folder)) is None
+    assert _descriptor_path(7, "freebsd", str(fd_folder)) is None
+    if sys.platform in ("darwin", "linux"):
+        descriptor = os.open(tmp_path, os.O_RDONLY)
+        try:
+            assert _descriptor_path(descriptor) == os.path.realpath(tmp_path)
+        finally:
+            os.close(descriptor)
+
+
+def locating(located: str | OSError | None, named: Meta | OSError) -> Any:
+    """A :class:`LocatingBackend`, typed as the backend the function under test takes."""
+    return LocatingBackend(located, named)
+
+
+class LocatingBackend:
+    """Just enough of a backend for _parent_location: a path read back, and a status."""
+
+    def __init__(self, located: str | OSError | None, named: Meta | OSError) -> None:
+        """Answer path_of with ``located`` and stat_path with ``named`` (raised if errors)."""
+        self.located = located
+        self.named = named
+        self.asked: list[str] = []
+
+    def path_of(self, directory: Any) -> str | None:
+        """The path read back, or the error raised."""
+        del directory
+        if isinstance(self.located, OSError):
+            raise self.located
+        return self.located
+
+    def stat_path(self, path: str) -> Meta:
+        """The status of the canonical path, recording it, or the error raised."""
+        self.asked.append(path)
+        if isinstance(self.named, OSError):
+            raise self.named
+        return self.named
+
+
+def test_parents_are_located_where_they_lie(tmp_path: Path) -> None:
+    """The parent's place is read back from it; else its canonical path, confirmed by identity.
+
+    Neither available, or the canonical path naming another directory,
+    refuses: the refusal of an unsafe ancestor never falls back on the path
+    as given (finding RA5).
+    """
+    parent = Meta(FileKind.DIRECTORY, 1, 2, None, None, sticky=False, immutable=False)
+    other = dataclasses.replace(parent, inode=3)
+    unknown = dataclasses.replace(parent, device=None, inode=None)
+    read_back = locating("/where/it/lies", parent)
+    assert _parent_location(read_back, str(tmp_path), None, parent, "t") == "/where/it/lies"
+    assert read_back.asked == [], "a path read back needs no confirmation"
+    confirmed = locating(None, parent)
+    assert _parent_location(confirmed, str(tmp_path), None, parent, "t") == _canonical(
+        str(tmp_path)
+    )
+    assert confirmed.asked == [_canonical(str(tmp_path))]
+    blind = locating(None, unknown)
+    assert _parent_location(blind, str(tmp_path), None, parent, "t") == _canonical(str(tmp_path))
+    with pytest.raises(JunkCleanerIOError, match="it was moved or replaced") as moved:
+        _parent_location(locating(None, other), str(tmp_path), None, parent, "t")
+    assert (moved.value.errno, moved.value.filename) == (None, "t")
+    unlocated = "the folder that holds it cannot be located, so it cannot be shown to lie"
+    for backend in [
+        locating(OSError(errno.EIO, "unreadable"), parent),
+        locating(None, OSError(errno.ENOENT, "gone")),
+    ]:
+        with pytest.raises(JunkCleanerIOError, match=unlocated):
+            _parent_location(backend, str(tmp_path), None, parent, "t")
+    with pytest.raises(JunkCleanerIOError, match=unlocated):
+        _parent_location(locating(None, parent), str(tmp_path / "gone"), None, parent, "t")
+
+
+def test_unlocated_parents_refuse_the_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The path backend, whose parent cannot be read back, refuses when it cannot be located."""
+    root = tree(tmp_path, ["a.temp"])
+
+    def unreachable(*_arguments: Any, **_keywords: Any) -> str:
+        """Fail as the canonicalisation of a path that has just vanished fails."""
+        raise FileNotFoundError(errno.ENOENT, "No such file or directory")
+
+    monkeypatch.setattr(_remove_empty, "_canonical", unreachable)
+    with pytest.raises(JunkCleanerIOError) as caught:
+        _run(PathBackend(), root, False, remove=True)
+    assert caught.value.errno is None
+    assert caught.value.filename == str(root)
+    assert "cannot be located" in str(caught.value)
+    assert (root / "a.temp").exists()
+
+
+class AfterOpen(Faulty):
+    """A backend that acts, once, just after the parent of the target has been opened."""
+
+    def __init__(self, inner: Any, act: Callable[[], None]) -> None:
+        """Wrap ``inner``; ``act`` runs once, after the first open_dir."""
+        super().__init__(inner)
+        self.act: Callable[[], None] | None = act
+
+    def open_dir(self, path: str) -> Any:
+        """Open the directory, then act."""
+        opened = self.inner.open_dir(path)
+        if self.act is not None:
+            act, self.act = self.act, None
+            act()
+        return opened
+
+
+def unlink_directory_link(link: Path) -> None:
+    """Remove the link (a junction on Windows) ``link``, never what it leads to."""
+    if WINDOWS:
+        os.rmdir(link)
+    else:
+        link.unlink()
+
+
+@pytest.fixture
+def trash_and_benign(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """A restorable item in a .Trashes folder, a benign folder, and a link leading to the item.
+
+    Returns the item's target, the benign target, and the link ``links/p``
+    (a junction on Windows) to the folder that holds the item's target.
+    """
+    item = tmp_path / "usb" / ".Trashes" / "501" / "Project"
+    (item / "target").mkdir(parents=True)
+    (item / "target" / "cache.temp").write_bytes(b"in the trash, restorable")
+    benign = tmp_path / "benign"
+    (benign / "target").mkdir(parents=True)
+    (benign / "target" / "cache.temp").write_bytes(b"benign junk")
+    (tmp_path / "links").mkdir()
+    link = tmp_path / "links" / "p"
+    link_directory(link, item)
+    return item / "target", benign / "target", link
+
+
+def test_unsafe_parents_are_judged_where_the_parent_lies(
+    backend: Any, trash_and_benign: tuple[Path, Path, Path]
+) -> None:
+    """A parent reached through a link into .Trashes is refused, whatever the link does next.
+
+    Finding RA5: the link retargeted to a benign folder, or removed, just
+    after the parent was opened. A backend that reads the parent's place
+    back from it still sees the Trash; the path backend's canonical path
+    then names another directory, or none, and is refused, or (with no
+    identities, on Windows) lets it work where the link now leads, which is
+    no Trash. The restorable item survives every time.
+    """
+    item, benign, link = trash_and_benign
+    target = link / "target"
+    with pytest.raises(ContainsNonJunkError) as control:
+        _run(backend, target, False, remove=True)
+    assert control.value.reason is NonJunkReason.INSIDE_UNSAFE
+
+    def retarget() -> None:
+        """Point the link at the benign folder instead."""
+        unlink_directory_link(link)
+        link_directory(link, benign.parent)
+
+    def vanish() -> None:
+        """Take the link away."""
+        unlink_directory_link(link)
+
+    for act in [retarget, vanish]:
+        # The link leads into the Trash when the parent is opened.
+        if os.path.lexists(link):
+            unlink_directory_link(link)
+        link_directory(link, item.parent)
+        with pytest.raises(JunkCleanerError):
+            _run(AfterOpen(backend, act), target, False, remove=True)
+        assert (item / "cache.temp").read_bytes() == b"in the trash, restorable"
+        assert (benign / "cache.temp").exists(), "the walk never worked where the link led next"
+
+
+def test_unsafe_parents_opened_elsewhere_are_not_refused(
+    backend: Any, trash_and_benign: tuple[Path, Path, Path]
+) -> None:
+    """A link retargeted into .Trashes after the parent was opened: the walk stays outside it."""
+    item, benign, link = trash_and_benign
+    unlink_directory_link(link)
+    link_directory(link, benign.parent)
+
+    def into_the_trash() -> None:
+        """Point the link at the Trash instead."""
+        unlink_directory_link(link)
+        link_directory(link, item.parent)
+
+    try:
+        _run(AfterOpen(backend, into_the_trash), link / "target", False, remove=True)
+    except JunkCleanerError:
+        assert isinstance(backend, PathBackend), "only the path backend resolves the path again"
+    assert (item / "cache.temp").read_bytes() == b"in the trash, restorable"
+
+
+def test_every_backend_reads_paths_and_streams(backend: Any, tmp_path: Path) -> None:
+    """The operations the walk asks only now and then: a status by path, and streams.
+
+    The status of a path follows links and has the identity of what the
+    directory opened has; no POSIX directory carries named streams, and the
+    model of Windows is tested on its own. A removal asked of a backend
+    without a confirmation still removes.
+    """
+    root = tree(tmp_path, ["a.temp"])
+    directory = backend.open_dir(str(root))
+    try:
+        named = backend.stat_path(str(root))
+        opened = backend.stat_dir(directory)
+        assert named.kind is FileKind.DIRECTORY
+        assert (named.device, named.inode) == (opened.device, opened.inode)
+        assert backend.named_streams(directory) is False
+        backend.unlink_at(directory, "a.temp")
+    finally:
+        backend.close(directory)
+    assert not (root / "a.temp").exists()
+
+
+@pytest.mark.parametrize("newcomer", [True, False])
+def test_directories_moved_out_are_never_touched_again(
+    backend: Any, tmp_path: Path, newcomer: bool
+) -> None:
+    """A junk folder moved out of the tree mid-removal: nothing in it is touched again (RA2).
+
+    After its first file goes, @eaDir is moved to outside/Project, a folder
+    may take its name, and a document is written into the moved folder.
+    Every backend stops before it deletes anything more in the moved
+    folder: the handle backends find, while they hold the next file, that
+    @eaDir is no longer where it was; the path backend finds the directory
+    it opened replaced. The document, and the junk left in the moved
+    folder, survive.
+    """
+    root = tree(tmp_path, ["@eaDir/", "@eaDir/f1.jpg", "@eaDir/f2.jpg", "@eaDir/f3.jpg"])
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    staged: list[bool] = []
+
+    def move(op: str, name: str) -> OSError | None:
+        """Move @eaDir away just before its second file goes."""
+        if op == "unlink" and name == "f2.jpg" and not staged:
+            staged.append(True)
+            (root / "@eaDir").rename(outside / "Project")
+            if newcomer:
+                (root / "@eaDir").mkdir()
+                (root / "@eaDir" / "newcomer.txt").write_bytes(b"NEWCOMER")
+            (outside / "Project" / "report.docx").write_bytes(b"VICTIM REPORT")
+        return None
+
+    with pytest.raises(IncompleteRemovalError) as caught:
+        _run(Faulty(backend, move), root, False, remove=True)
+    assert staged
+    assert counts(caught.value.removed) == (0, 1)
+    assert (outside / "Project" / "report.docx").read_bytes() == b"VICTIM REPORT"
+    assert sorted(os.listdir(outside / "Project")) == ["f2.jpg", "f3.jpg", "report.docx"]
+    if reports_inodes(backend, tmp_path) and not isinstance(backend, PathBackend):
+        assert str(caught.value.__cause__).startswith(
+            "it was moved or replaced while it was being removed"
+        )
+
+
+def test_directories_replaced_before_their_removal_are_never_listed_again(
+    backend: Any, tmp_path: Path
+) -> None:
+    """The RA2 attack proper: moved out after its last file, a full folder put in its place.
+
+    The removal of @eaDir meets the newcomer, which is not empty; the walk
+    must not list @eaDir's own handle again (it would now list the moved
+    folder, where a document has been written, and delete it as junk). It
+    stops instead, and the document survives.
+    """
+    root = tree(tmp_path, ["@eaDir/", "@eaDir/f1.jpg"])
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    def move(op: str, name: str) -> OSError | None:
+        """Just before @eaDir is removed, move it away and put a full folder in its place."""
+        if op == "rmdir" and name == "@eaDir" and not (outside / "Project").exists():
+            (root / "@eaDir").rename(outside / "Project")
+            (root / "@eaDir").mkdir()
+            (root / "@eaDir" / "newcomer.txt").write_bytes(b"NEWCOMER")
+            (outside / "Project" / "report.docx").write_bytes(b"VICTIM REPORT")
+        return None
+
+    with pytest.raises(IncompleteRemovalError):
+        _run(Faulty(backend, move), root, False, remove=True)
+    assert (outside / "Project" / "report.docx").read_bytes() == b"VICTIM REPORT"
+    assert (root / "@eaDir" / "newcomer.txt").exists()
+
+
+def test_directories_gone_before_their_removal_are_done_with(backend: Any, tmp_path: Path) -> None:
+    """A directory whose name has gone when it is to be removed is done with, and not counted.
+
+    As one that rmdir finds gone: someone else removed it, or took it away
+    with nothing of the tree's left in it, and nothing more is done to it.
+    """
+    root = tree(tmp_path, [])
+    looks = 0
+
+    def take(op: str, name: str) -> OSError | None:
+        """Take the target away just before the removal looks at its place again."""
+        nonlocal looks
+        if op == "stat_at" and name == "t":
+            looks += 1
+            if looks == 2:  # The first look is the examination of the target.
+                root.rename(tmp_path / "taken")
+        return None
+
+    assert counts(_run(Faulty(backend, take), root, False, remove=True)) == (0, 0)
+    assert (tmp_path / "taken").is_dir()
+
+
+def test_describers_wait_for_their_directory_to_be_in_place(backend: Any, tmp_path: Path) -> None:
+    """The fresh look before the describers: a target moved away by then is not listed again."""
+    root = tree(tmp_path, [".DS_Store", "a.temp"])
+    moved = tmp_path / "moved"
+
+    def move(op: str, name: str) -> OSError | None:
+        """Move the target away, and put another in its place, as a.temp goes."""
+        if op == "unlink" and name == "a.temp" and not moved.exists():
+            root.rename(moved)
+            root.mkdir()
+            (moved / "photo.jpg").write_bytes(b"PHOTO")
+        return None
+
+    with pytest.raises(JunkCleanerError):
+        _run(Faulty(backend, move), root, False, remove=True)
+    assert (moved / ".DS_Store").exists(), "the describer of the moved folder stays"
+    assert (moved / "photo.jpg").exists()
 
 
 # --- The path backend's verification (stop-gap for the Windows backend) -------------
@@ -1452,8 +1874,11 @@ def test_resolution_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     with pytest.raises(JunkCleanerIOError):
         remove_empty_dir(str(tmp_path / "a\0b"))
     # The canonical path failing after the kernel has said the path is a
-    # directory (a component made unsearchable in between).
-    dot_dot = str(tmp_path / "x" / "y" / "..")
+    # directory (a component made unsearchable in between); and a canonical
+    # path that names a folder of its own (a drive that SUBST maps to a
+    # folder, on Windows). On Windows a path ending in ".." is named as
+    # Win32 names it before any of this, so only a root comes this far.
+    through = os.path.abspath(os.sep) if WINDOWS else str(tmp_path / "x" / "y" / "..")
 
     def refuse(*_args: Any, **_kwargs: Any) -> str:
         """Fail as realpath fails on a component that cannot be searched."""
@@ -1461,8 +1886,15 @@ def test_resolution_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
 
     monkeypatch.setattr(_remove_empty, "_canonical", refuse)
     with pytest.raises(JunkCleanerIOError) as refused:
-        _resolve(dot_dot)
+        _resolve(through)
     assert refused.value.errno == errno.EACCES
+    mapped = os.path.join(str(tmp_path), "mapped")
+    monkeypatch.setattr(_remove_empty, "_canonical", lambda *_args, **_kwargs: mapped)
+    assert _resolve(through) == (str(tmp_path), "mapped")
+    if WINDOWS:
+        # Too long for Win32 to name: not found, as CPython reports it.
+        with pytest.raises(PathNotFoundError):
+            _resolve("C:\\" + "x" * 40_000)
 
 
 def folds_long_s(directory: Path) -> bool:
@@ -1518,9 +1950,11 @@ def test_dot_dot_naming_something_else_is_not_a_directory(
 ) -> None:
     """Should the kernel report a path ending in .. as something else, it is not a directory.
 
-    No real file system does; the answer is staged.
+    No real file system does; the answer is staged. On Windows, where a
+    path ending in ".." is named as Win32 names it first, the root stands
+    for it.
     """
-    dot_dot = str(tmp_path / "x" / "..")
+    dot_dot = os.path.abspath(os.sep) if WINDOWS else str(tmp_path / "x" / "..")
     real_stat = os.stat
 
     def stat_as_file(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
@@ -1635,6 +2069,11 @@ def test_exceptions_carry_their_details(tmp_path: Path) -> None:
         NonJunkReason.SUBDIRECTORY: "it is a subdirectory, and the removal is not recursive",
         NonJunkReason.MOUNT_POINT: (
             "it is the mount point of another file system, which is never crossed"
+        ),
+        # Shared decision 1 of the review of the Windows engines, word for word.
+        NonJunkReason.NAMED_STREAMS: (
+            "it carries named data streams, which are not entries "
+            "and may hold data that is not junk"
         ),
     }
     for reason, text in messages.items():

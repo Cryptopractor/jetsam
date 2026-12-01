@@ -36,15 +36,51 @@ any other platform). The tests add a fourth that injects failures and races.
 
 They live in a module of their own so that the Windows backend, which needs
 :class:`Meta`, and the algorithm, which needs the Windows backend, do not
-import each other.
+import each other. So do the two errors by which a backend tells the
+algorithm *why* it refuses (:class:`HeldOpenError` and
+:class:`NamedStreamsError`), and the one message that both the algorithm
+and the Windows backend give (:data:`MOVED`), so that each refusal reads
+the same whichever of them notices it, and the same as in the Rust crate.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Protocol, TypeVar
+from typing import Final, Protocol, TypeVar
 
 from ._is_junk import FileKind
+
+#: The message of a directory, or an entry, that has left the place where
+#: the removal found it, or that something else has taken the place of:
+#: whatever is done next would be done to something that is no longer (or
+#: never was) the thing that was judged, so the removal stops. The same
+#: words as the Rust crate's.
+MOVED: Final = "it was moved or replaced while it was being removed"
+
+
+class HeldOpenError(OSError):
+    """The system will refuse a deletion: another program holds the entry open without sharing it.
+
+    Raised by :meth:`Backend.check_deletable` where the platform can tell
+    this refusal apart from a denial of access (Windows: a sharing or a lock
+    violation on an open that asks for the right to delete), so that the
+    refusal predicted in phase 1 can say why. Its ``errno`` is
+    ``errno.EBUSY``: the entry is busy, not forbidden (the Rust crate
+    reports it as ``ErrorKind::ResourceBusy``).
+    """
+
+
+class NamedStreamsError(OSError):
+    """A directory about to be removed carries named data streams, so it is kept.
+
+    Raised by :meth:`Backend.rmdir_at` on Windows, where a folder (not only
+    a file) may carry named data streams (``folder:notes.txt``). They are
+    not entries, so the walk never sees them, and they may hold data that
+    is not junk; removing the folder would remove them with it. The walk
+    reports the folder as not junk
+    (:attr:`~junk_cleaner.exceptions.NonJunkReason.NAMED_STREAMS`).
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,18 +129,59 @@ class Backend(Protocol[D]):
     def stat_dir(self, directory: D) -> Meta:
         """Read the metadata of an open directory."""
 
+    def stat_path(self, path: str) -> Meta:
+        """Read the metadata of what ``path`` names, following links.
+
+        Only ever asked of the canonical path of the parent of the target,
+        whose identity must be that of the parent the removal opened, where
+        the parent's own path cannot be read back (see :meth:`path_of`).
+        """
+
+    def path_of(self, directory: D) -> str | None:
+        """The path at which the open ``directory`` lies now, as the system reads it back.
+
+        Read from the open handle or descriptor itself, not by resolving a
+        path again, so that it names the very directory that was opened,
+        whatever a link on the way to it has become since. None where the
+        platform cannot say; the algorithm then falls back on the canonical
+        path, checked by identity.
+        """
+
+    def named_streams(self, directory: D) -> bool:
+        """Whether the open ``directory`` itself carries named data streams.
+
+        Only Windows has them on folders; every other backend says False.
+        """
+
     def list(self, directory: D) -> list[str]:
         """List the names in ``directory``, without ``.`` and ``..``."""
 
-    def unlink_at(self, directory: D, name: str) -> None:
-        """Remove the non-directory ``name`` within ``directory``."""
+    def unlink_at(
+        self,
+        directory: D,
+        name: str,
+        expected: Meta | None = None,
+        confirm: Callable[[], None] | None = None,
+    ) -> None:
+        """Remove the non-directory ``name`` within ``directory``.
 
-    def rmdir_at(self, directory: D, name: str) -> None:
+        ``expected`` is the status the algorithm judged: a backend that can
+        compare it with what it is about to delete, through the very handle
+        that deletes it, refuses another object (the Windows backend). The
+        backend calls ``confirm`` once the entry is in its hands, just before
+        it is deleted (on Windows, while it is held open so that neither it
+        nor any folder above it can be renamed); ``confirm`` raises to stop
+        the deletion. Backends that cannot hold an entry call it just before
+        they delete it.
+        """
+
+    def rmdir_at(self, directory: D, name: str, expected: Meta | None = None) -> None:
         """Remove the empty directory ``name`` within ``directory``.
 
         A directory that is not empty must fail with ``errno.ENOTEMPTY`` (or
         ``errno.EEXIST``, which some systems give), on which the walk lists
-        it again.
+        it again. ``expected`` is as for :meth:`unlink_at`. A directory that
+        carries named data streams fails with :class:`NamedStreamsError`.
         """
 
     def check_writable(self, directory: D) -> None:
@@ -116,8 +193,9 @@ class Backend(Protocol[D]):
         Only where the platform can say beforehand, beyond what
         :meth:`check_writable` and the flags tell: the access control lists
         of macOS and of Windows, which can deny the deletion of one entry, or
-        of every entry of a directory. Never follows a symbolic link in
-        ``name``.
+        of every entry of a directory, and, on Windows, another program that
+        holds the entry open without sharing its deletion
+        (:class:`HeldOpenError`). Never follows a symbolic link in ``name``.
         """
 
     def effective_uid(self) -> int | None:

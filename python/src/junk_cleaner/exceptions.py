@@ -72,6 +72,14 @@ class NonJunkReason(enum.StrEnum):
     """
     INSIDE_UNSAFE = "inside-unsafe"
     """The directory to remove lies inside a directory listed as not safe (``.Trashes``)."""
+    NAMED_STREAMS = "named-streams"
+    """A directory that carries named data streams (``folder:notes.txt``), on Windows.
+
+    They are not entries, so no rule can judge them, and they may hold data
+    that is not junk; removing the directory would remove them with it.
+    Only Windows reports them (a file's streams go with the file, which is
+    judged by its name).
+    """
 
 
 class JunkCleanerError(Exception):
@@ -185,6 +193,11 @@ def _explain(reason: NonJunkReason, rule: Rule | None, kind: FileKind | None) ->
         return "it is a subdirectory, and the removal is not recursive"
     if reason is NonJunkReason.MOUNT_POINT:
         return "it is the mount point of another file system, which is never crossed"
+    if reason is NonJunkReason.NAMED_STREAMS:
+        return (
+            "it carries named data streams, which are not entries "
+            "and may hold data that is not junk"
+        )
     return "its name matches no junk rule"
 
 

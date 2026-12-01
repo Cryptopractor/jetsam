@@ -4,8 +4,9 @@
 #
 # Tests of the Windows backend: its decisions, against a model of the
 # Windows system that runs everywhere, and the backend itself against the
-# real system on Windows, the attack of finding C2 included, mirrored from
-# the Rust crate's tests (src/remove_empty/tests.rs, module windows).
+# real system on Windows, the attack of finding C2 and the findings of the
+# review of the Windows engines included, mirrored from the Rust crate's
+# tests (src/remove_empty/tests.rs, module windows).
 #
 # Authors: Chris Morrison
 #
@@ -28,33 +29,44 @@
 """Tests of junk_cleaner._windows.
 
 Two halves. The first runs on every platform: the pieces of the backend
-that decide (names, kinds, errors, listings) and the backend itself against
-:class:`Model`, an in-memory model of the system calls it makes, which
-answers as NTFS answered on Windows 11 in the experiments behind the backend
-and can fail or change at any call. The second runs on Windows alone,
-against the real system: the attack of finding C2 staged at eight moments
-of a removal, with its controls; junctions and links; read-only files and
-folders; access control lists; names that are not valid UTF-16, names that
-Win32 would rewrite and names of DOS devices; long paths; listings of more
-than a thousand entries; the semantics of the deletion; the fallbacks; and
-the handles, none of which may leak.
+that decide (names, kinds, errors, listings, streams) and the backend
+itself against :class:`Model`, an in-memory model of the system calls it
+makes, which answers as NTFS answered on Windows 11 in the experiments
+behind the backend (sharing, access control lists, dispositions, streams,
+remote volumes) and can fail or change at any call; there too every
+instant at which an interrupt can arrive is tried. The second runs on
+Windows alone, against the real system: the attack of finding C2 staged at
+eight moments of a removal, with its controls, and over SMB; the findings
+of the review of the Windows engines (PC1 to PC6, RA2, RA4 to RA6, RS3);
+junctions and links; read-only files and folders; access control lists;
+names that are not valid UTF-16, names that Win32 would rewrite and names
+of DOS devices; long paths; listings of more than a thousand entries; the
+semantics of the deletion; the fallbacks; and the handles, none of which
+may leak, not even on an interrupt.
 """
 
 from __future__ import annotations
 
+import _thread
 import ctypes
 import dataclasses
 import errno
+import functools
+import gc
 import itertools
 import os
+import random
 import stat
 import struct
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 import pytest
@@ -68,17 +80,22 @@ from junk_cleaner import (
     NonJunkReason,
     _is_junk,
     _windows,
+    check_removable,
+    remove_empty_dir,
 )
-from junk_cleaner._remove_empty import MAX_RELISTS, PathBackend, _run, _split
+from junk_cleaner._backend import HeldOpenError, Meta, NamedStreamsError
+from junk_cleaner._remove_empty import MAX_RELISTS, PathBackend, _resolve, _run
 from junk_cleaner._windows import (
     Handle,
     WindowsBackend,
+    _another,
     _directory_meta,
+    _entries,
     _entry_meta,
     _Examined,
     _is_directory,
     _kind,
-    _names,
+    _named_streams,
     _os_error,
     _single_name,
     _SystemError,
@@ -100,18 +117,38 @@ REPARSE = _windows._FILE_ATTRIBUTE_REPARSE_POINT
 IO_REPARSE_TAG_MOUNT_POINT = 0xA000_0003
 IO_REPARSE_TAG_SYMLINK = 0xA000_000C
 IO_REPARSE_TAG_CLOUD_6 = 0x9000_601A
-STATUS_OBJECT_NAME_NOT_FOUND = 0xC000_0034
+STATUS_INVALID_INFO_CLASS = 0xC000_0003
 STATUS_OBJECT_NAME_INVALID = 0xC000_0033
+STATUS_OBJECT_NAME_NOT_FOUND = 0xC000_0034
+STATUS_OBJECT_PATH_NOT_FOUND = 0xC000_003A
 STATUS_ACCESS_DENIED = 0xC000_0022
-STATUS_CANNOT_DELETE = 0xC000_0121
-STATUS_NOT_A_DIRECTORY = 0xC000_0103
+STATUS_FILE_LOCK_CONFLICT = 0xC000_0054
 STATUS_DIRECTORY_NOT_EMPTY = 0xC000_0101
+STATUS_NOT_A_DIRECTORY = 0xC000_0103
+STATUS_CANNOT_DELETE = 0xC000_0121
+STATUS_FILE_DELETED = _windows._STATUS_FILE_DELETED
 ERROR_ACCESS_DENIED = 5
 ERROR_INVALID_HANDLE = 6
+ERROR_SHARING_VIOLATION = 32
+ERROR_LOCK_VIOLATION = 33
+ERROR_HANDLE_EOF = 38
 ERROR_DIR_NOT_EMPTY = 145
+ERROR_MORE_DATA = 234
 ERROR_DIRECTORY = 267
+#: The access rights that sharing governs: reading data (and listing a
+#: directory, the same bit), writing data, and deletion.
+READ_LIKE = 0x0000_0001 | 0x0000_0020
+WRITE_LIKE = 0x0000_0002 | 0x0000_0004
 #: The volume serial number of the model.
 SERIAL = 0x0123_4567_89AB_CDEF
+#: The low 64 bits of an identifier: the file index, and a listing's FileId.
+LOW_64 = 0xFFFF_FFFF_FFFF_FFFF
+#: The messages of the refusals the backend and the walk share.
+MOVED = "it was moved or replaced while it was being removed"
+HELD_OPEN = (
+    "another program holds it open without sharing its deletion "
+    "(a console's current folder, for example)"
+)
 
 
 # --- The pieces that decide -------------------------------------------------------------
@@ -223,17 +260,31 @@ def test_metadata_of_entries_and_of_open_directories() -> None:
     assert (opened.kind, opened.device, opened.inode) == (FileKind.DIRECTORY, 7, 10)
 
 
+def test_identities_are_compared_only_when_known() -> None:
+    """What the deletion opens is another object only if the status judged says so."""
+    examined = _Examined(FileKind.REGULAR_FILE, 0, 7, 9)
+    same = Meta(FileKind.REGULAR_FILE, 7, 9, None, None, sticky=False, immutable=False)
+    assert not _another(None, examined)
+    assert not _another(same, examined)
+    assert _another(dataclasses.replace(same, inode=10), examined)
+    assert _another(dataclasses.replace(same, device=8), examined)
+    assert not _another(dataclasses.replace(same, device=None), examined)
+    assert not _another(dataclasses.replace(same, inode=None), examined)
+
+
 @pytest.mark.parametrize(
     ("status", "code", "kind", "number"),
     [
         (_windows._STATUS_DELETE_PENDING, ERROR_ACCESS_DENIED, FileNotFoundError, errno.ENOENT),
+        (STATUS_FILE_DELETED, ERROR_ACCESS_DENIED, FileNotFoundError, errno.ENOENT),
         (
             _windows._STATUS_FILE_IS_A_DIRECTORY,
             ERROR_ACCESS_DENIED,
             IsADirectoryError,
             errno.EISDIR,
         ),
-        (_windows._STATUS_SHARING_VIOLATION, 32, OSError, errno.EBUSY),
+        (_windows._STATUS_SHARING_VIOLATION, ERROR_SHARING_VIOLATION, OSError, errno.EBUSY),
+        (STATUS_FILE_LOCK_CONFLICT, ERROR_LOCK_VIOLATION, PermissionError, errno.EACCES),
         (STATUS_OBJECT_NAME_NOT_FOUND, 2, FileNotFoundError, errno.ENOENT),
         (STATUS_ACCESS_DENIED, ERROR_ACCESS_DENIED, PermissionError, errno.EACCES),
         (STATUS_CANNOT_DELETE, ERROR_ACCESS_DENIED, PermissionError, errno.EACCES),
@@ -244,6 +295,7 @@ def test_metadata_of_entries_and_of_open_directories() -> None:
         (None, ERROR_ACCESS_DENIED, PermissionError, errno.EACCES),
         (None, 18, FileNotFoundError, errno.ENOENT),
         (None, ERROR_INVALID_HANDLE, OSError, errno.EBADF),
+        (None, 206, FileNotFoundError, errno.ENOENT),
     ],
 )
 def test_errors_keep_their_meaning(
@@ -251,9 +303,9 @@ def test_errors_keep_their_meaning(
 ) -> None:
     """Failures become the errors CPython raises, except where the code alone would mislead.
 
-    An entry being deleted by someone else has gone (the code says "access
-    denied"); a directory where a file was expected is a directory; a
-    sharing violation is no refusal of access.
+    An entry being deleted, or deleted, by someone else has gone (the code
+    says "access denied"); a directory where a file was expected is a
+    directory; a sharing violation is no refusal of access.
     """
     error = _os_error(_SystemError(code, "described", status), "name")
     assert type(error) is kind
@@ -274,11 +326,12 @@ def test_system_errors_are_errors_of_the_system() -> None:
     assert failure.errno is None
 
 
-def entries(names: list[str], name_offset: int) -> bytes:
+def entries(names: list[str], name_offset: int, ids: list[int] | None = None) -> bytes:
     """One buffer of a listing holding ``names``, laid out as the system lays it out.
 
     Each entry begins on a boundary of 8 bytes, its first field the offset of
-    the next (0 for the last), its name length at offset 60, its name at
+    the next (0 for the last), its name length at offset 60, its file ID (in
+    the class whose names are at 104) at offset 96, its name at
     ``name_offset``; everything else is zero.
     """
     chunks: list[bytes] = []
@@ -289,16 +342,36 @@ def entries(names: list[str], name_offset: int) -> bytes:
         last = index == len(names) - 1
         struct.pack_into("<I", body, 0, 0 if last else size)
         struct.pack_into("<I", body, 60, len(encoded))
+        if ids is not None:
+            struct.pack_into("<Q", body, 96, ids[index])
         chunks.append(bytes(body) if last else bytes(body).ljust(size, b"\0"))
     return b"".join(chunks)
 
 
-@pytest.mark.parametrize("name_offset", [104, 68])
-def test_listing_buffers_are_read_exactly(name_offset: int) -> None:
-    """Names come out exactly, unpaired surrogates included; "." and ".." are left out."""
+def stream_info(names: list[str]) -> bytes:
+    """A buffer of FILE_STREAM_INFO holding the streams ``names``, as the system lays it out."""
+    chunks: list[bytes] = []
+    for index, name in enumerate(names):
+        encoded = name.encode("utf-16-le", "surrogatepass")
+        body = bytearray(24) + encoded
+        size = (len(body) + 7) // 8 * 8
+        last = index == len(names) - 1
+        struct.pack_into("<IIqq", body, 0, 0 if last else size, len(encoded), 5, 8)
+        chunks.append(bytes(body) if last else bytes(body).ljust(size, b"\0"))
+    return b"".join(chunks)
+
+
+@pytest.mark.parametrize(("name_offset", "id_offset"), [(104, 96), (68, None)])
+def test_listing_buffers_are_read_exactly(name_offset: int, id_offset: int | None) -> None:
+    """Names come out exactly, unpaired surrogates included, with their file IDs where given.
+
+    "." and ".." are left out; a class without file IDs gives 0 for each.
+    """
     names = [".", "..", "a.temp", "\ud800x.temp", "\U0001f600.temp", "y "]
-    raw = entries(names, name_offset) + b"\0" * 40
-    assert _names(raw, name_offset) == names[2:]
+    ids = [1, 2, 3, 2**63 + 4, 5, 6]
+    raw = entries(names, name_offset, ids if id_offset else None) + b"\0" * 40
+    expected = [(name, ids[index] if id_offset else 0) for index, name in enumerate(names)]
+    assert _entries(raw, name_offset, id_offset) == expected[2:]
 
 
 @pytest.mark.parametrize(
@@ -312,14 +385,45 @@ def test_listing_buffers_are_read_exactly(name_offset: int) -> None:
 )
 def test_malformed_listings_are_errors(raw: bytes) -> None:
     """A listing that cannot be read is an error, never a guess at its names."""
-    with pytest.raises(OSError, match="cannot be read") as caught:
-        _names(raw, 104)
+    with pytest.raises(OSError, match="directory listing that cannot be read") as caught:
+        _entries(raw, 104, 96)
+    assert caught.value.errno == errno.EIO
+
+
+def test_stream_buffers_are_read_exactly() -> None:
+    """Named streams are told from the unnamed one, which is the file's own data.
+
+    An empty name, which no stream has (a buffer the system left untouched
+    holds one), is no stream either.
+    """
+    assert _named_streams(stream_info(["::$DATA"])) == []
+    assert _named_streams(stream_info([":notes.txt:$DATA"])) == [":notes.txt:$DATA"]
+    assert _named_streams(stream_info(["::$DATA", ":Zone.Identifier:$DATA", ":\ud800:$DATA"])) == [
+        ":Zone.Identifier:$DATA",
+        ":\ud800:$DATA",
+    ]
+    assert _named_streams(bytes(64)) == []
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"\0" * 10,  # A head that runs past the buffer.
+        struct.pack("<IIqq", 0, 200, 0, 0),  # A name that runs past it.
+        struct.pack("<IIqq", 0, 3, 0, 0) + b"\0" * 8,  # A name of an odd length.
+        struct.pack("<IIqq", 24, 0, 0, 0),  # A next entry past the end.
+    ],
+)
+def test_malformed_stream_buffers_are_errors(raw: bytes) -> None:
+    """A list of streams that cannot be read is an error, never taken for no stream."""
+    with pytest.raises(OSError, match="list of streams that cannot be read") as caught:
+        _named_streams(raw)
     assert caught.value.errno == errno.EIO
 
 
 # --- A model of the system --------------------------------------------------------------
 
-#: The identities of the model's objects.
+#: The identities of the model's objects (more than 64 bits, as ReFS's can be).
 IDENTITIES = itertools.count(1 << 70)
 
 
@@ -338,9 +442,19 @@ class Node:
     identity: int = field(default_factory=lambda: next(IDENTITIES))
     """Its 128-bit file identifier."""
     deny_delete: bool = False
-    """Whether its access control list denies DELETE."""
+    """Whether its access control list, and its folder's, deny DELETE."""
+    bare: bool = False
+    """Whether its own access control list grants nothing: only what its folder grants
+    (read attributes, through listing; delete, through FILE_DELETE_CHILD) is had."""
     pending: bool = False
-    """Whether the classic disposition is set: it goes when its last handle closes."""
+    """Whether a disposition is set: it goes when its deleting handle (POSIX) or its
+    last handle (classic) closes; opening it by name fails meanwhile."""
+    orphan: bool = False
+    """Whether it has been deleted while a handle keeps it: no name, no link."""
+    streams: list[str] = field(default_factory=list)
+    """Its named data streams (``:name:$DATA``)."""
+    many_streams: bool = False
+    """Whether it has more streams than a buffer holds (ERROR_MORE_DATA)."""
     parent: Node | None = None
     """The directory that holds it."""
     name: str = ""
@@ -357,14 +471,20 @@ class Model:
     It answers as NTFS answered on Windows 11 in the experiments behind the
     backend: names are matched exactly; an object being deleted cannot be
     opened (``STATUS_DELETE_PENDING``); ``FILE_DIRECTORY_FILE`` and
-    ``FILE_NON_DIRECTORY_FILE`` fail on an object of the other kind; a
-    disposition is refused on a read-only object and on a directory that is
-    not empty; with POSIX semantics the name goes when the deleting handle
-    closes, with the classic disposition when the last handle does; a
-    listing restarts on its restart class and continues on the other, in
-    batches, "." and ".." first. Switches turn off what an older file system
-    lacks, and a hook, called first by every method, can fail a call or
-    change the model at any moment.
+    ``FILE_NON_DIRECTORY_FILE`` fail on an object of the other kind; an open
+    conflicting with the sharing of another handle fails
+    (``STATUS_SHARING_VIOLATION``); a disposition is refused on a read-only
+    object, on a directory that is not empty, and on an object already
+    deleted (``STATUS_FILE_DELETED``); with POSIX semantics the name goes
+    when the deleting handle closes, with the classic disposition when the
+    last handle does; a listing restarts on its restart class and continues
+    on the other, in batches, "." and ".." first, with file IDs in the
+    classes that have them; a folder with no data stream answers
+    ``ERROR_HANDLE_EOF`` for its streams. Switches turn off what an older
+    file system lacks, or make the volume remote, and a hook, called first
+    by every method, can fail a call or change the model at any moment. It
+    also checks the flags of every open against the backend's design (see
+    :meth:`_check_flags`).
     """
 
     def __init__(
@@ -376,13 +496,22 @@ class Model:
         full: bool = True,
         dots: bool = True,
         batch: int = 2,
+        remote: bool = False,
+        streams: bool = True,
+        final: bool = True,
+        listed_ids: bool = True,
     ) -> None:
         """A model holding one empty directory, the parent, known by the path ``/model``."""
         self.posix, self.id_info, self.id_both, self.full = posix, id_info, id_both, full
         self.dots, self.batch = dots, batch
+        self.remote, self.streams, self.final, self.listed_ids = remote, streams, final, listed_ids
         self.root = Node(DIRECTORY, children={})
         self.paths: dict[str, Node] = {}
+        self.locations: dict[Node, str] = {}
+        """Where final_path says an object lies, where not by its place in the model."""
         self.handles: dict[int, Node] = {}
+        self.modes: dict[int, tuple[int, int]] = {}
+        """The access and the sharing of each handle."""
         self.cursors: dict[int, int] = {}
         self.deleting: set[int] = set()
         self.numbers = itertools.count(4, 4)
@@ -424,39 +553,67 @@ class Model:
             node = node.parent
         return "/".join(["/model", *reversed(parts)])
 
+    def hold(self, node: Node, access: int = 0, share: int = 7) -> Handle:
+        """Open ``node`` as another program would, with ``access`` and ``share``."""
+        return self._handle(node, access, share)
+
     # --- The system calls ----------------------------------------------------
 
-    def _node(self, handle: Handle) -> Node:
+    def _node(self, handle: int) -> Node:
         """The object of ``handle``, which must be open."""
         if handle not in self.handles:
             raise _SystemError(ERROR_INVALID_HANDLE, "The handle is invalid.")
         return self.handles[handle]
 
-    def _handle(self, node: Node) -> Handle:
+    def _handle(self, node: Node, access: int = 0, share: int = 7) -> Handle:
         """A new handle to ``node``."""
         handle = next(self.numbers)
         self.handles[handle] = node
+        self.modes[handle] = (access, share)
         return Handle(handle)
 
     def _unlink(self, node: Node) -> None:
-        """Take ``node`` out of its directory."""
+        """Take ``node`` out of its directory: it has no name left."""
         parent = node.parent
         if parent is not None and (parent.children or {}).get(node.name) is node:
             del (parent.children or {})[node.name]
-        node.pending = False
+        node.pending, node.orphan = False, True
 
-    def open_at(self, root: Handle, name: str, access: int, options: int) -> Handle:
-        """NtOpenFile, relative to ``root``."""
-        self.hook("open_at", (root, name, access, options))
-        # Every open of the backend is synchronous and never follows a
-        # reparse point; anything else is a fault of the backend.
-        assert access & _windows._SYNCHRONIZE
-        assert options & _windows._FILE_OPEN_REPARSE_POINT
-        assert options & _windows._FILE_SYNCHRONOUS_IO_NONALERT
-        base = self._node(root)
-        node = (base.children or {}).get(name) if name else base
-        if node is None:
-            raise _SystemError(2, "The system cannot find the file specified.", 0xC000_0034)
+    @staticmethod
+    def _check_flags(access: int, share: int, options: int) -> None:
+        """Check an open against the backend's design (see "The flags" in its module docs).
+
+        SYNCHRONIZE and synchronous I/O on the handles that are listed, and
+        on no other (finding PC3); the deletion's own sharing, without
+        deletion, and FILE_COMPLETE_IF_OPLOCKED on every open that asks for
+        DELETE (findings RA4 and RS3); every other open shares everything.
+        """
+        listed = bool(access & _windows._FILE_LIST_DIRECTORY)
+        synchronous = bool(access & _windows._SYNCHRONIZE)
+        assert listed == synchronous == bool(options & _windows._FILE_SYNCHRONOUS_IO_NONALERT)
+        if listed:
+            assert options & _windows._FILE_DIRECTORY_FILE
+        if access & _windows._DELETE:
+            assert share == _windows._SHARE_KEEP
+            assert options & _windows._FILE_COMPLETE_IF_OPLOCKED
+        else:
+            assert share == _windows._SHARE_ALL
+
+    def _conflicts(self, node: Node, access: int, share: int) -> bool:
+        """Whether an open of ``node`` with ``access`` and ``share`` conflicts with a handle."""
+        for handle, held in self.handles.items():
+            if held is not node:
+                continue
+            held_access, held_share = self.modes[handle]
+            for wanted, shared in ((READ_LIKE, 1), (WRITE_LIKE, 2), (_windows._DELETE, 4)):
+                if (access & wanted and not held_share & shared) or (
+                    held_access & wanted and not share & shared
+                ):
+                    return True
+        return False
+
+    def _open(self, node: Node, access: int, share: int, options: int) -> Handle:
+        """Open ``node``, as the system decides whether it may be."""
         if node.pending:
             raise _SystemError(ERROR_ACCESS_DENIED, "Access is denied.", 0xC000_0056)
         directory = bool(node.attributes & DIRECTORY)
@@ -464,20 +621,44 @@ class Model:
             raise _SystemError(ERROR_DIRECTORY, "The directory name is invalid.", 0xC000_0103)
         if options & _windows._FILE_NON_DIRECTORY_FILE and directory:
             raise _SystemError(ERROR_ACCESS_DENIED, "Access is denied.", 0xC000_00BA)
-        if access & _windows._DELETE and node.deny_delete:
+        granted = _windows._FILE_READ_ATTRIBUTES | _windows._DELETE
+        if (node.bare and access & ~granted) or (access & _windows._DELETE and node.deny_delete):
             raise _SystemError(ERROR_ACCESS_DENIED, "Access is denied.", STATUS_ACCESS_DENIED)
-        return self._handle(node)
+        if self._conflicts(node, access, share):
+            raise _SystemError(
+                ERROR_SHARING_VIOLATION,
+                "The process cannot access the file because it is being used by another process.",
+                _windows._STATUS_SHARING_VIOLATION,
+            )
+        return self._handle(node, access, share)
 
-    def open_path(self, path: str, access: int, flags: int) -> Handle:
-        """CreateFileW, by a path the model knows."""
-        self.hook("open_path", (path, access, flags))
-        assert flags == _windows._FILE_FLAG_BACKUP_SEMANTICS
+    def open_at(self, root: int, name: str, access: int, share: int, options: int) -> Handle:
+        """NtOpenFile, relative to ``root``."""
+        self.hook("open_at", (root, name, access, share, options))
+        # Every relative open opens a reparse point itself, and opens an
+        # entry by its name: nothing is ever reopened under the empty name.
+        assert options & _windows._FILE_OPEN_REPARSE_POINT
+        assert name
+        self._check_flags(access, share, options)
+        node = (self._node(root).children or {}).get(name)
+        if node is None:
+            raise _SystemError(2, "The system cannot find the file specified.", 0xC000_0034)
+        return self._open(node, access, share, options)
+
+    def open_path(self, path: str, access: int, share: int, options: int) -> Handle:
+        """NtOpenFile by a path the model knows, following links."""
+        self.hook("open_path", (path, access, share, options))
+        assert share == _windows._SHARE_ALL
+        assert (access, options) in (
+            (_windows._DIRECTORY_ACCESS, _windows._LISTED),
+            (_windows._FILE_READ_ATTRIBUTES, 0),
+        )
         node = self.paths.get(path)
         if node is None:
-            raise _SystemError(3, "The system cannot find the path specified.")
-        return self._handle(node)
+            raise _SystemError(3, "The system cannot find the path specified.", 0xC000_003A)
+        return self._open(node, access, share, options)
 
-    def query(self, handle: Handle, info_class: int, size: int) -> bytes:
+    def query(self, handle: int, info_class: int, size: int) -> bytes:
         """GetFileInformationByHandleEx, of the classes the backend asks for."""
         self.hook("query", (handle, info_class, size))
         node = self._node(handle)
@@ -485,6 +666,13 @@ class Model:
             data = struct.pack("<II", node.attributes, node.tag)
         elif info_class == _windows._FILE_ID_INFO and self.id_info:
             data = struct.pack("<Q16s", SERIAL, node.identity.to_bytes(16, "little"))
+        elif info_class == _windows._FILE_STANDARD_INFO:
+            directory = bool(node.attributes & DIRECTORY)
+            data = struct.pack(
+                "<qqIBB2x", 0, 0, 0 if node.orphan else 1, node.pending or node.orphan, directory
+            )
+        elif info_class == _windows._FILE_STREAM_INFO:
+            data = self._streams(node)
         elif info_class in (10, 11, 14, 15):
             data = self._listing(handle, node, info_class)
         else:
@@ -492,7 +680,18 @@ class Model:
         assert len(data) <= size
         return data.ljust(size, b"\0")
 
-    def _listing(self, handle: Handle, node: Node, info_class: int) -> bytes:
+    def _streams(self, node: Node) -> bytes:
+        """FileStreamInfo of ``node``: its data streams, the unnamed one of a file first."""
+        if not self.streams:
+            raise _SystemError(87, "The parameter is incorrect.")
+        if node.many_streams:
+            raise _SystemError(ERROR_MORE_DATA, "More data is available.")
+        names = ([] if node.attributes & DIRECTORY else ["::$DATA"]) + node.streams
+        if not names:
+            raise _SystemError(ERROR_HANDLE_EOF, "Reached the end of the file.")
+        return stream_info(names)
+
+    def _listing(self, handle: int, node: Node, info_class: int) -> bytes:
         """The next batch of the listing of ``node`` through ``handle``."""
         id_both = info_class in (10, 11)
         if not (self.id_both if id_both else self.full):
@@ -501,57 +700,81 @@ class Model:
         restart = info_class in (11, 15)
         if restart:
             self.cursors[handle] = 0
-        names = [*([".", ".."] if self.dots else []), *node.children]
+        dots = [(".", node), ("..", node.parent or node)] if self.dots else []
+        items = [*dots, *node.children.items()]
         start = self.cursors.get(handle, 0)
-        batch = names[start : start + self.batch]
+        batch = items[start : start + self.batch]
         if not batch:
             if restart:
                 raise _SystemError(2, "The system cannot find the file specified.")
             raise _SystemError(18, "There are no more files.")
         self.cursors[handle] = start + len(batch)
-        return entries(batch, 104 if id_both else 68)
+        ids = [child.identity & LOW_64 if self.listed_ids else 0 for _name, child in batch]
+        names = [name for name, _child in batch]
+        return entries(names, 104, ids) if id_both else entries(names, 68)
 
-    def query_classic(self, handle: Handle) -> bytes:
+    def query_classic(self, handle: int) -> bytes:
         """GetFileInformationByHandle: the 32-bit serial number and the 64-bit index."""
         self.hook("query_classic", (handle,))
         node = self._node(handle)
-        index = node.identity & 0xFFFF_FFFF_FFFF_FFFF
+        index = node.identity & LOW_64
         return struct.pack(
             "<I24xIIIIII", node.attributes, SERIAL & 0xFFFF_FFFF, 0, 0, 1, index >> 32, index
         )
 
-    def file_type(self, handle: Handle) -> int:
+    def query_volume(self, handle: int, info_class: int, size: int) -> bytes:
+        """NtQueryVolumeInformationFile: FileFsDeviceInformation, remote or local."""
+        self.hook("query_volume", (handle, info_class, size))
+        self._node(handle)
+        assert info_class == _windows._FILE_FS_DEVICE_INFORMATION
+        characteristics = _windows._FILE_REMOTE_DEVICE if self.remote else 0x20
+        return struct.pack("<II", 7, characteristics).ljust(size, b"\0")
+
+    def file_type(self, handle: int) -> int:
         """GetFileType."""
         self.hook("file_type", (handle,))
         return self._node(handle).file_type
 
-    def set_information(self, handle: Handle, info_class: int, payload: bytes) -> None:
-        """SetFileInformationByHandle, of the two classes of a disposition."""
+    def final_path(self, handle: int) -> str:
+        """GetFinalPathNameByHandleW: where the object lies now."""
+        self.hook("final_path", (handle,))
+        node = self._node(handle)
+        if not self.final:
+            raise _SystemError(1, "Incorrect function.")
+        return self.locations.get(node, self.path_of(node))
+
+    def set_information(self, handle: int, info_class: int, payload: bytes) -> None:
+        """NtSetInformationFile, of the two native classes of a disposition."""
         self.hook("set_information", (handle, info_class, payload))
         node = self._node(handle)
-        if info_class == _windows._FILE_DISPOSITION_INFO_EX and self.posix:
+        if info_class == _windows._FILE_DISPOSITION_INFORMATION_EX and self.posix:
             # Delete, with POSIX semantics, never ignoring the read-only attribute.
             assert payload == struct.pack("<I", 3)
-        elif info_class == _windows._FILE_DISPOSITION_INFO:
+        elif info_class == _windows._FILE_DISPOSITION_INFORMATION:
             assert payload == b"\x01"
         else:
-            raise _SystemError(87, "The parameter is incorrect.")
+            raise _SystemError(87, "The parameter is incorrect.", STATUS_INVALID_INFO_CLASS)
+        assert self.modes[handle][0] & _windows._DELETE, "deleted through a handle that may"
+        if node.orphan:
+            raise _SystemError(ERROR_ACCESS_DENIED, "Access is denied.", STATUS_FILE_DELETED)
         if node.attributes & READONLY:
-            raise _SystemError(ERROR_ACCESS_DENIED, "Access is denied.")
+            raise _SystemError(ERROR_ACCESS_DENIED, "Access is denied.", STATUS_CANNOT_DELETE)
         if node.children:
-            raise _SystemError(ERROR_DIR_NOT_EMPTY, "The directory is not empty.")
+            raise _SystemError(
+                ERROR_DIR_NOT_EMPTY, "The directory is not empty.", STATUS_DIRECTORY_NOT_EMPTY
+            )
         if self.inert:
             return
-        if info_class == _windows._FILE_DISPOSITION_INFO_EX:
+        node.pending = True
+        if info_class == _windows._FILE_DISPOSITION_INFORMATION_EX:
             self.deleting.add(handle)
-        else:
-            node.pending = True
 
-    def close(self, handle: Handle) -> None:
+    def close(self, handle: int) -> None:
         """CloseHandle; the deletions that wait for this handle take effect."""
         self.hook("close", (handle,))
         node = self._node(handle)
         del self.handles[handle]
+        del self.modes[handle]
         self.cursors.pop(handle, None)
         if handle in self.deleting:
             self.deleting.discard(handle)
@@ -597,7 +820,7 @@ def matches(method: str, arguments: tuple[Any, ...], match: dict[str, Any]) -> b
             return False
         if key == "info_class" and (method == "open_at" or arguments[1] != wanted):
             return False
-        if key == "options" and (method != "open_at" or not arguments[3] & wanted):
+        if key == "options" and (method != "open_at" or not arguments[4] & wanted):
             return False
     return True
 
@@ -608,7 +831,7 @@ def model() -> Model:
     return Model()
 
 
-def opened(backend: WindowsBackend) -> Handle:
+def opened(backend: WindowsBackend) -> Any:
     """The parent ``/model``, opened through the backend."""
     return backend.open_dir("/model")
 
@@ -622,6 +845,7 @@ def test_directories_are_opened_by_path(model: Model) -> None:
     with no_leaks(model):
         parent = opened(backend)
         assert backend.stat_dir(parent).kind is FileKind.DIRECTORY
+        assert not parent.remote
         backend.close(parent)
         with pytest.raises(FileNotFoundError):
             backend.open_dir("/elsewhere")
@@ -631,6 +855,9 @@ def test_directories_are_opened_by_path(model: Model) -> None:
             with pytest.raises(NotADirectoryError):
                 backend.open_dir(path)
         model.hook = failing("query", ERROR_ACCESS_DENIED)
+        with pytest.raises(PermissionError):
+            backend.open_dir("/model")
+        model.hook = failing("query_volume", ERROR_ACCESS_DENIED)
         with pytest.raises(PermissionError):
             backend.open_dir("/model")
     with pytest.raises(ValueError, match="null character"):
@@ -695,32 +922,56 @@ def test_identities_fall_back_to_the_file_index() -> None:
     with no_leaks(model):
         parent = opened(backend)
         meta = backend.stat_at(parent, "a.temp")
-        assert (meta.device, meta.inode) == (
-            SERIAL & 0xFFFF_FFFF,
-            file.identity & 0xFFFF_FFFF_FFFF_FFFF,
-        )
+        assert (meta.device, meta.inode) == (SERIAL & 0xFFFF_FFFF, file.identity & LOW_64)
         model.hook = failing("query_classic", ERROR_ACCESS_DENIED)
         with pytest.raises(PermissionError):
             backend.stat_at(parent, "a.temp")
         backend.close(parent)
 
 
-def test_listings_restart_and_continue(model: Model) -> None:
-    """A listing gives every name exactly, in batches, from the first one on every call."""
+def test_paths_and_places_are_read(model: Model) -> None:
+    """A status by path follows links; the parent's place is read back from its handle."""
+    backend = WindowsBackend(model)
+    model.locations[model.root] = "\\\\?\\C:\\somewhere\\model"
+    with no_leaks(model):
+        assert backend.stat_path("/model").inode == model.root.identity
+        with pytest.raises(FileNotFoundError):
+            backend.stat_path("/elsewhere")
+        with pytest.raises(ValueError, match="null character"):
+            backend.stat_path("/mo\0del")
+        parent = opened(backend)
+        assert backend.path_of(parent) == "\\\\?\\C:\\somewhere\\model"
+        model.final = False
+        assert backend.path_of(parent) is None
+        backend.close(parent)
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_listings_restart_and_continue(remote: bool) -> None:
+    """A listing gives every name exactly, in batches, from the first one on every call.
+
+    The file IDs it gives are kept with the directory on a remote volume,
+    the only one that needs them (decision 6), as the Rust crate keeps them.
+    """
+    model = Model(remote=remote)
     backend = WindowsBackend(model)
     names = ["a.temp", "\udc00.py", "b ", "c.", "d.temp"]
-    for name in names:
-        model.file(model.root, name)
+    nodes = [model.file(model.root, name) for name in names]
     with no_leaks(model):
         parent = opened(backend)
         assert backend.list(parent) == names
         assert backend.list(parent) == names, "a second listing starts again"
+        identified = {node.name: node.identity & LOW_64 for node in nodes}
+        assert parent.listed == (identified if remote else None)
         backend.close(parent)
 
 
 @pytest.mark.parametrize("missing", ["id_both", "both"])
 def test_listings_fall_back_to_older_classes(missing: str) -> None:
-    """A file system without the FileIdBothDirectory classes is listed with FileFullDirectory."""
+    """A file system without the FileIdBothDirectory classes is listed with FileFullDirectory.
+
+    Such a listing identifies no entries, which a local volume does not need.
+    """
     model = Model(id_both=False, full=missing != "both")
     backend = WindowsBackend(model)
     model.file(model.root, "a.temp")
@@ -730,14 +981,16 @@ def test_listings_fall_back_to_older_classes(missing: str) -> None:
             backend.list(parent)
     else:
         assert backend.list(parent) == ["a.temp"]
+        assert parent.listed is None
 
 
 def test_empty_listings_without_dot_entries() -> None:
     """A directory without "." and ".." (the root of a FAT volume) can be empty."""
-    model = Model(dots=False)
+    model = Model(dots=False, remote=True)
     backend = WindowsBackend(model)
     parent = opened(backend)
     assert backend.list(parent) == []
+    assert parent.listed == {}
     model.file(model.root, "a.temp")
     assert backend.list(parent) == ["a.temp"]
 
@@ -794,7 +1047,7 @@ def test_classic_deletion_where_posix_semantics_are_missing() -> None:
     file = model.file(model.root, "a.temp")
     parent = opened(backend)
     # Another program (an indexer, an antivirus scanner) holds the file open.
-    keeper = model._handle(file)
+    keeper = model.hold(file)
     backend.unlink_at(parent, "a.temp")
     # Marked for deletion, still listed, and taken for gone by the backend.
     assert file.pending
@@ -803,7 +1056,7 @@ def test_classic_deletion_where_posix_semantics_are_missing() -> None:
         backend.stat_at(parent, "a.temp")
     model.close(keeper)
     assert backend.list(parent) == []
-    model.hook = failing("set_information", ERROR_ACCESS_DENIED, info_class=4)
+    model.hook = failing("set_information", ERROR_ACCESS_DENIED, info_class=13)
     model.file(model.root, "b.temp")
     with pytest.raises(PermissionError):
         backend.unlink_at(parent, "b.temp")
@@ -814,39 +1067,51 @@ def test_dispositions_that_fail_otherwise_are_errors(model: Model) -> None:
     backend = WindowsBackend(model)
     model.file(model.root, "a.temp")
     parent = opened(backend)
-    model.hook = failing("set_information", ERROR_ACCESS_DENIED, info_class=21)
+    model.hook = failing(
+        "set_information", ERROR_ACCESS_DENIED, STATUS_ACCESS_DENIED, info_class=64
+    )
+    with no_leaks(model), pytest.raises(PermissionError):
+        backend.unlink_at(parent, "a.temp")
+    model.hook = failing("set_information", ERROR_SHARING_VIOLATION, info_class=64)
     with no_leaks(model), pytest.raises(PermissionError):
         backend.unlink_at(parent, "a.temp")
     assert "a.temp" in (model.root.children or {})
 
 
-@pytest.mark.parametrize("change", ["kind", "identity", "reopen"])
-def test_objects_that_change_before_their_deletion_stay(model: Model, change: str) -> None:
-    """Between the check and the deletion, a change of kind or identity stops the deletion."""
+@pytest.mark.parametrize("change", ["identity", "kind", "shared"])
+def test_deletions_refuse_what_was_not_judged(model: Model, change: str) -> None:
+    """The deletion's one handle refuses an object other than the one the walk judged.
+
+    Another identity than the status judged (another file under the same
+    name); a reparse point set on the object after it was opened (by a
+    program writing to it, which the handle shares); a program holding it
+    open with the right to delete (the handle shares no deletion).
+    """
     backend = WindowsBackend(model)
     file = model.file(model.root, "a.temp")
     parent = opened(backend)
-    reopens = 0
+    judged = backend.stat_at(parent, "a.temp")
+    if change == "identity":
+        file.identity += 1
+    elif change == "kind":
 
-    def hook(method: str, arguments: tuple[Any, ...]) -> None:
-        """Change the object as it is reopened for its deletion (an empty name, DELETE)."""
-        nonlocal reopens
-        if method == "open_at" and arguments[1] == "" and arguments[2] & _windows._DELETE:
-            reopens += 1
-            if change == "kind":
+        def reparse(method: str, arguments: tuple[Any, ...]) -> None:
+            """Set a reparse point on the file once the deletion has opened it."""
+            if method == "query" and arguments[1] == _windows._FILE_ATTRIBUTE_TAG_INFO:
                 file.attributes |= REPARSE
                 file.tag = IO_REPARSE_TAG_SYMLINK
-            elif change == "identity":
-                file.identity += 1
-            else:
-                raise _SystemError(32, "Injected.", _windows._STATUS_SHARING_VIOLATION)
 
-    model.hook = hook
-    expected = "Injected" if change == "reopen" else "it changed between its examination"
-    with no_leaks(model), pytest.raises(OSError, match=expected) as caught:
-        backend.unlink_at(parent, "a.temp")
-    assert reopens == 1
-    assert caught.value.errno == (errno.EBUSY if change == "reopen" else None)
+        model.hook = reparse
+    else:
+        model.hold(file, _windows._DELETE, 7)
+    expected = {
+        "identity": "it changed between its examination and its deletion",
+        "kind": "not a plain regular file",
+        "shared": "being used by another process",
+    }[change]
+    with pytest.raises(OSError, match=expected) as caught:
+        backend.unlink_at(parent, "a.temp", judged)
+    assert caught.value.errno == (errno.EBUSY if change == "shared" else None)
     assert "a.temp" in (model.root.children or {})
 
 
@@ -862,7 +1127,7 @@ def test_directories_are_deleted_only_when_empty(model: Model) -> None:
     with no_leaks(model):
         parent = opened(backend)
         held = backend.open_dir_at(parent, "empty")
-        backend.rmdir_at(parent, "empty")
+        backend.rmdir_at(parent, "empty", backend.stat_dir(held))
         backend.close(held)
         assert "empty" not in (model.root.children or {})
         with pytest.raises(OSError, match="not empty") as caught:
@@ -879,12 +1144,11 @@ def test_directories_are_deleted_only_when_empty(model: Model) -> None:
 
 
 def test_directories_still_there_after_deletion_are_not_empty(model: Model) -> None:
-    """The look after the deletion: the same directory still there is reported as not empty.
+    """A directory's deletion is proven, never assumed: one not marked afterwards is reported.
 
     Staged by a system that accepts the disposition and does not carry it
-    out; a directory of another identity under the name means the deleted
-    one went, and one marked for deletion (the classic disposition, while
-    the walk's handle is open) has gone too.
+    out: FileStandardInfo, read through the deleting handle, shows no
+    deletion pending, and the directory is reported as not empty.
     """
     backend = WindowsBackend(model)
     model.folder(model.root, "d")
@@ -896,6 +1160,52 @@ def test_directories_still_there_after_deletion_are_not_empty(model: Model) -> N
     assert "d" in (model.root.children or {})
 
 
+def test_directories_still_there_after_their_handle_closed_are_not_empty() -> None:
+    """The look after the deletion: the very directory still there, unmarked, is not empty.
+
+    Staged with the classic disposition, cancelled by a program that holds
+    the directory as the deleting handle closes (as any handle with the
+    right to delete may): the name holds the same directory, and that is
+    no success. A denial of access at the look is no success either.
+    """
+    model = Model(posix=False)
+    backend = WindowsBackend(model)
+    folder = model.folder(model.root, "d")
+    keeper = model.hold(folder)
+    parent = opened(backend)
+
+    def cancel(method: str, arguments: tuple[Any, ...]) -> None:
+        """Cancel the pending deletion as the look opens the name."""
+        if method == "open_at" and arguments[2] == _windows._FILE_READ_ATTRIBUTES:
+            folder.pending = False
+
+    model.hook = cancel
+    with pytest.raises(OSError, match="was not empty") as caught:
+        backend.rmdir_at(parent, "d")
+    assert caught.value.errno == errno.ENOTEMPTY
+    model.close(keeper)
+    assert "d" in (model.root.children or {})
+    model.hook = denied_look(folder)
+    with pytest.raises(PermissionError):
+        backend.rmdir_at(parent, "d")
+
+
+def denied_look(folder: Node) -> Hook:
+    """A hook that denies the look at ``folder``'s name that follows its deletion."""
+
+    def hook(method: str, arguments: tuple[Any, ...]) -> None:
+        """Deny an open for attributes alone once the folder is marked for deletion."""
+        if (
+            method == "open_at"
+            and arguments[1] == folder.name
+            and arguments[2] == _windows._FILE_READ_ATTRIBUTES
+            and (folder.pending or folder.orphan)
+        ):
+            raise _SystemError(ERROR_ACCESS_DENIED, "Access is denied.", STATUS_ACCESS_DENIED)
+
+    return hook
+
+
 def test_directories_replaced_after_deletion_are_not_reported(model: Model) -> None:
     """A directory of another identity under the name, after the deletion: the deleted one went."""
     backend = WindowsBackend(model)
@@ -903,16 +1213,8 @@ def test_directories_replaced_after_deletion_are_not_reported(model: Model) -> N
     parent = opened(backend)
 
     def newcomer(method: str, arguments: tuple[Any, ...]) -> None:
-        """Put another directory under the name just before the look that follows the deletion.
-
-        That look opens the name without FILE_DIRECTORY_FILE, which the
-        deletion's own open of it always has.
-        """
-        if (
-            method == "open_at"
-            and arguments[1] == "d"
-            and not arguments[3] & _windows._FILE_DIRECTORY_FILE
-        ):
+        """Put another directory under the name just before the look that follows the deletion."""
+        if method == "open_at" and arguments[1] == "d" and not arguments[4] & 0x1:
             assert (model.root.children or {}).get("d") is None, "the first one went"
             model.folder(model.root, "d")
             model.hook = lambda _method, _arguments: None
@@ -932,30 +1234,322 @@ def test_directories_marked_for_deletion_have_gone() -> None:
     held = backend.open_dir_at(parent, "d")
     backend.rmdir_at(parent, "d")
     assert "d" in (model.root.children or {})
+    with pytest.raises(FileNotFoundError):
+        backend.stat_at(parent, "d")
     backend.close(held)
     assert "d" not in (model.root.children or {})
 
 
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_entries_deleted_by_others_are_gone(model: Model, when: str) -> None:
+    """An entry someone else deletes during the deletion has gone, and is never counted (PC1).
+
+    Its deletion pending already when the handle examines it ("before"), or
+    the object deleted under the handle, whose disposition then meets
+    STATUS_FILE_DELETED ("during"): either way FileNotFoundError, which the
+    walk skips without counting it.
+    """
+    build(model, ["a.temp", "b.temp", "c.temp"])
+    staged: list[bool] = []
+
+    def other(method: str, arguments: tuple[Any, ...]) -> None:
+        """Delete b.temp as another program would, at the chosen moment of its deletion."""
+        node = model.handles.get(arguments[0]) if arguments else None
+        if node is None or node.name != "b.temp" or staged:
+            return
+        if when == "before" and method == "query" and arguments[1] == 1:
+            staged.append(True)
+            node.pending = True
+        if when == "during" and method == "set_information":
+            staged.append(True)
+            model._unlink(node)
+
+    model.hook = other
+    with no_leaks(model):
+        assert counts(_run(WindowsBackend(model), target(model), False, remove=True)) == (1, 2)
+    assert staged
+
+
 def test_deletion_predictions(model: Model) -> None:
-    """Only a denial of DELETE is a predicted refusal; anything else is left to the removal."""
+    """A denial of DELETE and a program holding the entry open are predicted refusals (PC2).
+
+    Each says why: a :class:`PermissionError` for the denial, a
+    :class:`HeldOpenError` for a sharing violation or a lock violation.
+    An entry being deleted by someone else, one that has gone and a name
+    that cannot be opened are no refusal that can be predicted.
+    """
     backend = WindowsBackend(model)
     model.file(model.root, "a.temp")
     denied = model.file(model.root, "b.temp")
     denied.deny_delete = True
     model.file(model.root, "c.temp").pending = True
+    held = model.file(model.root, "d.temp")
     with no_leaks(model):
         parent = opened(backend)
         backend.check_deletable(parent, "a.temp")
-        with pytest.raises(PermissionError):
+        with pytest.raises(PermissionError) as refused:
             backend.check_deletable(parent, "b.temp")
+        assert not isinstance(refused.value, HeldOpenError)
         backend.check_deletable(parent, "c.temp")  # Being deleted by someone else.
         backend.check_deletable(parent, "missing")
         backend.check_deletable(parent, "a:b")
-        model.hook = failing("open_at", 32, _windows._STATUS_SHARING_VIOLATION, name="a.temp")
-        backend.check_deletable(parent, "a.temp")
+        # CPython's open() shares reading and writing, never deletion.
+        holder = model.hold(held, 0x0000_0001, 0x0000_0003)
+        with pytest.raises(HeldOpenError) as in_use:
+            backend.check_deletable(parent, "d.temp")
+        assert in_use.value.errno == errno.EBUSY
+        model.close(holder)
+        backend.check_deletable(parent, "d.temp")
+        model.hook = failing("open_at", ERROR_LOCK_VIOLATION, STATUS_FILE_LOCK_CONFLICT)
+        with pytest.raises(HeldOpenError):
+            backend.check_deletable(parent, "a.temp")
         backend.check_writable(parent)
         assert backend.effective_uid() is None
         backend.close(parent)
+
+
+def test_files_held_open_are_refused_before_anything_goes(model: Model) -> None:
+    """A tree whose junk is held open without shared deletion is refused, untouched (PC2)."""
+    build(model, ["a.temp", "m.temp", "z.temp"])
+    tree_node = (model.root.children or {})["t"]
+    holder = model.hold((tree_node.children or {})["m.temp"], 0x0000_0001, 0x0000_0003)
+    for remove in (False, True):
+        with no_leaks(model), pytest.raises(JunkCleanerIOError) as caught:
+            _run(WindowsBackend(model), target(model), False, remove=remove)
+        assert caught.value.strerror == HELD_OPEN
+        assert caught.value.errno == errno.EBUSY
+        assert caught.value.filename == os.path.join(target(model), "m.temp")
+    assert set(tree_node.children or {}) == {"a.temp", "m.temp", "z.temp"}
+    model.close(holder)
+
+
+def test_files_that_grant_nothing_are_deleted_as_explorer_deletes_them(model: Model) -> None:
+    """A junk file whose own list grants nothing goes, as DeleteFileW deletes it (PC3).
+
+    Its folder grants reading its attributes (by listing) and deleting it
+    (FILE_DELETE_CHILD); asking for SYNCHRONIZE, which only its own list
+    could grant, would have refused the whole tree.
+    """
+    build(model, ["a.temp", "bare.temp"])
+    ((model.root.children or {})["t"].children or {})["bare.temp"].bare = True
+    with no_leaks(model):
+        assert counts(_run(WindowsBackend(model), target(model), False, remove=True)) == (1, 2)
+
+
+def test_the_deletion_handle_lets_no_one_rename_or_delete(model: Model) -> None:
+    """While the deletion holds an entry, no other program can open it to rename or delete it.
+
+    Finding RA4: the entry cannot leave its place, or its name, between its
+    examination and its deletion. The walk's confirmation runs then, while
+    the entry is held; a confirmation that refuses leaves the entry.
+    """
+    backend = WindowsBackend(model)
+    file = model.file(model.root, "x.crdownload")
+    parent = opened(backend)
+    refused: list[str] = []
+
+    def rival() -> None:
+        """Try to open the entry as a program that would rename or delete it."""
+        try:
+            model.open_at(parent, "x.crdownload", _windows._DELETE, 3, 0x0020_0100)
+        except _SystemError as failure:
+            refused.append(failure.text)
+
+    backend.unlink_at(parent, "x.crdownload", None, rival)
+    assert refused == [
+        "The process cannot access the file because it is being used by another process."
+    ]
+    assert file.orphan, "the entry deleted is the one held"
+    model.file(model.root, "y.crdownload")
+
+    def stop() -> None:
+        """Refuse, as the walk does when the folder has left its place."""
+        raise OSError(None, MOVED)
+
+    with no_leaks(model), pytest.raises(OSError, match=MOVED):
+        backend.unlink_at(parent, "y.crdownload", None, stop)
+    assert "y.crdownload" in (model.root.children or {})
+
+
+def test_named_streams_of_folders_are_never_removed(model: Model) -> None:
+    """A folder that carries named data streams is refused, in either phase (RA6).
+
+    The target, a subfolder and a folder inside a junk folder alike; a
+    file's streams go with the file. Streams that appear after the check
+    stop the removal before the folder goes.
+    """
+    build(model, ["a.temp", "sub/", "sub/b.temp", "@eaDir/", "@eaDir/inner/"])
+    root = (model.root.children or {})["t"]
+    children = root.children or {}
+    ((children["sub"].children or {})["b.temp"]).streams = [":Zone.Identifier:$DATA"]
+    for node, entry in [
+        (root, ""),
+        (children["sub"], "sub"),
+        ((children["@eaDir"].children or {})["inner"], "@eaDir/inner"),
+    ]:
+        node.streams = [":notes.txt:$DATA"]
+        with no_leaks(model), pytest.raises(ContainsNonJunkError) as caught:
+            _run(WindowsBackend(model), target(model), True, remove=True)
+        assert caught.value.reason is NonJunkReason.NAMED_STREAMS
+        assert caught.value.path == os.path.join(target(model), *entry.split("/") if entry else [])
+        assert str(caught.value).endswith(
+            "it carries named data streams, which are not entries "
+            "and may hold data that is not junk"
+        )
+        node.streams = []
+    staged: list[bool] = []
+
+    def late(method: str, arguments: tuple[Any, ...]) -> None:
+        """Add a stream to sub as its removal opens it (not as the check asks about it)."""
+        if (
+            method == "open_at"
+            and arguments[1] == "sub"
+            and arguments[2] & _windows._DELETE
+            and arguments[4] & _windows._FILE_DIRECTORY_FILE
+        ):
+            staged.append(True)
+            children["sub"].streams = [":late:$DATA"]
+
+    model.hook = late
+    with no_leaks(model), pytest.raises(IncompleteRemovalError) as stopped:
+        _run(WindowsBackend(model), target(model), True, remove=True)
+    assert staged
+    cause = stopped.value.__cause__
+    assert isinstance(cause, ContainsNonJunkError)
+    assert (cause.reason, cause.entry_name) == (NonJunkReason.NAMED_STREAMS, "sub")
+    assert "sub" in (root.children or {})
+    # Streams added between the phases are met as phase 2 enters the folder,
+    # before anything in it goes.
+    children["sub"].streams = []
+    model.file(children["sub"], "c.temp")
+    model.file(root, "d.temp")
+    entries_in_phase_2 = 0
+
+    def between(method: str, arguments: tuple[Any, ...]) -> None:
+        """Add a stream to sub as phase 2 opens it to enter it."""
+        nonlocal entries_in_phase_2
+        if method == "open_at" and arguments[1] == "sub" and arguments[2] & 0x1:
+            entries_in_phase_2 += 1
+            if entries_in_phase_2 == 2:
+                children["sub"].streams = [":between:$DATA"]
+
+    model.hook = between
+    with no_leaks(model), pytest.raises(IncompleteRemovalError) as entered:
+        _run(WindowsBackend(model), target(model), True, remove=True)
+    cause = entered.value.__cause__
+    assert isinstance(cause, ContainsNonJunkError)
+    assert cause.reason is NonJunkReason.NAMED_STREAMS
+    assert "c.temp" in (children["sub"].children or {}), "nothing in it goes"
+
+
+def test_streams_that_cannot_be_listed(model: Model) -> None:
+    """More streams than a buffer holds are named ones; no way to list them means none."""
+    backend = WindowsBackend(model)
+    many = model.folder(model.root, "many")
+    many.many_streams = True
+    model.folder(model.root, "plain")
+    with no_leaks(model):
+        parent = opened(backend)
+        assert backend.named_streams(parent) is False
+        with pytest.raises(NamedStreamsError):
+            backend.rmdir_at(parent, "many")
+        model.streams = False
+        backend.rmdir_at(parent, "plain")
+        model.streams = True
+        model.hook = failing("query", ERROR_ACCESS_DENIED, info_class=7)
+        with pytest.raises(PermissionError):
+            backend.named_streams(parent)
+        backend.close(parent)
+    assert "many" in (model.root.children or {})
+
+
+def test_remote_volumes_verify_what_names_open() -> None:
+    """On a remote volume, what a listed name opens must be what the listing identified.
+
+    Decision 6 of the review: the server resolves names by path, so a junk
+    folder swapped for a junction there would redirect relative opens; the
+    file opened is refused, and stays, when its file ID is not the one the
+    listing gave for its name.
+    """
+    model = Model(remote=True)
+    build(model, ["@eaDir/", "@eaDir/a.jpg", "@eaDir/thesis.docx"])
+    junk = ((model.root.children or {})["t"].children or {})["@eaDir"]
+    stranger: list[Node] = []
+
+    looks = 0
+
+    def swap(method: str, arguments: tuple[Any, ...]) -> None:
+        """Let the server resolve a.jpg to another file, as a junction swapped in would.
+
+        Just before phase 2 looks at a.jpg again, once @eaDir has been listed
+        again: the look, made on the name, finds the other file.
+        """
+        nonlocal looks
+        examining = arguments[2] == _windows._FILE_READ_ATTRIBUTES if len(arguments) > 2 else False
+        if method == "open_at" and arguments[1] == "a.jpg" and examining:
+            looks += 1
+            if looks == 2:
+                stranger.append(model.file(junk, "a.jpg"))
+
+    model.hook = swap
+    with no_leaks(model), pytest.raises(JunkCleanerIOError) as caught:
+        _run(WindowsBackend(model), target(model), False, remove=True)
+    assert caught.value.strerror == MOVED
+    assert (junk.children or {})["a.jpg"] is stranger[0], "the file opened is not deleted"
+    model.hook = lambda _method, _arguments: None
+    assert counts(_run(WindowsBackend(model), target(model), False, remove=True)) == (2, 2)
+    # A name that no listing returned (one that arrived since, or the file a
+    # companion accompanies) is not compared: the walk's own identities are.
+    backend = WindowsBackend(model)
+    with no_leaks(model):
+        parent = opened(backend)
+        assert backend.list(parent) == []
+        newcomer = model.file(model.root, "late.temp")
+        assert backend.stat_at(parent, "late.temp").inode == newcomer.identity
+        backend.close(parent)
+
+
+@pytest.mark.parametrize(("id_both", "listed_ids"), [(False, True), (True, False)])
+def test_remote_volumes_that_identify_nothing_are_refused(id_both: bool, listed_ids: bool) -> None:
+    """A remote listing without file IDs, or with only zeros, refuses the removal (decision 6)."""
+    model = Model(remote=True, id_both=id_both, listed_ids=listed_ids)
+    build(model, ["a.temp"])
+    with no_leaks(model), pytest.raises(JunkCleanerIOError) as caught:
+        _run(WindowsBackend(model), target(model), False, remove=True)
+    assert caught.value.strerror == (
+        "it lies on a network share that does not identify its entries, "
+        "so what a name opens cannot be verified"
+    )
+    assert "a.temp" in ((model.root.children or {})["t"].children or {})
+
+
+def test_local_volumes_need_no_identified_listing() -> None:
+    """A local volume listed without file IDs is removed: the kernel binds relative opens."""
+    model = Model(id_both=False)
+    build(model, ["a.temp", "sub/", "sub/b.temp"])
+    with no_leaks(model):
+        assert counts(_run(WindowsBackend(model), target(model), True, remove=True)) == (2, 2)
+
+
+def test_parents_are_located_through_their_handles(model: Model) -> None:
+    """ "Inside an unsafe folder" is decided where the parent opened lies (RA5, decision 4).
+
+    The handle says the parent lies inside a .Trashes: refused, whatever
+    path led to it. The handle cannot say, and the canonical path of the
+    model's parent does not exist on this system: refused as unlocated,
+    never decided on the path as given.
+    """
+    build(model, ["a.temp"])
+    model.locations[model.root] = os.path.join(os.sep, "usb", ".Trashes", "501", "model")
+    with no_leaks(model), pytest.raises(ContainsNonJunkError) as inside:
+        _run(WindowsBackend(model), target(model), False, remove=True)
+    assert inside.value.reason is NonJunkReason.INSIDE_UNSAFE
+    del model.locations[model.root]
+    model.final = False
+    with no_leaks(model), pytest.raises(JunkCleanerIOError) as unlocated:
+        _run(WindowsBackend(model), target(model), False, remove=True)
+    assert "cannot be located" in str(unlocated.value)
+    assert "a.temp" in ((model.root.children or {})["t"].children or {})
 
 
 def build(model: Model, spec: list[str]) -> Node:
@@ -975,9 +1569,13 @@ def build(model: Model, spec: list[str]) -> Node:
 
 
 def target(model: Model) -> str:
-    """The path of ``t`` as the walk is given it, its parent known to the model by its path."""
+    """The path of ``t`` as the walk is given it, its parent known to the model by its path.
+
+    The parent is the one the walk resolves the path to (on Windows, named
+    as Win32 names it).
+    """
     path = os.path.join(os.sep, "model", "t")
-    parent, _name = _split(path) or ("", "")
+    parent, _name = _resolve(path)
     model.known(parent, model.root)
     return path
 
@@ -1046,9 +1644,10 @@ def test_swapped_junk_folders_never_redirect_the_model(
     """The attack of finding C2, against the model, at every moment of the Rust crate's tests.
 
     ``@eaDir`` is moved out of the tree and a junction takes its name: every
-    handle opened before the swap still holds the original folder, and
-    every open after it opens the junction itself (the model fails any open
-    that would follow it) and refuses it. Nothing outside the tree is
+    handle opened before the swap still holds the original folder, every
+    open after it opens the junction itself (the model fails any open that
+    would follow it) and refuses it, and nothing in the moved folder is
+    deleted once it has left its place. Nothing outside the tree is
     touched, the junction stays, and the removal fails, leaving no handle
     open.
     """
@@ -1056,14 +1655,15 @@ def test_swapped_junk_folders_never_redirect_the_model(
     victim = model.folder(model.root, "victim")
     for file in ["a.jpg", "thesis.docx"]:
         model.file(victim, file)
-    staged: list[bool] = []
+    staged: list[Node] = []
+    moved: set[str] = set()
 
     def swap() -> None:
-        """Move @eaDir away, and put a junction in its place."""
+        """Move @eaDir away, and put a junction in its place; note what the moved folder holds."""
         assert root.children is not None
-        model.add(model.root, "away", root.children.pop("@eaDir"))
+        staged.append(model.add(model.root, "away", root.children.pop("@eaDir")))
+        moved.update(staged[0].children or {})
         model.junction(root, "@eaDir")
-        staged.append(True)
 
     faulty = Faulty(WindowsBackend(model), at_moment(op, name, nth, swap))
     with no_leaks(model), pytest.raises(JunkCleanerError):
@@ -1072,6 +1672,7 @@ def test_swapped_junk_folders_never_redirect_the_model(
     assert set(victim.children or {}) == {"a.jpg", "thesis.docx"}, "the victim's files survive"
     assert root.children is not None
     assert root.children["@eaDir"].tag == IO_REPARSE_TAG_MOUNT_POINT, "the junction stays"
+    assert moved <= set(staged[0].children or {}), "nothing is deleted once the folder moved"
 
 
 #: The tree of the test of handles: every kind of entry the walk treats apart.
@@ -1112,6 +1713,116 @@ def test_handles_are_closed_on_every_path(model: Model) -> None:
             _run(WindowsBackend(fresh), target(fresh), True, remove=True)
 
 
+#: The folder of the package, whose Python functions an interrupt can enter.
+PACKAGE = os.path.dirname(os.path.abspath(_windows.__file__))
+#: The modules of the package that open, hold or close handles.
+HANDLING = frozenset({"_remove_empty.py", "_windows.py", "_backend.py"})
+#: The system calls of the model: an interrupt can arrive as each returns,
+#: except an open, whose handle the system (not the model) would lose; the
+#: real system's opens guard that instant themselves (see the Windows tests).
+SYSTEM_CALLS = frozenset(
+    getattr(Model, name).__code__
+    for name in (
+        "query",
+        "query_classic",
+        "query_volume",
+        "file_type",
+        "final_path",
+        "set_information",
+        "close",
+    )
+)
+
+
+class Interrupter:
+    """A profile function that raises KeyboardInterrupt at one instant where CPython could.
+
+    The instants are those at which CPython delivers a pending interrupt:
+    the entry of a Python function of the package, the return of a builtin
+    function called from one, and the return of a system call (see
+    ``points``). Counted from 1; ``at`` None only counts them.
+    """
+
+    def __init__(self, at: int | None, points: Callable[[FrameType, str], bool]) -> None:
+        """Interrupt at the ``at``-th instant that ``points`` accepts."""
+        self.at = at
+        self.points = points
+        self.seen = 0
+
+    def __call__(self, frame: FrameType, event: str, _argument: Any) -> None:
+        """Count the instant, and interrupt there if it is the chosen one."""
+        if not self.points(frame, event):
+            return
+        self.seen += 1
+        if self.seen == self.at:
+            sys.setprofile(None)
+            raise KeyboardInterrupt
+
+
+def holds_handles(code_file: str) -> bool:
+    """Whether a file of the package is one whose code opens, holds or closes handles."""
+    return os.path.basename(code_file) in HANDLING and code_file.startswith(PACKAGE)
+
+
+def model_instants(frame: FrameType, event: str) -> bool:
+    """The instants of an interrupt against the model (see :class:`Interrupter`).
+
+    Every instant in the code that handles handles; and the entry of any
+    function of the package it calls (the naming of entries, say), which
+    stands for every instant inside it: such code holds no handle, so an
+    interrupt anywhere in it reaches its caller as one at its entry does.
+    """
+    code = frame.f_code
+    if event == "c_return":
+        return holds_handles(code.co_filename)
+    if event == "call":
+        caller = frame.f_back
+        return code.co_filename.startswith(PACKAGE) and (
+            holds_handles(code.co_filename)
+            or (caller is not None and holds_handles(caller.f_code.co_filename))
+        )
+    return event == "return" and code in SYSTEM_CALLS
+
+
+def profiled(profiler: Interrupter, run: Callable[[], object]) -> None:
+    """Run ``run`` under ``profiler``, an interrupt or a refusal ending it."""
+    sys.setprofile(profiler)
+    try:
+        run()
+    except (KeyboardInterrupt, JunkCleanerError):
+        pass
+    finally:
+        sys.setprofile(None)
+
+
+def test_no_interrupt_leaves_a_handle_open() -> None:
+    """An interrupt at any instant of a removal leaves no handle open (PC4), and none closed twice.
+
+    The removal of a tree of every kind of entry is run once to count the
+    instants at which CPython could deliver a KeyboardInterrupt, then once
+    for each instant, with the interrupt raised there. A handle left open
+    shows in the model; a handle closed twice fails the second close
+    (the model knows the handle no more), which would surface as another
+    error than the interrupt.
+    """
+    model = Model()
+    build(model, EVERY_KIND)
+    path = target(model)
+    counter = Interrupter(None, model_instants)
+    profiled(counter, lambda: _run(WindowsBackend(model), path, True, remove=True))
+    assert model.root.children == {}, "the counting run removed the tree"
+    assert counter.seen > 1000
+    for at in range(1, counter.seen + 1):
+        fresh = Model()
+        build(fresh, EVERY_KIND)
+        path = target(fresh)
+        with no_leaks(fresh):
+            profiled(
+                Interrupter(at, model_instants),
+                functools.partial(_run, WindowsBackend(fresh), path, True, remove=True),
+            )
+
+
 # --- The real system (Windows only) ---------------------------------------------------
 
 
@@ -1119,6 +1830,13 @@ def real_system() -> Any:
     """The system calls of this process, through ctypes; Windows only."""
     if sys.platform == "win32":
         return native()
+    pytest.skip("needs the Windows system itself")
+
+
+def fresh_system() -> Any:
+    """System calls bound afresh, which a test may wrap without touching the shared ones."""
+    if sys.platform == "win32":
+        return _windows._System()
     pytest.skip("needs the Windows system itself")
 
 
@@ -1140,43 +1858,53 @@ class Proxy:
         self.inner = inner
         self.hook = hook
 
-    def open_at(self, root: Handle, name: str, access: int, options: int) -> Handle:
-        """NtOpenFile."""
-        self.hook("open_at", (root, name, access, options))
-        return self.inner.open_at(root, name, access, options)  # type: ignore[no-any-return]
+    def open_at(self, root: int, name: str, access: int, share: int, options: int) -> Handle:
+        """NtOpenFile, relative."""
+        self.hook("open_at", (root, name, access, share, options))
+        return self.inner.open_at(root, name, access, share, options)  # type: ignore[no-any-return]
 
-    def open_path(self, path: str, access: int, flags: int) -> Handle:
-        """CreateFileW."""
-        self.hook("open_path", (path, access, flags))
-        return self.inner.open_path(path, access, flags)  # type: ignore[no-any-return]
+    def open_path(self, path: str, access: int, share: int, options: int) -> Handle:
+        """NtOpenFile, by path."""
+        self.hook("open_path", (path, access, share, options))
+        return self.inner.open_path(path, access, share, options)  # type: ignore[no-any-return]
 
-    def query(self, handle: Handle, info_class: int, size: int) -> bytes:
+    def query(self, handle: int, info_class: int, size: int) -> bytes:
         """GetFileInformationByHandleEx."""
         self.hook("query", (handle, info_class, size))
         return self.inner.query(handle, info_class, size)  # type: ignore[no-any-return]
 
-    def query_classic(self, handle: Handle) -> bytes:
+    def query_classic(self, handle: int) -> bytes:
         """GetFileInformationByHandle."""
         self.hook("query_classic", (handle,))
         return self.inner.query_classic(handle)  # type: ignore[no-any-return]
 
-    def file_type(self, handle: Handle) -> int:
+    def query_volume(self, handle: int, info_class: int, size: int) -> bytes:
+        """NtQueryVolumeInformationFile."""
+        self.hook("query_volume", (handle, info_class, size))
+        return self.inner.query_volume(handle, info_class, size)  # type: ignore[no-any-return]
+
+    def file_type(self, handle: int) -> int:
         """GetFileType."""
         self.hook("file_type", (handle,))
         return self.inner.file_type(handle)  # type: ignore[no-any-return]
 
-    def set_information(self, handle: Handle, info_class: int, payload: bytes) -> None:
-        """SetFileInformationByHandle."""
+    def final_path(self, handle: int) -> str:
+        """GetFinalPathNameByHandleW."""
+        self.hook("final_path", (handle,))
+        return self.inner.final_path(handle)  # type: ignore[no-any-return]
+
+    def set_information(self, handle: int, info_class: int, payload: bytes) -> None:
+        """NtSetInformationFile."""
         self.hook("set_information", (handle, info_class, payload))
         self.inner.set_information(handle, info_class, payload)
 
-    def close(self, handle: Handle) -> None:
+    def close(self, handle: int) -> None:
         """CloseHandle."""
         self.hook("close", (handle,))
         self.inner.close(handle)
 
 
-def junction(link: Path, target: Path) -> None:
+def junction(link: Path | str, target: Path | str) -> None:
     """Create a junction at ``link`` to the directory ``target``, which needs no privilege.
 
     Checks that both backends' reading of kinds sees it as the walk must: a
@@ -1242,6 +1970,11 @@ def handle_count() -> int:
     pytest.skip("needs the Windows system itself")
 
 
+def verbatim(path: Path | str) -> str:
+    """The verbatim form of an absolute local path, which Win32 takes name for name."""
+    return "\\\\?\\" + str(path)
+
+
 #: The files of the folder outside the tree that the attack aims at, with
 #: their contents: the same names as the junk inside the tree.
 VICTIM = (("a.jpg", "victim a"), ("thesis.docx", "victim thesis"), ("bait/x.jpg", "victim x"))
@@ -1282,6 +2015,15 @@ def swap(root: Path, victim: Path) -> None:
     assert (junk / "thesis.docx").read_text(encoding="utf-8") == "victim thesis"
 
 
+def listing(folder: Path) -> list[str]:
+    """Every file and folder below ``folder``, by its path within it."""
+    return sorted(
+        os.path.relpath(os.path.join(place, name), folder)
+        for place, folders, files in os.walk(folder)
+        for name in (*folders, *files)
+    )
+
+
 @windows_only
 @pytest.mark.parametrize(("op", "name", "nth"), MOMENTS)
 def test_junctions_swapped_in_never_redirect_the_removal(
@@ -1290,24 +2032,26 @@ def test_junctions_swapped_in_never_redirect_the_removal(
     """Finding C2: a junk folder swapped for a junction never sends the removal outside the tree.
 
     Between the phases, or between any two operations of phase 2, every
-    handle opened before the swap still names the original folder, and
-    every open after it opens the junction itself and refuses it: the files
-    outside survive, unchanged, at every moment; the junction is not removed
-    either, and the removal fails.
+    handle opened before the swap still names the original folder, every
+    open after it opens the junction itself and refuses it, and nothing in
+    the moved folder is deleted once it has left its place (finding RA2):
+    the files outside survive, unchanged, at every moment; the junction is
+    not removed either, and the removal fails.
     """
     root, victim = attack_tree(tmp_path)
-    staged: list[bool] = []
+    moved: list[list[str]] = []
 
     def act() -> None:
-        """Stage the swap."""
+        """Stage the swap, and note what the moved folder holds."""
         swap(root, victim)
-        staged.append(True)
+        moved.append(listing(tmp_path / "away"))
 
     with pytest.raises(JunkCleanerError):
         _run(Faulty(real_backend(), at_moment(op, name, nth, act)), root, False, remove=True)
-    assert staged, "the attack was staged"
+    assert moved, "the attack was staged"
     assert victim_intact(victim), "files outside the tree were deleted"
     assert _is_junk._kind_of(os.lstat(root / "@eaDir")) is FileKind.SYMLINK, "the junction stays"
+    assert listing(tmp_path / "away") == moved[0], "the moved folder was touched"
 
 
 @windows_only
@@ -1334,7 +2078,7 @@ def test_the_path_backend_leaves_a_window(tmp_path: Path, monkeypatch: pytest.Mo
         real_unlink(path, *arguments, **keywords)
 
     monkeypatch.setattr(os, "unlink", unlink)
-    with pytest.raises(IncompleteRemovalError):
+    with pytest.raises(JunkCleanerError):
         _run(PathBackend(), root, False, remove=True)
     monkeypatch.undo()
     assert staged
@@ -1343,35 +2087,39 @@ def test_the_path_backend_leaves_a_window(tmp_path: Path, monkeypatch: pytest.Mo
 
 
 @windows_only
-def test_handles_close_the_window(tmp_path: Path) -> None:
-    """The same swap, staged inside the deletion itself, never reaches outside through handles.
+def test_junk_in_a_moved_folder_is_never_deleted(tmp_path: Path) -> None:
+    """The same swap, staged inside the deletion itself: through handles nothing is deleted.
 
-    Staged at the system call that opens the first junk file for its
-    deletion, relative to the handle of @eaDir: that handle still holds the
-    original folder, so the file deleted is the original one, moved away
-    with its folder, and the victim's survives; the removal then refuses
-    the junction.
+    Staged as the deletion of the first junk file opens it, relative to the
+    handle of @eaDir: that handle still holds the original folder, now
+    moved out of the tree as ``away``, so the file opened is the original
+    one. It is not deleted there: holding it, the removal finds @eaDir no
+    longer where it was (a junction holds its name), and stops (findings
+    RA2 and RA4; before them the file was deleted where it had been moved
+    to). The victim's files and the moved folder survive untouched.
     """
     root, victim = attack_tree(tmp_path)
     staged: list[bool] = []
 
     def hook(method: str, arguments: tuple[Any, ...]) -> None:
-        """Swap @eaDir just before the first open of a.jpg for its deletion."""
-        if (
+        """Swap @eaDir just before the open of a.jpg for its deletion."""
+        # The deletion's open (not the check's, which asks for DELETE too).
+        deleting = (
             method == "open_at"
-            and arguments[1] == "a.jpg"
-            and arguments[3] & _windows._FILE_NON_DIRECTORY_FILE
-            and not staged
-        ):
+            and arguments[2] & _windows._DELETE
+            and arguments[4] & _windows._FILE_NON_DIRECTORY_FILE
+        )
+        if deleting and arguments[1] == "a.jpg" and not staged:
             staged.append(True)
             swap(root, victim)
 
-    with pytest.raises(IncompleteRemovalError) as caught:
+    with pytest.raises(JunkCleanerIOError) as caught:
         _run(WindowsBackend(Proxy(real_system(), hook)), root, False, remove=True)
     assert staged
-    assert caught.value.removed.files_removed >= 1
+    assert caught.value.strerror == MOVED
     assert victim_intact(victim)
-    assert not (tmp_path / "away" / "a.jpg").exists(), "the original junk file went"
+    assert (tmp_path / "away" / "a.jpg").exists(), "the moved junk file is not deleted"
+    assert listing(tmp_path / "away") == ["a.jpg", "bait", "bait\\x.jpg", "thesis.docx"]
 
 
 @windows_only
@@ -1489,7 +2237,14 @@ def test_symbolic_links_are_never_entered_or_deleted(tmp_path: Path) -> None:
 
 @windows_only
 def test_metadata_agrees_with_os_lstat(tmp_path: Path) -> None:
-    """Kinds and identities agree with os.lstat, and an entry examined and opened is one object."""
+    """Kinds and identities agree with os.lstat, and an entry examined and opened is one object.
+
+    Python 3.12 and later read the identities as the backend does
+    (FileIdInfo); 3.11 reads BY_HANDLE_FILE_INFORMATION, whose 32-bit
+    volume serial is the low half of the 64-bit one and whose file index
+    is, on NTFS, the 128-bit identifier itself (finding PC5). The backend
+    compares only its own readings with each other, never with os.stat's.
+    """
     root = tree(tmp_path, ["file.temp", "sub/", "other/"])
     junction(root / "link", tmp_path)
     backend = real_backend()
@@ -1499,12 +2254,6 @@ def test_metadata_agrees_with_os_lstat(tmp_path: Path) -> None:
             meta = backend.stat_at(directory, name)
             status = os.lstat(root / name)
             assert meta.kind is _is_junk._kind_of(status), name
-            # CPython 3.12 and later read FILE_ID_INFO, as the backend does.
-            # 3.11 reads BY_HANDLE_FILE_INFORMATION, whose 32-bit volume
-            # serial is the low half of the 64-bit one (seen on the
-            # pipeline's Windows runner), and whose file index is, on NTFS,
-            # the 128-bit identifier itself. The backend compares only its
-            # own readings with each other, never with os.stat's.
             assert meta.device is not None, name
             device = meta.device if sys.version_info >= (3, 12) else meta.device & 0xFFFF_FFFF
             assert (device, meta.inode) == (status.st_dev, status.st_ino), name
@@ -1518,6 +2267,10 @@ def test_metadata_agrees_with_os_lstat(tmp_path: Path) -> None:
         assert (named.device, named.inode) == (opened_meta.device, opened_meta.inode)
         assert backend.stat_at(directory, "other").inode != named.inode
         assert backend.stat_dir(directory).inode == os.stat(root).st_ino
+        assert backend.stat_path(str(root)).inode == os.stat(root).st_ino
+        located = backend.path_of(directory)
+        assert located is not None
+        assert os.path.normcase(located) == os.path.normcase(verbatim(os.path.realpath(root)))
     finally:
         backend.close(directory)
 
@@ -1618,8 +2371,9 @@ def test_access_control_lists_are_predicted(tmp_path: Path) -> None:
             backend.check_deletable(directory, "b.temp")
             icacls(root, "/deny", "*S-1-1-0:(DC)")
             try:
-                with pytest.raises(PermissionError):
+                with pytest.raises(PermissionError) as refused:
                     backend.check_deletable(directory, "b.temp")
+                assert not isinstance(refused.value, HeldOpenError)
                 backend.check_deletable(directory, "a.temp")
                 with pytest.raises(JunkCleanerIOError) as caught:
                     _run(backend, root, False, remove=True)
@@ -1628,11 +2382,48 @@ def test_access_control_lists_are_predicted(tmp_path: Path) -> None:
         finally:
             backend.close(directory)
         assert (caught.value.filename, caught.value.errno) == (str(locked), errno.EACCES)
+        assert "denies its deletion" in str(caught.value)
         assert (root / "a.temp").exists(), "nothing removed"
         assert counts(_run(backend, root, False, remove=True)) == (1, 2)
     finally:
         if locked.exists():
             icacls(locked, "/remove:d", "*S-1-1-0")
+
+
+@windows_only
+def test_files_whose_lists_grant_nothing_are_removed(tmp_path: Path) -> None:
+    """A junk file whose own list grants nothing goes, as Explorer and del delete it (PC3).
+
+    Its list made empty (inheritance removed), in a folder that grants the
+    user full control: an open that asks for SYNCHRONIZE, which only the
+    file's own list could grant, is denied; the backend asks for it only on
+    the handles it lists, and removes the tree, as DeleteFileW would.
+    """
+    root = tree(tmp_path, ["a.temp", "bare.temp"])
+    bare = root / "bare.temp"
+    icacls(bare, "/inheritance:r")
+    try:
+        system = real_system()
+        parent = system.open_path(
+            str(root), _windows._DIRECTORY_ACCESS, _windows._SHARE_ALL, _windows._LISTED
+        )
+        try:
+            with pytest.raises(_SystemError) as denied:
+                system.open_at(
+                    parent,
+                    "bare.temp",
+                    _windows._FILE_READ_ATTRIBUTES | _windows._SYNCHRONIZE,
+                    _windows._SHARE_ALL,
+                    _windows._FILE_OPEN_REPARSE_POINT | _windows._FILE_SYNCHRONOUS_IO_NONALERT,
+                )
+            assert denied.value.code == ERROR_ACCESS_DENIED
+        finally:
+            system.close(parent)
+        assert counts(_run(real_backend(), root, False, remove=True)) == (1, 2)
+    finally:
+        if bare.exists():
+            icacls(bare, "/reset")
+    assert not root.exists()
 
 
 def wide_name(units: list[int], rest: str) -> str:
@@ -1678,6 +2469,7 @@ def test_listings_are_exact_and_complete(tmp_path: Path) -> None:
     try:
         for _ in range(2):
             assert sorted(backend.list(directory)) == sorted(expected)
+        assert directory.listed is None, "a local volume keeps no identifiers of its listings"
         for name in expected[:500]:
             (root / name).unlink()
         assert sorted(backend.list(directory)) == sorted(expected[500:])
@@ -1689,11 +2481,11 @@ def test_listings_are_exact_and_complete(tmp_path: Path) -> None:
 def test_trailing_dots_and_spaces_are_exact(tmp_path: Path) -> None:
     """Names that Win32 would rewrite are opened exactly, and a junk folder of them goes whole."""
     root = tree(tmp_path, ["b.temp", "@eaDir/"])
-    verbatim = "\\\\?\\" + str(root)
-    with open(verbatim + "\\b.temp.", "wb") as dotted:
+    exact = verbatim(root)
+    with open(exact + "\\b.temp.", "wb") as dotted:
         dotted.write(b"dot")
     for name in ["x.jpg.", "y.jpg "]:
-        with open(verbatim + "\\@eaDir\\" + name, "wb"):
+        with open(exact + "\\@eaDir\\" + name, "wb"):
             pass
     backend = real_backend()
     directory = backend.open_dir(str(root))
@@ -1702,12 +2494,64 @@ def test_trailing_dots_and_spaces_are_exact(tmp_path: Path) -> None:
         dotted_meta = backend.stat_at(directory, "b.temp.")
         assert plain.inode != dotted_meta.inode
         backend.unlink_at(directory, "b.temp.")
-        assert not os.path.lexists(verbatim + "\\b.temp.")
+        assert not os.path.lexists(exact + "\\b.temp.")
         assert (root / "b.temp").exists(), "the other file stays"
     finally:
         backend.close(directory)
     assert counts(_run(backend, root, False, remove=True)) == (2, 3)
     assert not root.exists()
+
+
+@windows_only
+def test_targets_are_named_as_win32_names_them_on_windows(tmp_path: Path) -> None:
+    """A target is named as Win32 names it; a verbatim one is taken exactly (PC6, decision 5).
+
+    ``bar.``, ``bar `` and ``bar. .`` name the folder ``bar``, as they do
+    to os.path and Explorer; so does ``par.\\sub`` name ``par\\sub`` (the
+    parent's names too). A folder literally named ``bar.``, beside ``bar``,
+    is reached by its verbatim path alone, and ``bar`` is left alone.
+    """
+    backend = real_backend()
+    for index, suffix in enumerate([".", " ", ". ."]):
+        base = tmp_path / str(index)
+        (base / "bar").mkdir(parents=True)
+        (base / "bar" / "x.temp").write_bytes(b"")
+        assert counts(_run(backend, str(base / "bar") + suffix, False, remove=True)) == (1, 1)
+        assert not (base / "bar").exists()
+    (tmp_path / "par" / "sub").mkdir(parents=True)
+    (tmp_path / "par" / "sub" / "x.temp").write_bytes(b"")
+    assert counts(_run(backend, str(tmp_path / "par") + ".\\sub", False, remove=True)) == (1, 1)
+    assert not (tmp_path / "par" / "sub").exists()
+    exact = tmp_path / "exact"
+    (exact / "bar").mkdir(parents=True)
+    (exact / "bar" / "keep.docx").write_bytes(b"KEEP")
+    os.mkdir(verbatim(exact) + "\\bar.")
+    with open(verbatim(exact) + "\\bar.\\y.temp", "wb"):
+        pass
+    with pytest.raises(ContainsNonJunkError) as caught:
+        remove_empty_dir(str(exact / "bar") + ".")
+    assert caught.value.entry_name == "keep.docx"
+    assert counts(_run(backend, verbatim(exact) + "\\bar.", False, remove=True)) == (1, 1)
+    assert not os.path.lexists(verbatim(exact) + "\\bar.")
+    assert (exact / "bar" / "keep.docx").read_bytes() == b"KEEP"
+
+
+def full_path(path: str) -> str:
+    """GetFullPathNameW of ``path``, through the binding; Windows only."""
+    if sys.platform == "win32":
+        return _windows.full_path_name(path)
+    pytest.skip("needs the Windows system itself")
+
+
+@windows_only
+def test_full_path_names(tmp_path: Path) -> None:
+    """GetFullPathNameW, through the binding: long paths, and paths too long for Win32."""
+    long = "C:\\" + "\\".join(["d" * 100] * 6) + "\\x."
+    assert full_path(long) == long[:-1]
+    assert full_path(str(tmp_path) + "\\a. .") == str(tmp_path) + "\\a"
+    with pytest.raises(OSError, match="too long") as caught:
+        full_path("C:\\" + "x" * 40_000)
+    assert getattr(caught.value, "winerror", None) == 206
 
 
 @windows_only
@@ -1719,13 +2563,31 @@ def test_long_paths(tmp_path: Path, which: str) -> None:
     path = root
     for letter in "abcde":
         path = path / (letter * 60)
-        os.mkdir("\\\\?\\" + str(path))
-        with open("\\\\?\\" + str(path / "x.temp"), "wb"):
+        os.mkdir(verbatim(path))
+        with open(verbatim(path / "x.temp"), "wb"):
             pass
     assert len(str(path)) > 260
     assert counts(_run(backend, path, False, remove=True)) == (1, 1)
     assert counts(_run(backend, root, True, remove=True)) == (5, 4)
     assert not root.exists()
+
+
+@windows_only
+def test_final_paths_of_deep_folders(tmp_path: Path) -> None:
+    """The place of a folder deeper than the first buffer is read back whole."""
+    path = tmp_path
+    for letter in "abcdefghi":
+        path = path / (letter * 60)
+    os.makedirs(verbatim(path))
+    backend = real_backend()
+    directory = backend.open_dir(str(path))
+    try:
+        located = backend.path_of(directory)
+    finally:
+        backend.close(directory)
+    assert located is not None
+    assert len(located) > 512
+    assert os.path.normcase(located) == os.path.normcase(verbatim(os.path.realpath(path)))
 
 
 @windows_only
@@ -1744,9 +2606,9 @@ def test_operations_report_what_they_meet(tmp_path: Path) -> None:
             backend.rmdir_at(directory, "full")
         assert full.value.errno == errno.ENOTEMPTY
         assert (root / "full" / "x.temp").exists()
-        held = backend.open_dir_at(directory, "empty")
-        backend.rmdir_at(directory, "empty")
-        backend.close(held)
+        held_directory = backend.open_dir_at(directory, "empty")
+        backend.rmdir_at(directory, "empty", backend.stat_dir(held_directory))
+        backend.close(held_directory)
         assert not (root / "empty").exists()
         with pytest.raises(NotADirectoryError):
             backend.rmdir_at(directory, "file.temp")
@@ -1757,7 +2619,12 @@ def test_operations_report_what_they_meet(tmp_path: Path) -> None:
         with pytest.raises(NotADirectoryError):
             backend.open_dir(str(root / "file.temp"))
         for missing in ["missing", "missing.temp"]:
-            for operation in [backend.unlink_at, backend.rmdir_at, backend.stat_at]:
+            operations: list[Callable[[Any, str], object]] = [
+                backend.unlink_at,
+                backend.rmdir_at,
+                backend.stat_at,
+            ]
+            for operation in operations:
                 with pytest.raises(FileNotFoundError):
                     operation(directory, missing)
             with pytest.raises(FileNotFoundError):
@@ -1780,10 +2647,10 @@ def test_names_of_dos_devices_are_exact(tmp_path: Path) -> None:
     Rust crate, whose cap-std refuses to open them, refuses it.
     """
     root = tree(tmp_path, ["a.temp"])
-    verbatim = "\\\\?\\" + str(root)
+    exact = verbatim(root)
     names = ["aux.temp", "nul.temp", "COM1.temp"]
     for name in names:
-        with open(verbatim + "\\" + name, "wb"):
+        with open(exact + "\\" + name, "wb"):
             pass
     backend = real_backend()
     directory = backend.open_dir(str(root))
@@ -1793,41 +2660,169 @@ def test_names_of_dos_devices_are_exact(tmp_path: Path) -> None:
     finally:
         backend.close(directory)
     assert counts(_run(backend, root, False, remove=True)) == (1, 4)
-    assert not os.path.lexists(verbatim)
+    assert not os.path.lexists(exact)
 
 
 @windows_only
-def test_deletion_reaches_the_opened_object(tmp_path: Path) -> None:
-    """The deletion reaches the object that was opened, not the name.
+def test_entries_held_for_deletion_cannot_be_renamed_or_deleted(tmp_path: Path) -> None:
+    """While the deletion holds an entry, no program can rename it, delete it, or move its folder.
 
-    A file and a directory renamed after they were opened are the ones
-    deleted; the newcomers that took their names stay.
+    Finding RA4: the entry was renamed out of the tree, to a name that is
+    not junk, between its examination and its deletion, and was deleted
+    there. Now its one handle shares no deletion: the rename and the
+    deletion by another program fail with a sharing violation (32), the
+    rename of its folder with access denied (5, NTFS), and the entry
+    deleted is the one in the tree. Nothing reaches the folder outside.
     """
-    root = tree(tmp_path, ["a.temp", "d/"])
-    backend = real_backend()
-    directory = backend.open_dir(str(root))
-    reading = _windows._FILE_READ_ATTRIBUTES
+    root = tree(tmp_path, ["x.crdownload"])
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    attempts: dict[str, object] = {}
+
+    def rivals(method: str, arguments: tuple[Any, ...]) -> None:
+        """At the disposition, try what another program could."""
+        del arguments
+        if method != "set_information" or attempts:
+            return
+        tries: list[tuple[str, Callable[[], object]]] = [
+            ("rename", lambda: os.rename(root / "x.crdownload", outside / "download.zip")),
+            ("unlink", lambda: os.unlink(root / "x.crdownload")),
+            ("move folder", lambda: os.rename(root, tmp_path / "moved")),
+        ]
+        for label, act in tries:
+            try:
+                act()
+            except OSError as error:
+                attempts[label] = getattr(error, "winerror", None)
+            else:
+                attempts[label] = "done"
+
+    assert counts(_run(WindowsBackend(Proxy(real_system(), rivals)), root, False, remove=True)) == (
+        1,
+        1,
+    )
+    assert attempts == {"rename": 32, "unlink": 32, "move folder": 5}
+    assert os.listdir(outside) == []
+    assert not root.exists()
+
+
+@windows_only
+def test_entries_renamed_away_are_never_followed(tmp_path: Path) -> None:
+    """An entry renamed out of the tree before its deletion opens it stays where it went."""
+    root = tree(tmp_path, ["download.crdownload"])
+    (root / "download.crdownload").write_bytes(b"COMPLETED DOWNLOAD")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    def rename(op: str, name: str) -> OSError | None:
+        """Finish the download, as a browser would, just before the removal deletes it."""
+        if op == "unlink" and name == "download.crdownload":
+            os.rename(root / name, outside / "download.zip")
+        return None
+
+    assert counts(_run(Faulty(real_backend(), rename), root, False, remove=True)) == (1, 0)
+    assert (outside / "download.zip").read_bytes() == b"COMPLETED DOWNLOAD"
+
+
+@windows_only
+def test_deleted_objects_report_that_they_have_gone(tmp_path: Path) -> None:
+    """A disposition on an object deleted under the handle reports STATUS_FILE_DELETED (PC1).
+
+    Which the backend reads as gone; and FileStandardInfo shows it so.
+    Staged through a handle that shares deletion (the backend's own does
+    not, so on NTFS this cannot happen to it).
+    """
+    root = tree(tmp_path, ["f.temp", "d/"])
+    system = real_system()
+    backend = WindowsBackend(system)
+    parent = system.open_path(
+        str(root), _windows._DIRECTORY_ACCESS, _windows._SHARE_ALL, _windows._LISTED
+    )
     try:
-        file = backend._open(directory, "a.temp", reading, _windows._FILE_NON_DIRECTORY_FILE, "a")
-        folder = backend._open(directory, "d", reading, _windows._FILE_DIRECTORY_FILE, "d")
-        try:
-            (root / "a.temp").rename(root / "moved.temp")
-            (root / "a.temp").write_bytes(b"newcomer")
-            (root / "d").rename(root / "moved")
-            (root / "d").mkdir()
-            backend._delete(
-                file, "a.temp", FileKind.REGULAR_FILE, _windows._FILE_NON_DIRECTORY_FILE
+        for name, kind, remove in [
+            ("f.temp", _windows._FILE_NON_DIRECTORY_FILE, os.unlink),
+            ("d", _windows._FILE_DIRECTORY_FILE, os.rmdir),
+        ]:
+            handle = system.open_at(
+                parent,
+                name,
+                _windows._DELETE_ACCESS,
+                _windows._SHARE_ALL,
+                _windows._FILE_OPEN_REPARSE_POINT | kind,
             )
-            backend._delete(folder, "d", FileKind.DIRECTORY, _windows._FILE_DIRECTORY_FILE)
-        finally:
-            backend.close(file)
-            backend.close(folder)
+            try:
+                remove(root / name)
+                assert backend._pending(handle, name)
+                with pytest.raises(_SystemError) as deleted:
+                    system.set_information(
+                        handle, _windows._FILE_DISPOSITION_INFORMATION_EX, struct.pack("<I", 3)
+                    )
+                assert deleted.value.status == STATUS_FILE_DELETED
+                assert isinstance(_os_error(deleted.value, name), FileNotFoundError)
+                with pytest.raises(FileNotFoundError):
+                    backend._dispose(handle, name)
+            finally:
+                system.close(handle)
     finally:
-        backend.close(directory)
-    assert not (root / "moved.temp").exists(), "the opened file went"
-    assert not (root / "moved").exists(), "the opened directory went"
-    assert (root / "a.temp").read_bytes() == b"newcomer"
-    assert (root / "d").is_dir()
+        system.close(parent)
+
+
+@windows_only
+def test_entries_deleted_by_others_are_skipped(tmp_path: Path) -> None:
+    """An entry another program deletes just before its deletion is skipped, never counted (PC1)."""
+    root = tree(tmp_path, ["a.temp", "b.temp", "c.temp"])
+
+    def other(op: str, name: str) -> OSError | None:
+        """Delete b.temp as another program would, just before the removal does."""
+        if op == "unlink" and name == "b.temp":
+            os.unlink(root / name)
+        return None
+
+    assert counts(_run(Faulty(real_backend(), other), root, False, remove=True)) == (1, 2)
+
+
+@windows_only
+def test_files_held_open_without_sharing_are_predicted(tmp_path: Path) -> None:
+    """A junk file held open without shared deletion is a refusal predicted (PC2).
+
+    CPython's own ``open`` shares reading and writing, not deletion; a
+    program holding the file so stops the removal, and the check foresees
+    it: nothing is removed, and the refusal says why.
+    """
+    root = tree(tmp_path, ["a.temp", "m.temp", "z.temp"])
+    with open(root / "m.temp", "rb"):
+        for run in (check_removable, remove_empty_dir):
+            with pytest.raises(JunkCleanerIOError) as caught:
+                run(root)
+            assert (caught.value.strerror, caught.value.filename) == (
+                HELD_OPEN,
+                str(root / "m.temp"),
+            )
+    assert sorted(os.listdir(root)) == ["a.temp", "m.temp", "z.temp"]
+    assert counts(remove_empty_dir(root)) == (1, 3)
+
+
+@windows_only
+def test_current_folders_are_predicted(tmp_path: Path) -> None:
+    """A folder that is the current folder of a console is a refusal predicted (PC2, RS2).
+
+    Windows holds a process's current folder open without shared deletion;
+    the removal of a tree holding one is refused before anything goes.
+    """
+    root = tree(tmp_path, ["a.temp", "sub/", "sub/b.temp"])
+    console = subprocess.Popen(
+        ["cmd", "/c", "ping -n 30 127.0.0.1 >nul"],  # noqa: S607
+        cwd=root / "sub",
+    )
+    try:
+        with pytest.raises(JunkCleanerIOError) as caught:
+            remove_empty_dir(root, recursive=True)
+    finally:
+        console.kill()
+        console.wait()
+    assert (caught.value.strerror, caught.value.filename) == (HELD_OPEN, str(root / "sub"))
+    assert (root / "a.temp").exists()
+    assert (root / "sub" / "b.temp").exists()
 
 
 @contextmanager
@@ -1835,16 +2830,15 @@ def held(directory: Path, name: str) -> Iterator[None]:
     """Hold a handle to ``directory/name`` for the block, sharing all, as an indexer would."""
     system = real_system()
     parent = system.open_path(
-        str(directory),
-        _windows._DIRECTORY_ACCESS | _windows._SYNCHRONIZE,
-        _windows._FILE_FLAG_BACKUP_SEMANTICS,
+        str(directory), _windows._DIRECTORY_ACCESS, _windows._SHARE_ALL, _windows._LISTED
     )
     try:
         handle = system.open_at(
             parent,
             name,
-            _windows._FILE_READ_ATTRIBUTES | _windows._SYNCHRONIZE,
-            _windows._FILE_OPEN_REPARSE_POINT | _windows._FILE_SYNCHRONOUS_IO_NONALERT,
+            _windows._FILE_READ_ATTRIBUTES,
+            _windows._SHARE_ALL,
+            _windows._FILE_OPEN_REPARSE_POINT,
         )
     finally:
         system.close(parent)
@@ -1856,7 +2850,7 @@ def held(directory: Path, name: str) -> Iterator[None]:
 
 def classic_only(method: str, arguments: tuple[Any, ...]) -> None:
     """A hook under which the file system does not know POSIX semantics."""
-    if method == "set_information" and arguments[1] == _windows._FILE_DISPOSITION_INFO_EX:
+    if method == "set_information" and arguments[1] == _windows._FILE_DISPOSITION_INFORMATION_EX:
         raise _SystemError(87, "Injected: the parameter is incorrect.")
 
 
@@ -1928,36 +2922,50 @@ def test_fallbacks_on_the_real_system(tmp_path: Path) -> None:
 def test_the_system_reports_its_failures(tmp_path: Path) -> None:
     """Every call of the ctypes binding reports a failure as the system gives it."""
     system = real_system()
+    listed = (_windows._DIRECTORY_ACCESS, _windows._SHARE_ALL, _windows._LISTED)
     with pytest.raises(_SystemError) as missing:
-        system.open_path(str(tmp_path / "missing"), _windows._DIRECTORY_ACCESS, 0x0200_0000)
-    assert missing.value.code == 2
-    parent = system.open_path(
-        str(tmp_path), _windows._DIRECTORY_ACCESS | _windows._SYNCHRONIZE, 0x0200_0000
-    )
-    options = _windows._FILE_OPEN_REPARSE_POINT | _windows._FILE_SYNCHRONOUS_IO_NONALERT
-    access = _windows._FILE_READ_ATTRIBUTES | _windows._SYNCHRONIZE
+        system.open_path(str(tmp_path / "missing"), *listed)
+    assert (missing.value.code, missing.value.status) == (2, STATUS_OBJECT_NAME_NOT_FOUND)
+    for unconvertible_path in ["", "C:\\" + "x" * 40_000]:
+        with pytest.raises(_SystemError) as unconvertible:
+            system.open_path(unconvertible_path, *listed)
+        assert unconvertible.value.status in (STATUS_OBJECT_NAME_INVALID, 0xC000_0106)
+    parent = system.open_path(str(tmp_path), *listed)
+    options = _windows._FILE_OPEN_REPARSE_POINT
+    access = _windows._FILE_READ_ATTRIBUTES
+    share = _windows._SHARE_ALL
     try:
         with pytest.raises(_SystemError) as absent:
-            system.open_at(parent, "absent", access, options)
+            system.open_at(parent, "absent", access, share, options)
         assert (absent.value.code, absent.value.status) == (2, STATUS_OBJECT_NAME_NOT_FOUND)
         with pytest.raises(_SystemError) as long_name:
-            system.open_at(parent, "x" * 40_000, access, options)
+            system.open_at(parent, "x" * 40_000, access, share, options)
         assert long_name.value.code == _windows._ERROR_FILENAME_EXCED_RANGE
         with pytest.raises(_SystemError) as bad_class:
             system.query(parent, 999, 64)
         assert bad_class.value.code == 87
-        with pytest.raises(_SystemError):
+        with pytest.raises(_SystemError) as bad_information:
             system.set_information(parent, 999, b"\0\0\0\0")
+        assert bad_information.value.status is not None
+        with pytest.raises(_SystemError) as bad_volume_class:
+            system.query_volume(parent, 999, 8)
+        assert bad_volume_class.value.status is not None
+        device_type, characteristics = struct.unpack(
+            "<II", system.query_volume(parent, _windows._FILE_FS_DEVICE_INFORMATION, 8)
+        )
+        assert device_type
+        assert not characteristics & _windows._FILE_REMOTE_DEVICE
         assert system.file_type(parent) == 1
         assert len(system.query_classic(parent)) == 52
+        assert os.path.normcase(system.final_path(parent)) == os.path.normcase(
+            verbatim(os.path.realpath(tmp_path))
+        )
     finally:
         system.close(parent)
-    with pytest.raises(_SystemError) as closed:
-        system.query_classic(parent)
-    assert closed.value.code == ERROR_INVALID_HANDLE
-    with pytest.raises(_SystemError) as twice:
-        system.close(parent)
-    assert twice.value.code == ERROR_INVALID_HANDLE
+    for call in (system.query_classic, system.final_path, system.close):
+        with pytest.raises(_SystemError) as closed:
+            call(parent)
+        assert closed.value.code == ERROR_INVALID_HANDLE
 
 
 @windows_only
@@ -1994,9 +3002,160 @@ def test_no_handle_leaks(tmp_path: Path) -> None:
             assert counts(_run(backend, root, True, remove=True)) == (3, 1)
 
     rounds(1, tmp_path / "warm-up")  # Whatever the interpreter opens once, it opens here.
+    # Handles that earlier tests left to the garbage collector (a process
+    # object kept alive by a traceback) are closed before counting, so that
+    # their closing is not counted.
+    gc.collect()
     before = handle_count()
     rounds(20, tmp_path / "counted")
+    gc.collect()
     assert handle_count() == before
+
+
+#: The functions of the binding that call the system: each is wrapped in a
+#: Python function by the test of interrupts, so that an interrupt can be
+#: staged at the instant each returns, as CPython delivers a real one.
+SYSTEM_FUNCTIONS = (
+    "_nt_open_file",
+    "_nt_set_information",
+    "_nt_query_volume",
+    "_to_dos_error",
+    "_to_nt_path",
+    "_free_string",
+    "_get_information_ex",
+    "_get_information",
+    "_get_file_type",
+    "_get_final_path",
+    "_close_handle",
+    "close",
+)
+
+
+def system_call_of(function: Callable[..., Any]) -> Callable[..., Any]:
+    """``function``, called through a Python frame whose return an interrupt can be staged at."""
+
+    def system_call(*arguments: Any) -> Any:
+        """The system call itself."""
+        return function(*arguments)
+
+    return system_call
+
+
+#: The code of every wrapper of a system call.
+SYSTEM_CALL = system_call_of(print).__code__
+
+
+def system_call_returns(frame: FrameType, event: str) -> bool:
+    """The instants of an interrupt against the real system: as each system call returns."""
+    return event == "return" and frame.f_code is SYSTEM_CALL
+
+
+@windows_only
+def test_no_interrupt_as_a_system_call_returns_leaks_a_handle(tmp_path: Path) -> None:
+    """An interrupt as any system call of a removal returns leaves no handle open (PC4).
+
+    The reviewer's interrupt, staged at every such instant in turn: right
+    after NtOpenFile has opened a handle (which the binding closes, as
+    nothing else could), after the conversion of a path to its NT form
+    (whose buffer is freed), after every query, disposition and close. The
+    process's handles are counted before and after each run.
+    """
+    system = fresh_system()
+    for name in SYSTEM_FUNCTIONS:
+        setattr(system, name, system_call_of(getattr(system, name)))
+    rounds = itertools.count()
+
+    def removal() -> Callable[[], object]:
+        """A fresh tree of every kind of entry, and the removal of it through the wrapped system."""
+        root = tree(tmp_path / str(next(rounds)), EVERY_KIND)
+        return lambda: _run(WindowsBackend(system), root, True, remove=True)
+
+    removal()()  # Whatever the interpreter opens once, it opens here.
+    counter = Interrupter(None, system_call_returns)
+    profiled(counter, removal())
+    assert counter.seen > 100
+    for at in range(1, counter.seen + 1):
+        run = removal()
+        gc.collect()
+        before = handle_count()
+        profiled(Interrupter(at, system_call_returns), run)
+        gc.collect()
+        assert handle_count() == before, f"a handle was left open by an interrupt at {at}"
+
+
+def interrupted(run: Callable[[], object], delay: float) -> str:
+    """Run ``run`` while another thread interrupts the main thread after ``delay`` seconds.
+
+    As the reviewer did: ``_thread.interrupt_main`` trips SIGINT as the
+    console's Ctrl+C handler does. The interrupt always lands inside this
+    function, before it returns: it waits for the thread, whose last act is
+    the interrupt, and the interpreter delivers it at the next instant it
+    can, which follows the wait.
+    """
+
+    def interrupter() -> None:
+        """Wait, then interrupt."""
+        time.sleep(delay)
+        _thread.interrupt_main()
+
+    thread = threading.Thread(target=interrupter)
+    outcome = "completed"
+    try:
+        thread.start()
+        try:
+            run()
+        except JunkCleanerError:
+            outcome = "refused"
+        thread.join()
+        time.sleep(0.05)
+    except KeyboardInterrupt:
+        outcome = "interrupted"
+        thread.join()
+    return outcome
+
+
+@windows_only
+def test_no_interrupt_at_a_random_instant_leaks_a_handle(tmp_path: Path) -> None:
+    """The reviewer's experiment: Ctrl+C at random instants of removals leaves no handle (PC4).
+
+    Forty removals of a tree of four folders, each with fifteen junk files
+    and a __pycache__ of fifteen, are interrupted at random instants within
+    the time an undisturbed removal takes (from a fixed seed). Before the
+    fix, more than half left a handle open.
+    """
+
+    def build(index: int) -> Path:
+        """The tree of the reviewer's experiment."""
+        root = tmp_path / f"t{index}"
+        for folder in range(4):
+            cache = root / f"d{folder}" / "__pycache__"
+            cache.mkdir(parents=True)
+            for file in range(15):
+                (cache / f"m{file}.pyc").write_bytes(b"")
+                (root / f"d{folder}" / f"f{file}.temp").write_bytes(b"")
+        return root
+
+    timing = build(-1)
+    start = time.perf_counter()
+    remove_empty_dir(timing, recursive=True)
+    span = time.perf_counter() - start
+    chooser = random.Random(20_261_201)  # noqa: S311 - instants, not secrets
+    outcomes: list[str] = []
+    leaks: list[tuple[int, int]] = []
+    for index in range(40):
+        root = build(index)
+        gc.collect()
+        before = handle_count()
+        outcomes.append(
+            interrupted(
+                functools.partial(remove_empty_dir, root, recursive=True), chooser.uniform(0, span)
+            )
+        )
+        gc.collect()
+        if handle_count() != before:
+            leaks.append((index, handle_count() - before))
+    assert leaks == []
+    assert outcomes.count("interrupted") >= 20, outcomes
 
 
 @windows_only
@@ -2006,18 +3165,17 @@ def test_relists_give_up_on_entries_that_linger(tmp_path: Path) -> None:
     system = real_system()
     with held(root, "a.temp"):
         parent = system.open_path(
-            str(root),
-            _windows._DIRECTORY_ACCESS | _windows._SYNCHRONIZE,
-            _windows._FILE_FLAG_BACKUP_SEMANTICS,
+            str(root), _windows._DIRECTORY_ACCESS, _windows._SHARE_ALL, _windows._LISTED
         )
         try:
             marking = system.open_at(
                 parent,
                 "a.temp",
-                _windows._DELETE_ACCESS | _windows._SYNCHRONIZE,
-                _windows._FILE_OPEN_REPARSE_POINT | _windows._FILE_SYNCHRONOUS_IO_NONALERT,
+                _windows._DELETE_ACCESS,
+                _windows._SHARE_ALL,
+                _windows._FILE_OPEN_REPARSE_POINT,
             )
-            system.set_information(marking, _windows._FILE_DISPOSITION_INFO, b"\x01")
+            system.set_information(marking, _windows._FILE_DISPOSITION_INFORMATION, b"\x01")
             system.close(marking)
         finally:
             system.close(parent)
@@ -2034,3 +3192,289 @@ def test_relists_give_up_on_entries_that_linger(tmp_path: Path) -> None:
         assert caught.value.errno == errno.ENOTEMPTY
         assert attempts == MAX_RELISTS + 1
     assert counts(_run(real_backend(), root, False, remove=True)) == (1, 0)
+
+
+def recycled_item(base: Path, name: str) -> Path:
+    """A restorable item in a Recycle Bin folder under ``base``: its folder holds ``target``."""
+    item = base / "vol" / "$RECYCLE.BIN" / "S-1-5-21-1" / name
+    (item / "target").mkdir(parents=True)
+    (item / "target" / "x.temp").write_bytes(b"in the trash, restorable")
+    return item
+
+
+@windows_only
+@pytest.mark.parametrize("which", ["path", "handles"])
+def test_long_parents_through_junctions_into_the_recycle_bin(tmp_path: Path, which: str) -> None:
+    """A parent path beyond MAX_PATH, through a junction into $RECYCLE.BIN, is refused (RA5).
+
+    The parity check removed such an item: the canonical path of a long
+    parent could not be had, and the refusal fell back on the path as
+    typed. Now the parent's place is read back from its handle (or, for the
+    path backend, canonicalised in its long form), and the item stays.
+    """
+    item = recycled_item(tmp_path, "$RLONG")
+    deep = tmp_path / "long"
+    for letter in "abcd":
+        deep = deep / (letter * 60)
+    os.makedirs(verbatim(deep))
+    junction(tmp_path / "lnk", item)
+    os.rename(verbatim(tmp_path / "lnk"), verbatim(deep / "lnk"))
+    target = str(deep / "lnk" / "target")
+    assert len(target) > 300
+    with pytest.raises(ContainsNonJunkError) as caught:
+        _run(backend_named(which), target, False, remove=True)
+    assert caught.value.reason is NonJunkReason.INSIDE_UNSAFE
+    assert (item / "target" / "x.temp").read_bytes() == b"in the trash, restorable"
+
+
+def short_name(path: Path) -> str:
+    """The 8.3 short form of ``path`` (GetShortPathNameW), as Windows generates it."""
+    if sys.platform == "win32":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetShortPathNameW.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32)
+        kernel32.GetShortPathNameW.restype = ctypes.c_uint32
+        buffer = ctypes.create_unicode_buffer(1024)
+        assert kernel32.GetShortPathNameW(str(path), buffer, 1024), ctypes.get_last_error()
+        return buffer.value
+    pytest.skip("needs the Windows system itself")
+
+
+@windows_only
+@pytest.mark.parametrize("which", ["path", "handles"])
+@pytest.mark.parametrize("deep", [False, True])
+def test_short_names_of_unsafe_folders(tmp_path: Path, which: str, deep: bool) -> None:
+    """A parent spelled with the 8.3 name of .Trashes (TRASHE~1) is refused (RA5).
+
+    The parity check removed the item through a long path so spelled, where
+    the canonicalisation failed and the typed text, holding no unsafe name,
+    was searched instead.
+    """
+    base = tmp_path
+    if deep:
+        for letter in "abcd":
+            base = base / (letter * 60)
+        os.makedirs(verbatim(base))
+    trash = base / ".Trashes"
+    os.makedirs(verbatim(trash / "501" / "target"))
+    with open(verbatim(trash / "501" / "target" / "x.temp"), "wb") as file:
+        file.write(b"in the trash, restorable")
+    spelled = os.path.basename(short_name(Path(verbatim(trash))))
+    if spelled.lower() == ".trashes":
+        pytest.skip("this volume generates no 8.3 names")
+    target = str(base / spelled / "501" / "target")
+    with pytest.raises(ContainsNonJunkError) as caught:
+        _run(backend_named(which), target, False, remove=True)
+    assert caught.value.reason is NonJunkReason.INSIDE_UNSAFE
+    assert os.path.exists(verbatim(trash / "501" / "target" / "x.temp"))
+
+
+@windows_only
+def test_named_streams_of_folders_on_the_real_system(tmp_path: Path) -> None:
+    """Folders with named data streams are refused; files with them go (RA6).
+
+    The target, a subfolder and a folder inside a junk folder, each in its
+    turn carrying ``:notes.txt``, refuse the removal before anything goes;
+    a junk file carrying a stream goes with it. A stream added to a folder
+    as its removal opens it keeps the folder.
+    """
+    root = tree(tmp_path, ["a.temp", "sub/", "sub/b.temp", "@eaDir/", "@eaDir/inner/"])
+    with open(str(root / "sub" / "b.temp") + ":Zone.Identifier", "w", encoding="utf-8") as zone:
+        zone.write("[ZoneTransfer]")
+    for folder, entry in [(root, ""), (root / "sub", "sub"), (root / "@eaDir" / "inner", "inner")]:
+        stream = str(folder) + ":notes.txt"
+        with open(stream, "w", encoding="utf-8") as notes:
+            notes.write("NOTES IN A STREAM OF THE FOLDER")
+        with pytest.raises(ContainsNonJunkError) as caught:
+            _run(real_backend(), root, True, remove=True)
+        assert caught.value.reason is NonJunkReason.NAMED_STREAMS
+        assert caught.value.entry_name == (entry or "t")
+        os.remove(stream)
+    assert (root / "a.temp").exists(), "nothing removed"
+    staged: list[bool] = []
+
+    def late(method: str, arguments: tuple[Any, ...]) -> None:
+        """Add a stream to sub just before its removal opens it."""
+        if (
+            method == "open_at"
+            and arguments[1] == "sub"
+            and arguments[2] & _windows._DELETE
+            and arguments[4] & _windows._FILE_DIRECTORY_FILE
+            and not staged
+        ):
+            staged.append(True)
+            with open(str(root / "sub") + ":late", "w", encoding="utf-8") as notes:
+                notes.write("LATE")
+
+    with pytest.raises(IncompleteRemovalError) as stopped:
+        _run(WindowsBackend(Proxy(real_system(), late)), root, True, remove=True)
+    assert isinstance(stopped.value.__cause__, ContainsNonJunkError)
+    assert stopped.value.__cause__.reason is NonJunkReason.NAMED_STREAMS
+    assert not (root / "sub" / "b.temp").exists(), "the file went with its stream"
+    with open(str(root / "sub") + ":late", encoding="utf-8") as notes:
+        assert notes.read() == "LATE"
+
+
+@contextmanager
+def oplocked(path: Path, share: int) -> Iterator[None]:
+    """Hold an opportunistic lock on ``path`` for the block, as another program would hold it.
+
+    The file is opened for overlapped I/O, sharing ``share``, and a batch
+    oplock is requested; the break that another open causes is never
+    acknowledged: the lock ends, and any wait for it, when the handle is
+    closed at the end of the block.
+    """
+    if sys.platform == "win32":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        pointer, u32 = ctypes.c_void_p, ctypes.c_uint32
+        kernel32.CreateFileW.restype = pointer
+        kernel32.CreateFileW.argtypes = (ctypes.c_wchar_p, u32, u32, pointer, u32, u32, pointer)
+        kernel32.CreateEventW.restype = pointer
+        kernel32.CreateEventW.argtypes = (pointer, ctypes.c_int, ctypes.c_int, pointer)
+        kernel32.DeviceIoControl.argtypes = (
+            pointer,
+            u32,
+            pointer,
+            u32,
+            pointer,
+            u32,
+            pointer,
+            pointer,
+        )
+        kernel32.CloseHandle.argtypes = (pointer,)
+        # GENERIC_READ, OPEN_EXISTING, FILE_FLAG_OVERLAPPED.
+        handle = kernel32.CreateFileW(str(path), 0x8000_0000, share, None, 3, 0x4000_0000, None)
+        assert handle not in (None, ctypes.c_void_p(-1).value), ctypes.get_last_error()
+        event = kernel32.CreateEventW(None, 1, 0, None)
+        # OVERLAPPED, on 64 bits: Internal, InternalHigh, Offset and OffsetHigh, hEvent.
+        overlapped = (ctypes.c_void_p * 4)(None, None, None, event)
+        try:
+            granted = kernel32.DeviceIoControl(
+                handle, 0x0009_0008, None, 0, None, 0, None, ctypes.addressof(overlapped)
+            )
+            # ERROR_IO_PENDING: the oplock is granted, until it is broken.
+            assert not granted
+            assert ctypes.get_last_error() == 997
+            yield
+        finally:
+            kernel32.CloseHandle(handle)
+            kernel32.CloseHandle(event)
+    else:
+        pytest.skip("needs the Windows system itself")
+
+
+@windows_only
+@pytest.mark.parametrize(("share", "removed"), [(7, True), (3, False)])
+def test_oplocks_never_stall_a_removal(tmp_path: Path, share: int, removed: bool) -> None:
+    """An unacknowledged oplock on a junk file never stalls a check or a removal (RS3).
+
+    Without FILE_COMPLETE_IF_OPLOCKED, an open that asks for DELETE waits
+    for the holder to acknowledge the break, for as long as it likes. With
+    it, a holder that shares deletion sees its file removed at once; one
+    that does not is a refusal predicted at once. The removal runs in a
+    thread, so that a stall would fail the test rather than hang it.
+    """
+    root = tree(tmp_path, ["a.temp", "x.temp"])
+    (root / "x.temp").write_bytes(b"junk")
+    time.sleep(0.5)  # Let a scanner finish with the new file before the lock.
+    results: list[object] = []
+
+    def removal() -> None:
+        """Check, then remove, recording what happens."""
+        for run in (check_removable, remove_empty_dir):
+            try:
+                results.append(run(root))
+            except JunkCleanerError as error:
+                results.append(error)
+
+    worker = threading.Thread(target=removal)
+    with oplocked(root / "x.temp", share):
+        started = time.monotonic()
+        worker.start()
+        worker.join(5.0)
+        elapsed = time.monotonic() - started
+        stalled = worker.is_alive()
+    worker.join()
+    assert not stalled, f"the removal waited on the oplock ({elapsed:.1f} s)"
+    if removed:
+        assert [counts(result) for result in results] == [(1, 2), (1, 2)]  # type: ignore[arg-type]
+        assert not root.exists()
+    else:
+        assert all(
+            isinstance(result, JunkCleanerIOError) and result.strerror == HELD_OPEN
+            for result in results
+        ), results
+        assert (root / "a.temp").exists()
+
+
+def smb_path(path: Path) -> str:
+    """The path of a local folder through the administrative share \\\\localhost\\C$ (SMB)."""
+    drive, rest = os.path.splitdrive(str(path))
+    return f"\\\\localhost\\{drive[0]}${rest}"
+
+
+def require_smb(tmp_path: Path) -> None:
+    """Skip, saying why, where the loopback share cannot be reached."""
+    if not os.path.isdir(smb_path(tmp_path)):
+        pytest.skip("the administrative share \\\\localhost\\C$ cannot be reached here")
+
+
+@windows_only
+def test_junctions_swapped_in_over_smb_never_redirect_the_removal(tmp_path: Path) -> None:
+    """Finding C2 over SMB: the server resolves names by path, and is caught at it (decision 6).
+
+    Staged as the deletion of the first junk file opens it through
+    \\\\localhost\\C$: the server opens ``a.jpg`` by its path, through the
+    junction swapped in, and so opens the victim's file. Its file ID is not
+    the one the listing of @eaDir gave for ``a.jpg``: it is refused, and the
+    victim's files survive (the parity check saw them deleted).
+    """
+    require_smb(tmp_path)
+    root, victim = attack_tree(tmp_path)
+    staged: list[bool] = []
+
+    def hook(method: str, arguments: tuple[Any, ...]) -> None:
+        """Swap @eaDir just before the open of a.jpg for its deletion."""
+        # The deletion's open (not the check's, which asks for DELETE too).
+        deleting = (
+            method == "open_at"
+            and arguments[2] & _windows._DELETE
+            and arguments[4] & _windows._FILE_NON_DIRECTORY_FILE
+        )
+        if deleting and arguments[1] == "a.jpg" and not staged:
+            staged.append(True)
+            swap(root, victim)
+
+    with pytest.raises(JunkCleanerIOError) as caught:
+        _run(WindowsBackend(Proxy(real_system(), hook)), smb_path(root), False, remove=True)
+    assert staged
+    assert caught.value.strerror == MOVED
+    assert victim_intact(victim)
+    assert (tmp_path / "away" / "a.jpg").exists()
+
+
+@windows_only
+def test_removals_over_smb(tmp_path: Path) -> None:
+    """Over SMB a tree is removed, its entries verified; one listed without file IDs is refused."""
+    require_smb(tmp_path)
+    root = tree(tmp_path / "1", ["a.temp", "sub/", "sub/b.temp", "@eaDir/", "@eaDir/c"])
+    backend = real_backend()
+    parent = backend.open_dir(smb_path(root.parent))
+    try:
+        assert parent.remote
+        assert backend.list(parent) == ["t"]
+        assert parent.listed == {"t": os.stat(root).st_ino & LOW_64}
+    finally:
+        backend.close(parent)
+    assert counts(_run(backend, smb_path(root), True, remove=True)) == (3, 3)
+    assert not root.exists()
+    root = tree(tmp_path / "2", ["a.temp"])
+
+    def unidentified(method: str, arguments: tuple[Any, ...]) -> None:
+        """Refuse the listing classes with file IDs, as the Parallels share does."""
+        if method == "query" and arguments[1] in (10, 11):
+            raise _SystemError(87, "Injected: the parameter is incorrect.")
+
+    with pytest.raises(JunkCleanerIOError) as caught:
+        _run(WindowsBackend(Proxy(real_system(), unidentified)), smb_path(root), False, remove=True)
+    assert "does not identify its entries" in str(caught.value)
+    assert (root / "a.temp").exists()
