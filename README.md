@@ -875,6 +875,15 @@ that breaks the build is found even when nothing is committed):
 - **`make check`** on macOS, every gate in order, then Clippy for the Linux
   and Windows targets.
 
+GitHub's macOS runners are often all busy, and GitHub cancels a job that
+no runner takes within some fifteen minutes, without running it. A second
+workflow, `.github/workflows/retry-stranded.yml`, then runs such jobs again,
+after a pause of five minutes, for up to twelve attempts (some four hours):
+the pipeline may take hours, but it does not stay red for want of a runner.
+It retries only when every job that did not succeed is one that no runner
+took, so a job that ran and failed is never retried, and a run cancelled
+because a newer push replaced it is not either.
+
 The jobs only read the repository. Every action is pinned to a full commit
 hash, with its version in a comment beside it: a tag can be moved to other
 code after the fact, a commit cannot. Dependabot (`.github/dependabot.yml`)

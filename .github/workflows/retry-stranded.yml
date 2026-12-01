@@ -1,0 +1,105 @@
+# ***************************************************************************
+# jetsam — detect junk and temporary files by name, and remove directory trees
+# that contain nothing else
+#
+# Retries the jobs of the test pipeline that no runner took: GitHub's macOS
+# runners are often all busy, and a job that waits too long for one is
+# cancelled without having run. Such a job is run again, after a pause, until
+# a runner takes it, rather than leaving the pipeline red for no fault of the
+# code.
+#
+# Authors: Chris Morrison
+#
+# Copyright (C) 2026 Xanagobe Development Operations
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see https://www.gnu.org/licenses/.
+# ***************************************************************************
+#
+# How long a job may wait for a GitHub-hosted runner cannot be set: after
+# about fifteen minutes GitHub cancels it, with the annotation "The job was
+# not acquired by Runner of type hosted even after multiple attempts". The
+# owner would rather the pipeline took hours than stayed red for that, so
+# this workflow, started each time a run of the test pipeline ends without
+# success, reruns that run's failed jobs, after a pause of five minutes, but
+# only when every job that did not succeed is one that no runner took:
+#
+# - a job that ran and failed is never retried (a failure of the code stays
+#   red, and is not hidden by retrying it until it passes);
+# - a run cancelled because a newer push replaced it carries no such
+#   annotation, and is not retried either;
+# - after twelve attempts of the same run (several hours) it stops, and the
+#   run stays as it is.
+#
+# Each rerun is a new attempt of the same run, which ends in its turn and
+# starts this workflow again. It checks out no code and runs nothing of the
+# repository: it reads the run's jobs and annotations through the API and
+# asks for the rerun, with the token of this workflow, which may do no more
+# than that (permissions below).
+
+name: Retry jobs no runner took
+
+on:
+  workflow_run:
+    workflows: [Tests]
+    types: [completed]
+
+# Reading the jobs and their annotations, and asking for a rerun: nothing else.
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    name: Rerun the jobs that no runner took
+    if: github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Rerun them, if no other job failed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          # Twelve attempts of fifteen minutes' wait and five minutes' pause:
+          # some four hours in all.
+          MAX_ATTEMPTS: "12"
+          PAUSE_SECONDS: "300"
+        run: |
+          set -eu
+          if [ "${ATTEMPT}" -ge "${MAX_ATTEMPTS}" ]
+          then
+            echo "attempt ${ATTEMPT} of run ${RUN}: no more retries"
+            exit 0
+          fi
+          stranded=0
+          failed=0
+          # Every job of this attempt that did not succeed (skipped ones aside).
+          for job in $(gh api "repos/${REPOSITORY}/actions/runs/${RUN}/attempts/${ATTEMPT}/jobs" \
+              --paginate -q '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | .id')
+          do
+            if gh api "repos/${REPOSITORY}/check-runs/${job}/annotations" -q '.[].message' \
+                | grep -q "not acquired by Runner"
+            then
+              stranded=$((stranded + 1))
+            else
+              failed=$((failed + 1))
+            fi
+          done
+          echo "attempt ${ATTEMPT} of run ${RUN}: ${stranded} job(s) no runner took, ${failed} other(s)"
+          if [ "${stranded}" -gt 0 ] && [ "${failed}" -eq 0 ]
+          then
+            sleep "${PAUSE_SECONDS}"
+            gh run rerun "${RUN}" --repo "${REPOSITORY}" --failed
+            echo "rerun requested"
+          fi
