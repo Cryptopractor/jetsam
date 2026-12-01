@@ -2226,6 +2226,58 @@ def test_no_interrupt_leaves_a_handle_open() -> None:
             )
 
 
+def lock_is_free(lock: threading.RLock) -> bool:
+    """Whether another thread can take ``lock`` at once (that is, nobody holds it)."""
+    taken: list[bool] = []
+
+    def take() -> None:
+        """Take the lock if it is free, and give it back."""
+        got = lock.acquire(timeout=1)
+        if got:
+            lock.release()
+        taken.append(got)
+
+    thread = threading.Thread(target=take)
+    thread.start()
+    thread.join()
+    return taken == [True]
+
+
+def test_locks_are_given_back_whatever_interrupts() -> None:
+    """A lock is given back whether the action under it, or the taking of it, is interrupted.
+
+    ``with lock:`` leaves the lock held if an interrupt lands as its
+    ``__enter__`` returns, which Python 3.14 allows (the interrupt test above
+    hung on it): ``_holding`` takes the lock inside the ``try`` that gives it
+    back, and a lock interrupted before it was taken is not given back.
+    """
+    lock = threading.RLock()
+
+    def interrupted() -> None:
+        """An action that a KeyboardInterrupt ends."""
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        _windows._holding(lock, interrupted)
+    assert lock_is_free(lock)
+    assert _windows._holding(lock, lambda: 7) == 7
+    assert lock_is_free(lock)
+
+    class Unready:
+        """A lock whose taking is interrupted before it is taken."""
+
+        def acquire(self) -> bool:
+            """Interrupted before the lock is taken."""
+            raise KeyboardInterrupt
+
+        def release(self) -> None:
+            """Not held, so there is nothing to give back."""
+            raise RuntimeError("cannot release un-acquired lock")
+
+    with pytest.raises(KeyboardInterrupt):
+        _windows._holding(Unready(), lambda: None)
+
+
 # --- Opportunistic locks, the waiter and the check's mark, against the model -----------
 
 #: Limits short enough for the tests: a call is waited for 20 milliseconds,

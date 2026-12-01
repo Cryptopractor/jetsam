@@ -586,7 +586,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Final, Literal, NewType, Protocol
+from typing import Final, Literal, NewType, Protocol, TypeVar
 
 from ._backend import (
     BEING_DELETED,
@@ -1439,6 +1439,49 @@ class _Held:
         """Whether the walk owns it (and closes it), rather than the waiter's thread."""
 
 
+#: What :func:`_holding` returns: whatever its action returns.
+_T = TypeVar("_T")
+
+
+class _Lockable(Protocol):
+    """What :func:`_holding` needs of a lock (a reentrant one, in the package)."""
+
+    def acquire(self) -> bool:
+        """Take the lock, waiting for it."""
+
+    def release(self) -> None:
+        """Give the lock back; RuntimeError if this thread does not hold it."""
+
+
+def _holding(lock: _Lockable, action: Callable[[], _T]) -> _T:
+    """Run ``action`` holding ``lock``, which is given back whatever interrupts, wherever.
+
+    ``with lock:`` is not proof against an interrupt: from Python 3.14 the
+    statement calls ``__enter__`` as an ordinary call, at whose return
+    CPython may deliver a KeyboardInterrupt before the block that gives the
+    lock back has begun, and the lock then stays held for ever, so that
+    every later removal in the same interpreter would wait on it (the
+    package's interrupt test found it, under Python 3.14, as a hang). Here
+    the lock is taken inside the ``try`` whose ``finally`` gives it back.
+    The locks of the package are reentrant, which tells whether this thread
+    holds one: giving back one that it does not hold (the interrupt came
+    while the lock was being taken, before it was) raises RuntimeError,
+    which is the sign that there is nothing to give back. Only the walk's
+    thread needs this (Python delivers a KeyboardInterrupt to the main
+    thread alone); the waiter's thread uses ``with``.
+    """
+    try:
+        lock.acquire()
+        return action()
+    finally:
+        # Not contextlib.suppress: a with statement is exactly what an
+        # interrupt can cut short before its block (the release) begins.
+        try:  # noqa: SIM105
+            lock.release()
+        except RuntimeError:
+            pass  # Not held: the interrupt came before the lock was taken.
+
+
 class _Gate:
     """Whether the call a waiter makes may still be cancelled, or abandoned.
 
@@ -1465,7 +1508,7 @@ class _Gate:
 
     def __init__(self) -> None:
         """An open gate."""
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         """What the walk's thread holds while it cancels, or abandons, the call."""
         self._closed = False
         """Whether the call has closed the gate."""
@@ -1484,11 +1527,15 @@ class _Gate:
 
         Returns whether the gate was open (and ``action`` run).
         """
-        with self._lock:
+
+        def run() -> bool:
+            """Run ``action`` if the gate is open; whether it was."""
             if self._closed:
                 return False
             action()
             return True
+
+        return _holding(self._lock, run)
 
 
 class _Call:
@@ -1527,7 +1574,7 @@ class _Call:
         abandoned to it, once the system has answered it."""
         self.gate = gate or _Gate()
         """Whether the call may still be cancelled, or abandoned."""
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         """What settles the state between the walk's thread and the waiter's."""
         self.done = threading.Event()
         """Set once the call has returned."""
@@ -1684,8 +1731,7 @@ class _Waiter:
             call.held.owned = False
             self.retired = True
 
-        with call.lock:
-            return call.state != "done" and call.gate.while_open(orphan)
+        return _holding(call.lock, lambda: call.state != "done" and call.gate.while_open(orphan))
 
     def _settle(self, call: _Call, limits: _Limits, cancel: Callable[[int], None]) -> None:
         """Settle ``call`` after an interrupt: withdraw it if not taken, else see it end.
@@ -1698,13 +1744,17 @@ class _Waiter:
         afterwards never leaves a call running on a handle that the walk is
         about to close, nor the check's handle to close on a marked entry.
         """
+
+        def withdrawn() -> bool:
+            """Withdraw the call if it has not been taken; whether it is settled now."""
+            if call.state == "waiting":
+                call.state = "withdrawn"
+            return call.state != "running"
+
         while True:
             try:
-                with call.lock:
-                    if call.state == "waiting":
-                        call.state = "withdrawn"
-                    if call.state != "running":
-                        return
+                if _holding(call.lock, withdrawn):
+                    return
                 self._cancelled(call, limits, cancel)
             except BaseException:  # noqa: BLE001, S112 - an interrupt within: settle all the same
                 continue
@@ -1715,7 +1765,7 @@ class _Waiter:
 #: makes the dispositions and the check's marks alike (the Rust crate keeps a waiter
 #: for each, its waiters being typed by what their calls answer).
 _WAITERS: list[_Waiter] = []
-_WAITERS_LOCK: Final = threading.Lock()
+_WAITERS_LOCK: Final = threading.RLock()
 
 
 def _with_waiter(call: _Call, limits: _Limits, cancel: Callable[[int], None]) -> bool:
@@ -1727,7 +1777,9 @@ def _with_waiter(call: _Call, limits: _Limits, cancel: Callable[[int], None]) ->
     check's mark included, for as long as it takes), so that no other walk's
     cancellation can reach the waiter's thread meanwhile.
     """
-    with _WAITERS_LOCK:
+
+    def through_the_waiter() -> bool:
+        """Make the call through the waiter, retiring it if the call was abandoned."""
         if not _WAITERS:
             _WAITERS.append(_Waiter())
         waiter = _WAITERS[0]
@@ -1736,6 +1788,8 @@ def _with_waiter(call: _Call, limits: _Limits, cancel: Callable[[int], None]) ->
         finally:
             if waiter.retired:
                 _WAITERS.clear()
+
+    return _holding(_WAITERS_LOCK, through_the_waiter)
 
 
 def _until_unmarked(
