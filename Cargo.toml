@@ -35,7 +35,7 @@ readme = "README.md"
 documentation = "https://docs.rs/jetsam"
 # The source, on crates.io's page; crates.io also resolves the relative links
 # of the README (LICENSE, python/README.md) against it.
-repository = "https://github.com/Cryptopractor/jetsam"
+repository = "https://github.com/xanagobe/jetsam"
 keywords = ["cleanup", "junk", "temp", "filesystem"]
 categories = ["filesystem", "command-line-utilities"]
 # Only what the crate needs is published. The canonical data in data/ lies

@@ -3,7 +3,7 @@
 **Detect junk and temporary files by name, and remove directory trees that
 contain nothing else — without ever deleting anything that is not junk.**
 
-[![Tests](https://github.com/Cryptopractor/jetsam/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Cryptopractor/jetsam/actions/workflows/tests.yml)
+[![Tests](https://github.com/xanagobe/jetsam/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/xanagobe/jetsam/actions/workflows/tests.yml)
 [![crates.io](https://img.shields.io/crates/v/jetsam.svg)](https://crates.io/crates/jetsam)
 [![docs.rs](https://img.shields.io/docsrs/jetsam)](https://docs.rs/jetsam)
 [![PyPI](https://img.shields.io/pypi/v/junk-cleaner.svg)](https://pypi.org/project/junk-cleaner/)
