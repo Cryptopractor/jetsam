@@ -33,7 +33,9 @@
 //! and any other platform). The tests add a fourth that injects failures
 //! and races.
 
+use std::error::Error;
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -44,6 +46,152 @@ use crate::is_junk::FileKind;
 /// it was moved out of its place, or something else was put under its name.
 /// The Python package reports the same words.
 pub(crate) const MOVED: &str = "it was moved or replaced while it was being removed";
+
+// --- The reasons of the refusals --------------------------------------------------
+//
+// Each is the whole reason that a refusal gives, in the same words as the
+// Python package's (junk_cleaner._backend), so that the two libraries say
+// the same thing about the same entry. The walk reports each with the kind
+// of error that its `Refusal` carries (the Python package with the errno
+// beside it in its own table).
+
+/// The system denies the deletion: an access control list (macOS, Windows),
+/// or a folder's `FILE_DELETE_CHILD` withheld. `PermissionDenied` (`EACCES`).
+pub(crate) const DENIED: &str =
+    "the system denies its deletion (an access control list, for example)";
+
+/// A flag forbids the change: a read-only file or folder of Windows, or the
+/// immutable or append-only flags of macOS. `PermissionDenied` (`EACCES`).
+pub(crate) const READ_ONLY: &str = "it is marked read-only, immutable or append-only";
+
+/// Another program holds the entry open in a way that the removal's own
+/// open cannot share: with the right to delete it, or without sharing its
+/// deletion (the deletion's open, which shares reading and writing but not
+/// deletion, and asks for `DELETE`), or without sharing its reading (the
+/// open that holds a folder to list it). A console holds its current folder
+/// without sharing its deletion. `ResourceBusy` (`EBUSY`).
+#[cfg(any(windows, test))]
+pub(crate) const IN_USE: &str = "another program holds it open in a way that the removal cannot share (a console's current folder, for example)";
+
+/// Another program holds the entry with an opportunistic lock (or the lease
+/// of a network client) that the deletion had to break, and did not let go
+/// of it within the bound the removal waits for (about a tenth of a
+/// second): the wait was cancelled, and the system confirmed that the entry
+/// was not marked for deletion. `ResourceBusy` (`EBUSY`).
+#[cfg(any(windows, test))]
+pub(crate) const WAITED: &str =
+    "another program holds it open and did not let go of it when asked (an opportunistic lock)";
+
+/// The system did not answer a request to delete the entry (or to mark it,
+/// in the check) within a second, and its wait could not be cancelled: the
+/// request may yet take effect when the system answers it. `TimedOut`
+/// (`ETIMEDOUT`).
+#[cfg(any(windows, test))]
+pub(crate) const UNANSWERED: &str = "the system did not answer the request to delete it, and its wait could not be cancelled: it may yet be deleted";
+
+/// On a volume where a deletion takes effect only once every handle to the
+/// entry has closed (FAT, exFAT, a network share), another program holds
+/// the entry open: deleted, it would stay in its folder, marked, until that
+/// program closed it, and its folder could not be removed meanwhile.
+/// `ResourceBusy` (`EBUSY`).
+#[cfg(any(windows, test))]
+pub(crate) const LINGERING: &str = "another program holds it open, and on this volume it would stay, marked for deletion, until that program closed it";
+
+/// Another program has marked the entry for deletion, and still holds it
+/// open, so its name stays where it is, and its folder cannot be removed
+/// until that program closes it. `ResourceBusy` (`EBUSY`) where the check
+/// refuses it; everywhere else the entry has gone as far as the removal is
+/// concerned (see [`being_deleted`]).
+#[cfg(any(windows, test))]
+pub(crate) const BEING_DELETED: &str = "another program is deleting it and still holds it open";
+
+/// A running program has the file loaded as an image (an executable or a
+/// library that it runs), which Windows never lets anyone delete.
+/// `ExecutableFileBusy` (`ETXTBSY`).
+#[cfg(any(windows, test))]
+pub(crate) const LOADED: &str = "a running program has it loaded";
+
+/// The medium is write-protected (a locked SD card, a read-only virtual
+/// disk). `ReadOnlyFilesystem` (`EROFS`).
+#[cfg(any(windows, test))]
+pub(crate) const WRITE_PROTECTED: &str = "it lies on a write-protected medium";
+
+/// The network share denies the deletion (a share that is read-only, or
+/// whose permissions deny it). `PermissionDenied` (`EACCES`).
+#[cfg(any(windows, test))]
+pub(crate) const SHARE_DENIED: &str =
+    "the network share denies its deletion (a read-only share, for example)";
+
+/// The check of Windows marks a junk entry for deletion and unmarks it at
+/// once, to learn whether the system lets it go; this is the error for the
+/// one case in which the mark could not be cleared, so that the entry goes
+/// when its last handle closes. `Other` (`EIO`).
+#[cfg(any(windows, test))]
+pub(crate) const UNCLEARED: &str = "it was marked for deletion to learn whether the system allows it, and the mark could not be cleared: it goes when it is closed";
+
+/// A refusal of the system that a backend foresees, or meets, with the
+/// words that the walk reports for it and the kind of error it reports it
+/// with: the payload of the [`io::Error`] the backend returns (see
+/// `refused`, which makes one, and [`refusal`], which finds one).
+///
+/// The kind of the error that carries a refusal is usually the refusal's
+/// own; `being_deleted` alone carries one in an error of another kind
+/// (`NotFound`), because an entry that someone else is deleting has gone
+/// for every purpose but the check's. Only the Windows backend (and the
+/// tests) make refusals; elsewhere the walk only ever looks for one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(windows, test)),
+    allow(
+        dead_code,
+        reason = "only the Windows backend makes refusals; elsewhere the walk only looks for one"
+    )
+)]
+pub(crate) struct Refusal {
+    /// The kind of error with which the walk reports the refusal.
+    pub(crate) kind: io::ErrorKind,
+    /// The reason, one of the constants of this module.
+    pub(crate) reason: &'static str,
+}
+
+impl fmt::Display for Refusal {
+    /// The reason, as the walk reports it.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.reason)
+    }
+}
+
+impl Error for Refusal {}
+
+/// The error of a refusal with the reason `reason`, of the kind `kind`.
+#[cfg(any(windows, test))]
+pub(crate) fn refused(kind: io::ErrorKind, reason: &'static str) -> io::Error {
+    io::Error::new(kind, Refusal { kind, reason })
+}
+
+/// The refusal that `error` carries, if a backend made it one (see
+/// [`Refusal`]); `None` for an error of the system as it came.
+pub(crate) fn refusal(error: &io::Error) -> Option<Refusal> {
+    error.get_ref()?.downcast_ref::<Refusal>().copied()
+}
+
+/// The error of an entry that another program has marked for deletion and
+/// still holds open (`STATUS_DELETE_PENDING` on Windows): `NotFound`, so
+/// that every operation of the walk takes the entry for one that has gone,
+/// and never counts it as removed by this removal; but carrying the refusal
+/// [`BEING_DELETED`], so that the check, which must foresee that its folder
+/// cannot be removed, refuses it (finding TP2 of the final review of the
+/// Windows engines).
+#[cfg(any(windows, test))]
+pub(crate) fn being_deleted() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        Refusal {
+            kind: io::ErrorKind::ResourceBusy,
+            reason: BEING_DELETED,
+        },
+    )
+}
 
 /// Whether two values are both known and equal.
 pub(crate) fn same<T: PartialEq>(first: Option<T>, second: Option<T>) -> bool {
@@ -146,24 +294,28 @@ pub(crate) trait Backend {
     ///
     /// The Windows backend pins: it opens every folder without sharing its
     /// deletion, and renaming or deleting a folder needs an open that asks
-    /// for exactly that (SMB servers enforce the sharing too). The walk then
-    /// looks at no chain of folders (see `walk.rs`). The descriptor backend
-    /// of Unix cannot pin (no open descriptor stops a `rename`), nor can the
-    /// path-based backend; for them the walk looks at the chain before every
-    /// deletion, relisting and removal.
+    /// for exactly that. Windows enforces that sharing against every program
+    /// of the computer, and a Windows server against every client of a
+    /// share (verified through `\\localhost\C$`); a server that enforces
+    /// the sharing of its own clients only (Samba, against the programs of
+    /// the server itself or its NFS clients) pins nothing against those.
+    /// The walk then looks at no chain of folders (see `walk.rs`). The
+    /// descriptor backend of Unix cannot pin (no open descriptor stops a
+    /// `rename`), nor can the path-based backend; for them the walk looks at
+    /// the chain before every deletion, relisting and removal.
     fn pins_folders(&self) -> bool;
 
     /// Opens a directory by path, following symbolic links (used only for
     /// the parent of the directory to be removed). A backend that pins its
-    /// folders fails with [`io::ErrorKind::ResourceBusy`] where another
-    /// program holds the directory in a way that the pinning cannot share
-    /// (with the right to delete it).
+    /// folders fails with a [`Refusal`] of
+    /// `IN_USE` where another program holds the directory in a way that
+    /// the pinning cannot share (with the right to delete it, or without
+    /// sharing its reading).
     fn open_dir(&self, path: &Path) -> io::Result<Self::Dir>;
 
     /// Opens the directory `name` within `dir`, failing if it is not a
     /// directory, symbolic links included, and, on a backend that pins its
-    /// folders, with [`io::ErrorKind::ResourceBusy`] as
-    /// [`open_dir`](Self::open_dir) does.
+    /// folders, with a [`Refusal`] as [`open_dir`](Self::open_dir) does.
     fn open_dir_at(&self, dir: &Self::Dir, name: &OsStr) -> io::Result<Self::Dir>;
 
     /// Reads the metadata of `name` within `dir`.
@@ -172,10 +324,12 @@ pub(crate) trait Backend {
     /// Reads the metadata of an open directory.
     fn stat_dir(&self, dir: &Self::Dir) -> io::Result<Meta>;
 
-    /// Reads the metadata of what `path` names, following symbolic links
-    /// (used only where [`dir_path`](Self::dir_path) gives nothing, to
-    /// compare the parent of the target, opened by path, with what its
-    /// canonical path names afterwards).
+    /// Reads the metadata of what `path` names, following symbolic links:
+    /// used only for the parent of the target, where
+    /// [`dir_path`](Self::dir_path) gives nothing (to compare the parent,
+    /// opened by path, with what its canonical path names afterwards), and,
+    /// on a backend that does not pin its folders, to make sure that the
+    /// parent still lies where the removal located it (see `walk.rs`).
     fn stat_path(&self, path: &Path) -> io::Result<Meta>;
 
     /// The path of the open directory `dir`, as the system reads it back
@@ -217,12 +371,13 @@ pub(crate) trait Backend {
     /// `dir`, where the platform can say beforehand beyond what
     /// [`check_writable`](Self::check_writable) and the flags tell: with
     /// [`io::ErrorKind::PermissionDenied`] when it denies the deletion (the
-    /// access control lists of macOS and Windows, which can deny the
-    /// deletion of one entry, or of every entry of a directory), and with
-    /// [`io::ErrorKind::ResourceBusy`] when another program holds the entry
-    /// open without sharing its deletion (Windows). Any other failure is an
-    /// answer the system could not give, not a refusal. Never follows a
-    /// symbolic link in `name`.
+    /// access control lists of macOS, which can deny the deletion of one
+    /// entry, or of every entry of a directory), or with an error that
+    /// carries a [`Refusal`], which says why in the words the walk reports
+    /// (Windows: a denial, another program's handle, its opportunistic lock,
+    /// a mapped image, a write-protected medium, a read-only share, an entry
+    /// that would linger). Any other failure is an answer the system could
+    /// not give, not a refusal. Never follows a symbolic link in `name`.
     fn check_deletable(&self, dir: &Self::Dir, name: &OsStr) -> io::Result<()>;
 
     /// The effective user of this process, where the platform has users.
@@ -239,7 +394,7 @@ pub(crate) fn removal_blocker(dir: &Meta, entry: &Meta, euid: Option<u32>) -> Op
     // A flagged entry cannot be unlinked, even by the superuser, until the
     // flag is cleared (a Windows read-only file likewise).
     if entry.immutable {
-        return Some("it is marked read-only, immutable or append-only");
+        return Some(READ_ONLY);
     }
     // A flagged directory forbids changes to its list of entries.
     if dir.immutable {
@@ -339,6 +494,53 @@ mod tests {
         );
         // Without owners (Windows), the sticky rule cannot apply.
         assert_eq!(removal_blocker(&dir, &entry, None), None);
+    }
+
+    /// A refusal travels in its error, which it describes, with its own
+    /// kind; an error of the system carries none; an entry that another
+    /// program is deleting has gone (`NotFound`), and carries the refusal
+    /// that the check reports, of another kind.
+    #[test]
+    fn refusals_travel_in_their_errors() {
+        let error = refused(io::ErrorKind::ResourceBusy, IN_USE);
+        assert_eq!(error.kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(error.to_string(), IN_USE);
+        assert_eq!(
+            refusal(&error),
+            Some(Refusal {
+                kind: io::ErrorKind::ResourceBusy,
+                reason: IN_USE
+            })
+        );
+        assert_eq!(refusal(&io::Error::from_raw_os_error(16)), None);
+        assert_eq!(refusal(&io::Error::other("plain")), None);
+        let pending = being_deleted();
+        assert_eq!(pending.kind(), io::ErrorKind::NotFound);
+        assert_eq!(pending.to_string(), BEING_DELETED);
+        assert_eq!(
+            refusal(&pending).map(|refusal| refusal.kind),
+            Some(io::ErrorKind::ResourceBusy)
+        );
+        // Every reason is a sentence fragment of its own, and no two are
+        // the same words.
+        let reasons = [
+            DENIED,
+            READ_ONLY,
+            IN_USE,
+            WAITED,
+            UNANSWERED,
+            LINGERING,
+            BEING_DELETED,
+            LOADED,
+            WRITE_PROTECTED,
+            SHARE_DENIED,
+            UNCLEARED,
+            MOVED,
+        ];
+        for (index, reason) in reasons.iter().enumerate() {
+            assert!(!reason.is_empty() && !reason.ends_with('.'), "{reason}");
+            assert!(!reasons[index + 1..].contains(reason), "{reason}");
+        }
     }
 
     /// Values are the same, or differ, only when both are known.

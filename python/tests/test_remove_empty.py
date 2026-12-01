@@ -66,7 +66,7 @@ from junk_cleaner import (
     find_directory,
     remove_empty_dir,
 )
-from junk_cleaner._backend import HeldOpenError, Meta
+from junk_cleaner._backend import BEING_DELETED, IN_USE, BeingDeletedError, HeldOpenError, Meta
 from junk_cleaner._remove_empty import (
     MAX_RELISTS,
     FdBackend,
@@ -94,9 +94,10 @@ POSIX = os.name == "posix"
 #: replaced, during a removal (the same as the Rust crate's).
 MOVED = "it was moved or replaced while it was being removed"
 #: The words of the refusal that another program's handle causes (the same
-#: as the Rust crate's).
+#: as the Rust crate's), spelled out here so that a change of the text in
+#: the package fails this suite.
 HELD_OPEN = (
-    "another program holds it open without sharing its deletion "
+    "another program holds it open in a way that the removal cannot share "
     "(a console's current folder, for example)"
 )
 
@@ -1010,9 +1011,13 @@ def test_deletion_checks_ignore_what_they_cannot_answer(backend: Any, tmp_path: 
         _deletion_denied(broken, "shown", directory, "a.temp")
         with pytest.raises(JunkCleanerIOError) as refused:
             _deletion_denied(inject(backend, "deletable", "", 1, denied()), "s", directory, "x")
-        held = HeldOpenError(errno.EBUSY, "The process cannot access the file")
+        held = HeldOpenError(errno.EBUSY, IN_USE, "x")
         with pytest.raises(JunkCleanerIOError) as in_use:
             _deletion_denied(inject(backend, "deletable", "", 1, held), "s", directory, "x")
+        # A busy device of POSIX is no refusal: the check answers nothing
+        # (finding WALK-9 of the final review: any EBUSY was taken for one).
+        busy = OSError(errno.EBUSY, os.strerror(errno.EBUSY), "x")
+        _deletion_denied(inject(backend, "deletable", "", 1, busy), "s", directory, "x")
     finally:
         backend.close(directory)
     assert (refused.value.errno, refused.value.filename) == (errno.EACCES, "s")
@@ -1022,10 +1027,7 @@ def test_deletion_checks_ignore_what_they_cannot_answer(backend: Any, tmp_path: 
     # Each predicted refusal says why, in the words of the Rust crate, and
     # one that another program causes is busy (ResourceBusy in Rust).
     assert (in_use.value.errno, in_use.value.filename) == (errno.EBUSY, "s")
-    assert in_use.value.strerror == (
-        "another program holds it open without sharing its deletion "
-        "(a console's current folder, for example)"
-    )
+    assert in_use.value.strerror == HELD_OPEN == IN_USE
 
 
 @pytest.mark.skipif(not Path("/dev/fd").is_dir(), reason="needs /dev/fd to count descriptors")
@@ -1188,6 +1190,239 @@ def test_describer_listing_failures_stop_the_removal(backend: Any, tmp_path: Pat
     assert isinstance(caught.value.__cause__, JunkCleanerIOError)
     assert caught.value.__cause__.filename == str(root)
     assert (root / ".DS_Store").exists()
+
+
+def test_each_describer_waits_for_a_fresh_look(backend: Any, tmp_path: Path) -> None:
+    """Each describer goes only after a fresh look at its directory, not the first alone.
+
+    Finding WALK-2 of the final review: one look was taken before the first
+    describer, and the rest went on its word, so that a photo arriving as
+    the first went had its sidecar data removed with the second. Here the
+    photo arrives as ``.AppleDouble/a.jpg`` goes, after the look that let
+    ``.AppleDouble`` go: the look before ``.DS_Store`` finds it, and
+    ``.DS_Store`` stays. Without an arrival, the folder is listed once on
+    its opening, then once before each of its two describers. As the Rust
+    crate's ``each_describer_gate``.
+    """
+    root = tree(
+        tmp_path / "1",
+        [".AppleDouble/", ".AppleDouble/a.jpg", ".AppleDouble/b.jpg", ".DS_Store", "x.temp"],
+    )
+
+    def photo(op: str, name: str) -> OSError | None:
+        """Bring a photo in as the first file of the AppleDouble folder goes."""
+        if op == "unlink" and name == "a.jpg":
+            (root / "photo.jpg").write_bytes(b"a photo")
+        return None
+
+    with pytest.raises(IncompleteRemovalError) as caught:
+        _run(Faulty(backend, photo), root, False, remove=True)
+    assert counts(caught.value.removed) == (1, 3)
+    cause = caught.value.__cause__
+    assert isinstance(cause, ContainsNonJunkError)
+    assert (cause.reason, cause.path) == (NonJunkReason.UNLISTED, str(root / "photo.jpg"))
+    assert (root / ".DS_Store").exists(), "the describer stays"
+
+    root2 = tree(tmp_path / "2", [".AppleDouble/", ".AppleDouble/a.jpg", ".DS_Store", "x.temp"])
+    listings = 0
+    removing = False
+
+    def watched(op: str, name: str) -> OSError | None:
+        """Count the listings of the removal, from its first deletion on."""
+        nonlocal listings, removing
+        del name
+        removing |= op == "unlink"
+        if removing and op == "list":
+            listings += 1
+        return None
+
+    assert counts(_run(Faulty(backend, watched), root2, False, remove=True)) == (2, 3)
+    # Two looks before the describers, and the listing of .AppleDouble.
+    assert listings == 3
+
+
+def test_companions_are_judged_by_stored_names(backend: Any, tmp_path: Path) -> None:
+    """The file that a companion accompanies is judged by the name its folder stores.
+
+    Finding WALK-6 of the final review: on a case-insensitive volume (macOS,
+    Windows), ``._Thumbs.db`` finds a ``THUMBS.DB`` that arrived after the
+    check, which the rules do not call junk: the companion stays. On a
+    case-sensitive one (Linux), ``Thumbs.db`` is not there, the companion
+    goes, and ``THUMBS.DB`` stops the removal. As the Rust crate's
+    ``companions_by_stored_names``.
+    """
+    root = tree(tmp_path, ["._Thumbs.db", "a.temp"])
+
+    def arrival(op: str, name: str) -> OSError | None:
+        """Bring THUMBS.DB in as a.temp goes."""
+        if op == "unlink" and name == "a.temp":
+            (root / "THUMBS.DB").write_bytes(b"not junk by its name")
+        return None
+
+    with pytest.raises(IncompleteRemovalError) as caught:
+        _run(Faulty(backend, arrival), root, False, remove=True)
+    cause = caught.value.__cause__
+    assert isinstance(cause, ContainsNonJunkError)
+    if (root / "thumbs.db").exists():
+        assert (cause.reason, cause.path) == (
+            NonJunkReason.ACCOMPANIES,
+            str(root / "._Thumbs.db"),
+        )
+        assert (root / "._Thumbs.db").exists(), "the companion stays"
+    else:
+        assert (cause.reason, cause.path) == (NonJunkReason.UNLISTED, str(root / "THUMBS.DB"))
+    assert (root / "THUMBS.DB").exists()
+
+
+def test_companions_whose_listing_fails_stop_the_removal(backend: Any, tmp_path: Path) -> None:
+    """The look at the stored names, for a companion, failing stops the removal, naming it."""
+    # A companion of a companion: in the removal, the plain junk goes first,
+    # then the companions in bytewise order, so that ._._Thumbs.db is judged
+    # while ._Thumbs.db, which it accompanies, is still there.
+    root = tree(tmp_path, ["._._Thumbs.db", "._Thumbs.db", "Thumbs.db"])
+    # Each phase lists the target (1 and 2); the third listing is the look
+    # at the stored name of ._Thumbs.db.
+    with pytest.raises(IncompleteRemovalError) as caught:
+        _run(inject(backend, "list", "", 3, denied()), root, False, remove=True)
+    assert counts(caught.value.removed) == (0, 1)
+    cause = caught.value.__cause__
+    assert isinstance(cause, JunkCleanerIOError)
+    assert (cause.errno, cause.filename) == (errno.EACCES, str(root / "._._Thumbs.db"))
+    assert (root / "._._Thumbs.db").exists()
+    assert (root / "._Thumbs.db").exists()
+
+
+def test_entries_being_deleted_by_others_are_refused_beforehand(
+    backend: Any, tmp_path: Path
+) -> None:
+    """An entry that another program is deleting, and still holds, is refused by the check.
+
+    Finding TP2 of the final review: it stays in its folder until that
+    program closes it, so its folder cannot go; the check refuses it, in the
+    words of the Rust crate, and nothing is removed. In the removal, where
+    it is met only if it was marked after the check, it has gone as far as
+    the removal is concerned, and is not counted. The state comes from the
+    Windows backend; here it is injected (from its status and from the
+    check's question), so that the walk's decision is tested on every
+    backend. As the Rust crate's ``being_deleted_by_others``.
+    """
+    pending = BeingDeletedError(errno.ENOENT, BEING_DELETED, "p.temp")
+    for op in ("stat_at", "deletable"):
+        root = tree(tmp_path / op, ["a.temp", "p.temp"])
+        with pytest.raises(JunkCleanerIOError) as caught:
+            _run(inject(backend, op, "p.temp", 1, pending), root, False, remove=True)
+        assert (caught.value.errno, caught.value.strerror, caught.value.filename) == (
+            errno.EBUSY,
+            BEING_DELETED,
+            str(root / "p.temp"),
+        )
+        assert (root / "a.temp").exists(), "nothing removed"
+    # Marked between the phases, and closed at once: skipped, not counted,
+    # then removed when its folder is listed again.
+    root = tree(tmp_path / "later", ["a.temp", "p.temp"])
+    later = inject(backend, "stat_at", "p.temp", 2, pending)
+    assert counts(_run(later, root, False, remove=True)) == (1, 2)
+    assert not root.exists()
+
+
+def project_and_trash(base: Path) -> tuple[Path, Path, Path]:
+    """A tree ``project/build`` of junk, and a volume's Trash beside it, both under ``base``.
+
+    Returns the project (the parent of the target), the target and the Trash.
+    """
+    project = base / "project"
+    build = project / "build"
+    (build / "sub").mkdir(parents=True)
+    for file in ("a.temp", "b.temp", "sub/c.temp"):
+        (build / file).write_bytes(b"junk")
+    trash = base / ".Trashes" / "501"
+    trash.mkdir(parents=True)
+    return project, build, trash
+
+
+#: The backends that do not pin their folders, as they are, with the Windows
+#: backend (which does) and its twin that claims not to: on Windows the move
+#: of the parent fails, and the removal finishes where it was.
+MOVABLE: list[Any] = [*UNPINNED]
+if sys.platform == "win32":
+    MOVABLE.extend([WindowsBackend(native()), UnpinnedWindowsBackend(native())])
+
+
+@pytest.mark.parametrize("mover", MOVABLE, ids=lambda backend: type(backend).__name__)
+@pytest.mark.parametrize("after", ["nothing", "another", "unreadable"])
+def test_parents_moved_during_the_removal_stop_it(mover: Any, after: str, tmp_path: Path) -> None:
+    """The parent of the target, moved during the removal, stops it before the next deletion.
+
+    Findings WALK-5 and TP9 of the final review: the parent (here moved into
+    a volume's Trash, a folder above it along) was never looked at, and the
+    removal went on emptying the tree inside the Trash. It is looked at
+    before every deletion, by the path at which it was located: whether
+    something else then lies at that path, or nothing, or the look itself
+    fails, the removal stops, naming the parent. A backend that pins its
+    folders (Windows) holds the parent, so the move fails, and the removal
+    finishes where it was. As the Rust crate's ``moved_parents``.
+    """
+    project, build, trash = project_and_trash(tmp_path)
+    moved: list[int | None] = []
+    failing = False
+
+    def racing(op: str, name: str) -> OSError | None:
+        """Move the parent away at the first deletion, then fail every look by path if asked."""
+        nonlocal failing
+        del name
+        if op == "unlink" and not moved:
+            try:
+                project.rename(trash / "project")
+            except OSError as error:
+                moved.append(getattr(error, "winerror", error.errno) or -1)
+            else:
+                moved.append(None)
+                if after == "another":
+                    project.mkdir()
+                failing = after == "unreadable"
+        return denied() if failing and op == "stat_path" else None
+
+    outcome: RemoveOutcome | None = None
+    stopped: BaseException | None = None
+    try:
+        outcome = _run(Faulty(mover, racing), build, True, remove=True)
+    except JunkCleanerError as error:
+        stopped = error
+    # A backend that pins its folders holds the parent: the move fails.
+    if moved != [None]:
+        assert moved in ([32], [5]), moved
+        assert outcome is not None, stopped
+        assert counts(outcome) == (2, 3)
+        return
+    trashed = trash / "project" / "build"
+    # Whatever else, nothing was emptied inside the Trash.
+    assert (trashed / "b.temp").exists(), (after, stopped)
+    assert (trashed / "sub" / "c.temp").exists(), (after, stopped)
+    assert outcome is None
+    # The path backend verifies, by path, the parent and every folder below
+    # it before each of its own operations (the Rust crate's path backend
+    # leaves this to the walk): it stops at the very first deletion, naming
+    # the entry, with its own words, whatever lies at the parent's path now.
+    if isinstance(mover, PathBackend):
+        assert isinstance(stopped, JunkCleanerIOError)
+        assert stopped.filename == str(build / "a.temp")
+        assert "is no longer the one that was opened" in str(stopped.strerror)
+        assert (build.parent.parent / ".Trashes" / "501" / "project" / "build" / "a.temp").exists()
+        return
+    removed = (0, 0)
+    if isinstance(stopped, IncompleteRemovalError):
+        removed = counts(stopped.removed)
+        stopped = stopped.__cause__
+    # The first file went in the instant after its look (through the
+    # descriptor that follows its folder; the path backend found nothing at
+    # its path), and the next look found the parent gone from its place.
+    assert removed in ((0, 1), (0, 0)), (after, removed)
+    assert isinstance(stopped, JunkCleanerIOError)
+    assert stopped.filename == str(project)
+    if after == "unreadable":
+        assert stopped.errno == errno.EACCES
+    else:
+        assert (stopped.errno, stopped.strerror) == (None, MOVED)
 
 
 def test_late_mounts_are_refused(backend: Any, tmp_path: Path) -> None:
@@ -1412,67 +1647,103 @@ def test_descriptor_paths_are_read_back(tmp_path: Path) -> None:
             assert _descriptor_path(descriptor) == os.path.realpath(tmp_path)
         finally:
             os.close(descriptor)
+        # A descriptor that F_GETPATH (or /proc) cannot read gives no path,
+        # and the caller falls back, as the Rust crate does (finding WALK-7
+        # of the final review: F_GETPATH failing refused the removal here).
+        assert _descriptor_path(descriptor) is None
 
 
-def locating(located: str | OSError | None, named: Meta | OSError) -> Any:
+def locating(
+    located: str | None, named: Meta | OSError, *, pins: bool = True, at: Meta | None = None
+) -> Any:
     """A :class:`LocatingBackend`, typed as the backend the function under test takes."""
-    return LocatingBackend(located, named)
+    return LocatingBackend(located, named, pins=pins, at=at)
 
 
 class LocatingBackend:
     """Just enough of a backend for _parent_location: a path read back, and a status."""
 
-    def __init__(self, located: str | OSError | None, named: Meta | OSError) -> None:
-        """Answer path_of with ``located`` and stat_path with ``named`` (raised if errors)."""
+    def __init__(
+        self, located: str | None, named: Meta | OSError, *, pins: bool, at: Meta | OSError | None
+    ) -> None:
+        """Answer path_of with ``located``, and stat_path with ``at`` there and ``named`` elsewhere.
+
+        ``named`` is raised if it is an error; ``at`` (the status of the path
+        read back) is ``named`` when not given. ``pins`` is what
+        pins_folders answers.
+        """
         self.located = located
         self.named = named
+        self.at: Meta | OSError = named if at is None else at
+        self.pins = pins
         self.asked: list[str] = []
 
+    def pins_folders(self) -> bool:
+        """Whether the backend pins its folders, as the test chose."""
+        return self.pins
+
     def path_of(self, directory: Any) -> str | None:
-        """The path read back, or the error raised."""
+        """The path read back (never an error: a backend that cannot read one says None)."""
         del directory
-        if isinstance(self.located, OSError):
-            raise self.located
         return self.located
 
     def stat_path(self, path: str) -> Meta:
-        """The status of the canonical path, recording it, or the error raised."""
+        """The status of ``path``, recording it, or the error raised."""
         self.asked.append(path)
-        if isinstance(self.named, OSError):
-            raise self.named
-        return self.named
+        found = self.at if path == self.located else self.named
+        if isinstance(found, OSError):
+            raise found
+        return found
 
 
 def test_parents_are_located_where_they_lie(tmp_path: Path) -> None:
     """The parent's place is read back from it; else its canonical path, confirmed by identity.
 
+    A backend that pins its folders needs no confirmation of the path read
+    back; one that does not must find the parent at it (its status there,
+    a directory with the parent's identity), since the walk looks at the
+    parent there before every deletion; a path read back that names another
+    directory, nothing, or a file falls back on the canonical path, as the
+    Rust crate's ``located`` does (finding WALK-7 of the final review).
     Neither available, or the canonical path naming another directory,
     refuses: the refusal of an unsafe ancestor never falls back on the path
     as given (finding RA5).
     """
     parent = Meta(FileKind.DIRECTORY, 1, 2, None, None, sticky=False, immutable=False)
     other = dataclasses.replace(parent, inode=3)
+    a_file = dataclasses.replace(parent, kind=FileKind.REGULAR_FILE)
     unknown = dataclasses.replace(parent, device=None, inode=None)
+    canonical = _canonical(str(tmp_path))
     read_back = locating("/where/it/lies", parent)
     assert _parent_location(read_back, str(tmp_path), None, parent, "t") == "/where/it/lies"
-    assert read_back.asked == [], "a path read back needs no confirmation"
+    assert read_back.asked == [], "a path read back from a pinned folder needs no confirmation"
+    confirmed = locating("/where/it/lies", parent, pins=False)
+    assert _parent_location(confirmed, str(tmp_path), None, parent, "t") == "/where/it/lies"
+    assert confirmed.asked == ["/where/it/lies"]
+    for elsewhere in [other, a_file, OSError(errno.ENOENT, "gone")]:
+        backend: Any = LocatingBackend("/where/it/lies", parent, pins=False, at=None)
+        if isinstance(elsewhere, OSError):
+            backend.named = elsewhere
+            backend.at = elsewhere
+            with pytest.raises(JunkCleanerIOError, match="cannot be located"):
+                _parent_location(backend, str(tmp_path), None, parent, "t")
+            continue
+        backend.at = elsewhere
+        assert _parent_location(backend, str(tmp_path), None, parent, "t") == canonical
+        assert backend.asked == ["/where/it/lies", canonical]
     confirmed = locating(None, parent)
-    assert _parent_location(confirmed, str(tmp_path), None, parent, "t") == _canonical(
-        str(tmp_path)
-    )
-    assert confirmed.asked == [_canonical(str(tmp_path))]
+    assert _parent_location(confirmed, str(tmp_path), None, parent, "t") == canonical
+    assert confirmed.asked == [canonical]
     blind = locating(None, unknown)
-    assert _parent_location(blind, str(tmp_path), None, parent, "t") == _canonical(str(tmp_path))
+    assert _parent_location(blind, str(tmp_path), None, parent, "t") == canonical
     with pytest.raises(JunkCleanerIOError, match="it was moved or replaced") as moved:
         _parent_location(locating(None, other), str(tmp_path), None, parent, "t")
     assert (moved.value.errno, moved.value.filename) == (None, "t")
     unlocated = "the folder that holds it cannot be located, so it cannot be shown to lie"
-    for backend in [
-        locating(OSError(errno.EIO, "unreadable"), parent),
-        locating(None, OSError(errno.ENOENT, "gone")),
-    ]:
-        with pytest.raises(JunkCleanerIOError, match=unlocated):
-            _parent_location(backend, str(tmp_path), None, parent, "t")
+    with pytest.raises(JunkCleanerIOError, match=unlocated):
+        _parent_location(
+            locating(None, OSError(errno.ENOENT, "x")), str(tmp_path), None, parent, "t"
+        )
     with pytest.raises(JunkCleanerIOError, match=unlocated):
         _parent_location(locating(None, parent), str(tmp_path / "gone"), None, parent, "t")
 
@@ -1917,17 +2188,27 @@ def test_refused_folders_that_cannot_be_reopened_stop_the_removal(
         ("open_dir_at", "sub", 3, True, "sub"),
     ],
 )
+@pytest.mark.parametrize("plain", [False, True], ids=["refusal", "plain"])
 def test_folders_held_by_other_programs_are_in_use(
-    backend: Any, tmp_path: Path, op: str, name: str, nth: int, refused: bool, shown: str
+    backend: Any,
+    tmp_path: Path,
+    op: str,
+    name: str,
+    nth: int,
+    refused: bool,
+    shown: str,
+    plain: bool,
 ) -> None:
     """A folder that cannot be pinned, held by another program, is refused as in use.
 
     The opening fails with :class:`HeldOpenError` (another program holds the
-    folder with the right to delete it): the refusal another program's
-    handle causes, with its own reason, for the parent of the target, the
-    target in either phase, a subfolder, and a folder opened again after its
-    removal was refused (then after something was removed). As the Rust
-    crate's ``folders_held_by_others``.
+    folder in a way that the pinning cannot share): the refusal another
+    program's handle causes, with its own reason, for the parent of the
+    target, the target in either phase, a subfolder, and a folder opened
+    again after its removal was refused (then after something was removed).
+    A plain ``EBUSY`` (a busy device of POSIX, which a FUSE file system may
+    return) is no refusal, and is reported as it came (finding WALK-9 of the
+    final review). As the Rust crate's ``folders_held_by_others``.
     """
     root = tree(tmp_path, ["sub/", "sub/a.temp"])
     seen = 0
@@ -1943,7 +2224,9 @@ def test_folders_held_by_other_programs_are_in_use(
         if current == op and (not name or current_name == name):
             seen += 1
             if seen == nth:
-                return HeldOpenError(errno.EBUSY, "held", current_name)
+                if plain:
+                    return OSError(errno.EBUSY, os.strerror(errno.EBUSY), current_name)
+                return HeldOpenError(errno.EBUSY, IN_USE, current_name)
         return None
 
     with pytest.raises(JunkCleanerError) as caught:
@@ -1956,7 +2239,8 @@ def test_folders_held_by_other_programs_are_in_use(
         assert not isinstance(error, IncompleteRemovalError)
     expected = {"": str(root), "..": str(root.parent)}.get(shown, str(root / shown))
     assert isinstance(error, JunkCleanerIOError)
-    assert (error.errno, error.strerror, error.filename) == (errno.EBUSY, HELD_OPEN, expected)
+    reason = os.strerror(errno.EBUSY) if plain else HELD_OPEN
+    assert (error.errno, error.strerror, error.filename) == (errno.EBUSY, reason, expected)
 
 
 def test_directories_replaced_before_their_removal_are_never_listed_again(

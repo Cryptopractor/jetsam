@@ -57,19 +57,120 @@ from ._is_junk import FileKind
 #: words as the Rust crate's.
 MOVED: Final = "it was moved or replaced while it was being removed"
 
+# --- The reasons of the refusals ----------------------------------------------------
+#
+# Each is the whole reason that a refusal gives, in the same words as the
+# Rust crate's (src/remove_empty/backend.rs), so that the two libraries say
+# the same thing about the same entry; beside each, the errno with which the
+# walk reports it (the Rust crate's ErrorKind in the comment).
 
-class HeldOpenError(OSError):
-    """The system will refuse a deletion: another program holds the entry open without sharing it.
+#: The system denies the deletion: an access control list (macOS, Windows),
+#: or a folder's ``FILE_DELETE_CHILD`` withheld. ``EACCES``
+#: (``PermissionDenied``).
+DENIED: Final = "the system denies its deletion (an access control list, for example)"
+#: A flag forbids the change: a read-only file or folder of Windows, or the
+#: immutable or append-only flags of macOS. ``EACCES`` (``PermissionDenied``).
+READ_ONLY: Final = "it is marked read-only, immutable or append-only"
+#: Another program holds the entry open in a way that the removal's own
+#: open cannot share: with the right to delete it, or without sharing its
+#: deletion (the deletion's open), or without sharing its reading (the
+#: open that holds a folder to list it). A console holds its current
+#: folder without sharing its deletion. ``EBUSY`` (``ResourceBusy``).
+IN_USE: Final = (
+    "another program holds it open in a way that the removal cannot share "
+    "(a console's current folder, for example)"
+)
+#: Another program holds the entry with an opportunistic lock (or the lease
+#: of a network client) that the deletion had to break, and did not let go
+#: of it within the bound the removal waits for (about a tenth of a
+#: second): the wait was cancelled, and the system confirmed that the entry
+#: was not marked for deletion. ``EBUSY`` (``ResourceBusy``).
+WAITED: Final = (
+    "another program holds it open and did not let go of it when asked (an opportunistic lock)"
+)
+#: The system did not answer a request to delete the entry (or to mark it,
+#: in the check) within a second, and its wait could not be cancelled: the
+#: request may yet take effect. ``ETIMEDOUT`` (``TimedOut``).
+UNANSWERED: Final = (
+    "the system did not answer the request to delete it, and its wait could not be "
+    "cancelled: it may yet be deleted"
+)
+#: On a volume where a deletion takes effect only once every handle to the
+#: entry has closed (FAT, exFAT, a network share), another program holds the
+#: entry open: deleted, it would stay, marked, until that program closed it,
+#: and its folder could not be removed meanwhile. ``EBUSY``
+#: (``ResourceBusy``).
+LINGERING: Final = (
+    "another program holds it open, and on this volume it would stay, marked for "
+    "deletion, until that program closed it"
+)
+#: Another program has marked the entry for deletion, and still holds it
+#: open: its name stays, and its folder cannot go until that program closes
+#: it. ``EBUSY`` (``ResourceBusy``) where the check refuses it; everywhere
+#: else the entry has gone (see :class:`BeingDeletedError`).
+BEING_DELETED: Final = "another program is deleting it and still holds it open"
+#: A running program has the file loaded as an image (an executable or a
+#: library that it runs), which Windows never lets anyone delete.
+#: ``ETXTBSY`` (``ExecutableFileBusy``).
+LOADED: Final = "a running program has it loaded"
+#: The medium is write-protected. ``EROFS`` (``ReadOnlyFilesystem``).
+WRITE_PROTECTED: Final = "it lies on a write-protected medium"
+#: The network share denies the deletion. ``EACCES`` (``PermissionDenied``).
+SHARE_DENIED: Final = "the network share denies its deletion (a read-only share, for example)"
+#: The check of Windows marks a junk entry for deletion and unmarks it at
+#: once; this is the error for the one case in which the mark could not be
+#: cleared, so that the entry goes when its last handle closes. ``EIO``
+#: (``Other``).
+UNCLEARED: Final = (
+    "it was marked for deletion to learn whether the system allows it, and the mark "
+    "could not be cleared: it goes when it is closed"
+)
 
-    Raised by :meth:`Backend.check_deletable` where the platform can tell
-    this refusal apart from a denial of access (Windows: a sharing or a lock
-    violation on an open that asks for the right to delete), so that the
-    refusal predicted in phase 1 can say why. Raised too by the opening of a
-    folder that a backend which pins its folders cannot pin, because another
-    program holds it with the right to delete it (see
-    :meth:`Backend.pins_folders`). Its ``errno`` is ``errno.EBUSY``: the
-    entry is busy, not forbidden (the Rust crate reports it as
-    ``ErrorKind::ResourceBusy``).
+
+class RefusalError(OSError):
+    """The system will refuse a deletion, for the reason that ``strerror`` gives.
+
+    Raised by :meth:`Backend.check_deletable` where the platform says why
+    (Windows: a denial, another program's handle, its opportunistic lock, a
+    mapped image, a write-protected medium, a read-only share, an entry that
+    would linger), with the ``errno`` beside each reason of this module, so
+    that the refusal predicted in phase 1 says why in the Rust crate's words.
+    The walk reports it with its ``errno`` and ``strerror`` as they are (the
+    Rust crate's ``Refusal``).
+    """
+
+    def __init__(self, number: int, reason: str, filename: str | None = None) -> None:
+        """The refusal of ``filename`` with the ``errno`` ``number``, for ``reason``."""
+        super().__init__(number, reason, filename)
+        self.number = number
+        """The ``errno`` of the refusal (never None, unlike ``OSError.errno``)."""
+        self.reason = reason
+        """Its reason (never None, unlike ``OSError.strerror``)."""
+
+
+class HeldOpenError(RefusalError):
+    """The system will refuse a deletion, or a folder's pinning: another program holds the entry.
+
+    Raised by :meth:`Backend.check_deletable` (Windows: a sharing or a lock
+    violation on an open that asks for the right to delete), and by the
+    opening of a folder that a backend which pins its folders cannot pin,
+    because another program holds it with the right to delete it, or
+    without sharing its reading (see :meth:`Backend.pins_folders`). Its
+    ``errno`` is ``errno.EBUSY``: the entry is busy, not forbidden (the Rust
+    crate reports it as ``ErrorKind::ResourceBusy``), and its ``strerror``
+    is :data:`IN_USE`.
+    """
+
+
+class BeingDeletedError(FileNotFoundError):
+    """Another program has marked the entry for deletion and still holds it open.
+
+    A :class:`FileNotFoundError`, so that every operation of the walk takes
+    the entry for one that has gone, and never counts it as removed by this
+    removal; but the check, which must foresee that its folder cannot go
+    while it stays, refuses it, with the reason :data:`BEING_DELETED`
+    (finding TP2 of the final review of the Windows engines; the Rust
+    crate's ``being_deleted``).
     """
 
 
@@ -120,17 +221,22 @@ class Backend(Protocol[D]):
     """The file-system operations of the algorithm; names are never followed."""
 
     def pins_folders(self) -> bool:
-        """Whether every directory this backend holds open stays where it is while it is held.
+        r"""Whether every directory this backend holds open stays where it is while it is held.
 
         True where no other program can rename, move or delete a directory
         while the backend holds it: the Windows backend opens every folder
         without sharing its deletion, and renaming or deleting a folder
-        needs an open that asks for exactly that (SMB servers enforce the
-        sharing too). The walk then looks at no chain of directories (see
-        :mod:`junk_cleaner._remove_empty`). False for the descriptor backend
-        (no open descriptor stops a ``rename``) and the path backend, for
-        which the walk looks at the chain before every deletion, relisting
-        and removal. As the Rust crate's ``Backend::pins_folders``.
+        needs an open that asks for exactly that. Windows enforces that
+        sharing against every program of the computer, and a Windows server
+        against every client of a share (verified through
+        ``\\localhost\C$``); a server that enforces the sharing of its own
+        clients only (Samba, against the programs of the server itself or
+        its NFS clients) pins nothing against those. The walk then looks at
+        no chain of directories (see :mod:`junk_cleaner._remove_empty`).
+        False for the descriptor backend (no open descriptor stops a
+        ``rename``) and the path backend, for which the walk looks at the
+        chain before every deletion, relisting and removal. As the Rust
+        crate's ``Backend::pins_folders``.
         """
 
     def open_dir(self, path: str) -> D:
@@ -138,7 +244,7 @@ class Backend(Protocol[D]):
 
         A backend that pins its folders raises :class:`HeldOpenError` where
         another program holds the directory in a way that the pinning cannot
-        share (with the right to delete it).
+        share (with the right to delete it, or without sharing its reading).
         """
 
     def open_dir_at(self, directory: D, name: str) -> D:
@@ -157,9 +263,12 @@ class Backend(Protocol[D]):
     def stat_path(self, path: str) -> Meta:
         """Read the metadata of what ``path`` names, following links.
 
-        Only ever asked of the canonical path of the parent of the target,
-        whose identity must be that of the parent the removal opened, where
-        the parent's own path cannot be read back (see :meth:`path_of`).
+        Only ever asked of a path of the parent of the target: its canonical
+        path, whose identity must be that of the parent the removal opened,
+        where the parent's own path cannot be read back (see
+        :meth:`path_of`), and, on a backend that does not pin its folders,
+        the path at which the parent was located, to make sure that it still
+        lies there (see :mod:`junk_cleaner._remove_empty`).
         """
 
     def path_of(self, directory: D) -> str | None:
@@ -168,8 +277,9 @@ class Backend(Protocol[D]):
         Read from the open handle or descriptor itself, not by resolving a
         path again, so that it names the very directory that was opened,
         whatever a link on the way to it has become since. None where the
-        platform cannot say; the algorithm then falls back on the canonical
-        path, checked by identity.
+        platform cannot say, never an error; the algorithm then falls back on
+        the canonical path, checked by identity, as the Rust crate's
+        ``dir_path`` does.
         """
 
     def named_streams(self, directory: D) -> bool:
@@ -204,14 +314,17 @@ class Backend(Protocol[D]):
         """Raise if entries cannot be added to or removed from ``directory``."""
 
     def check_deletable(self, directory: D, name: str) -> None:
-        """Raise PermissionError if the system would refuse to delete ``name``.
+        """Raise if the system would refuse to delete ``name``.
 
         Only where the platform can say beforehand, beyond what
-        :meth:`check_writable` and the flags tell: the access control lists
-        of macOS and of Windows, which can deny the deletion of one entry, or
-        of every entry of a directory, and, on Windows, another program that
-        holds the entry open without sharing its deletion
-        (:class:`HeldOpenError`). Never follows a symbolic link in ``name``.
+        :meth:`check_writable` and the flags tell: a
+        :class:`PermissionError` where the access control lists of macOS
+        deny the deletion of one entry, or of every entry of a directory; a
+        :class:`RefusalError` that says why where Windows refuses (a denial,
+        another program's handle, its opportunistic lock, a mapped image, a
+        write-protected medium, a read-only share, an entry that would
+        linger); a :class:`BeingDeletedError` for an entry that another
+        program is deleting. Never follows a symbolic link in ``name``.
         """
 
     def effective_uid(self) -> int | None:

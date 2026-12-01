@@ -52,7 +52,6 @@ import ctypes
 import dataclasses
 import errno
 import functools
-import gc
 import itertools
 import os
 import random
@@ -78,12 +77,31 @@ from junk_cleaner import (
     JunkCleanerError,
     JunkCleanerIOError,
     NonJunkReason,
+    RemoveOutcome,
     _is_junk,
     _windows,
     check_removable,
+    classify_name,
     remove_empty_dir,
 )
-from junk_cleaner._backend import HeldOpenError, Meta, NamedStreamsError
+from junk_cleaner._backend import (
+    BEING_DELETED,
+    DENIED,
+    IN_USE,
+    LINGERING,
+    LOADED,
+    READ_ONLY,
+    SHARE_DENIED,
+    UNANSWERED,
+    UNCLEARED,
+    WAITED,
+    WRITE_PROTECTED,
+    BeingDeletedError,
+    HeldOpenError,
+    Meta,
+    NamedStreamsError,
+    RefusalError,
+)
 from junk_cleaner._remove_empty import MAX_RELISTS, PathBackend, _resolve, _run
 from junk_cleaner._windows import (
     Handle,
@@ -146,9 +164,10 @@ LOW_64 = 0xFFFF_FFFF_FFFF_FFFF
 #: The messages of the refusals the backend and the walk share.
 MOVED = "it was moved or replaced while it was being removed"
 HELD_OPEN = (
-    "another program holds it open without sharing its deletion "
+    "another program holds it open in a way that the removal cannot share "
     "(a console's current folder, for example)"
 )
+assert HELD_OPEN == IN_USE
 
 
 # --- The pieces that decide -------------------------------------------------------------
@@ -275,7 +294,7 @@ def test_identities_are_compared_only_when_known() -> None:
 @pytest.mark.parametrize(
     ("status", "code", "kind", "number"),
     [
-        (_windows._STATUS_DELETE_PENDING, ERROR_ACCESS_DENIED, FileNotFoundError, errno.ENOENT),
+        (_windows._STATUS_DELETE_PENDING, ERROR_ACCESS_DENIED, BeingDeletedError, errno.ENOENT),
         (STATUS_FILE_DELETED, ERROR_ACCESS_DENIED, FileNotFoundError, errno.ENOENT),
         (
             _windows._STATUS_FILE_IS_A_DIRECTORY,
@@ -295,7 +314,8 @@ def test_identities_are_compared_only_when_known() -> None:
         (None, ERROR_ACCESS_DENIED, PermissionError, errno.EACCES),
         (None, 18, FileNotFoundError, errno.ENOENT),
         (None, ERROR_INVALID_HANDLE, OSError, errno.EBADF),
-        (None, 206, FileNotFoundError, errno.ENOENT),
+        (None, 206, OSError, errno.EINVAL),
+        (None, 161, OSError, errno.EINVAL),
     ],
 )
 def test_errors_keep_their_meaning(
@@ -304,21 +324,65 @@ def test_errors_keep_their_meaning(
     """Failures become the errors CPython raises, except where the code alone would mislead.
 
     An entry being deleted, or deleted, by someone else has gone (the code
-    says "access denied"); a directory where a file was expected is a
-    directory; a sharing violation is no refusal of access.
+    says "access denied"), the first of them with the error that the check
+    refuses (finding TP2 of the final review); a directory where a file was
+    expected is a directory; a sharing violation is no refusal of access; a
+    name that the system refused is an error, never an entry that has gone
+    (finding PW3 of the final review, as the Rust crate reads it).
     """
     error = _os_error(_SystemError(code, "described", status), "name")
     assert type(error) is kind
     assert (error.errno, error.filename) == (number, "name")
     if status is None:
         assert error.strerror == "described"
+    elif status == _windows._STATUS_DELETE_PENDING:
+        assert isinstance(error, FileNotFoundError)
+        assert error.strerror == BEING_DELETED
     elif status in _windows._STATUS_TEXT:
         # The words of the Rust crate, which "access is denied" would belie.
         assert error.strerror == _windows._STATUS_TEXT[status]
     else:
         assert error.strerror == f"described (NTSTATUS 0x{status:08X})"
-    if WINDOWS and status not in _windows._STATUS_ERRNO:
+    if WINDOWS and status not in _windows._STATUS_ERRNO and code not in _windows._REJECTED_NAMES:
         assert getattr(error, "winerror", None) == code
+
+
+def test_deletion_checks_refuse_denials_and_violations() -> None:
+    """The check's failures are read from one list of Windows codes, with the Rust crate's words.
+
+    Finding TP4 of the final review: the two libraries foresaw different
+    refusals, from lists kept apart. The one list (``_FORESEEN``, the Rust
+    crate's ``foreseen``): a denial, a write-protected medium, a read-only
+    network share, and another program's handle (a sharing or a lock
+    violation); nothing else foretells a refusal (the same codes as the Rust
+    crate's ``deletion_checks_refuse_denials_and_violations``). An entry
+    being deleted by another program is refused as such, and an entry
+    deleted, or a directory where a file was asked for, foretells nothing,
+    whatever its code.
+    """
+    expected = {
+        5: (errno.EACCES, DENIED),
+        19: (errno.EROFS, WRITE_PROTECTED),
+        65: (errno.EACCES, SHARE_DENIED),
+        32: (errno.EBUSY, IN_USE),
+        33: (errno.EBUSY, IN_USE),
+    }
+    assert expected == _windows._FORESEEN
+    for code, (number, reason) in expected.items():
+        refused = _windows._deletion_check(_SystemError(code, "described", None), "x")
+        assert isinstance(refused, RefusalError), code
+        assert isinstance(refused, HeldOpenError) is (number == errno.EBUSY), code
+        assert (refused.errno, refused.strerror, refused.filename) == (number, reason, "x")
+    for code in [2, 3, 16, 20, 21, 31, 82, 83, 87, 108, 123, 145, 161, 206, 1117]:
+        assert _windows._deletion_check(_SystemError(code, "described", None), "x") is None
+    pending = _windows._deletion_check(
+        _SystemError(ERROR_ACCESS_DENIED, "described", _windows._STATUS_DELETE_PENDING), "x"
+    )
+    assert isinstance(pending, BeingDeletedError)
+    assert pending.strerror == BEING_DELETED
+    for status in (STATUS_FILE_DELETED, _windows._STATUS_FILE_IS_A_DIRECTORY):
+        failure = _SystemError(ERROR_ACCESS_DENIED, "described", status)
+        assert _windows._deletion_check(failure, "x") is None
 
 
 def test_system_errors_are_errors_of_the_system() -> None:
@@ -458,6 +522,14 @@ class Node:
     """Its named data streams (``:name:$DATA``)."""
     many_streams: bool = False
     """Whether it has more streams than a buffer holds (ERROR_MORE_DATA)."""
+    image: bool = False
+    """Whether a running program has it mapped as an image: no disposition is accepted
+    (``STATUS_CANNOT_DELETE``), as NTFS refuses one."""
+    oplock: str | None = None
+    """An opportunistic lock that another program holds on it, and that a disposition (or a
+    mark) must break: ``held``, never acknowledged, so that the call waits until it is
+    cancelled; ``late``, the call taking effect just as the cancellation reaches it;
+    ``stuck``, a wait that no cancellation ends (until the test releases it)."""
     parent: Node | None = None
     """The directory that holds it."""
     name: str = ""
@@ -503,11 +575,20 @@ class Model:
         streams: bool = True,
         final: bool = True,
         listed_ids: bool = True,
+        attributes: bool = True,
     ) -> None:
         """A model holding one empty directory, the parent, known by the path ``/model``."""
         self.posix, self.id_info, self.id_both, self.full = posix, id_info, id_both, full
         self.dots, self.batch = dots, batch
         self.remote, self.streams, self.final, self.listed_ids = remote, streams, final, listed_ids
+        self.attributes = attributes
+        """Whether the volume answers FileFsAttributeInformation."""
+        self.waits: dict[int, threading.Event] = {}
+        """The calls waiting on an oplock, by the native identifier of their thread."""
+        self.cancelled: set[int] = set()
+        """The threads whose wait was cancelled."""
+        self.release = threading.Event()
+        """Set by a test to end the waits that no cancellation ends (``stuck``)."""
         self.root = Node(DIRECTORY, children={})
         self.paths: dict[str, Node] = {}
         self.locations: dict[Node, str] = {}
@@ -615,18 +696,21 @@ class Model:
 
         SYNCHRONIZE and synchronous I/O on the handles that are listed, and
         on no other (finding PC3); the deletion's own sharing, without
-        deletion, and FILE_COMPLETE_IF_OPLOCKED on every open that asks for
-        DELETE (findings RA4 and RS3); the same sharing on every folder held
-        to be listed, which pins it; every other open shares everything.
+        deletion (findings RA4), or none at all (the check's last look at a
+        file on a classic volume); the same sharing on every folder held to
+        be listed, which pins it; FILE_COMPLETE_IF_OPLOCKED on every open
+        that shares no deletion (findings RS3 and PW2); every other open
+        shares everything.
         """
         listed = bool(access & _windows._FILE_LIST_DIRECTORY)
         synchronous = bool(access & _windows._SYNCHRONIZE)
         assert listed == synchronous == bool(options & _windows._FILE_SYNCHRONOUS_IO_NONALERT)
         if listed:
             assert options & _windows._FILE_DIRECTORY_FILE
-        if access & _windows._DELETE:
-            assert share == _windows._SHARE_KEEP
+        if not share & _windows._FILE_SHARE_DELETE:
             assert options & _windows._FILE_COMPLETE_IF_OPLOCKED
+        if access & _windows._DELETE:
+            assert share in (_windows._SHARE_KEEP, _windows._SHARE_NONE)
         elif listed:
             assert share == _windows._SHARE_KEEP
         else:
@@ -681,9 +765,14 @@ class Model:
     def open_path(self, path: str, access: int, share: int, options: int) -> Handle:
         """NtOpenFile by a path the model knows, following links."""
         self.hook("open_path", (path, access, share, options))
-        # The parent of the target is held, pinned; a status by path only looks.
+        # The parent of the target is held, pinned, completing at once on an
+        # oplock; a status by path only looks.
         assert (access, share, options) in (
-            (_windows._DIRECTORY_ACCESS, _windows._SHARE_KEEP, _windows._LISTED),
+            (
+                _windows._DIRECTORY_ACCESS,
+                _windows._SHARE_KEEP,
+                _windows._LISTED | _windows._FILE_COMPLETE_IF_OPLOCKED,
+            ),
             (_windows._FILE_READ_ATTRIBUTES, _windows._SHARE_ALL, 0),
         )
         node = self.paths.get(path)
@@ -756,9 +845,20 @@ class Model:
         )
 
     def query_volume(self, handle: int, info_class: int, size: int) -> bytes:
-        """NtQueryVolumeInformationFile: FileFsDeviceInformation, remote or local."""
+        """NtQueryVolumeInformationFile: FileFsDeviceInformation, or FileFsAttributeInformation.
+
+        The attributes are those of NTFS on Windows 11, with
+        FILE_SUPPORTS_POSIX_UNLINK_RENAME where the volume knows POSIX deletion
+        and is local (a redirector reports the server's attributes without it).
+        """
         self.hook("query_volume", (handle, info_class, size))
         self._node(handle)
+        if info_class == _windows._FILE_FS_ATTRIBUTE_INFORMATION:
+            if not self.attributes:
+                raise _SystemError(87, "The parameter is incorrect.", STATUS_INVALID_INFO_CLASS)
+            flags = 0x03E7_2EFF if self.posix and not self.remote else 0x00C7_00FE
+            name = "NTFS".encode("utf-16-le")
+            return (struct.pack("<IiI", flags, 255, len(name)) + name).ljust(size, b"\0")
         assert info_class == _windows._FILE_FS_DEVICE_INFORMATION
         characteristics = _windows._FILE_REMOTE_DEVICE if self.remote else 0x20
         return struct.pack("<II", 7, characteristics).ljust(size, b"\0")
@@ -777,20 +877,37 @@ class Model:
         return self.locations.get(node, self.path_of(node))
 
     def set_information(self, handle: int, info_class: int, payload: bytes) -> None:
-        """NtSetInformationFile, of the two native classes of a disposition."""
+        """NtSetInformationFile, of the two native classes of a disposition.
+
+        A deletion with POSIX semantics (the extended class, flags 3), the
+        check's classic mark (flags 1, or the classic class's 1) and its
+        clearing (flags 0, or the classic class's 0); a file system without
+        POSIX semantics (``posix`` off) knows no extended class at all. A
+        deletion or a mark of an object with an oplock waits on it (see
+        :meth:`_wait`), as NTFS waits for the break to be acknowledged.
+        """
         self.hook("set_information", (handle, info_class, payload))
         node = self._node(handle)
-        if info_class == _windows._FILE_DISPOSITION_INFORMATION_EX and self.posix:
-            # Delete, with POSIX semantics, never ignoring the read-only attribute.
-            assert payload == struct.pack("<I", 3)
+        extended = info_class == _windows._FILE_DISPOSITION_INFORMATION_EX
+        if extended and self.posix:
+            # Delete with POSIX semantics, mark, or clear; never ignoring the
+            # read-only attribute (0x10).
+            assert payload in (struct.pack("<I", 3), struct.pack("<I", 1), struct.pack("<I", 0))
+            delete = payload != struct.pack("<I", 0)
         elif info_class == _windows._FILE_DISPOSITION_INFORMATION:
-            assert payload == b"\x01"
+            assert payload in (b"\x01", b"\x00")
+            delete = payload == b"\x01"
         else:
             raise _SystemError(87, "The parameter is incorrect.", STATUS_INVALID_INFO_CLASS)
         assert self.modes[handle][0] & _windows._DELETE, "deleted through a handle that may"
+        if not delete:
+            node.pending = False
+            return
+        if node.oplock is not None:
+            self._wait(node)
         if node.orphan:
             raise _SystemError(ERROR_ACCESS_DENIED, "Access is denied.", STATUS_FILE_DELETED)
-        if node.attributes & READONLY:
+        if node.attributes & READONLY or node.image:
             raise _SystemError(ERROR_ACCESS_DENIED, "Access is denied.", STATUS_CANNOT_DELETE)
         if node.children:
             raise _SystemError(
@@ -799,8 +916,40 @@ class Model:
         if self.inert:
             return
         node.pending = True
-        if info_class == _windows._FILE_DISPOSITION_INFORMATION_EX:
+        if payload == struct.pack("<I", 3):
             self.deleting.add(handle)
+
+    def _wait(self, node: Node) -> None:
+        """Wait, as a call that breaks the oplock of ``node`` waits, until it is cancelled.
+
+        ``held``: until :meth:`cancel` cancels this thread's wait, when the
+        call fails with ``STATUS_CANCELLED``. ``late``: the same, but the call
+        takes effect as the cancellation reaches it (the mark is set, and the
+        call still answers ``STATUS_CANCELLED``). ``stuck``: no cancellation
+        ends the wait, only :attr:`release`, which a test sets once it has
+        seen the call abandoned.
+        """
+        thread = threading.get_native_id()
+        if node.oplock == "stuck":
+            assert self.release.wait(30), "the test released the stuck call"
+            return
+        woken = threading.Event()
+        self.waits[thread] = woken
+        try:
+            assert woken.wait(30), "the wait was cancelled"
+        finally:
+            del self.waits[thread]
+        if node.oplock == "late":
+            node.pending = True
+        raise _SystemError(995, "The I/O operation has been aborted.", _windows._STATUS_CANCELLED)
+
+    def cancel(self, thread: int) -> None:
+        """CancelSynchronousIo: end the wait of ``thread`` on an oplock, if it waits on one."""
+        self.hook("cancel", (thread,))
+        woken = self.waits.get(thread)
+        if woken is not None:
+            self.cancelled.add(thread)
+            woken.set()
 
     def close(self, handle: int) -> None:
         """CloseHandle; the deletions that wait for this handle take effect."""
@@ -1074,14 +1223,25 @@ def test_read_only_files_are_never_deleted(model: Model) -> None:
 
 
 def test_classic_deletion_where_posix_semantics_are_missing() -> None:
-    """Without POSIX semantics, the classic disposition deletes once the last handle closes."""
+    """Without POSIX semantics, the classic disposition deletes once the last handle closes.
+
+    The name is looked at once the deleting handle has closed: a file that
+    another program still holds stays, marked for deletion, and is not
+    counted (:class:`BeingDeletedError`, which the walk takes for an entry
+    that has gone, and which nothing counts: finding RW-2 of the final
+    review); one that nothing else holds has gone; one that the system kept,
+    unmarked, is reported as kept. As the Rust crate's
+    ``removals_are_judged_by_what_holds_the_name``.
+    """
     model = Model(posix=False)
     backend = WindowsBackend(model)
     file = model.file(model.root, "a.temp")
     parent = opened(backend)
     # Another program (an indexer, an antivirus scanner) holds the file open.
     keeper = model.hold(file)
-    backend.unlink_at(parent, "a.temp")
+    with pytest.raises(BeingDeletedError) as lingering:
+        backend.unlink_at(parent, "a.temp")
+    assert (lingering.value.strerror, lingering.value.filename) == (BEING_DELETED, "a.temp")
     # Marked for deletion, still listed, and taken for gone by the backend.
     assert file.pending
     assert "a.temp" in backend.list(parent)
@@ -1089,6 +1249,17 @@ def test_classic_deletion_where_posix_semantics_are_missing() -> None:
         backend.stat_at(parent, "a.temp")
     model.close(keeper)
     assert backend.list(parent) == []
+    # Nothing else holds it: gone when the deleting handle closes, and counted.
+    model.file(model.root, "c.temp")
+    backend.unlink_at(parent, "c.temp")
+    assert backend.list(parent) == []
+    # Accepted and ignored: the very file is still there, unmarked.
+    model.file(model.root, "d.temp")
+    model.inert = True
+    with pytest.raises(OSError, match="accepted its deletion, and it is still there") as kept:
+        backend.unlink_at(parent, "d.temp")
+    model.inert = False
+    assert (kept.value.errno, kept.value.filename) == (None, "d.temp")
     model.hook = failing("set_information", ERROR_ACCESS_DENIED, info_class=13)
     model.file(model.root, "b.temp")
     with pytest.raises(PermissionError):
@@ -1275,14 +1446,17 @@ def test_directories_marked_for_deletion_have_gone() -> None:
     """With the classic disposition a directory another program holds is marked, and taken as gone.
 
     The holder shares its deletion (as an indexer does); the directory goes
-    when its last handle closes, and meanwhile is gone to the backend.
+    when its last handle closes, and meanwhile is gone to the backend, but
+    not counted (:class:`BeingDeletedError`: finding RW-2 of the final
+    review).
     """
     model = Model(posix=False)
     backend = WindowsBackend(model)
     folder = model.folder(model.root, "d")
     parent = opened(backend)
     held = model.hold(folder)
-    backend.rmdir_at(parent, "d")
+    with pytest.raises(BeingDeletedError):
+        backend.rmdir_at(parent, "d")
     assert "d" in (model.root.children or {})
     with pytest.raises(FileNotFoundError):
         backend.stat_at(parent, "d")
@@ -1323,10 +1497,12 @@ def test_entries_deleted_by_others_are_gone(model: Model, when: str) -> None:
 def test_deletion_predictions(model: Model) -> None:
     """A denial of DELETE and a program holding the entry open are predicted refusals (PC2).
 
-    Each says why: a :class:`PermissionError` for the denial, a
-    :class:`HeldOpenError` for a sharing violation or a lock violation.
-    An entry being deleted by someone else, one that has gone and a name
-    that cannot be opened are no refusal that can be predicted.
+    Each says why, in the words of the Rust crate: a :class:`RefusalError`
+    for the denial, a :class:`HeldOpenError` for a sharing violation or a
+    lock violation, a :class:`BeingDeletedError` for an entry that another
+    program is deleting and still holds (finding TP2 of the final review:
+    its folder could not go). One that has gone and a name that cannot be
+    opened are no refusal that can be predicted.
     """
     backend = WindowsBackend(model)
     model.file(model.root, "a.temp")
@@ -1337,10 +1513,13 @@ def test_deletion_predictions(model: Model) -> None:
     with no_leaks(model):
         parent = opened(backend)
         backend.check_deletable(parent, "a.temp")
-        with pytest.raises(PermissionError) as refused:
+        with pytest.raises(RefusalError) as refused:
             backend.check_deletable(parent, "b.temp")
         assert not isinstance(refused.value, HeldOpenError)
-        backend.check_deletable(parent, "c.temp")  # Being deleted by someone else.
+        assert (refused.value.errno, refused.value.strerror) == (errno.EACCES, DENIED)
+        with pytest.raises(BeingDeletedError) as pending:
+            backend.check_deletable(parent, "c.temp")  # Being deleted by someone else.
+        assert (pending.value.errno, pending.value.strerror) == (errno.ENOENT, BEING_DELETED)
         backend.check_deletable(parent, "missing")
         backend.check_deletable(parent, "a:b")
         # CPython's open() shares reading and writing, never deletion.
@@ -1368,29 +1547,33 @@ def test_deletion_predictions(model: Model) -> None:
 
 
 def test_opens_for_deletion_wait_briefly_for_their_holders() -> None:
-    """An open for deletion that meets another program's handle is tried again, about 100 ms.
+    """An open that shares no deletion and meets another program's handle is tried again.
 
-    Up to five more attempts, each after a pause of 20 milliseconds: it
-    succeeds as soon as the holder steps aside, and the refusal stands once
-    the attempts are spent. Any other failure, and every open that does not
-    ask for DELETE, comes back at once. The pauses are recorded, never
-    slept. As the Rust crate's ``retrying``.
+    Up to five more attempts, each after a pause of 20 milliseconds (about
+    100 ms in all): it succeeds as soon as the holder steps aside, and the
+    refusal stands once the attempts are spent. Every open that shares no
+    deletion is retried so (the check's and the deletion's, a folder's pin,
+    the check's last look sharing nothing), since every one of them
+    completes at once on an opportunistic lock (finding PW2 of the final
+    review). Any other failure, and every open that shares everything, comes
+    back at once. The pauses are recorded, never slept. As the Rust crate's
+    ``retrying``.
     """
     assert (_windows._HELD_OPEN_RETRIES, _windows._HELD_OPEN_PAUSE) == (5, 0.020)
-    delete = _windows._DELETE_ACCESS
-    for code in (ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION):
-        attempts: list[int] = []
-        pauses: list[float] = []
+    for share in (_windows._SHARE_KEEP, _windows._SHARE_NONE):
+        for code in (ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION):
+            attempts: list[int] = []
+            pauses: list[float] = []
 
-        def steps_aside(code: int = code, attempts: list[int] = attempts) -> Handle:
-            """Fail twice, as a holder that closes its handle on the break, then open."""
-            attempts.append(1)
-            if len(attempts) < 3:
-                raise _SystemError(code, "held")
-            return Handle(4)
+            def steps_aside(code: int = code, attempts: list[int] = attempts) -> Handle:
+                """Fail twice, as a holder that closes its handle on the break, then open."""
+                attempts.append(1)
+                if len(attempts) < 3:
+                    raise _SystemError(code, "held")
+                return Handle(4)
 
-        assert _windows._retrying(delete, steps_aside, pauses.append) == 4
-        assert pauses == [0.020, 0.020], code
+            assert _windows._retrying(share, steps_aside, pauses.append) == 4
+            assert pauses == [0.020, 0.020], (share, code)
     attempts = []
     pauses = []
 
@@ -1400,14 +1583,14 @@ def test_opens_for_deletion_wait_briefly_for_their_holders() -> None:
         raise _SystemError(code, "held")
 
     with pytest.raises(_SystemError) as kept:
-        _windows._retrying(delete, keeps, pauses.append)
+        _windows._retrying(_windows._SHARE_KEEP, keeps, pauses.append)
     assert kept.value.code == ERROR_SHARING_VIOLATION
     assert len(attempts) == 6
     assert sum(pauses) == pytest.approx(0.1)
-    for access, code in [
-        (delete, ERROR_ACCESS_DENIED),
-        (_windows._DIRECTORY_ACCESS, ERROR_SHARING_VIOLATION),
-        (_windows._FILE_READ_ATTRIBUTES, ERROR_LOCK_VIOLATION),
+    for share, code in [
+        (_windows._SHARE_KEEP, ERROR_ACCESS_DENIED),
+        (_windows._SHARE_ALL, ERROR_SHARING_VIOLATION),
+        (_windows._SHARE_ALL, ERROR_LOCK_VIOLATION),
     ]:
         attempts = []
 
@@ -1417,8 +1600,8 @@ def test_opens_for_deletion_wait_briefly_for_their_holders() -> None:
             raise _SystemError(code, "refused")
 
         with pytest.raises(_SystemError):
-            _windows._retrying(access, once, lambda _seconds: pytest.fail("no pause"))
-        assert attempts == [1], (access, code)
+            _windows._retrying(share, once, lambda _seconds: pytest.fail("no pause"))
+        assert attempts == [1], (share, code)
 
 
 def test_objects_that_are_not_plain_are_refused_in_the_rust_crate_words() -> None:
@@ -1678,6 +1861,17 @@ def test_remote_volumes_verify_what_names_open() -> None:
         newcomer = model.file(model.root, "late.temp")
         assert backend.stat_at(parent, "late.temp").inode == newcomer.identity
         backend.close(parent)
+    # The check asks nothing of what the server opened for a listed name when
+    # it is not what the listing identified (it neither marks it nor refuses
+    # it): the removal refuses it when it gets there.
+    with no_leaks(model):
+        parent = opened(backend)
+        assert backend.list(parent) == ["late.temp"]
+        model.file(model.root, "late.temp")
+        seen = dispositions(model)
+        backend.check_deletable(parent, "late.temp")
+        assert seen == []
+        backend.close(parent)
 
 
 @pytest.mark.parametrize(("id_both", "listed_ids"), [(False, True), (True, False)])
@@ -1917,6 +2111,7 @@ SYSTEM_CALLS = frozenset(
         "file_type",
         "final_path",
         "set_information",
+        "cancel",
         "close",
     )
 )
@@ -2011,6 +2206,445 @@ def test_no_interrupt_leaves_a_handle_open() -> None:
             )
 
 
+# --- Opportunistic locks, the waiter and the check's mark, against the model -----------
+
+#: Limits short enough for the tests: a call is waited for 20 milliseconds,
+#: then cancelled every millisecond, and abandoned after 300 milliseconds.
+QUICK = _windows._Limits(wait=0.020, pause=0.001, give_up=0.300)
+#: Limits long enough that only an interrupt ends the wait in a test.
+PATIENT = _windows._Limits(wait=30.0, pause=0.010, give_up=30.0)
+
+
+def dispositions(model: Model) -> list[tuple[int, bytes]]:
+    """Record the class and the payload of every disposition set on the model, in order.
+
+    The hook runs on the waiter's thread; the list is only read once the
+    calls have answered.
+    """
+    seen: list[tuple[int, bytes]] = []
+    inner = model.hook
+
+    def record(method: str, arguments: tuple[Any, ...]) -> None:
+        """Record a disposition, then let the hook that was there decide."""
+        if method == "set_information":
+            seen.append((arguments[1], arguments[2]))
+        inner(method, arguments)
+
+    model.hook = record
+    return seen
+
+
+def test_the_limits_are_those_of_the_rust_crate() -> None:
+    """A tenth of a second of wait, a cancellation every hundredth, abandoned after a second."""
+    assert _windows._Limits(wait=0.100, pause=0.010, give_up=1.0) == _windows._LIMITS
+
+
+def test_oplocks_never_stall_a_deletion() -> None:
+    """A deletion that waits on another program's oplock is cancelled, refused and never counted.
+
+    Findings RW-1 and PW1 of the final review: a reader of one junk file
+    stalled the removal part-way. The disposition is made on the waiter's
+    thread, cancelled after the limits, and judged by the system: not
+    marked, it is refused in the words of the Rust crate (``WAITED``); one
+    that took effect as the cancellation reached it is counted, since the
+    system says it is marked. As the Rust crate's
+    ``dispositions_cancelled_are_judged_by_the_system``.
+    """
+    model = Model()
+    backend = WindowsBackend(model, limits=QUICK)
+    file = model.file(model.root, "a.temp")
+    file.oplock = "held"
+    with no_leaks(model):
+        parent = opened(backend)
+        started = time.monotonic()
+        with pytest.raises(RefusalError) as refused:
+            backend.unlink_at(parent, "a.temp")
+        assert time.monotonic() - started < 5
+        assert (refused.value.errno, refused.value.strerror, refused.value.filename) == (
+            errno.EBUSY,
+            WAITED,
+            "a.temp",
+        )
+        assert model.cancelled, "the cancellation reached the call"
+        assert "a.temp" in (model.root.children or {})
+        assert not file.pending
+        file.oplock = "late"
+        backend.unlink_at(parent, "a.temp")
+        assert "a.temp" not in (model.root.children or {})
+        # A folder alike: refused, and never taken for one that is not empty.
+        folder = model.folder(model.root, "d")
+        folder.oplock = "held"
+        with pytest.raises(RefusalError) as waited:
+            backend.rmdir_at(parent, "d")
+        assert waited.value.strerror == WAITED
+        assert "d" in (model.root.children or {})
+        backend.close(parent)
+
+
+def test_oplocks_that_no_cancellation_ends_are_abandoned() -> None:
+    """A call that no cancellation ends is abandoned to the waiter's thread, which closes it.
+
+    The deletion is refused as unanswered (it may yet take effect), its
+    handle is the thread's from then on, and the walk never closes it; the
+    waiter is retired, and the next call starts another. Once the system
+    answers, the thread closes the handle, and nothing leaks. As the Rust
+    crate's ``waiters_answer_cancel_and_abandon``.
+    """
+    model = Model()
+    backend = WindowsBackend(model, limits=QUICK)
+    stuck = model.file(model.root, "a.temp")
+    stuck.oplock = "stuck"
+    model.file(model.root, "b.temp")
+    parent = opened(backend)
+    before = dict(model.handles)
+    with pytest.raises(RefusalError) as unanswered:
+        backend.unlink_at(parent, "a.temp")
+    assert (unanswered.value.errno, unanswered.value.strerror) == (errno.ETIMEDOUT, UNANSWERED)
+    assert not _windows._WAITERS, "the waiter that abandoned a call is retired"
+    # The deleting handle is still open: the thread holds it, waiting.
+    assert len(model.handles) == len(before) + 1
+    # Another deletion meanwhile gets a waiter of its own.
+    backend.unlink_at(parent, "b.temp")
+    assert "b.temp" not in (model.root.children or {})
+    model.release.set()
+    deadline = time.monotonic() + 5
+    while len(model.handles) > len(before) and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert model.handles == before, "the thread closed the handle it was given"
+    # It took effect once answered: the file goes with its last handle.
+    assert "a.temp" not in (model.root.children or {})
+    backend.close(parent)
+
+
+def test_the_check_marks_and_unmarks_through_its_own_handle() -> None:
+    """The check marks the entry for deletion and clears the mark at once, then closes its handle.
+
+    Finding RW-3 of the final review: a file that a running program has
+    loaded cannot be deleted, and no open tells. The mark (the extended
+    class with ``FILE_DISPOSITION_DELETE`` alone, or the classic class
+    where the extended one is unknown) asks the system, and the clearing
+    (``FILE_DISPOSITION_DO_NOT_DELETE``, or the classic ``FALSE``) undoes
+    it; the entry is never deleted by the check. As the Rust crate's
+    ``marks_are_cleared_through_the_class_that_set_them``.
+    """
+    for posix, expected in [
+        (
+            True,
+            [
+                (_windows._FILE_DISPOSITION_INFORMATION_EX, struct.pack("<I", 1)),
+                (_windows._FILE_DISPOSITION_INFORMATION_EX, struct.pack("<I", 0)),
+            ],
+        ),
+        (
+            False,
+            [
+                (_windows._FILE_DISPOSITION_INFORMATION_EX, struct.pack("<I", 1)),
+                (_windows._FILE_DISPOSITION_INFORMATION, b"\x01"),
+                (_windows._FILE_DISPOSITION_INFORMATION, b"\x00"),
+            ],
+        ),
+    ]:
+        model = Model(posix=posix)
+        backend = WindowsBackend(model, limits=QUICK)
+        file = model.file(model.root, "a.temp")
+        with no_leaks(model):
+            parent = opened(backend)
+            seen = dispositions(model)
+            backend.check_deletable(parent, "a.temp")
+            assert seen == expected, posix
+            assert not file.pending
+            assert "a.temp" in (model.root.children or {})
+            backend.close(parent)
+
+
+def test_the_check_foresees_loaded_images_read_only_files_and_oplocks() -> None:
+    """What the mark meets is the refusal foreseen, in the words of the Rust crate.
+
+    A mapped image (``STATUS_CANNOT_DELETE`` on an entry that is not
+    read-only) is ``LOADED``; a read-only entry, ``READ_ONLY``; an oplock
+    not let go of, ``WAITED``; a mark that cannot be cleared, ``UNCLEARED``
+    (the entry then goes when its last handle closes); a denial, as an open
+    would be read. The handle is closed whatever happens.
+    """
+    model = Model()
+    backend = WindowsBackend(model, limits=QUICK)
+    model.file(model.root, "image.temp").image = True
+    model.file(model.root, "read-only.temp", READONLY)
+    model.file(model.root, "locked.temp").oplock = "held"
+    model.file(model.root, "kept.temp")
+    model.file(model.root, "cleared.temp")
+    model.file(model.root, "denied.temp")
+    with no_leaks(model):
+        parent = opened(backend)
+        for name, number, reason in [
+            ("image.temp", errno.ETXTBSY, LOADED),
+            ("read-only.temp", errno.EACCES, READ_ONLY),
+            ("locked.temp", errno.EBUSY, WAITED),
+        ]:
+            with pytest.raises(RefusalError) as refused:
+                backend.check_deletable(parent, name)
+            assert (refused.value.errno, refused.value.strerror) == (number, reason), name
+            assert not isinstance(refused.value, HeldOpenError)
+
+        def clearing_fails(method: str, arguments: tuple[Any, ...]) -> None:
+            """Fail every clearing of a mark."""
+            if method == "set_information" and arguments[2] == struct.pack("<I", 0):
+                raise _SystemError(ERROR_ACCESS_DENIED, "Injected.", STATUS_ACCESS_DENIED)
+
+        model.hook = clearing_fails
+        with pytest.raises(RefusalError) as uncleared:
+            backend.check_deletable(parent, "kept.temp")
+        assert (uncleared.value.errno, uncleared.value.strerror) == (errno.EIO, UNCLEARED)
+
+        # The clearing failed, yet the mark is gone (another program cleared
+        # it, say): the system says so, and the check goes on.
+        def clearing_fails_unmarked(method: str, arguments: tuple[Any, ...]) -> None:
+            """Fail every clearing of a mark, the mark itself having gone."""
+            if method == "set_information" and arguments[2] == struct.pack("<I", 0):
+                model.root.children["cleared.temp"].pending = False  # type: ignore[index]
+                raise _SystemError(ERROR_ACCESS_DENIED, "Injected.", STATUS_ACCESS_DENIED)
+
+        model.hook = clearing_fails_unmarked
+        backend.check_deletable(parent, "cleared.temp")
+        model.hook = failing(
+            "set_information", ERROR_ACCESS_DENIED, STATUS_ACCESS_DENIED, info_class=64
+        )
+        with pytest.raises(RefusalError) as denied:
+            backend.check_deletable(parent, "denied.temp")
+        assert (denied.value.errno, denied.value.strerror) == (errno.EACCES, DENIED)
+        # A mark that fails for a reason that foretells nothing is no refusal.
+        model.hook = failing(
+            "set_information", ERROR_DIR_NOT_EMPTY, STATUS_DIRECTORY_NOT_EMPTY, info_class=64
+        )
+        backend.check_deletable(parent, "denied.temp")
+        model.hook = lambda _method, _arguments: None
+        backend.close(parent)
+    # kept.temp went with the check's handle, as the refusal warns.
+    assert "kept.temp" not in (model.root.children or {})
+    assert "cleared.temp" in (model.root.children or {})
+
+
+def test_the_check_foresees_files_that_would_linger_on_classic_volumes() -> None:
+    """On a classic volume, a file that another program holds open is refused beforehand.
+
+    Finding RW-2 of the final review: there the deletion of such a file
+    leaves it, marked, until that program closes it, and its folder with
+    it. The check's last open shares nothing: a program that holds the file
+    for its data or its deletion makes it fail (``LINGERING``); one that
+    holds it for its attributes alone takes no part in sharing, and is no
+    refusal. A folder is not looked at so, and neither is a file on a
+    volume that knows POSIX semantics. As the Rust crate's
+    ``lingering_files_are_foreseen``.
+    """
+    for posix, remote, attributes in [
+        (False, False, True),
+        (True, True, True),
+        (True, False, False),
+    ]:
+        model = Model(posix=posix, remote=remote, attributes=attributes)
+        backend = WindowsBackend(model, limits=QUICK, pause=lambda _seconds: None)
+        file = model.file(model.root, "a.temp")
+        model.folder(model.root, "d")
+        with no_leaks(model):
+            parent = opened(backend)
+            assert parent.classic
+            reader = model.hold(file, 0x0000_0001, 0x0000_0007)
+            with pytest.raises(RefusalError) as refused:
+                backend.check_deletable(parent, "a.temp")
+            assert (refused.value.errno, refused.value.strerror) == (errno.EBUSY, LINGERING)
+            model.close(reader)
+            looker = model.hold(file, _windows._FILE_READ_ATTRIBUTES, 0x0000_0007)
+            backend.check_deletable(parent, "a.temp")
+            model.close(looker)
+            backend.check_deletable(parent, "d")
+            backend.close(parent)
+    model = Model()
+    backend = WindowsBackend(model, limits=QUICK)
+    file = model.file(model.root, "a.temp")
+    with no_leaks(model):
+        parent = opened(backend)
+        assert not parent.classic
+        reader = model.hold(file, 0x0000_0001, 0x0000_0007)
+        backend.check_deletable(parent, "a.temp")
+        model.close(reader)
+        backend.close(parent)
+
+
+def test_classic_volumes_are_told_by_their_attributes() -> None:
+    """A volume is classic if it is remote, does not answer, or lacks POSIX semantics."""
+    posix = struct.pack("<IiI", 0x0000_0400, 255, 0)
+    classic = struct.pack("<IiI", 0x0000_00FF, 255, 0)
+    assert not _windows._classic(False, posix)
+    assert _windows._classic(True, posix)
+    assert _windows._classic(False, classic)
+    assert _windows._classic(False, None)
+    assert _windows._classic(False, b"\x00\x04")
+
+
+def test_deletions_through_the_waiter_fall_back_where_the_class_is_unknown() -> None:
+    """A volume that claims POSIX semantics, and knows no extended class, is deleted classically."""
+    model = Model()
+    backend = WindowsBackend(model, limits=QUICK)
+    model.file(model.root, "a.temp")
+    with no_leaks(model):
+        parent = opened(backend)
+        assert not parent.classic
+        seen = dispositions(model)
+        inner = model.hook
+
+        def unknown(method: str, arguments: tuple[Any, ...]) -> None:
+            """Refuse the extended class, as a file system that does not know it."""
+            inner(method, arguments)
+            if method == "set_information" and arguments[1] == 64:
+                raise _SystemError(87, "Injected.", STATUS_INVALID_INFO_CLASS)
+
+        model.hook = unknown
+        backend.unlink_at(parent, "a.temp")
+        assert [info_class for info_class, _payload in seen] == [64, 13]
+        assert "a.temp" not in (model.root.children or {})
+        backend.close(parent)
+
+
+def test_calls_that_raise_on_the_waiter_raise_in_the_walk() -> None:
+    """Whatever the call raises on the waiter's thread is raised in the walk, the handle closed."""
+    model = Model()
+    backend = WindowsBackend(model, limits=QUICK)
+    model.file(model.root, "a.temp")
+
+    def broken(method: str, _arguments: tuple[Any, ...]) -> None:
+        """Fail the disposition with something that is no failure of the system."""
+        if method == "set_information":
+            message = "a bug"
+            raise RuntimeError(message)
+
+    with no_leaks(model):
+        parent = opened(backend)
+        model.hook = broken
+        with pytest.raises(RuntimeError, match="a bug"):
+            backend.unlink_at(parent, "a.temp")
+        model.hook = lambda _method, _arguments: None
+        backend.close(parent)
+
+
+def test_interrupts_are_delivered_promptly_while_a_call_waits() -> None:
+    """Ctrl+C reaches the walk within a hundredth of a second, the call settled first.
+
+    Findings RW-1 and PW1 of the final review: the walk's thread was inside
+    a foreign call that waited on an oplock, and Ctrl+C could not be
+    delivered. Here the call waits on the waiter's thread, the limits never
+    ending the wait; an interrupt sent to the walk's thread (as Ctrl+C
+    sends one) is raised promptly, once the call has been cancelled and has
+    answered, and no handle is left open.
+    """
+    model = Model()
+    backend = WindowsBackend(model, limits=PATIENT)
+    model.file(model.root, "a.temp").oplock = "held"
+    with no_leaks(model):
+        parent = opened(backend)
+        timer = threading.Timer(0.2, _thread.interrupt_main)
+        started = time.monotonic()
+        timer.start()
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                backend.unlink_at(parent, "a.temp")
+        finally:
+            timer.cancel()
+        assert time.monotonic() - started < 2
+        assert model.cancelled
+        backend.close(parent)
+
+
+class Interrupting:
+    """Limits whose first reading of ``wait`` raises KeyboardInterrupt, as Ctrl+C would there."""
+
+    def __init__(self, limits: _windows._Limits) -> None:
+        """Answer as ``limits`` do, after the one interrupt."""
+        self.limits = limits
+        self.raised = False
+        self.pause = limits.pause
+        self.give_up = limits.give_up
+
+    @property
+    def wait(self) -> float:
+        """Raise KeyboardInterrupt the first time, then answer."""
+        if not self.raised:
+            self.raised = True
+            raise KeyboardInterrupt
+        return self.limits.wait
+
+
+def test_waiters_settle_every_call_before_an_interrupt_goes_further() -> None:
+    """An interrupt withdraws a call not taken yet, and sees one under way end, before it is raised.
+
+    A call still in the queue is withdrawn, and the thread never makes it; a
+    call under way is cancelled until it answers. A further interrupt
+    during the settling (here, from the cancellation itself) is let pass,
+    and the settling goes on. A call that answered in the very instant it
+    was to be abandoned is not abandoned.
+    """
+    waiter = _windows._Waiter()
+    gate = threading.Event()
+    made: list[str] = []
+
+    def first() -> _SystemError | None:
+        """Hold the thread until the gate opens."""
+        made.append("first")
+        gate.wait(10)
+        return None
+
+    def second() -> _SystemError | None:
+        """Record that the thread made the second call."""
+        made.append("second")
+        return None
+
+    closed: list[int] = []
+    busy = _windows._Call(first, _windows._Held(1), closed.append)
+    waiter._calls.put(busy)
+    while not made:
+        time.sleep(0.001)
+    queued = _windows._Call(second, _windows._Held(2), closed.append)
+    with pytest.raises(KeyboardInterrupt):
+        waiter.run(queued, Interrupting(QUICK), lambda _thread: None)  # type: ignore[arg-type]
+    assert queued.state == "withdrawn"
+    gate.set()
+    assert busy.done.wait(5)
+    # The withdrawn call is skipped; the thread goes on serving.
+    third = _windows._Call(second, _windows._Held(3), closed.append)
+    assert waiter.run(third, QUICK, lambda _thread: None)
+    assert made == ["first", "second"]
+
+    # A call under way, interrupted: cancelled until it answers, a second
+    # interrupt (from the cancellation itself) let pass, and the settling
+    # goes on.
+    release = threading.Event()
+
+    def waiting() -> _SystemError | None:
+        """Wait until cancelled."""
+        release.wait(10)
+        return _SystemError(995, "Cancelled.", _windows._STATUS_CANCELLED)
+
+    cancels = 0
+
+    def cancel(_thread: int) -> None:
+        """Interrupt the first time; end the call the second."""
+        nonlocal cancels
+        cancels += 1
+        if cancels == 1:
+            raise KeyboardInterrupt
+        release.set()
+
+    again = _windows._Call(waiting, _windows._Held(6), closed.append)
+    waiter._calls.put(again)
+    while again.state != "running":
+        time.sleep(0.001)
+    waiter._settle(again, QUICK, cancel)
+    assert again.state == "done"
+    assert closed == []
+    # Abandoned in the instant it answered: not abandoned.
+    assert waiter._abandoned(again)
+    assert not waiter.retired
+
+
 # --- The real system (Windows only) ---------------------------------------------------
 
 
@@ -2086,6 +2720,11 @@ class Proxy:
         self.hook("set_information", (handle, info_class, payload))
         self.inner.set_information(handle, info_class, payload)
 
+    def cancel(self, thread: int) -> None:
+        """CancelSynchronousIo, on the thread of that native identifier."""
+        self.hook("cancel", (thread,))
+        self.inner.cancel(thread)
+
     def close(self, handle: int) -> None:
         """CloseHandle."""
         self.hook("close", (handle,))
@@ -2142,20 +2781,6 @@ def icacls(path: Path, *arguments: str) -> None:
         check=False,
     )
     assert result.returncode == 0, f"icacls {path} {arguments}: {result.stdout}{result.stderr}"
-
-
-def handle_count() -> int:
-    """The number of handles this process holds (GetProcessHandleCount)."""
-    if sys.platform == "win32":
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
-        kernel32.GetProcessHandleCount.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
-        count = ctypes.c_uint32()
-        assert kernel32.GetProcessHandleCount(
-            kernel32.GetCurrentProcess(), ctypes.addressof(count)
-        ), ctypes.get_last_error()
-        return count.value
-    pytest.skip("needs the Windows system itself")
 
 
 def verbatim(path: Path | str) -> str:
@@ -2870,8 +3495,10 @@ def test_names_of_dos_devices_are_exact(tmp_path: Path) -> None:
     """Names that Win32 takes for devices (aux.temp, nul.temp, COM1.temp) are entries here.
 
     An open relative to a handle knows no DOS devices, so such entries are
-    examined, listed and deleted like any other: the tree goes, where the
-    Rust crate, whose cap-std refuses to open them, refuses it.
+    examined, listed and deleted like any other: the tree goes, as it goes
+    in the Rust crate, which opens them relative to handles too (finding
+    TP12 of the final review: this said that the Rust crate, through
+    cap-std, refused them, which it no longer does).
     """
     root = tree(tmp_path, ["a.temp"])
     exact = verbatim(root)
@@ -2990,7 +3617,7 @@ def test_deleted_objects_report_that_they_have_gone(tmp_path: Path) -> None:
                 assert deleted.value.status == STATUS_FILE_DELETED
                 assert isinstance(_os_error(deleted.value, name), FileNotFoundError)
                 with pytest.raises(FileNotFoundError):
-                    backend._dispose(handle, name)
+                    backend._dispose(_windows._Held(handle), name, classic=False)
             finally:
                 system.close(handle)
     finally:
@@ -2999,7 +3626,16 @@ def test_deleted_objects_report_that_they_have_gone(tmp_path: Path) -> None:
 
 @windows_only
 def test_entries_deleted_by_others_are_skipped(tmp_path: Path) -> None:
-    """An entry another program deletes just before its deletion is skipped, never counted (PC1)."""
+    """An entry another program deletes just before the removal opens it is skipped, never counted.
+
+    The deletion is staged before the backend's open, which finds nothing:
+    a case of its own, not that of finding PC1 (a deletion between the
+    backend's open and its disposition, which the backend's sharing now
+    forbids, and which ``test_deleted_objects_report_that_they_have_gone``
+    and the model's ``test_entries_deleted_by_others_are_gone`` stage;
+    finding TP8 of the final review: this test was labelled PC1, and
+    passed against the engine before that fix).
+    """
     root = tree(tmp_path, ["a.temp", "b.temp", "c.temp"])
 
     def other(op: str, name: str) -> OSError | None:
@@ -3040,32 +3676,43 @@ def test_files_held_open_without_sharing_are_predicted(tmp_path: Path) -> None:
 
 @windows_only
 def test_folders_are_pinned_while_they_are_walked(tmp_path: Path) -> None:
-    """While the walk holds a folder, neither it nor a folder above it can be renamed.
+    """While the walk holds a folder, no other program can rename it: a sharing violation.
 
-    Tried as the first file of ``a/b`` is about to go: ``a/b``, ``a``, the
-    target and the parent of the target each refuse (a sharing violation,
-    or access denied). The walk's own work is unaffected: it lists,
-    examines and deletes the folders' entries, then the folders, and the
-    tree goes whole.
+    Each level is tried at a moment when nothing below it is open, so that
+    the answer (32, a sharing violation) could only be that of a pin: NTFS
+    refuses the rename of any folder below which a handle is open with
+    access denied (5), pinned or not (finding TP7 of the final review: the
+    test accepted either at every level, and proved the pin of the deepest
+    folder alone). The parent of the target is tried when only it is held
+    (as the check asks about the target), the target when it has just been
+    opened, ``a`` and ``a/b`` as the walk examines their first entries. The
+    walk's own work is unaffected, and the tree goes whole. As the Rust
+    crate's test of the same name.
     """
     root = tree(tmp_path, ["a/", "a/b/", "a/b/x.temp", "a/b/y.temp", "a/z.temp"])
-    levels = [root / "a" / "b", root / "a", root, tmp_path]
-    tried: list[tuple[str, int | None]] = []
+    moments = [
+        ("deletable", "t", tmp_path),
+        ("list", "", root),
+        ("stat_at", "b", root / "a"),
+        ("stat_at", "x.temp", root / "a" / "b"),
+    ]
+    tried: list[tuple[Path, int | None]] = []
 
-    def rename_all(op: str, name: str) -> OSError | None:
-        """Try to rename every folder from a/b up to the parent of the target, once."""
-        if op == "unlink" and name == "x.temp" and not tried:
-            for level in levels:
+    def rename(op: str, name: str) -> OSError | None:
+        """Try to rename the level of this moment, once."""
+        for moment, wanted, level in moments:
+            first = all(tried_level != level for tried_level, _code in tried)
+            if op == moment and name == wanted and first:
                 try:
                     level.rename(level.with_name(level.name + "-moved"))
                 except OSError as error:
-                    tried.append((level.name, getattr(error, "winerror", None)))
+                    tried.append((level, getattr(error, "winerror", None)))
                 else:
-                    tried.append((level.name, None))
+                    tried.append((level, None))
         return None
 
-    assert counts(_run(Faulty(real_backend(), rename_all), root, True, remove=True)) == (3, 3)
-    assert [code in (32, 5) for _level, code in tried] == [True] * 4, tried
+    assert counts(_run(Faulty(real_backend(), rename), root, True, remove=True)) == (3, 3)
+    assert tried == [(level, 32) for _moment, _name, level in moments]
     assert not root.exists()
 
 
@@ -3073,10 +3720,16 @@ def test_folders_are_pinned_while_they_are_walked(tmp_path: Path) -> None:
 def test_folders_held_with_the_right_to_delete_cannot_be_pinned(tmp_path: Path) -> None:
     """A folder another program holds with the right to delete it is refused as in use.
 
-    The walk's pinning open meets that program's access: the parent of the
-    target, in either phase, and a subfolder taken just as the walk is about
-    to open it (after the check has asked about its deletion). Nothing is
-    removed.
+    Whether or not that program shares its deletion (it shares everything
+    here), the walk's pinning open meets its access, and the folder is
+    refused in the words of the check's refusal of an entry so held
+    (findings RW-7 and PW6 of the final review). The parent of the target is
+    refused in either phase. A subfolder taken just as the check is about
+    to enter it (after the check has asked about its deletion) is refused in
+    the check, and nothing is removed; one taken between the phases, as the
+    removal is about to enter it, is refused in the removal, after the junk
+    beside it has gone (finding RW-6: the test claimed the second phase, and
+    staged neither case there). As the Rust crate's test of the same name.
     """
     root = tree(tmp_path / "p", ["a.temp"])
     with held_with_the_right_to_delete(root.parent):
@@ -3089,21 +3742,45 @@ def test_folders_held_with_the_right_to_delete_cannot_be_pinned(tmp_path: Path) 
                 str(root.parent),
             )
     assert (root / "a.temp").exists()
-    root = tree(tmp_path / "q", ["sub/", "sub/a.temp"])
-    taken: list[bool] = []
-    with ExitStack() as holders:
+    for nth, removed in [(1, False), (2, True)]:
+        root = tree(tmp_path / f"q{nth}", ["a.temp", "sub/", "sub/b.temp"])
+        taken: list[bool] = []
+        seen = 0
+        with ExitStack() as holders:
 
-        def take(op: str, name: str) -> OSError | None:
-            """Take sub with the right to delete it, just as the walk is about to open it."""
-            if op == "open_dir_at" and name == "sub" and not taken:
-                taken.append(True)
-                holders.enter_context(held_with_the_right_to_delete(root / "sub"))
-            return None
+            def take(
+                op: str,
+                name: str,
+                nth: int = nth,
+                root: Path = root,
+                taken: list[bool] = taken,
+                holders: ExitStack = holders,
+            ) -> OSError | None:
+                """Take sub with the right to delete it, as the walk is about to open it."""
+                nonlocal seen
+                if op == "open_dir_at" and name == "sub":
+                    seen += 1
+                    if seen == nth:
+                        taken.append(True)
+                        holders.enter_context(held_with_the_right_to_delete(root / "sub"))
+                return None
 
-        with pytest.raises(JunkCleanerIOError) as refused:
-            _run(Faulty(real_backend(), take), root, True, remove=True)
-    assert (refused.value.strerror, refused.value.filename) == (HELD_OPEN, str(root / "sub"))
-    assert (root / "sub" / "a.temp").exists()
+            with pytest.raises(JunkCleanerError) as stopped:
+                _run(Faulty(real_backend(), take), root, True, remove=True)
+        refusal: BaseException | None = stopped.value
+        if removed:
+            assert isinstance(refusal, IncompleteRemovalError), nth
+            assert counts(refusal.removed) == (0, 1), "the junk beside it went"
+            refusal = refusal.__cause__
+        assert isinstance(refusal, JunkCleanerIOError), nth
+        assert (refusal.errno, refusal.strerror, refusal.filename) == (
+            errno.EBUSY,
+            HELD_OPEN,
+            str(root / "sub"),
+        )
+        assert taken == [True], nth
+        assert (root / "a.temp").exists() is not removed, nth
+        assert (root / "sub" / "b.temp").exists(), nth
 
 
 @windows_only
@@ -3276,10 +3953,13 @@ def test_the_system_reports_its_failures(tmp_path: Path) -> None:
 def test_no_handle_leaks(tmp_path: Path) -> None:
     """Every path through the backend closes what it opened.
 
-    The process's handles are counted, removals that fail at every stage
-    (refused, failing in phase 1, stopping in phase 2, a subdirectory
-    failing after it was opened) and one that succeeds are run twenty times
-    over, and the handles are counted again: any leak would show.
+    Removals that fail at every stage (refused, failing in phase 1, stopping
+    in phase 2, a subdirectory failing after it was opened) and one that
+    succeeds are run twenty times over, through a binding whose every handle
+    is tracked from its opening to its closing (see :class:`Tracking`): any
+    leak would show, and nothing else that the process opens or closes
+    meanwhile is counted (finding TP5 of the final review: the count of the
+    whole process's handles moved on its own).
     """
 
     def denied() -> PermissionError:
@@ -3291,7 +3971,7 @@ def test_no_handle_leaks(tmp_path: Path) -> None:
         for index in range(count):
             root = tree(base / str(index), ["a.temp", "sub/", "sub/b.temp", "sub/deeper/"])
             (root / "sub" / "deeper" / "c.py").write_bytes(b"")
-            backend = real_backend()
+            backend = WindowsBackend(tracking.system)
             with pytest.raises(JunkCleanerError):
                 _run(backend, root, True, remove=True)
             with pytest.raises(JunkCleanerError):
@@ -3305,15 +3985,56 @@ def test_no_handle_leaks(tmp_path: Path) -> None:
                 _run(inject(backend, "unlink", "b.temp", 1, denied()), root, True, remove=True)
             assert counts(_run(backend, root, True, remove=True)) == (3, 1)
 
-    rounds(1, tmp_path / "warm-up")  # Whatever the interpreter opens once, it opens here.
-    # Handles that earlier tests left to the garbage collector (a process
-    # object kept alive by a traceback) are closed before counting, so that
-    # their closing is not counted.
-    gc.collect()
-    before = handle_count()
-    rounds(20, tmp_path / "counted")
-    gc.collect()
-    assert handle_count() == before
+    tracking = Tracking(fresh_system())
+    rounds(20, tmp_path)
+    assert tracking.opened > 20 * 6
+    assert tracking.live == set()
+
+
+class Tracking:
+    """The handles that a binding of the real system has opened and not yet closed.
+
+    Finding TP5 of the final review: the count of the process's handles
+    moves on its own (the thread pool, the loader), so it can fail a test
+    of correct code and hide a leak. Here ``NtOpenFile`` is wrapped, and
+    every handle it writes is recorded; ``CloseHandle`` (under both of its
+    names in the binding, ``_close_handle`` and ``close``) forgets the
+    handle it closes. What is left is what the binding opened and nothing
+    closed, whoever was to close it (the walk, the binding on an interrupt,
+    the waiter's thread for a call it was given).
+    """
+
+    def __init__(self, system: Any) -> None:
+        """Wrap the opening and the closing of handles of ``system`` (a fresh binding)."""
+        self.system = system
+        self.live: set[int] = set()
+        """The handles opened and not yet closed."""
+        self.opened = 0
+        """How many handles were opened in all."""
+        self._lock = threading.Lock()
+        opener = system._nt_open_file
+        closer = system._close_handle
+
+        def nt_open_file(*arguments: Any) -> Any:
+            """NtOpenFile, then the handle it wrote (at the address of its first argument)."""
+            status = opener(*arguments)
+            handle = ctypes.c_void_p.from_address(arguments[0]).value
+            if int(status) >= 0 and handle:
+                with self._lock:
+                    self.live.add(handle)
+                    self.opened += 1
+            return status
+
+        def close_handle(handle: Any) -> Any:
+            """CloseHandle, then the handle forgotten (a thread's, never recorded, too)."""
+            result = closer(handle)
+            with self._lock:
+                self.live.discard(int(handle))
+            return result
+
+        system._nt_open_file = nt_open_file
+        system._close_handle = close_handle
+        system.close = close_handle
 
 
 #: The functions of the binding that call the system: each is wrapped in a
@@ -3361,10 +4082,12 @@ def test_no_interrupt_as_a_system_call_returns_leaks_a_handle(tmp_path: Path) ->
     The reviewer's interrupt, staged at every such instant in turn: right
     after NtOpenFile has opened a handle (which the binding closes, as
     nothing else could), after the conversion of a path to its NT form
-    (whose buffer is freed), after every query, disposition and close. The
-    process's handles are counted before and after each run.
+    (whose buffer is freed), after every query, disposition and close.
+    Every handle that NtOpenFile opens is tracked until it is closed (see
+    :class:`Tracking`), and none may be left after a run.
     """
-    system = fresh_system()
+    tracking = Tracking(fresh_system())
+    system = tracking.system
     for name in SYSTEM_FUNCTIONS:
         setattr(system, name, system_call_of(getattr(system, name)))
     rounds = itertools.count()
@@ -3380,11 +4103,8 @@ def test_no_interrupt_as_a_system_call_returns_leaks_a_handle(tmp_path: Path) ->
     assert counter.seen > 100
     for at in range(1, counter.seen + 1):
         run = removal()
-        gc.collect()
-        before = handle_count()
         profiled(Interrupter(at, system_call_returns), run)
-        gc.collect()
-        assert handle_count() == before, f"a handle was left open by an interrupt at {at}"
+        assert tracking.live == set(), f"a handle was left open by an interrupt at {at}"
 
 
 def interrupted(run: Callable[[], object], delay: float) -> str:
@@ -3439,25 +4159,26 @@ def test_no_interrupt_at_a_random_instant_leaks_a_handle(tmp_path: Path) -> None
                 (root / f"d{folder}" / f"f{file}.temp").write_bytes(b"")
         return root
 
+    tracking = Tracking(fresh_system())
+    backend = WindowsBackend(tracking.system)
     timing = build(-1)
     start = time.perf_counter()
-    remove_empty_dir(timing, recursive=True)
+    _run(backend, timing, True, remove=True)
     span = time.perf_counter() - start
     chooser = random.Random(20_261_201)  # noqa: S311 - instants, not secrets
     outcomes: list[str] = []
-    leaks: list[tuple[int, int]] = []
+    leaks: list[tuple[int, set[int]]] = []
     for index in range(40):
         root = build(index)
-        gc.collect()
-        before = handle_count()
         outcomes.append(
             interrupted(
-                functools.partial(remove_empty_dir, root, recursive=True), chooser.uniform(0, span)
+                functools.partial(_run, backend, root, True, remove=True),
+                chooser.uniform(0, span),
             )
         )
-        gc.collect()
-        if handle_count() != before:
-            leaks.append((index, handle_count() - before))
+        if tracking.live:
+            leaks.append((index, set(tracking.live)))
+            tracking.live.clear()
     assert leaks == []
     assert outcomes.count("interrupted") >= 20, outcomes
 
@@ -3678,8 +4399,9 @@ def oplocked(path: Path, share: int, *, closes_on_break: bool = False) -> Iterat
         handle = kernel32.CreateFileW(str(path), 0x8000_0000, share, None, 3, 0x4000_0000, None)
         assert handle not in (None, ctypes.c_void_p(-1).value), ctypes.get_last_error()
         event = kernel32.CreateEventW(None, 1, 0, None)
-        # OVERLAPPED, on 64 bits: Internal, InternalHigh, Offset and OffsetHigh, hEvent.
-        overlapped = (ctypes.c_void_p * 4)(None, None, None, event)
+        # OVERLAPPED, laid out as on 32 and on 64 bits (finding PW8 of the
+        # final review: built as four pointers, its 64-bit layout alone).
+        overlapped = Overlapped(hEvent=event)
         closing = threading.Lock()
         closed: list[bool] = []
         done = threading.Event()
@@ -3768,6 +4490,571 @@ def test_oplocks_never_stall_a_removal(
             for result in results
         ), results
         assert (root / "a.temp").exists()
+
+
+#: ``FSCTL_REQUEST_OPLOCK`` of ``winioctl.h``: the request of an oplock of any level.
+FSCTL_REQUEST_OPLOCK = 0x0009_0240
+#: The levels of an oplock: ``OPLOCK_LEVEL_CACHE_READ``, ``_HANDLE`` and ``_WRITE``.
+OPLOCK_READ, OPLOCK_HANDLE, OPLOCK_WRITE = 1, 2, 4
+#: ``GENERIC_READ``: the access of a program that reads a file's data.
+GENERIC_READ = 0x8000_0000
+#: The access of a program that lists a folder: ``FILE_LIST_DIRECTORY`` and
+#: ``FILE_READ_ATTRIBUTES``.
+LISTING = 0x0000_0001 | 0x0000_0080
+#: ``DELETE``.
+DELETE = 0x0001_0000
+#: How long a removal that meets an oplock may take, at most, in these tests:
+#: generously more than the tenth of a second it waits and the retries of its
+#: opens, and far less than a holder that never lets go would hold it (the
+#: Rust crate's ``BOUND``).
+BOUND = 5.0
+
+
+class Overlapped(ctypes.Structure):
+    """``OVERLAPPED`` of ``minwinbase.h``, laid out by ctypes as on 32 and on 64 bits.
+
+    Finding PW8 of the final review: the test built it as four pointers,
+    its 64-bit layout alone; on 32 bits the event landed in ``OffsetHigh``,
+    and the system read ``hEvent`` beyond the array.
+    """
+
+    _fields_ = (
+        ("Internal", ctypes.c_void_p),
+        ("InternalHigh", ctypes.c_void_p),
+        ("Offset", ctypes.c_uint32),
+        ("OffsetHigh", ctypes.c_uint32),
+        ("hEvent", ctypes.c_void_p),
+    )
+
+
+class OplockRequest(ctypes.Structure):
+    """``REQUEST_OPLOCK_INPUT_BUFFER``: the level asked for, and the flag of a request."""
+
+    _fields_ = (
+        ("StructureVersion", ctypes.c_uint16),
+        ("StructureLength", ctypes.c_uint16),
+        ("RequestedOplockLevel", ctypes.c_uint32),
+        ("Flags", ctypes.c_uint32),
+    )
+
+
+class OplockAnswer(ctypes.Structure):
+    """``REQUEST_OPLOCK_OUTPUT_BUFFER``, which the system writes when the request completes."""
+
+    _fields_ = (
+        ("StructureVersion", ctypes.c_uint16),
+        ("StructureLength", ctypes.c_uint16),
+        ("OriginalOplockLevel", ctypes.c_uint32),
+        ("NewOplockLevel", ctypes.c_uint32),
+        ("Flags", ctypes.c_uint32),
+        ("AccessMode", ctypes.c_uint32),
+        ("ShareMode", ctypes.c_uint16),
+    )
+
+
+#: The memory of every oplock request the tests make, kept for as long as
+#: the process lives: the system writes into it when the request completes,
+#: whenever that is (the break, or the closing of the handle), as the Rust
+#: crate's tests leak theirs.
+REQUESTS: list[tuple[Overlapped, OplockRequest, OplockAnswer]] = []
+
+
+def test_the_structures_of_oplock_requests_are_laid_out_as_the_system_reads_them() -> None:
+    """``OVERLAPPED`` and the buffers of a request have the sizes and offsets of the SDK.
+
+    On 64 bits ``OVERLAPPED`` takes 32 bytes, ``hEvent`` at 24; on 32 bits
+    20 bytes, ``hEvent`` at 16 (finding PW8 of the final review). The input
+    buffer takes 12 bytes, the output buffer 24 (22, padded).
+    """
+    wide = ctypes.sizeof(ctypes.c_void_p) == 8
+    assert ctypes.sizeof(Overlapped) == (32 if wide else 20)
+    assert Overlapped.hEvent.offset == (24 if wide else 16)
+    assert ctypes.sizeof(OplockRequest) == 12
+    assert ctypes.sizeof(OplockAnswer) == 24
+
+
+class Kernel:
+    """The functions of kernel32 that the tests of the real system call, with their signatures."""
+
+    create_file: Any
+    """``CreateFileW``."""
+    create_event: Any
+    """``CreateEventW``."""
+    control: Any
+    """``DeviceIoControl``."""
+    wait: Any
+    """``WaitForSingleObject``."""
+    close: Any
+    """``CloseHandle``."""
+
+    def __init__(self) -> None:
+        """Bind them, on a private instance of the DLL (on Windows alone)."""
+        # A test of sys.platform that mypy follows, so that it checks the
+        # bindings, which exist on Windows alone, as Windows only.
+        if sys.platform == "win32":
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            pointer, u32 = ctypes.c_void_p, ctypes.c_uint32
+            self.create_file = kernel32.CreateFileW
+            self.create_file.restype = pointer
+            self.create_file.argtypes = (ctypes.c_wchar_p, u32, u32, pointer, u32, u32, pointer)
+            self.create_event = kernel32.CreateEventW
+            self.create_event.restype = pointer
+            self.create_event.argtypes = (pointer, ctypes.c_int, ctypes.c_int, pointer)
+            self.control = kernel32.DeviceIoControl
+            self.control.argtypes = (pointer, u32, pointer, u32, pointer, u32, pointer, pointer)
+            self.control.restype = ctypes.c_int
+            self.wait = kernel32.WaitForSingleObject
+            self.wait.argtypes = (pointer, u32)
+            self.wait.restype = u32
+            self.close = kernel32.CloseHandle
+            self.close.argtypes = (pointer,)
+            self.close.restype = ctypes.c_int
+
+        else:
+            pytest.skip("needs the Windows system itself")
+
+    @staticmethod
+    def last_error() -> int:
+        """The last error of the calling thread, as kernel32's functions here keep it."""
+        if sys.platform == "win32":
+            return ctypes.get_last_error()
+        pytest.skip("needs the Windows system itself")
+
+    def open(self, path: str, access: int, share: int = 7, flags: int = 0) -> int:
+        """``CreateFileW`` of an existing ``path`` (``OPEN_EXISTING``); fails the test if refused.
+
+        ``FILE_FLAG_BACKUP_SEMANTICS`` is always added, so that a folder can
+        be opened too.
+        """
+        handle = self.create_file(path, access, share, None, 3, flags | 0x0200_0000, None)
+        assert handle not in (None, ctypes.c_void_p(-1).value), self.last_error()
+        return int(handle)
+
+
+@contextmanager
+def oplock_held(
+    path: Path, access: int, level: int, *, steps_aside: bool = False
+) -> Iterator[threading.Event]:
+    """Hold ``path`` for the block as a program that takes an oplock of ``level`` would.
+
+    Opened with ``access``, sharing everything, for overlapped I/O, and an
+    oplock of ``level`` requested on it, which must be granted (the request
+    stays pending until the oplock breaks or the handle closes). The break
+    is never acknowledged; with ``steps_aside`` a thread closes the handle
+    as soon as the break comes, as a holder that lets go does. Yields an
+    event set once the break has come.
+    """
+    kernel = Kernel()
+    handle = kernel.open(str(path), access, 7, 0x4000_0000)
+    event = kernel.create_event(None, 1, 0, None)
+    overlapped = Overlapped(hEvent=event)
+    request = OplockRequest(1, ctypes.sizeof(OplockRequest), level, 1)
+    answer = OplockAnswer()
+    REQUESTS.append((overlapped, request, answer))
+    closing = threading.Lock()
+    closed: list[bool] = []
+    broken = threading.Event()
+    done = threading.Event()
+
+    def close_once() -> None:
+        """Close the holder's handle, once, whichever thread comes first."""
+        with closing:
+            if not closed:
+                closed.append(True)
+                kernel.close(handle)
+
+    def watch() -> None:
+        """Note the break as soon as it comes (the event is set), and step aside if asked."""
+        while not done.is_set():
+            if kernel.wait(event, 10) == 0:  # WAIT_OBJECT_0
+                broken.set()
+                if steps_aside:
+                    close_once()
+                return
+
+    watcher = threading.Thread(target=watch)
+    try:
+        granted = kernel.control(
+            handle,
+            FSCTL_REQUEST_OPLOCK,
+            ctypes.addressof(request),
+            ctypes.sizeof(request),
+            ctypes.addressof(answer),
+            ctypes.sizeof(answer),
+            None,
+            ctypes.addressof(overlapped),
+        )
+        # ERROR_IO_PENDING: the oplock is granted, until it is broken.
+        assert not granted
+        assert kernel.last_error() == 997
+        watcher.start()
+        yield broken
+    finally:
+        done.set()
+        if watcher.is_alive():
+            watcher.join()
+        close_once()
+        # The request completes as the handle closes, and sets the event,
+        # which is closed only then.
+        kernel.wait(event, 1000)
+        kernel.close(event)
+
+
+def bounded(run: Callable[[], object]) -> tuple[object, float]:
+    """Run ``run`` on a thread of its own; what it returned or raised, and how long it took.
+
+    Fails the test if it has not ended within :data:`BOUND` (the thread is
+    left to end once the holder lets go).
+    """
+    outcome: list[object] = []
+
+    def worker() -> None:
+        """Run, keeping whatever comes of it."""
+        started = time.monotonic()
+        try:
+            result: object = run()
+        except JunkCleanerError as error:
+            result = error
+        outcome.append((result, time.monotonic() - started))
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    thread.join(BOUND)
+    assert outcome, f"stalled: still running after {BOUND} s"
+    return outcome[0]  # type: ignore[return-value]
+
+
+def waited_on(result: object, path: Path, removed: tuple[int, int]) -> bool:
+    """Whether ``result`` is the refusal of ``path`` as held by an oplock not let go of.
+
+    In the check (nothing removed) or in the removal (``removed`` already
+    gone), in the words of the Rust crate's ``WAITED``.
+    """
+    refusal: object = result
+    if isinstance(result, IncompleteRemovalError):
+        if counts(result.removed) != removed:
+            return False
+        refusal = result.__cause__
+    elif removed != (0, 0):
+        return False
+    return (
+        isinstance(refusal, JunkCleanerIOError)
+        and refusal.errno == errno.EBUSY
+        and refusal.strerror == WAITED
+        and refusal.filename == str(path)
+    )
+
+
+@windows_only
+@pytest.mark.parametrize(
+    ("level", "access"),
+    [
+        (OPLOCK_READ | OPLOCK_HANDLE, GENERIC_READ),
+        (OPLOCK_READ | OPLOCK_WRITE | OPLOCK_HANDLE, GENERIC_READ),
+        (OPLOCK_READ | OPLOCK_HANDLE, 0x0000_0080),
+    ],
+)
+def test_oplocks_of_every_level_never_stall_a_removal(
+    tmp_path: Path, level: int, access: int
+) -> None:
+    """An oplock that its holder never lets go of on a junk file never stalls a check or a removal.
+
+    Findings RW-1 and PW1 of the final review: a reader's read-handle lock,
+    or a writer's write-caching one, made the deletion (and the check's
+    mark) wait for the break to be acknowledged, which a local break never
+    times out. The wait is cancelled after about a tenth of a second, and
+    the file is refused as held by another program that did not let go.
+    Held at the check, it is a predicted refusal, and nothing is removed;
+    taken between the phases, the removal stops at it, after the junk
+    before it. The holder needs nothing but the right to read the file's
+    attributes. Every outcome comes within :data:`BOUND`. As the Rust
+    crate's ``oplocks_never_stall_a_removal``.
+    """
+    root = tree(tmp_path / "held", ["a.temp", "x.temp"])
+    with oplock_held(root / "x.temp", access, level):
+        for run in (check_removable, remove_empty_dir):
+            result, took = bounded(functools.partial(run, root))
+            assert waited_on(result, root / "x.temp", (0, 0)), (run, result, took)
+    assert (root / "a.temp").exists(), "nothing removed"
+
+    root = tree(tmp_path / "taken", ["a.temp", "x.temp"])
+    with ExitStack() as holders:
+
+        def take(op: str, name: str) -> OSError | None:
+            """Take the oplock as the first file goes."""
+            if op == "unlink" and name == "a.temp":
+                holders.enter_context(oplock_held(root / "x.temp", access, level))
+            return None
+
+        result, took = bounded(
+            functools.partial(_run, Faulty(real_backend(), take), root, False, remove=True)
+        )
+        assert waited_on(result, root / "x.temp", (0, 1)), (result, took)
+    assert (root / "x.temp").exists()
+
+
+@windows_only
+def test_oplocks_let_go_of_promptly_never_stop_a_removal(tmp_path: Path) -> None:
+    """A holder that lets go of its oplock as soon as it is told of the break never stops a removal.
+
+    As the search indexer, or a client of a network share, does: the break
+    is acknowledged (the handle closed) before the wait is cancelled, and
+    the file goes. As the Rust crate's test of the same name.
+    """
+    root = tree(tmp_path, ["a.temp", "x.temp"])
+    with oplock_held(
+        root / "x.temp", GENERIC_READ, OPLOCK_READ | OPLOCK_HANDLE, steps_aside=True
+    ) as broken:
+        result, _took = bounded(functools.partial(remove_empty_dir, root))
+        assert broken.is_set(), "the removal broke the oplock"
+    assert isinstance(result, RemoveOutcome), result
+    assert counts(result) == (1, 2)
+    assert not root.exists()
+
+
+@windows_only
+def test_oplocked_folders_never_stall_a_removal(tmp_path: Path) -> None:
+    """A folder held with an oplock never stalls the walk: refused as waited on, or as in use.
+
+    Findings PW1 and PW2 of the final review, for folders. A lister of a
+    junk folder that holds a read-handle oplock on it, never let go of, is a
+    predicted refusal (the check's mark of the folder must break it). A
+    holder with the right to delete the parent of the target, or a folder of
+    the tree taken between the phases, and a read-handle oplock on it, never
+    stalls the walk's open that holds the folder (which completes at once
+    on the oplock, and meets the holder's access): the folder is refused as
+    held open, within :data:`BOUND`. As the Rust crate's test of the same
+    name.
+    """
+    level = OPLOCK_READ | OPLOCK_HANDLE
+    root = tree(tmp_path / "sub", ["a.temp", "sub/", "sub/b.temp"])
+    with oplock_held(root / "sub", LISTING, level):
+        result, _took = bounded(functools.partial(remove_empty_dir, root, recursive=True))
+        assert waited_on(result, root / "sub", (0, 0)), result
+    assert (root / "a.temp").exists()
+
+    parent = tmp_path / "parent"
+    root = tree(parent, ["a.temp"])
+    with oplock_held(parent, LISTING | DELETE, level):
+        for run in (check_removable, remove_empty_dir):
+            result, _took = bounded(functools.partial(run, root))
+            assert isinstance(result, JunkCleanerIOError), result
+            assert (result.errno, result.strerror, result.filename) == (
+                errno.EBUSY,
+                HELD_OPEN,
+                str(parent),
+            )
+    assert (root / "a.temp").exists()
+
+    root = tree(tmp_path / "taken", ["a.temp", "sub/", "sub/b.temp"])
+    with ExitStack() as holders:
+
+        def take(op: str, name: str) -> OSError | None:
+            """Take sub as the first file goes."""
+            if op == "unlink" and name == "a.temp":
+                holders.enter_context(oplock_held(root / "sub", LISTING | DELETE, level))
+            return None
+
+        result, _took = bounded(
+            functools.partial(_run, Faulty(real_backend(), take), root, True, remove=True)
+        )
+    assert isinstance(result, IncompleteRemovalError), result
+    assert counts(result.removed) == (0, 1)
+    cause = result.__cause__
+    assert isinstance(cause, JunkCleanerIOError)
+    assert (cause.strerror, cause.filename) == (HELD_OPEN, str(root / "sub"))
+    assert (root / "sub" / "b.temp").exists()
+
+
+@windows_only
+def test_interrupts_reach_a_removal_that_waits_on_a_real_oplock(tmp_path: Path) -> None:
+    """Ctrl+C reaches a removal whose deletion waits on another program's oplock, at once.
+
+    Findings RW-1 and PW1 of the final review: the walk's thread was inside
+    ``NtSetInformationFile``, which waited for the break to be acknowledged,
+    and Ctrl+C could not be delivered. With limits that never end the wait,
+    an interrupt sent to the walk's thread (as the console's Ctrl+C handler
+    sends one) is raised within a fraction of a second, once the real
+    ``CancelSynchronousIo`` has ended the call, and no handle is left open.
+    """
+    root = tree(tmp_path, ["x.temp"])
+    tracking = Tracking(fresh_system())
+    backend = WindowsBackend(tracking.system, limits=PATIENT)
+    with oplock_held(root / "x.temp", GENERIC_READ, OPLOCK_READ | OPLOCK_HANDLE) as broken:
+        timer = threading.Timer(0.5, _thread.interrupt_main)
+        started = time.monotonic()
+        timer.start()
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                _run(backend, root, False, remove=False)
+        finally:
+            timer.cancel()
+        took = time.monotonic() - started
+        assert broken.is_set(), "the check's mark broke the oplock"
+    assert took < 2, took
+    assert tracking.live == set()
+    assert (root / "x.temp").exists()
+
+
+#: The program that the test of loaded images runs: it loads the DLL whose
+#: path it is given, says so, and keeps it loaded until it is ended.
+IMAGE_HOLDER = (
+    "import ctypes, sys, time\n"
+    "ctypes.WinDLL(sys.argv[1])\n"
+    "print('loaded', flush=True)\n"
+    "time.sleep(120)\n"
+)
+
+
+@windows_only
+def test_images_loaded_by_programs_are_refused_beforehand(tmp_path: Path) -> None:
+    """A junk file that a running program has loaded is refused by the check: nothing goes.
+
+    Finding RW-3 of the final review: a DLL that an installer extracted into
+    a folder of temporary files, and loaded, cannot be deleted while it is
+    loaded; no open tells, but the check's mark for deletion meets that
+    refusal (``STATUS_CANNOT_DELETE``), and predicts it, in the words of the
+    Rust crate (``LOADED``). The program here is another Python, which
+    loads a copy of a DLL of the system named like junk. Once it has ended,
+    the tree goes.
+    """
+    root = tree(tmp_path, ["a.temp"])
+    image = root / "x.temp"
+    system32 = Path(os.environ.get("SYSTEMROOT", "C:\\Windows")) / "System32"
+    image.write_bytes((system32 / "version.dll").read_bytes())
+    holder = subprocess.Popen(  # noqa: S603 - this interpreter, a fixed program, a path of the test
+        [sys.executable, "-c", IMAGE_HOLDER, str(image)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "loaded"
+        for run in (check_removable, remove_empty_dir):
+            with pytest.raises(JunkCleanerIOError) as refused:
+                run(root)
+            assert (refused.value.errno, refused.value.strerror, refused.value.filename) == (
+                errno.ETXTBSY,
+                LOADED,
+                str(image),
+            )
+        assert (root / "a.temp").exists(), "nothing removed"
+        assert image.exists()
+    finally:
+        holder.kill()
+        holder.wait()
+        if holder.stdout is not None:
+            holder.stdout.close()
+    assert counts(remove_empty_dir(root)) == (1, 2)
+
+
+@windows_only
+def test_entries_being_deleted_are_refused_beforehand(tmp_path: Path) -> None:
+    """A junk file that another program has marked for deletion, and still holds, is refused.
+
+    Finding TP2 of the final review, on the real system: the file stays in
+    its folder until that program closes it (a deletion on close, as on
+    FAT), so the folder cannot go; the check refuses it in the words of the
+    Rust crate (``BEING_DELETED``), and nothing is removed. Once the handle
+    closes, the tree goes. As the Rust crate's test of the same name.
+    """
+    root = tree(tmp_path, ["a.temp", "p.temp"])
+    kernel = Kernel()
+    kept = kernel.open(str(root / "p.temp"), 0x0000_0080)
+    try:
+        # FILE_FLAG_DELETE_ON_CLOSE, closed at once: marked, kept by `kept`.
+        kernel.close(kernel.open(str(root / "p.temp"), DELETE | 0x0000_0080, 7, 0x0400_0000))
+        for run in (check_removable, remove_empty_dir):
+            with pytest.raises(JunkCleanerIOError) as refused:
+                run(root)
+            assert (refused.value.errno, refused.value.strerror, refused.value.filename) == (
+                errno.EBUSY,
+                BEING_DELETED,
+                str(root / "p.temp"),
+            )
+        assert (root / "a.temp").exists(), "nothing removed"
+    finally:
+        kernel.close(kept)
+    assert counts(remove_empty_dir(root)) == (1, 1)
+
+
+@windows_only
+def test_targets_in_the_nt_form_are_taken_exactly(tmp_path: Path) -> None:
+    """A target in the form of the NT namespace (``\\??\\C:\\...``) is taken exactly.
+
+    As the verbatim form is: a trailing dot of its name included, never read
+    as a path on the current drive (findings RW-4, WALK-10 and TP10 of the
+    final review: the Rust crate refused it). As the Rust crate's test of
+    the same name.
+    """
+    base = os.path.realpath(tmp_path)
+    for name in ("album", "album."):
+        os.mkdir(verbatim(base + "\\" + name))
+        with open(verbatim(base + "\\" + name + "\\x.temp"), "wb"):
+            pass
+    nt = "\\??\\" + base
+    assert counts(remove_empty_dir(nt + "\\album.")) == (1, 1)
+    assert os.path.isdir(verbatim(base + "\\album")), "its sibling stays"
+    assert counts(check_removable(nt + "\\album")) == (1, 1)
+    assert counts(remove_empty_dir(nt + "\\album")) == (1, 1)
+    assert not os.path.exists(verbatim(base + "\\album"))
+
+
+@windows_only
+def test_companions_of_names_that_are_not_valid_utf16(tmp_path: Path) -> None:
+    """A companion whose accompanied name holds an unpaired surrogate is looked for under it.
+
+    Findings WALK-1 and TP1 of the final review: the Rust crate looked under
+    the empty name, and so took the companion for junk alone even beside its
+    file. NTFS allows such names. Alone, the companion is junk, and a tree
+    holding it goes whole; beside its junk file, both go. As the Rust
+    crate's test of the same name.
+    """
+    companion = "._\ud800x.jpg"
+    assert classify_name(companion).is_junk
+    root = tree(tmp_path / "1", ["a.temp"])
+    (root / companion).write_bytes(b"metadata")
+    assert counts(check_removable(root)) == (1, 2)
+    assert counts(remove_empty_dir(root)) == (1, 2)
+    assert not root.exists()
+
+    root = tree(tmp_path / "2", ["a.temp"])
+    (root / "._\ud800x.temp").write_bytes(b"metadata")
+    (root / "\ud800x.temp").write_bytes(b"junk")
+    assert counts(remove_empty_dir(root)) == (1, 3)
+
+
+@windows_only
+def test_files_that_would_linger_over_smb_are_refused(tmp_path: Path) -> None:
+    """Over a network share, a junk file that another program reads is refused by the check.
+
+    Finding RW-2 of the final review, through the computer's own share
+    (``\\\\localhost\\C$``), where the redirector refuses the POSIX deletion
+    and a file is deleted only once every handle to it has closed: a junk
+    file that another program reads, sharing its deletion, would stay,
+    marked, and its folder could not go; the check refuses it in the words
+    of the Rust crate (``LINGERING``), and nothing is removed. Once that
+    program closes it, the tree goes through the share. As the Rust crate's
+    test of the same name.
+    """
+    require_smb(tmp_path)
+    root = tree(tmp_path, ["a.temp", "sub/", "sub/x.temp"])
+    shared = smb_path(root)
+    kernel = Kernel()
+    reader = kernel.open(str(root / "sub" / "x.temp"), GENERIC_READ)
+    try:
+        with pytest.raises(JunkCleanerIOError) as refused:
+            remove_empty_dir(shared, recursive=True)
+        assert (refused.value.errno, refused.value.strerror, refused.value.filename) == (
+            errno.EBUSY,
+            LINGERING,
+            os.path.join(shared, "sub", "x.temp"),
+        )
+        assert (root / "a.temp").exists(), "nothing removed"
+    finally:
+        kernel.close(reader)
+    assert counts(remove_empty_dir(shared, recursive=True)) == (2, 2)
+    assert not root.exists()
 
 
 def smb_path(path: Path) -> str:

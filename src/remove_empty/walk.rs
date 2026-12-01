@@ -44,9 +44,13 @@
 //!    streams (Windows). The refusals that can be predicted are predicted
 //!    here too: directories this process may not modify, flags, sticky
 //!    directories, access control lists, and (Windows) entries that another
-//!    program holds open without sharing their deletion. If anything is
-//!    refused, the error names the first offending entry and nothing has
-//!    been removed.
+//!    program holds open in a way the removal cannot share, holds with an
+//!    opportunistic lock that it does not let go of, or has loaded as a
+//!    running image, entries that would linger on a volume without POSIX
+//!    deletion, entries that another program is deleting, write-protected
+//!    media and read-only shares (see [`Backend::check_deletable`]). If
+//!    anything is refused, the error names the first offending entry and
+//!    nothing has been removed.
 //! 2. **Remove.** The tree is walked again, and every entry is checked
 //!    again at the moment it is removed: only junk is unlinked, and
 //!    directories are removed with `rmdir`, which refuses a directory that
@@ -80,7 +84,9 @@
 //!   has the walk look at the whole chain, from the parent of the target
 //!   down to the directory concerned, before an entry is deleted, before a
 //!   directory is listed again (after a refused `rmdir`, or before its
-//!   describers) and before a directory is removed: what holds each name
+//!   describers) and before a directory is removed: the parent must still
+//!   be the directory found at the path that the system read back from it
+//!   when it was opened (see `located`), and below it what holds each name
 //!   must be a directory with the identity that the directory's own handle
 //!   reported when it was opened. Anything else stops the removal with
 //!   [`MOVED`]: a directory gone from its place, or something else under
@@ -89,20 +95,31 @@
 //!   it, or took it away, and it is done with, as one that `rmdir` finds
 //!   gone.
 //!
+//! The parent is looked at by its whole path, not by its name in the folder
+//! above it, because the path is what the decision that the target lies
+//! outside every unsafe folder was taken on (see `located`): the parent, or
+//! any folder above it, moved during the removal (into a Trash, say) makes
+//! that path name another directory, or none, and the removal stops before
+//! it empties anything where the tree then lies (findings WALK-5 and TP9 of
+//! the final review of the Windows engines: the parent was never looked
+//! at, and a tree moved into a Trash with its parent was emptied there).
+//! What one look cannot see is a folder above moved away and something put
+//! in its place that leads, through a link, to the same parent.
+//!
 //! The whole chain is looked at, not the last directory alone, because a
 //! folder moved out of the tree before the walk entered one of its
 //! subfolders would otherwise have that subfolder emptied where it now lies
 //! (the gap that the Python package's model of the system found; its walk
 //! asks the same questions at the same moments). The cost is one look by
-//! name per level of the chain for each deletion, relisting and removal: a
-//! deletion at depth `d` below the target costs `d + 1` looks, half a
-//! million for fifty thousand files ten levels deep, and on a network share
-//! each look is a round trip. It is paid because no single look can stand
-//! for the chain: each level can be moved on its own, and only a look by
-//! name, in the directory above, can tell that a level has left its place
-//! (its own handle reports the same identity wherever it is). Pinning makes
-//! the move itself impossible, which is cheaper and stronger, where the
-//! system offers it.
+//! name per level of the chain for each deletion, relisting and removal,
+//! and one look by path at the parent: a deletion at depth `d` below the
+//! target costs `d + 2` looks, more than half a million for fifty thousand
+//! files ten levels deep, and on a network share each look is a round trip.
+//! It is paid because no single look can stand for the chain: each level
+//! can be moved on its own, and only a look by name, in the directory
+//! above, can tell that a level has left its place (its own handle reports
+//! the same identity wherever it is). Pinning makes the move itself
+//! impossible, which is cheaper and stronger, where the system offers it.
 //!
 //! Every backend gives up a directory's own handle just before the
 //! directory is removed (the one code path, tested on every platform), and,
@@ -136,10 +153,21 @@
 //! - just before a companion is unlinked, its `NAME` is looked for again;
 //!   if it is there and is not junk (it arrived after the check), the
 //!   companion stays and the removal stops
-//!   ([`NonJunkReason::Accompanies`]);
-//! - before the first describer is removed, the directory is listed again,
+//!   ([`NonJunkReason::Accompanies`]). The file found is judged by the name
+//!   the folder stores, never by the spelling that the companion implies: a
+//!   case-insensitive volume finds `THUMBS.DB` for `._Thumbs.db`, which the
+//!   rules do not call junk, so a file found under another spelling keeps
+//!   the companion too (finding WALK-6 of the final review). The name of
+//!   `NAME` is taken from the companion's own name as the system stores it
+//!   (UTF-16 units on Windows), never through text, which a name holding an
+//!   unpaired surrogate is not (findings WALK-1 and TP1);
+//! - before **each** describer is removed, the directory is listed again,
 //!   and anything that arrived meanwhile is dealt with first, so a
-//!   describer goes only when nothing it could describe is left.
+//!   describer goes only when nothing it could describe is left, however
+//!   long the describers before it took to go (a describer folder such as
+//!   `.AppleDouble` may hold thousands of files; finding WALK-2 of the final
+//!   review: the look came before the first describer only). The cost is
+//!   one listing per describer, a handful per folder at most.
 //!
 //! What remains is the instant between the last look and the removal
 //! itself, which no program can close on a live file system.
@@ -167,12 +195,14 @@ use std::iter;
 use std::path::{Component, Path, PathBuf};
 
 use super::RemoveOutcome;
-use super::backend::{Backend, MOVED, Meta, differ, removal_blocker, same};
+use super::backend::{
+    Backend, DENIED, Identity, MOVED, Meta, differ, refusal, removal_blocker, same,
+};
 use crate::data::{self, Rule};
 use crate::error::{JetsamError, NonJunkReason, Result};
 use crate::is_junk::{
-    FileKind, NameVerdict, classify_bytes, classify_directory_bytes, companion_target,
-    disposable_by_name, lstat_error, name_from_bytes,
+    FileKind, NameVerdict, accompanied_name, classify_bytes, classify_directory_bytes,
+    disposable_by_name, lstat_error,
 };
 
 /// The group of an entry in the order of the removal: ordinary entries
@@ -276,8 +306,8 @@ fn split(path: &Path) -> Option<Target> {
 
 /// The path given, as Windows itself reads it: made absolute and
 /// normalised by `GetFullPathNameW` (which `std::path::absolute` calls on
-/// Windows), unless it is verbatim (`\\?\`), which Windows takes exactly and
-/// which is returned as given.
+/// Windows), unless it is taken exactly (see [`exact`]), when it is
+/// returned as given.
 ///
 /// Every Win32 program reads `C:\x\album.` as `C:\x\album`: the normalisation
 /// strips a single trailing dot from every component, and trailing dots and
@@ -291,7 +321,28 @@ fn split(path: &Path) -> Option<Target> {
 /// own tools.
 #[cfg(windows)]
 fn as_windows_reads(path: &Path) -> io::Result<Cow<'_, Path>> {
-    std::path::absolute(path).map(Cow::Owned)
+    if exact(path.as_os_str().as_encoded_bytes()) {
+        Ok(Cow::Borrowed(path))
+    } else {
+        std::path::absolute(path).map(Cow::Owned)
+    }
+}
+
+/// Whether Windows takes the path whose encoded bytes are `path` exactly,
+/// name for name: the verbatim form (`\\?\`) and the form of the NT object
+/// namespace (`\??\`), which `CreateFileW` and `NtOpenFile` both take as it
+/// is (the standard library's own handling of long paths treats both as
+/// verbatim), and which the Python package takes exactly too.
+///
+/// `std::path::absolute` knows only the first: given `\??\C:\x\album`, it
+/// asked `GetFullPathNameW`, which made `C:\??\C:\x\album` of it, a path on
+/// the current drive that names nothing, and the removal failed naming a
+/// path the user never gave (findings RW-4, WALK-10 and TP10 of the final
+/// review of the Windows engines). Compiled everywhere, so that it is
+/// tested everywhere.
+#[cfg(any(windows, test))]
+fn exact(path: &[u8]) -> bool {
+    path.starts_with(br"\\?\") || path.starts_with(br"\??\")
 }
 
 /// Elsewhere a path names what its bytes say: nothing is normalised.
@@ -354,33 +405,27 @@ fn crosses(parent: &Meta, child: &Meta) -> bool {
     differ(parent.device, child.device) || differ(parent.mount, child.mount)
 }
 
-/// The reason of a predicted refusal that the system's denial of the
-/// deletion foretells (the same words as the Python package's).
-const DENIED: &str = "the system denies its deletion (an access control list, for example)";
-
-/// The reason of a predicted refusal that another program's handle without
-/// shared deletion foretells: Windows refuses every deletion of an object
-/// while such a handle is open, and a console holds its current folder so
-/// (the same words as the Python package's).
-const IN_USE: &str = "another program holds it open without sharing its deletion (a console's current folder, for example)";
-
 /// Turns the answer of [`Backend::check_deletable`] about the entry shown as
-/// `path` into the error of a predicted refusal, each with its own reason.
-/// Only a refusal counts: a system that cannot answer the question is not
-/// taken to refuse.
+/// `path` into the error of a predicted refusal, with its own reason: the
+/// [`Refusal`](super::backend::Refusal) that the backend's error carries
+/// (Windows says why itself), or, for a plain denial of the system (the
+/// access control lists of macOS), [`DENIED`]. Only a refusal counts: a
+/// system that cannot answer the question is not taken to refuse.
 fn deletion_denied(path: &Path, answer: io::Result<()>) -> Result<()> {
-    // The kind of the refusal is kept: a denial is PermissionDenied, a
-    // handle without shared deletion ResourceBusy.
-    let kind = match answer {
-        Err(cause) => cause.kind(),
-        Ok(()) => return Ok(()),
+    let Err(cause) = answer else {
+        return Ok(());
     };
-    let reason = match kind {
-        io::ErrorKind::PermissionDenied => DENIED,
-        io::ErrorKind::ResourceBusy => IN_USE,
-        _ => return Ok(()),
-    };
-    Err(blocked_as(path.to_path_buf(), kind, reason))
+    if let Some(found) = refusal(&cause) {
+        return Err(blocked_as(path.to_path_buf(), found.kind, found.reason));
+    }
+    if cause.kind() == io::ErrorKind::PermissionDenied {
+        return Err(blocked_as(
+            path.to_path_buf(),
+            io::ErrorKind::PermissionDenied,
+            DENIED,
+        ));
+    }
+    Ok(())
 }
 
 /// The error for a directory that could not be opened (shown as `path`),
@@ -388,19 +433,22 @@ fn deletion_denied(path: &Path, answer: io::Result<()>) -> Result<()> {
 ///
 /// A backend that pins its folders (see [`Backend::pins_folders`]) opens
 /// each without sharing its deletion, so another program that holds the
-/// folder with the right to delete it (and a holder that shares no deletion
-/// with the walk) makes the open fail with [`io::ErrorKind::ResourceBusy`]:
-/// that is the refusal that another program's handle causes, with its own
-/// reason ([`IN_USE`]), as `check_deletable` predicts it for an entry, in
-/// either phase. Any other failure is reported as it came.
+/// folder with the right to delete it, or without sharing its reading,
+/// makes the open fail with a [`Refusal`](super::backend::Refusal) of
+/// `IN_USE`: the refusal that another program's
+/// handle causes, reported with its own reason, as `check_deletable`
+/// predicts it for an entry, in either phase. Any other failure is reported
+/// as it came: a busy device of Unix (`EBUSY`, which a FUSE file system may
+/// return) is no program's handle, and says what it is (finding WALK-9 of
+/// the final review of the Windows engines; the Python package did so
+/// already).
 fn opening_error(path: PathBuf, cause: io::Error) -> JetsamError {
-    if cause.kind() == io::ErrorKind::ResourceBusy {
-        blocked_as(path, io::ErrorKind::ResourceBusy, IN_USE)
-    } else {
-        JetsamError::Io {
+    match refusal(&cause) {
+        Some(found) => blocked_as(path, found.kind, found.reason),
+        None => JetsamError::Io {
             path,
             source: cause,
-        }
+        },
     }
 }
 
@@ -479,6 +527,21 @@ enum Phase {
     Remove,
 }
 
+/// Where the parent of the target lies, for a backend that does not pin its
+/// folders (see the module docs): the path at which it was located when it
+/// was opened, and its identity then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Place {
+    /// The path at which the parent was located (see [`located`]): the one
+    /// on which the decision that the target lies outside every unsafe
+    /// folder was taken.
+    path: PathBuf,
+    /// The parent's identity, read from its own handle.
+    identity: Identity,
+    /// The parent as the errors show it: the path given for it.
+    shown: PathBuf,
+}
+
 /// One run of the algorithm on one tree.
 struct Walk<'a, B: Backend> {
     /// The file-system operations.
@@ -489,6 +552,10 @@ struct Walk<'a, B: Backend> {
     recursive: bool,
     /// The effective user of the process, for the sticky rule.
     euid: Option<u32>,
+    /// Where the parent of the target lies, looked at with the rest of the
+    /// chain; `None` for a backend that pins its folders, which holds the
+    /// parent in its place.
+    place: Option<Place>,
 }
 
 impl<B: Backend> Walk<'_, B> {
@@ -543,6 +610,17 @@ impl<B: Backend> Walk<'_, B> {
         let relative = frame.relative.join(name);
         let meta = match self.backend.stat_at(&frame.dir, name) {
             Ok(meta) => meta,
+            // Marked for deletion by another program, which still holds it
+            // (Windows): its name stays, so its folder cannot be removed
+            // until that program closes it, which the check foresees
+            // (finding TP2 of the final review of the Windows engines). In
+            // the removal it has gone as far as this removal is concerned.
+            Err(cause) if phase == Phase::Check && cause.kind() == io::ErrorKind::NotFound => {
+                return match refusal(&cause) {
+                    Some(found) => Err(blocked_as(self.shown(&relative), found.kind, found.reason)),
+                    None => Ok(None),
+                };
+            }
             // Gone since it was listed: nothing to do.
             Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(cause) => {
@@ -628,7 +706,10 @@ impl<B: Backend> Walk<'_, B> {
         // bind its deletion to an object (Windows) refuses any other.
         match self.backend.unlink_at(&frame.dir, name, meta.identity()) {
             Ok(()) => outcome.files_removed += 1,
-            // Removed by someone else meanwhile: not ours to count.
+            // Removed by someone else meanwhile, or (Windows, where the
+            // deletion takes effect only once every handle has closed)
+            // marked and still held by another program: not counted, since
+            // only a deletion that has taken effect is.
             Err(cause) if cause.kind() == io::ErrorKind::NotFound => {}
             Err(cause) => {
                 return Err(JetsamError::Io {
@@ -643,6 +724,16 @@ impl<B: Backend> Walk<'_, B> {
     /// Looks, just before the companion `name` is unlinked, for the file it
     /// accompanies: if that file is there and is not junk, it arrived after
     /// the check, and the companion, which holds its metadata, must stay.
+    ///
+    /// The accompanied name is taken from the companion's own name as the
+    /// system stores it ([`accompanied_name`]: UTF-16 units on Windows, so
+    /// that a name holding an unpaired surrogate is looked for, findings
+    /// WALK-1 and TP1 of the final review of the Windows engines). What is
+    /// found under it is judged by the name the folder stores: on a
+    /// case-insensitive volume the look may find another spelling
+    /// (`THUMBS.DB` for `._Thumbs.db`), which the rules judge on its own, so
+    /// a file found that the folder does not store under exactly that name
+    /// keeps the companion (finding WALK-6), as `is_junk` keeps it.
     fn accompanied(
         &self,
         frame: &Frame<B::Dir>,
@@ -650,25 +741,34 @@ impl<B: Backend> Walk<'_, B> {
         rule: &'static Rule,
         relative: &Path,
     ) -> Result<Option<NonJunkReason>> {
+        let io_error = |source: io::Error| JetsamError::Io {
+            path: self.shown(relative),
+            source,
+        };
         // classify_bytes only gives a Companion verdict to a name with a
-        // target, so the empty default never decides anything.
-        let target = companion_target(rule, name.as_encoded_bytes()).unwrap_or_default();
-        match self.backend.stat_at(&frame.dir, &name_from_bytes(target)) {
+        // target, which accompanied_name finds the same way, so the empty
+        // default never decides anything.
+        let target = accompanied_name(rule, name).unwrap_or_default();
+        let meta = match self.backend.stat_at(&frame.dir, &target) {
+            Ok(meta) => meta,
             // Gone: the companion accompanies nothing.
-            Err(cause) if cause.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(cause) => Err(JetsamError::Io {
-                path: self.shown(relative),
-                source: cause,
-            }),
-            Ok(meta) => {
-                // A companion of a companion counts with the files that will
-                // go; anything else must be disposable by its own name.
-                let disposable = disposable_by_name(target, meta.kind)
-                    || (meta.kind == FileKind::RegularFile
-                        && matches!(classify_bytes(target), NameVerdict::Companion(_)));
-                Ok((!disposable).then_some(NonJunkReason::Accompanies(rule)))
-            }
-        }
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(cause) => return Err(io_error(cause)),
+        };
+        let stored = self
+            .backend
+            .list(&frame.dir)
+            .map_err(io_error)?
+            .iter()
+            .any(|listed| listed.as_encoded_bytes() == target.as_encoded_bytes());
+        // A companion of a companion counts with the files that will go;
+        // anything else must be disposable by its own name.
+        let bytes = target.as_encoded_bytes();
+        let disposable = stored
+            && (disposable_by_name(bytes, meta.kind)
+                || (meta.kind == FileKind::RegularFile
+                    && matches!(classify_bytes(bytes), NameVerdict::Companion(_))));
+        Ok((!disposable).then_some(NonJunkReason::Accompanies(rule)))
     }
 
     /// The error that stops the removal when the directory at `relative` in
@@ -742,6 +842,7 @@ impl<B: Backend> Walk<'_, B> {
         parent: &'f B::Dir,
         chain: impl IntoIterator<Item = &'f Frame<B::Dir>>,
     ) -> Result<()> {
+        self.parent_in_place()?;
         let mut container = parent;
         for frame in chain {
             if !self.in_place(container, &frame.name, &frame.meta, &frame.relative)? {
@@ -750,6 +851,50 @@ impl<B: Backend> Walk<'_, B> {
             container = &frame.dir;
         }
         Ok(())
+    }
+
+    /// Requires the parent of the target to lie where the removal located
+    /// it (see [`Place`] and the module docs): what its path names now must
+    /// be a directory with its identity, or the removal stops with
+    /// [`MOVED`], naming the parent; nothing to do for a backend that pins
+    /// its folders. One look by path, which follows every folder above the
+    /// parent: any of them moved (into a Trash, say) makes the path name
+    /// another directory, or none (findings WALK-5 and TP9 of the final
+    /// review of the Windows engines).
+    fn parent_in_place(&self) -> Result<()> {
+        // Asked only where the backend does not pin its folders, so there
+        // is always a place to look at; were there none, nothing would be.
+        self.place
+            .as_ref()
+            .map_or(Ok(()), |place| self.place_holds(place))
+    }
+
+    /// The look of [`Self::parent_in_place`] at the place `place`.
+    fn place_holds(&self, place: &Place) -> Result<()> {
+        let moved = || JetsamError::Io {
+            path: place.shown.clone(),
+            source: io::Error::other(MOVED),
+        };
+        match self.backend.stat_path(&place.path) {
+            Ok(now)
+                if now.kind == FileKind::Directory && !now.identity().differs(place.identity) =>
+            {
+                Ok(())
+            }
+            Ok(_) => Err(moved()),
+            Err(cause)
+                if matches!(
+                    cause.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Err(moved())
+            }
+            Err(cause) => Err(JetsamError::Io {
+                path: place.shown.clone(),
+                source: cause,
+            }),
+        }
     }
 
     /// Refuses the directory at `relative` in the tree, open as `dir`, if it
@@ -771,11 +916,14 @@ impl<B: Backend> Walk<'_, B> {
         }
     }
 
-    /// Lists the directory of `frame` again before its first describer is
-    /// removed. If only describers are left, the frame is marked gated and
-    /// they go; if anything else arrived meanwhile, it is dealt with first
-    /// (a bounded number of times), and the describers wait for the next
-    /// look.
+    /// Lists the directory of `frame` again before its next describer is
+    /// removed. If only describers are left, the frame is marked gated, and
+    /// that describer goes (the walk keeps its own order of the entries, so
+    /// that a describer it could not remove, one that another program is
+    /// deleting, never brings the walk back to it); if anything else
+    /// arrived meanwhile, the entries are replaced by the fresh listing and
+    /// the newcomers are dealt with first (a bounded number of times), the
+    /// describers waiting for the next look.
     ///
     /// Unless the backend pins its folders, the directory, and every one
     /// above it (`above`, from the target down, the first held by
@@ -803,14 +951,15 @@ impl<B: Backend> Walk<'_, B> {
             .all(|name| group(name.as_encoded_bytes()) == Group::Describer)
         {
             frame.gated = true;
-        } else if frame.relists >= MAX_RELISTS {
+            return Ok(());
+        }
+        if frame.relists >= MAX_RELISTS {
             return Err(JetsamError::Io {
                 path: shown,
                 source: io::Error::other("entries kept arriving in it while it was being removed"),
             });
-        } else {
-            frame.relists += 1;
         }
+        frame.relists += 1;
         frame.entries = entries;
         frame.next = 0;
         Ok(())
@@ -1016,7 +1165,11 @@ impl<B: Backend> Walk<'_, B> {
                 outcome.directories_removed += 1;
                 Ok(None)
             }
-            // Removed by someone else meanwhile: nothing to do.
+            // Removed by someone else meanwhile, or (Windows, where the
+            // deletion takes effect only once every handle has closed)
+            // marked and still held by another program: nothing more to do,
+            // and not counted (the folder above it then cannot go, which
+            // stops the removal there).
             Err(cause) if cause.kind() == io::ErrorKind::NotFound => Ok(None),
             // Not empty: something arrived after the listing. List again and
             // let the loop deal with the newcomers like any other entry, but
@@ -1099,20 +1252,26 @@ impl<B: Backend> Walk<'_, B> {
         // stack rather than recursion keeps a deep tree off the call stack.
         while let Some(mut frame) = stack.pop() {
             let step = if let Some(name) = frame.entries.get(frame.next).cloned() {
-                // Before the first describer of a directory is removed, the
+                // Before each describer of a directory is removed, the
                 // directory is listed again (see the module docs), as seen
                 // from the directory below it on the stack (or the parent of
                 // the target), which holds it.
-                if phase == Phase::Remove
+                let describer = phase == Phase::Remove
                     && !frame.junk
-                    && !frame.gated
-                    && group(name.as_encoded_bytes()) == Group::Describer
-                {
+                    && group(name.as_encoded_bytes()) == Group::Describer;
+                if describer && !frame.gated {
                     if let Err(error) = self.gate(parent, &stack, &mut frame) {
                         return Err(Self::interrupted(phase, error, outcome));
                     }
                     stack.push(frame);
                     continue;
+                }
+                // The look holds for this describer alone: the next waits
+                // for a fresh one, however long this one takes to go (a
+                // describer folder is emptied entry by entry; finding
+                // WALK-2 of the final review of the Windows engines).
+                if describer {
+                    frame.gated = false;
                 }
                 frame.next += 1;
                 // The chain that holds the entry: the frames below on the
@@ -1155,7 +1314,8 @@ const UNLOCATED: &str = "the folder that holds it cannot be located, so it canno
 
 /// The path of the parent of the target (`parent`, open, with the status
 /// `parent_meta`), on which the walk decides whether the target lies inside
-/// an unsafe folder.
+/// an unsafe folder, and, for a backend that does not pin its folders, at
+/// which it looks for the parent before every deletion (see [`Place`]).
 ///
 /// That decision must be taken on the very directory that was opened and
 /// will be walked from, never on a second resolution of the path given: a
@@ -1164,14 +1324,20 @@ const UNLOCATED: &str = "the folder that holds it cannot be located, so it canno
 /// follow, or an 8.3 short name (`TRASHE~1`) would otherwise let a removal
 /// run inside a Trash or a recycle bin (finding RA5 of the review of the
 /// Windows engines). So the path is read back from the open handle itself
-/// ([`Backend::dir_path`]), links and short names resolved by the system.
-/// Where the platform gives no such path, the parent's canonical path is
-/// taken instead, and its status, read after the open, must have the very
-/// identity of the directory opened (a swap in either direction shows as
-/// another identity, refused with [`MOVED`]; what no two looks can see is a
-/// swap and a swap back between them). If neither can be had, the removal
-/// is refused ([`UNLOCATED`]): the path given is never trusted in their
-/// place.
+/// ([`Backend::dir_path`]), links and short names resolved by the system;
+/// for a backend that does not pin its folders, it must then name the very
+/// directory opened (its status, by that path, must have its identity), so
+/// that the looks that follow ask about the parent and nothing else. Where
+/// the platform gives no such path, or that path does not name the parent
+/// (a path that `/proc` reads back for a folder in another mount namespace,
+/// say), the parent's canonical path is taken instead, and its status, read
+/// after the open, must have the very identity of the directory opened (a
+/// swap in either direction shows as another identity, refused with
+/// [`MOVED`]; what no two looks can see is a swap and a swap back between
+/// them). If neither can be had, the removal is refused ([`UNLOCATED`]):
+/// the path given is never trusted in their place. The Python package
+/// decides the same way at the same points (finding WALK-7 of the final
+/// review of the Windows engines).
 fn located<B: Backend>(
     backend: &B,
     path: &Path,
@@ -1179,7 +1345,14 @@ fn located<B: Backend>(
     parent: &B::Dir,
     parent_meta: &Meta,
 ) -> Result<PathBuf> {
-    if let Some(opened) = backend.dir_path(parent) {
+    let names_parent = |candidate: &Path| {
+        backend.stat_path(candidate).is_ok_and(|found| {
+            found.kind == FileKind::Directory && !parent_meta.identity().differs(found.identity())
+        })
+    };
+    if let Some(opened) = backend.dir_path(parent)
+        && (backend.pins_folders() || names_parent(&opened))
+    {
         return Ok(opened);
     }
     let refused = |reason: &str| JetsamError::Io {
@@ -1196,15 +1369,23 @@ fn located<B: Backend>(
     Ok(canonical)
 }
 
+/// The parent of the target, opened, with what the walk knows of it.
+struct Opened<D> {
+    /// The parent, open.
+    parent: D,
+    /// Its metadata, read from what was opened.
+    parent_meta: Meta,
+    /// Where it lies (see [`located`]).
+    location: PathBuf,
+    /// The metadata of the target, read in the parent without following it.
+    root_meta: Meta,
+}
+
 /// Opens the parent of the target, and reads the metadata of the parent
 /// and of the target, refusing a target that is not a directory, that is
 /// listed as an unsafe directory, that lies inside one, or that is a mount
 /// point.
-fn open_target<B: Backend>(
-    backend: &B,
-    path: &Path,
-    target: &Target,
-) -> Result<(B::Dir, Meta, Meta)> {
+fn open_target<B: Backend>(backend: &B, path: &Path, target: &Target) -> Result<Opened<B::Dir>> {
     // The parent is opened following links (a path through a linked folder
     // is still that folder); only the last component is never followed. A
     // parent that does not exist, or that is not a directory, means the
@@ -1271,7 +1452,12 @@ fn open_target<B: Backend>(
             ),
         });
     }
-    Ok((parent, parent_meta, root_meta))
+    Ok(Opened {
+        parent,
+        parent_meta,
+        location: ancestors,
+        root_meta,
+    })
 }
 
 /// Opens the target directory itself, never following a symbolic link,
@@ -1320,25 +1506,41 @@ pub(crate) fn run<B: Backend>(
     // Find and open the target; every refusal here happens before anything
     // in the tree has been looked at, let alone changed.
     let target = resolve(path)?;
-    let (parent, parent_meta, root_meta) = open_target(backend, path, &target)?;
+    let Opened {
+        parent,
+        parent_meta,
+        location,
+        root_meta,
+    } = open_target(backend, path, &target)?;
     let walk = Walk {
         backend,
         display: path,
         recursive,
         euid: backend.effective_uid(),
+        // A backend that does not pin its folders looks at the parent, by
+        // the path at which it was located, with the rest of the chain.
+        place: (!backend.pins_folders()).then(|| Place {
+            path: location,
+            identity: parent_meta.identity(),
+            shown: target.parent.clone(),
+        }),
     };
 
-    // Phase 1: the parent must let the directory itself be removed, and
-    // then the whole tree is checked.
+    // Phase 1: the target itself must be removable from its parent, and
+    // then the whole tree is checked. The flags come first: a parent marked
+    // immutable is reported as such, in the words of the Python package,
+    // rather than as the bare refusal of the access check that it causes
+    // (finding WALK-8 of the final review of the Windows engines: EPERM
+    // here, EACCES there).
+    if let Some(reason) = removal_blocker(&parent_meta, &root_meta, walk.euid) {
+        return Err(blocked(path.to_path_buf(), reason));
+    }
     backend
         .check_writable(&parent)
         .map_err(|cause| JetsamError::Io {
             path: target.parent.clone(),
             source: cause,
         })?;
-    if let Some(reason) = removal_blocker(&parent_meta, &root_meta, walk.euid) {
-        return Err(blocked(path.to_path_buf(), reason));
-    }
     deletion_denied(path, backend.check_deletable(&parent, &target.name))?;
     let (root, opened) = open_root(backend, path, &parent, &parent_meta, &target)?;
     // The directory opened must be the one examined: a directory put in its
@@ -1494,34 +1696,91 @@ mod tests {
     }
 
     /// Only a refusal of the system is a predicted refusal, each with its
-    /// own reason: a denial (an access control list), and a handle that
-    /// another program holds without sharing the deletion. An answer the
-    /// system cannot give (the entry has gone, the question is not
-    /// supported) is no refusal. Linux never refuses beforehand, so this is
-    /// tested directly.
+    /// own reason: a denial (an access control list of macOS), and every
+    /// refusal that a backend says why it foresees (Windows), with the words
+    /// and the kind it carries. An answer the system cannot give (the entry
+    /// has gone, the question is not supported, a busy device of Unix) is no
+    /// refusal. Linux never refuses beforehand, so this is tested directly.
     #[test]
     fn only_refusals_are_predicted() {
+        use crate::remove_empty::backend::{IN_USE, LOADED, refused};
         let path = Path::new("d/x.temp");
         assert!(deletion_denied(path, Ok(())).is_ok());
-        for unanswered in [io::ErrorKind::NotFound, io::ErrorKind::Unsupported] {
-            assert!(deletion_denied(path, Err(io::Error::from(unanswered))).is_ok());
+        for unanswered in [
+            io::Error::from(io::ErrorKind::NotFound),
+            io::Error::from(io::ErrorKind::Unsupported),
+            io::Error::from(io::ErrorKind::ResourceBusy),
+        ] {
+            assert!(deletion_denied(path, Err(unanswered)).is_ok());
         }
-        for (kind, reason) in [
+        for (cause, kind, reason) in [
             (
+                io::Error::from(io::ErrorKind::PermissionDenied),
                 io::ErrorKind::PermissionDenied,
                 "the system denies its deletion (an access control list, for example)",
             ),
             (
+                refused(io::ErrorKind::ResourceBusy, IN_USE),
                 io::ErrorKind::ResourceBusy,
-                "another program holds it open without sharing its deletion (a console's current folder, for example)",
+                "another program holds it open in a way that the removal cannot share (a console's current folder, for example)",
+            ),
+            (
+                refused(io::ErrorKind::ExecutableFileBusy, LOADED),
+                io::ErrorKind::ExecutableFileBusy,
+                "a running program has it loaded",
             ),
         ] {
-            let refused = deletion_denied(path, Err(io::Error::from(kind))).expect_err("a refusal");
+            let refused = deletion_denied(path, Err(cause)).expect_err("a refusal");
             assert!(
                 matches!(&refused, JetsamError::Io { path: shown, source }
                     if shown == path && source.kind() == kind && source.to_string() == reason),
                 "{refused:?}"
             );
+        }
+    }
+
+    /// A folder that a backend could not open says why: the refusal that
+    /// the backend foresaw (another program's handle on a folder it pins),
+    /// in its own words; anything else, a busy device of Unix included, as
+    /// it came (finding WALK-9 of the final review of the Windows engines).
+    #[test]
+    fn openings_report_what_they_meet() {
+        use crate::remove_empty::backend::{IN_USE, refused};
+        let held = opening_error(
+            PathBuf::from("d"),
+            refused(io::ErrorKind::ResourceBusy, IN_USE),
+        );
+        assert!(
+            matches!(&held, JetsamError::Io { source, .. } if source.to_string() == IN_USE),
+            "{held:?}"
+        );
+        let busy = opening_error(PathBuf::from("d"), io::Error::from_raw_os_error(16));
+        assert!(
+            matches!(&busy, JetsamError::Io { source, .. } if source.raw_os_error() == Some(16)),
+            "{busy:?}"
+        );
+    }
+
+    /// The paths that Windows takes exactly, name for name: the verbatim
+    /// form and the form of the NT object namespace (findings RW-4, WALK-10
+    /// and TP10 of the final review of the Windows engines); nothing else.
+    #[test]
+    fn exact_paths_are_told_apart() {
+        for exactly in [
+            r"\\?\C:\x\album.",
+            r"\??\C:\x\album",
+            r"\\?\UNC\server\share\x",
+        ] {
+            assert!(exact(exactly.as_bytes()), "{exactly}");
+        }
+        for normalised in [
+            r"C:\x\album.",
+            r"\\server\share\x",
+            r"\\.\C:\x",
+            r"x\album",
+            r"\?\x",
+        ] {
+            assert!(!exact(normalised.as_bytes()), "{normalised}");
         }
     }
 

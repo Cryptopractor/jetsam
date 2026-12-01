@@ -67,15 +67,21 @@
 //!
 //! | Function             | System call                        | Why |
 //! |----------------------|------------------------------------|-----|
-//! | [`open_relative`]    | `NtOpenFile`                       | opens one name relative to a directory handle (`RootDirectory`), exactly as listed, never following a reparse point, with the access, sharing and options asked for; keeps the `NTSTATUS` |
-//! | (inside it)          | `OwnedHandle::from_raw_handle`     | takes ownership of the handle the open created |
+//! | [`open_relative`]    | `NtOpenFile` (through [`open_object`]) | opens one name relative to a directory handle (`RootDirectory`), exactly as listed, never following a reparse point, with the access, sharing and options asked for; keeps the `NTSTATUS` |
+//! | [`reopen`]           | `NtOpenFile` (through [`open_object`]) | opens again the object that a handle holds (the empty name relative to it), with the access, sharing and options asked for: the parent of the target, pinned, which `CreateFileW` cannot open completing at once on an oplock |
+//! | (inside them)        | `OwnedHandle::from_raw_handle`     | takes ownership of the handle the open created |
 //! | [`failure`]          | `RtlNtStatusToDosError`            | the Windows error code of an `NTSTATUS`, which the standard library turns into an error kind |
 //! | [`query`]            | `GetFileInformationByHandleEx`     | attributes and reparse tag, identity, streams, pending deletion, and the listing through the handle |
 //! | [`query_classic`]    | `GetFileInformationByHandle`       | the identity where `FileIdInfo` is unknown, and the 64-bit file index that a listing's identifier is compared with |
 //! | [`file_type`]        | `GetFileType`                      | tells a file on a disk from a device or a pipe |
-//! | [`set_information`]  | `NtSetInformationFile`             | the disposition (deletion) through the handle that examined the object; keeps the `NTSTATUS` |
-//! | [`query_volume`]     | `NtQueryVolumeInformationFile`     | the characteristics of the volume's device, which tell a network share |
+//! | [`set_information`]  | `NtSetInformationFile`             | the disposition (deletion), and the check's mark and unmark, through the handle that examined the object; keeps the `NTSTATUS` |
+//! | [`cancel_synchronous_io`] | `CancelSynchronousIo`         | ends the wait of the waiter's thread on another program's opportunistic lock (see `windows_info::Waiter`) |
+//! | [`query_volume`]     | `NtQueryVolumeInformationFile`     | the characteristics of the volume's device, which tell a network share, and the attributes of its file system, which tell whether it knows POSIX deletion |
 //! | [`final_path`]       | `GetFinalPathNameByHandleW`        | the path of the open parent of the target, read back from its handle |
+//!
+//! The tests add two calls of their own (`oplocks`, compiled for the tests
+//! alone): `DeviceIoControl`, which takes an opportunistic lock as another
+//! program would, and `GetOverlappedResult`, which waits for its break.
 
 #![allow(
     unsafe_code,
@@ -95,7 +101,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_NAME_NORMALIZED, GetFileInformationByHandle,
     GetFileInformationByHandleEx, GetFileType, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
 };
-use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::IO::{CancelSynchronousIo, IO_STATUS_BLOCK};
 use windows_sys::core::BOOL;
 
 use super::super::windows_info::{self as info, Failure, SingleName};
@@ -172,6 +178,17 @@ fn capacity(words: &[u64]) -> u32 {
     u32::try_from(size_of_val(words)).unwrap_or(u32::MAX)
 }
 
+/// The name that [`open_object`] opens relative to its root handle.
+#[derive(Debug, Clone, Copy)]
+enum ObjectName<'a> {
+    /// One name, checked by `windows_info::single_name`, which alone makes
+    /// a [`SingleName`]: an entry of the root directory.
+    Single(SingleName<'a>),
+    /// No name at all: the object that the root handle holds, opened again
+    /// with other access and sharing, wherever it now lies.
+    Itself,
+}
+
 /// Opens `name` (one name, checked by `windows_info::single_name`, which
 /// alone makes a [`SingleName`]) relative to the directory `root`, with
 /// `access`, the sharing `share` and the open options `options`; the name
@@ -183,17 +200,48 @@ pub(super) fn open_relative(
     share: u32,
     options: u32,
 ) -> Result<OwnedHandle, Failure> {
+    open_object(root, ObjectName::Single(name), access, share, options)
+}
+
+/// Opens again the object that `handle` holds, with `access`, the sharing
+/// `share` and the open options `options` (the empty name relative to the
+/// handle, as `ReOpenFile` opens it): used for the parent of the target,
+/// which `CreateFileW` finds by its path, following links, but cannot open
+/// completing at once on another program's opportunistic lock (finding PW2
+/// of the final review), as the folders the walk holds must be opened.
+pub(super) fn reopen(
+    handle: BorrowedHandle<'_>,
+    access: u32,
+    share: u32,
+    options: u32,
+) -> Result<OwnedHandle, Failure> {
+    open_object(handle, ObjectName::Itself, access, share, options)
+}
+
+/// `NtOpenFile` of `name` relative to `root`, with `access`, the sharing
+/// `share` and the open options `options`.
+fn open_object(
+    root: BorrowedHandle<'_>,
+    name: ObjectName<'_>,
+    access: u32,
+    share: u32,
+    options: u32,
+) -> Result<OwnedHandle, Failure> {
     // The length is counted in bytes in a 16-bit field: SingleName holds
     // the exact size of the name, computed once by single_name from a name
     // short enough for the count to hold whole (a compile-time assertion in
-    // windows_info proves it), so the name passed is never shortened.
-    let units = name.units();
-    let object_name = UNICODE_STRING {
-        Length: name.bytes(),
-        MaximumLength: name.bytes(),
+    // windows_info proves it), so the name passed is never shortened. No
+    // name at all is a length of 0 and no buffer.
+    let (length, buffer) = match name {
         // NtOpenFile never writes through the name; the pointer is mutable
         // only because the structure's field is.
-        Buffer: units.as_ptr().cast_mut(),
+        ObjectName::Single(name) => (name.bytes(), name.units().as_ptr().cast_mut()),
+        ObjectName::Itself => (0, ptr::null_mut()),
+    };
+    let object_name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: buffer,
     };
     let attributes = OBJECT_ATTRIBUTES {
         Length: OBJECT_ATTRIBUTES_SIZE,
@@ -208,11 +256,14 @@ pub(super) fn open_relative(
     // SAFETY: every pointer passed is to a local of this frame, alive until
     // the call returns: `opened` and `status_block`, which the call writes
     // (one handle, one IO_STATUS_BLOCK), and `attributes`, which it reads,
-    // as it reads `object_name` through it and the `name.bytes()` bytes of
-    // `units` through that (a borrowed slice of exactly that many bytes,
-    // since SingleName's size is the slice's own, computed by single_name).
-    // `root` is a borrowed handle, so it stays open for the call. The call
-    // is synchronous: nothing is written after it returns.
+    // as it reads `object_name` through it, and through that `length` bytes
+    // of `buffer`: for a single name, the units of the SingleName, a slice
+    // borrowed for this call whose size in bytes is exactly that length
+    // (single_name computed it from the slice itself); for the object
+    // itself, no byte at all, through a null buffer of length 0, which the
+    // system reads as the empty name. `root` is a borrowed handle, so it
+    // stays open for the call. The call is synchronous: nothing is written
+    // after it returns.
     let status = unsafe {
         NtOpenFile(
             &raw mut opened,
@@ -304,6 +355,27 @@ pub(super) fn set_information(
         )
     };
     succeeded(status)
+}
+
+/// Cancels the synchronous I/O that the thread `thread` is waiting on, if
+/// it is waiting on any (`CancelSynchronousIo`): the call it is making then
+/// returns `STATUS_CANCELLED`, if it was waiting at a point where it can be
+/// cancelled (another program's opportunistic lock is one; measured on
+/// Windows 11: it returns within a millisecond).
+///
+/// Whether anything was cancelled is of no consequence: the waiter cancels
+/// again and again until the call answers, and reads what the call did
+/// from its answer and from the system, never from this (see
+/// `windows_info::Waiter`). A thread waiting on nothing cancellable makes
+/// the call fail with `ERROR_NOT_FOUND`, which is ignored.
+pub(super) fn cancel_synchronous_io(thread: BorrowedHandle<'_>) {
+    // SAFETY: CancelSynchronousIo takes the thread's handle by value and
+    // reads no memory of the caller. `thread` is borrowed from the
+    // JoinHandle of a thread that this process started (the standard
+    // library opens it with every right, THREAD_TERMINATE among them, which
+    // the call needs), so it is open, and names that thread, for the whole
+    // call, whether or not the thread has ended.
+    let _cancelled = unsafe { CancelSynchronousIo(thread.as_raw_handle()) };
 }
 
 /// The first `size` bytes of the volume information class `class` of the
@@ -405,8 +477,17 @@ const _: () = {
     assert!(info::FILE_DISPOSITION_DELETE == nt::FILE_DISPOSITION_DELETE);
     assert!(info::FILE_DISPOSITION_POSIX_SEMANTICS == nt::FILE_DISPOSITION_POSIX_SEMANTICS);
     assert!(info::FILE_FS_DEVICE_INFORMATION == nt::FileFsDeviceInformation);
+    assert!(info::FILE_FS_ATTRIBUTE_INFORMATION == nt::FileFsAttributeInformation);
+    assert!(
+        info::FILE_SUPPORTS_POSIX_UNLINK_RENAME
+            == windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_POSIX_UNLINK_RENAME
+    );
+    assert!(info::FILE_DISPOSITION_DO_NOT_DELETE == nt::FILE_DISPOSITION_DO_NOT_DELETE);
     assert!(info::ERROR_INVALID_FUNCTION == foundation::ERROR_INVALID_FUNCTION);
     assert!(info::ERROR_FILE_NOT_FOUND == foundation::ERROR_FILE_NOT_FOUND);
+    assert!(info::ERROR_ACCESS_DENIED == foundation::ERROR_ACCESS_DENIED);
+    assert!(info::ERROR_WRITE_PROTECT == foundation::ERROR_WRITE_PROTECT);
+    assert!(info::ERROR_NETWORK_ACCESS_DENIED == foundation::ERROR_NETWORK_ACCESS_DENIED);
     assert!(info::ERROR_NO_MORE_FILES == foundation::ERROR_NO_MORE_FILES);
     assert!(info::ERROR_SHARING_VIOLATION == foundation::ERROR_SHARING_VIOLATION);
     assert!(info::ERROR_LOCK_VIOLATION == foundation::ERROR_LOCK_VIOLATION);
@@ -420,4 +501,191 @@ const _: () = {
         info::STATUS_FILE_IS_A_DIRECTORY == foundation::STATUS_FILE_IS_A_DIRECTORY.cast_unsigned()
     );
     assert!(info::STATUS_FILE_DELETED == foundation::STATUS_FILE_DELETED.cast_unsigned());
+    assert!(info::STATUS_CANCELLED == foundation::STATUS_CANCELLED.cast_unsigned());
+    assert!(info::STATUS_CANNOT_DELETE == foundation::STATUS_CANNOT_DELETE.cast_unsigned());
 };
+
+// --- Opportunistic locks, as another program takes them (the tests alone) ---------
+
+/// The calls with which the tests hold an opportunistic lock on an entry as
+/// another program would (a reader with a read-handle lock, a writer with a
+/// write-caching one), and wait for its break: the stalls of findings RW-1,
+/// PW1 and PW2 of the final review, staged on the real system. Compiled for
+/// the tests alone.
+#[cfg(test)]
+pub(in super::super) mod oplocks {
+    use std::io;
+    use std::mem::offset_of;
+    use std::os::windows::io::{AsRawHandle as _, BorrowedHandle};
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
+    use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
+
+    /// `FSCTL_REQUEST_OPLOCK` of `winioctl.h`: the request of an oplock of
+    /// any level, with the buffers below.
+    const FSCTL_REQUEST_OPLOCK: u32 = 0x0009_0240;
+    /// The size of a `REQUEST_OPLOCK_INPUT_BUFFER`.
+    const INPUT_SIZE: u32 = 12;
+    /// The size of a `REQUEST_OPLOCK_OUTPUT_BUFFER`, padded.
+    const OUTPUT_SIZE: u32 = 24;
+
+    /// The levels of an oplock: `OPLOCK_LEVEL_CACHE_READ`...
+    pub(in super::super::super) const READ: u32 = 1;
+    /// ...`OPLOCK_LEVEL_CACHE_HANDLE`...
+    pub(in super::super::super) const HANDLE: u32 = 2;
+    /// ...and `OPLOCK_LEVEL_CACHE_WRITE`.
+    pub(in super::super::super) const WRITE: u32 = 4;
+
+    /// The memory of one request, which the system writes when the request
+    /// completes, whenever that is (the break, or the closing of the
+    /// handle): the input and output buffers and the `OVERLAPPED`.
+    struct Request {
+        /// The `REQUEST_OPLOCK_INPUT_BUFFER`.
+        input: [u8; 12],
+        /// The `REQUEST_OPLOCK_OUTPUT_BUFFER`.
+        output: [u8; 24],
+        /// The `OVERLAPPED` of the request.
+        overlapped: OVERLAPPED,
+    }
+
+    /// An oplock granted, until its break: the address of its request's
+    /// memory, which is never freed (see [`request`]).
+    pub(in super::super::super) struct Oplock(*mut Request);
+
+    /// Requests an oplock of the `level` (a combination of [`READ`],
+    /// [`HANDLE`] and [`WRITE`]) on the object that `handle` holds, a handle
+    /// opened for overlapped I/O (`FILE_FLAG_OVERLAPPED`): granted when the
+    /// system answers `ERROR_IO_PENDING`, which it keeps pending until the
+    /// oplock breaks or the handle closes.
+    ///
+    /// The memory of the request is leaked on purpose: the system writes
+    /// into it when the request completes, which may be after the handle has
+    /// been closed and the test has ended, and memory that is never freed
+    /// can never be written once something else lives there. A test leaks
+    /// a few dozen bytes per oplock.
+    pub(in super::super::super) fn request(
+        handle: BorrowedHandle<'_>,
+        level: u32,
+    ) -> io::Result<Oplock> {
+        let mut input = [0_u8; 12];
+        // StructureVersion 1, StructureLength 12, the level, and
+        // REQUEST_OPLOCK_INPUT_FLAG_REQUEST (1).
+        input[..2].copy_from_slice(&1_u16.to_le_bytes());
+        input[2..4].copy_from_slice(&12_u16.to_le_bytes());
+        input[4..8].copy_from_slice(&level.to_le_bytes());
+        input[8..12].copy_from_slice(&1_u32.to_le_bytes());
+        let leaked = Box::into_raw(Box::new(Request {
+            input,
+            output: [0; 24],
+            overlapped: OVERLAPPED::default(),
+        }));
+        // The addresses of the fields, by their offsets within the one
+        // allocation, so that no reference to memory the system writes is
+        // ever made (the structure is aligned as its OVERLAPPED is, so the
+        // field's address is aligned too).
+        let input = leaked
+            .wrapping_byte_add(offset_of!(Request, input))
+            .cast::<u8>();
+        let output = leaked
+            .wrapping_byte_add(offset_of!(Request, output))
+            .cast::<u8>();
+        let overlapped = leaked
+            .wrapping_byte_add(offset_of!(Request, overlapped))
+            .cast::<OVERLAPPED>();
+        // SAFETY: the three pointers lie within the allocation of `leaked`,
+        // which comes from Box::into_raw and is never freed, so its fields
+        // live for as long as the process: the system reads INPUT_SIZE (12)
+        // bytes at `input`, a field of exactly 12 bytes, and may write
+        // OUTPUT_SIZE (24) bytes at `output`, a field of exactly 24, and the
+        // OVERLAPPED at `overlapped`, whenever the request completes, now or
+        // after this function returns; nothing else ever reads or writes
+        // them through a reference. No count of bytes is asked for (null),
+        // as an overlapped call may. `handle` is borrowed, so it stays open
+        // for the call.
+        let granted = unsafe {
+            DeviceIoControl(
+                handle.as_raw_handle(),
+                FSCTL_REQUEST_OPLOCK,
+                input.cast_const().cast(),
+                INPUT_SIZE,
+                output.cast(),
+                OUTPUT_SIZE,
+                ptr::null_mut(),
+                overlapped,
+            )
+        };
+        let error = io::Error::last_os_error();
+        if granted == 0 && error.raw_os_error() == i32::try_from(ERROR_IO_PENDING).ok() {
+            Ok(Oplock(leaked))
+        } else {
+            Err(io::Error::other(format!(
+                "the oplock was not granted: {granted}, {error}"
+            )))
+        }
+    }
+
+    /// Waits until the request of `oplock`, made through `handle`, completes:
+    /// the oplock is broken (another open, or a disposition, asked for what
+    /// it covered), or the handle was closed. The holder that steps aside
+    /// closes its handle when this returns.
+    pub(in super::super::super) fn broken(
+        handle: BorrowedHandle<'_>,
+        oplock: &Oplock,
+    ) -> io::Result<()> {
+        let mut transferred = 0_u32;
+        let overlapped = oplock
+            .0
+            .wrapping_byte_add(offset_of!(Request, overlapped))
+            .cast::<OVERLAPPED>()
+            .cast_const();
+        // SAFETY: `overlapped` is the OVERLAPPED of the request made through
+        // this very handle, within memory that is never freed (see
+        // `request`); the call reads it, and waits (TRUE) on the handle,
+        // which the system signals when that request, the only one pending
+        // on it, completes, and writes one u32 into `transferred`, a local.
+        // `handle` is borrowed, so it stays open for the call.
+        let completed = unsafe {
+            GetOverlappedResult(handle.as_raw_handle(), overlapped, &raw mut transferred, 1)
+        };
+        if completed == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+// --- Loaded images, as a running program holds them (the tests alone) -------------
+
+/// The call with which a running test program keeps a copy of a DLL loaded,
+/// as an installer keeps loaded what it extracted into a folder of
+/// temporary files: the refusal of finding RW-3 of the final review, staged
+/// on the real system. Compiled for the tests alone.
+#[cfg(test)]
+pub(in super::super) mod images {
+    use std::io;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::path::Path;
+
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+
+    /// Loads the DLL at `path` into this process, and keeps it loaded for
+    /// as long as the process runs (it is never freed: the process that
+    /// calls this exists only to hold it).
+    pub(in super::super::super) fn load(path: &Path) -> io::Result<()> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 string that lives until
+        // the call returns, which reads it and nothing else. The module
+        // handle returned is never freed, so no code of the DLL is unloaded
+        // while anything could run it; the DLL is a copy of one of the
+        // system's own, whose initialisation does nothing to this process
+        // that its loading by the system would not.
+        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if module.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+}

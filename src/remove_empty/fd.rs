@@ -115,18 +115,50 @@ fn meta_of(stat: &Stat) -> Meta {
     }
 }
 
-/// The mount ID of the open directory `dir` (Linux 5.8 and later), which
-/// tells a bind mount from its parent although both have the same device.
+/// The mount ID of the open directory `dir`, which tells a bind mount from
+/// its parent although both have the same device: from `statx` (Linux 5.8
+/// and later), or, where `statx` does not give it, from the `mnt_id` line
+/// of `/proc/self/fdinfo/<fd>` (Linux 3.15 and later), as the Python
+/// package reads it (finding WALK-3 of the final review of the Windows
+/// engines: on Linux 4.11 to 5.7, the kernels of RHEL 8, Debian 10 and
+/// Ubuntu 20.04, the crate compared the device alone, entered a bind mount
+/// of the same file system, and deleted junk of a folder outside the tree,
+/// where the Python package refused the mount). What remains: a kernel
+/// older than 3.15, or a system without `/proc`, gives neither, and then
+/// only the device is compared, in both libraries.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn mount_id(dir: &OwnedFd) -> Option<u64> {
+    statx_mount_id(dir).or_else(|| fdinfo_mount_id(dir))
+}
+
+/// The mount ID of the open directory `dir` from `statx`, where the kernel
+/// gives it (5.8 and later; older kernels leave `STATX_MNT_ID` out of the
+/// mask, and kernels before 4.11 have no `statx`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn statx_mount_id(dir: &OwnedFd) -> Option<u64> {
     use rustix::fs::StatxFlags;
     // An empty path with EMPTY_PATH asks about the open directory itself.
     let statx = rustix::fs::statx(dir, c"", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).ok()?;
-    // Older kernels leave MNT_ID out of the mask: the mount is then unknown,
-    // and only the device is compared.
     StatxFlags::from_bits_retain(statx.stx_mask)
         .contains(StatxFlags::MNT_ID)
         .then_some(statx.stx_mnt_id)
+}
+
+/// The mount ID of the open directory `dir` from `/proc/self/fdinfo`, which
+/// describes the open descriptor itself, whatever has happened to its name.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn fdinfo_mount_id(dir: &OwnedFd) -> Option<u64> {
+    use std::os::fd::AsRawFd;
+    mount_id_line(&std::fs::read_to_string(format!("/proc/self/fdinfo/{}", dir.as_raw_fd())).ok()?)
+}
+
+/// The number of the `mnt_id:` line of the text of a `/proc/self/fdinfo`
+/// file, if it has one that reads as a number.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn mount_id_line(fdinfo: &str) -> Option<u64> {
+    fdinfo
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
 }
 
 /// Other systems have no mount ID; their mount points have devices of
@@ -147,11 +179,23 @@ fn open_path(dir: &OwnedFd) -> Option<PathBuf> {
 
 /// The path of the open directory `dir`, as Linux reads it back from the
 /// descriptor (the link `/proc/self/fd/N`); nothing where `/proc` is not
-/// mounted.
+/// mounted, or where what it reads back is no path to the directory (see
+/// [`usable`]).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn open_path(dir: &OwnedFd) -> Option<PathBuf> {
     use std::os::fd::AsRawFd;
-    std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).ok()
+    usable(std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).ok()?)
+}
+
+/// `path`, as Linux read it back from a descriptor, if it is a path that
+/// can name the directory: absolute, and not the name of a directory that
+/// has been deleted (the kernel then adds ` (deleted)`). Anything else is
+/// nothing, and the walk falls back on the canonical path, checked by
+/// identity, as the Python package does (finding WALK-7 of the final review
+/// of the Windows engines: the crate used whatever it read).
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn usable(path: PathBuf) -> Option<PathBuf> {
+    (path.is_absolute() && !path.as_os_str().as_bytes().ends_with(b" (deleted)")).then_some(path)
 }
 
 /// Other Unix systems give no path back from a descriptor; the walk then
@@ -331,5 +375,45 @@ mod tests {
         let whiteout: rustix::fs::RawMode = 0o160_000;
         stat.st_mode = (stat.st_mode & !type_mask) | whiteout;
         assert_eq!(meta_of(&stat).kind, FileKind::Other);
+    }
+
+    /// The `mnt_id` line of a `/proc/self/fdinfo` file is read as the mount
+    /// ID; a file without one, or with one that is no number, gives none.
+    #[test]
+    fn mount_ids_are_read_from_fdinfo() {
+        assert_eq!(
+            mount_id_line("pos:\t0\nflags:\t02100000\nmnt_id:\t25\nino:\t2\n"),
+            Some(25)
+        );
+        assert_eq!(mount_id_line("pos:\t0\nflags:\t02100000\n"), None);
+        assert_eq!(mount_id_line("mnt_id:\tmany\n"), None);
+        assert_eq!(mount_id_line(""), None);
+    }
+
+    /// Where statx gives no mount ID (Linux before 5.8), `/proc` gives the
+    /// same one: the two readings agree on every kernel that has both.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn mount_ids_agree_between_statx_and_fdinfo() {
+        let dir =
+            rustix::fs::open(".", directory_flags(), Mode::empty()).expect("open a directory");
+        let from_fdinfo = fdinfo_mount_id(&dir);
+        assert!(from_fdinfo.is_some(), "/proc gives the mount ID");
+        if let Some(from_statx) = statx_mount_id(&dir) {
+            assert_eq!(Some(from_statx), from_fdinfo);
+        }
+        assert_eq!(mount_id(&dir), from_fdinfo);
+    }
+
+    /// A path read back from `/proc` is used only if it can name the
+    /// directory: absolute, and not that of a deleted directory.
+    #[test]
+    fn paths_read_back_must_be_usable() {
+        assert_eq!(
+            usable(PathBuf::from("/srv/data")),
+            Some(PathBuf::from("/srv/data"))
+        );
+        assert_eq!(usable(PathBuf::from("/srv/gone (deleted)")), None);
+        assert_eq!(usable(PathBuf::from("anon_inode:[eventfd]")), None);
     }
 }

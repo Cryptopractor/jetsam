@@ -80,30 +80,38 @@ target and every folder it enters) is opened sharing reading and writing
 but **not deletion**. Renaming, moving or deleting a folder needs an open
 that asks for ``DELETE``, which that sharing refuses, so while the walk
 holds a folder no other program can take it out of its place (the open
-fails with a sharing violation); SMB servers enforce sharing too, so this
-holds on a network share. So no folder the walk works in can leave the
-tree in mid-removal (finding RA2), and the walk looks at no chain of
-folders (:meth:`WindowsBackend.pins_folders`; see
-:mod:`junk_cleaner._remove_empty`). The walk gives a folder's handle up
-just before the folder's removal, which opens it afresh with ``DELETE``
-(it would otherwise meet that very sharing); the removal then holds the
-name to the identity of the folder walked, so a folder moved in that
-instant, and another put in its place, is never deleted.
+fails with a sharing violation). Windows enforces that sharing against
+every program of the computer, and a Windows server against every client of
+a share (verified through ``\\localhost\C$``); a server that enforces it
+among its own clients only (Samba, against the programs of the server
+itself or its NFS clients) pins nothing against those, which the README
+states. So no folder the walk works in can leave the tree in mid-removal
+(finding RA2), and the walk looks at no chain of folders
+(:meth:`WindowsBackend.pins_folders`; see :mod:`junk_cleaner._remove_empty`).
+The walk gives a folder's handle up just before the folder's removal, which
+opens it afresh with ``DELETE`` (it would otherwise meet that very
+sharing); the removal then holds the name to the identity of the folder
+walked, so a folder moved in that instant, and another put in its place,
+is never deleted.
 
 A side effect, intended: during a removal, other programs cannot rename,
 move or delete the folders being worked in, nor the parent of the target;
 they get a sharing violation until the walk lets each go. A folder that
-another program already holds with the right to delete it cannot be
-pinned (the walk's open meets that program's access): it is refused as
-held open by another program (:class:`~junk_cleaner._backend.HeldOpenError`),
-the same refusal the check predicts for an entry held without shared
-deletion.
+another program already holds with the right to delete it (whether or not
+that program shares its deletion), or without sharing its reading, cannot
+be pinned (the walk's open meets that program's handle): it is refused as
+held open by another program
+(:class:`~junk_cleaner._backend.HeldOpenError`, with the words of
+:data:`~junk_cleaner._backend.IN_USE`), the refusal that the check predicts
+for an entry so held (findings RW-7 and PW6 of the final review: the words
+given before said "without sharing its deletion", which was wrong for a
+holder that shares it).
 
 The listing, too, goes through the handle (``GetFileInformationByHandleEx``
 with the directory classes), not through a path: a listing by path, as
-cap-std's in the Rust crate, applies Win32's rewriting of names (a folder
-``album.`` would be listed as its sibling ``album``) and resolves the path
-again.
+cap-std's was in the Rust crate before it called the system itself, applies
+Win32's rewriting of names (a folder ``album.`` would be listed as its
+sibling ``album``) and resolves the path again.
 
 Deleting the object that was checked, through one handle
 --------------------------------------------------------
@@ -130,20 +138,30 @@ before it is closed:
 3. the deletion is asked for through that same handle
    (``NtSetInformationFile``, which reports the ``NTSTATUS`` itself):
    ``FileDispositionInformationEx`` with ``FILE_DISPOSITION_DELETE |
-   FILE_DISPOSITION_POSIX_SEMANTICS``, and, only where the file system does
-   not know the class or the flag (FAT, exFAT, network redirectors, older
-   releases of Windows: ``ERROR_INVALID_PARAMETER``, ``ERROR_NOT_SUPPORTED``,
-   ``ERROR_INVALID_FUNCTION`` or ``ERROR_INVALID_LEVEL``), the classic
-   ``FileDispositionInformation``; never after a denial of access or a
-   sharing violation. ``FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE`` is
-   never passed: a read-only file or folder refuses its deletion
-   (``STATUS_CANNOT_DELETE``), which the check predicts through
-   :attr:`Meta.immutable`. For a directory, success is then proven, never
-   assumed: ``FileStandardInfo`` read through the handle must show the
-   deletion pending, or the directory is reported as not empty; and once
-   the handle is closed, the name is looked at again (the very directory
-   still there, unmarked, is not empty either; a denial of access is never
-   taken for success).
+   FILE_DISPOSITION_POSIX_SEMANTICS``, or the classic
+   ``FileDispositionInformation`` on a volume known not to have POSIX
+   semantics (see :func:`_classic`: a network share, FAT, exFAT) and where
+   the file system turns out not to know the class or the flag
+   (``ERROR_INVALID_PARAMETER``, ``ERROR_NOT_SUPPORTED``,
+   ``ERROR_INVALID_FUNCTION`` or ``ERROR_INVALID_LEVEL``); never after a
+   denial of access or a sharing violation.
+   ``FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE`` is never passed: a
+   read-only file or folder refuses its deletion (``STATUS_CANNOT_DELETE``),
+   which the check predicts. The call is made on the waiter's thread, and
+   cancelled if another program's opportunistic lock holds it for longer
+   than about a tenth of a second (see "Opportunistic locks");
+4. for a directory, success is then proven, never assumed:
+   ``FileStandardInfo`` read through the handle must show the deletion
+   pending, or the directory is reported as not empty (``errno.ENOTEMPTY``,
+   on which the walk lists it again). Once the handle is closed, the name is
+   looked at once more (and a file's too, where the disposition was
+   classic; see :meth:`WindowsBackend._after_removal`): the very entry still
+   there, unmarked, was kept, and is reported as such; still there and
+   marked, another program holds it, and it goes when that program closes
+   it, so it is not counted
+   (:class:`~junk_cleaner._backend.BeingDeletedError`; finding RW-2 of the
+   final review: only a deletion that has taken effect is counted); a denial
+   of access proves nothing, and is reported as it is.
 
 So the object deleted is exactly the one that was checked, at the place
 where it was checked: it cannot be renamed away, and nothing else can take
@@ -154,28 +172,80 @@ renamed to, even outside the tree, finding RA4.)
 
 **POSIX semantics, and why.** With the classic disposition an object is
 deleted only when the last handle to it closes: a junk file that another
-program (an antivirus scanner, the indexer) holds open lingers, marked for
-deletion, its name still taken, and its folder cannot be removed, so the
-removal stops part-way. With POSIX semantics the name leaves the folder the
-moment the deleting handle closes, whatever other handles remain (NTFS
+program (an antivirus scanner, the indexer) holds open, sharing its
+deletion, would linger, marked for deletion, its name still taken, and its
+folder could not be removed. With POSIX semantics the name leaves the folder
+the moment the deleting handle closes, whatever other handles remain (NTFS
 keeps the object, nameless, until they close). Verified on Windows 11 ARM64
 on NTFS: a file deleted so while another handle to it (sharing deletion)
 stays open is gone from its folder at once, and so is a directory; with the
-classic disposition the same file stays listed,
-and opening it fails with ``STATUS_DELETE_PENDING``. Both refuse a
-directory that is not empty (``STATUS_DIRECTORY_NOT_EMPTY``, reported as
+classic disposition the same file stays listed, and opening it fails with
+``STATUS_DELETE_PENDING``. Where the volume has no POSIX semantics (a
+network share, whose redirector refuses them, FAT, exFAT), the check
+foresees the lingering instead (see "The check"). Both refuse a directory
+that is not empty (``STATUS_DIRECTORY_NOT_EMPTY``, reported as
 ``errno.ENOTEMPTY``, on which the walk lists the directory again) and a
 read-only object.
 
 **Entries deleted by someone else.** An entry that another program deletes
-first is gone: the open by name finds nothing, or a name whose deletion is
-pending (``STATUS_DELETE_PENDING``), or, should the object be deleted under
-the handle by some file system that allows it, the disposition meets
-``STATUS_FILE_DELETED``; each is reported as :class:`FileNotFoundError`, an
-entry that has gone, which the walk skips and never counts as removed by
-this removal. (Before this design, ``STATUS_FILE_DELETED`` reached the walk
-as a denial of access, through ``SetFileInformationByHandle``, which keeps
-only the Win32 code, and stopped it: finding PC1.)
+first is gone: the open by name finds nothing, or, should the object be
+deleted under the handle by some file system that allows it, the
+disposition meets ``STATUS_FILE_DELETED``; each is reported as
+:class:`FileNotFoundError`, an entry that has gone, which the walk skips and
+never counts as removed by this removal. (Before this design,
+``STATUS_FILE_DELETED`` reached the walk as a denial of access, through
+``SetFileInformationByHandle``, which keeps only the Win32 code, and stopped
+it: finding PC1.) An entry that another program has marked for deletion,
+and still holds (``STATUS_DELETE_PENDING``), stays in its folder until that
+program closes it: it is gone for every operation
+(:class:`~junk_cleaner._backend.BeingDeletedError`, a
+:class:`FileNotFoundError`), but the check refuses it, since its folder
+cannot go while it stays (finding TP2 of the final review).
+
+The check, and what it foresees
+-------------------------------
+
+:meth:`WindowsBackend.check_deletable` asks what the deletion will ask, and
+changes nothing that outlasts it:
+
+1. it opens the entry with the deletion's own access, sharing and options,
+   retried as the deletion's open is: a failure that foretells a refusal (a
+   denial of access, by the entry's list and its folder's
+   ``FILE_DELETE_CHILD``, which Windows weighs together; a write-protected
+   medium; a read-only share; a sharing or lock violation: another
+   program's handle, which a console holds on its current folder) is a
+   predicted refusal, decided on the Windows code itself, from the one list
+   that the Rust crate shares (:data:`_FORESEEN`, its
+   ``windows_info::foreseen``; findings RA7, RS2 and TP4);
+2. through that handle it **marks the entry for deletion and unmarks it at
+   once** (:meth:`WindowsBackend._marked_and_unmarked`: the classic
+   disposition, without POSIX semantics, then the same class with no flag;
+   the owner's decision of 1st December 2026, finding RW-3 of the final
+   review): the system then answers what the deletion would meet, which no
+   open can tell, above all that a running program has the file loaded as
+   an image (``STATUS_CANNOT_DELETE`` on an entry that is not read-only:
+   :data:`~junk_cleaner._backend.LOADED`), and that another program keeps
+   an opportunistic lock that the deletion would wait on
+   (:data:`~junk_cleaner._backend.WAITED`). For that instant the entry is
+   marked, so that a program opening it then is told that it is being
+   deleted; only if this process were killed in that very instant would
+   the entry go, when its last handle closed, and it is junk that the check
+   has already judged. A mark that could not be cleared stops the check,
+   saying so (:data:`~junk_cleaner._backend.UNCLEARED`);
+3. on a volume where a deletion takes effect only once every handle has
+   closed, it opens a file once more, sharing nothing
+   (:meth:`WindowsBackend._lingering`): another program that holds the file
+   with access to its data, or the right to delete it, would make it
+   linger, marked, and its folder could not go; that is refused too
+   (:data:`~junk_cleaner._backend.LINGERING`; finding RW-2). A program that
+   holds the file for its attributes alone takes no part in sharing, and
+   cannot be seen so.
+
+An entry being deleted by someone else is refused as such (see above); one
+that has gone, or a name that cannot be opened, is no refusal that can be
+predicted. On a remote volume, what the server opens for a name must be
+what the listing identified (see "Remote volumes"), or nothing more is
+asked of it: the removal refuses it when it gets there.
 
 The flags, and why each is there
 --------------------------------
@@ -184,16 +254,19 @@ The flags, and why each is there
 Operation           Access                    Sharing                Options
 ==================  ========================  =====================  ============================
 ``open_dir``        list, read attributes,    read, write            by path, following links;
-                    ``SYNCHRONIZE``                                  directory, synchronous I/O
-``open_dir_at``     list, read attributes,    read, write            directory, synchronous I/O
-                    ``SYNCHRONIZE``
+                    ``SYNCHRONIZE``                                  directory, synchronous I/O,
+                                                                     complete if oplocked
+``open_dir_at``     list, read attributes,    read, write            directory, synchronous I/O,
+                    ``SYNCHRONIZE``                                  complete if oplocked
 ``stat_at``         read attributes           read, write, delete    none
 ``stat_path``       read attributes           read, write, delete    by path, following links
 ``unlink_at``       ``DELETE``, read attr.    read, write            not a directory,
                                                                      complete if oplocked
 ``rmdir_at``        ``DELETE``, read attr.    read, write            directory, complete if
                                                                      oplocked
-``check_deletable`` ``DELETE``, read attr.    read, write            complete if oplocked
+``check_deletable`` ``DELETE``, read attr.    read, write; then      complete if oplocked; then
+                                              none, for a file on    not a directory too
+                                              a classic volume
 ==================  ========================  =====================  ============================
 
 Every relative open (all but ``open_dir`` and ``stat_path``) adds
@@ -223,7 +296,9 @@ Every relative open (all but ``open_dir`` and ``stat_path``) adds
   junk file whose own list grants this user nothing, in a folder that
   grants the user full control, is examined and deleted, as
   ``DeleteFileW`` (Explorer, ``del``) deletes it (finding PC3: asking for
-  ``SYNCHRONIZE`` on every open refused such files).
+  ``SYNCHRONIZE`` on every open refused such files). That the deleting
+  handle is not synchronous matters too: a call on it waits on no lock of
+  the handle's own, so a cancellation reaches the call itself.
 - Sharing reading, writing **and deletion** on every open that only
   examines: a look never stops another program from reading, writing,
   renaming or deleting anything.
@@ -232,29 +307,13 @@ Every relative open (all but ``open_dir`` and ``stat_path``) adds
   deletion asks: while it is held, the entry can be neither renamed nor
   deleted by anyone else (finding RA4). The same on every folder the walk
   holds, which pins it (see "Pinned folders"); the walk gives a folder's
-  handle up before the folder's own deletion.
-- ``FILE_COMPLETE_IF_OPLOCKED`` on every open that asks for ``DELETE``, and
-  a short retry of such an open while another program holds the entry:
-  such an open breaks an opportunistic lock that another program holds on
-  the entry (a batch, or a read-handle one), and without the flag it waits
-  for that program to acknowledge the break, for as long as the program
-  likes (finding RS3: a writer of the tree could stall a check or a removal
-  indefinitely). With the flag the open completes at once
-  (``STATUS_OPLOCK_BREAK_IN_PROGRESS``, a success), and the disposition
-  through it completes at once too, while the break proceeds, so a holder
-  that shares deletion sees its file removed promptly. Against a holder
-  that does not share deletion, the open then fails at once with a sharing
-  violation, even where the holder would close its handle a fraction of a
-  millisecond after the break (the search indexer steps aside exactly so),
-  where the plain open would have waited for it. So an open that asks for
-  ``DELETE`` and meets a sharing or a lock violation is tried again, up to
-  five times, 20 milliseconds apart (:func:`_retrying`): a holder that
-  steps aside on the break is waited for, and one that keeps its handle is
-  refused within about 100 milliseconds, as held open by another program
-  (in the check, a predicted refusal, nothing removed). Folders take only
-  read oplocks on NTFS, which never make an open wait, and the opens that
-  only examine or list break no oplock (measured: they never wait). The
-  Rust crate does the same.
+  handle up before the folder's own deletion. The check's last look at a
+  file on a classic volume shares nothing at all (see "The check").
+- ``FILE_COMPLETE_IF_OPLOCKED`` on every open that shares no deletion (the
+  check's, the deletion's, and every open that holds a folder, the parent
+  of the target included: finding PW2 of the final review), and a short
+  retry of such an open while another program holds the entry (see
+  "Opportunistic locks").
 - ``OBJ_CASE_INSENSITIVE``: names are resolved as ``CreateFileW`` resolves
   them (it sets the same flag), so the object this backend examines under a
   name is the one ``os.lstat`` reaches under it. The names opened are those
@@ -264,19 +323,57 @@ Every relative open (all but ``open_dir`` and ``stat_path``) adds
   ``check_deletable`` must ask the same question the deletion asks.
   ``NtOpenFile`` opens a directory by path without it, as ``CreateFileW``
   cannot.
-- ``check_deletable`` asks for exactly the access, the sharing and the
-  options that the deletion asks for, and closes the handle at once: if the
-  system refuses now, it will refuse the deletion. A denial of access
-  (``STATUS_ACCESS_DENIED``, or any status that Windows reports as access
-  denied: the entry's access control list and ``FILE_DELETE_CHILD`` on its
-  directory, which it weighs together) is one such refusal; a sharing or a
-  lock violation (another program holds the entry open without sharing its
-  deletion: a console whose current folder it is, a program that opened a
-  file with CPython's ``open``) is another, reported as
-  :class:`~junk_cleaner._backend.HeldOpenError` (finding PC2: it used to be
-  discarded, so that a tree that never changed was removed half-way). An
-  entry being deleted by someone else, or one that has gone, is no refusal
-  that can be predicted.
+
+Opportunistic locks
+-------------------
+
+An open that conflicts with another program's handle breaks that program's
+batch or handle oplock (a read-handle oplock is the modern one, which any
+reader of a file, or lister of a folder, may take, and which the SMB server
+takes for its clients' leases); without ``FILE_COMPLETE_IF_OPLOCKED`` it
+would wait until that program acknowledges the break or closes its handle,
+and a local break has no timeout, so any program that may read one junk
+file of the tree could hold a check or a removal for as long as it wished
+(finding RS3, and PW2 of the final review for the opens that hold folders).
+Every open that shares no deletion therefore passes the flag: it completes
+at once (``STATUS_OPLOCK_BREAK_IN_PROGRESS``, a success), or fails at once
+with the sharing violation that the break was for, even where that holder
+would close its handle a fraction of a millisecond after the break (the
+search indexer steps aside exactly so), where the plain open would have
+waited for it. So such an open that meets a sharing or a lock violation is
+tried again, up to five times, 20 milliseconds apart (:func:`_retrying`): a
+holder that steps aside on the break is waited for, and one that keeps its
+handle is refused within about 100 milliseconds, as held open by another
+program (in the check, a predicted refusal, nothing removed).
+
+The disposition itself, and the check's mark, also break a read-handle or
+write-caching oplock and wait for its acknowledgement, and
+``NtSetInformationFile`` has no flag to complete at once (findings RW-1 and
+PW1 of the final review: a reader of one junk file, or a lister of one junk
+folder, stalled a removal part-way, for as long as it pleased, and Ctrl+C
+could not be delivered, the walk's thread being inside a foreign call). So
+every disposition, mark and clearing is made on a thread of its own
+(:class:`_Waiter`, one for the process), which the walk's thread waits for,
+in slices of a hundredth of a second (so that an interrupt is delivered at
+once), for about a tenth of a second, then cancels (``CancelSynchronousIo``,
+through :meth:`_Native.cancel`) every hundredth of a second until the call
+returns (:data:`_LIMITS`). The call's own answer decides: done, it is done;
+cancelled (``STATUS_CANCELLED``), the system is asked whether the entry is
+marked for deletion (``FileStandardInfo``), and it is either done (the
+cancellation came too late) or refused as held open by another program that
+did not let go (:data:`~junk_cleaner._backend.WAITED`), never counted, never
+taken for deleted. A cancellation that reaches no wait cancels nothing, and
+since the walk sends no other call before it has this one's answer, none can
+reach a later call. A wait that a second of cancelling does not end (none
+has been seen) is abandoned to its thread, which keeps the handle until the
+system answers and then closes it (:class:`_Held`); the entry is reported as
+unanswered (:data:`~junk_cleaner._backend.UNANSWERED`): it may yet be
+deleted. That thread is never used again; the next call starts another. In
+the check, the mark meets the same oplock, so a holder there at the check is
+a predicted refusal, and nothing is removed. The opens that only examine
+(attributes alone, sharing everything) conflict with no handle and break no
+oplock that they could wait for (measured: they never wait), and the
+queries and listings break none.
 
 Remote volumes
 --------------
@@ -293,13 +390,18 @@ directory's own listing returned must have the file identifier that the
 listing gave for that name (``FileIdBothDirectoryInfo``'s ``FileId``,
 compared with the 64-bit file index of the handle opened); otherwise it is
 refused as moved or replaced (the identifiers of a listing are kept with
-the directory for a remote volume alone). A remote directory whose listing gives no
-file identifiers (the ``FileFullDirectory`` fallback, which the Parallels
-share forces, as it refuses the classes with identifiers) is refused
-outright: what a name opens there could not be verified. Names that no
-listing returned (the target, the file a companion accompanies) rely on the
-identity comparisons that the walk makes anyway. Local volumes need none of
-this: the kernel binds a relative open to the handle.
+the directory for a remote volume alone). A remote directory whose listing
+gives no file identifiers (the ``FileFullDirectory`` fallback, which the
+Parallels share forces, as it refuses the classes with identifiers), or
+gives only zeros (a file system without 64-bit identifiers; finding TP3 of
+the final review), is refused outright: what a name opens there could not be
+verified. The identifiers compared are the 64-bit ones of the listing class:
+on a share served from ReFS, whose 64-bit identifiers need not be unique,
+two objects could share one (finding PW9 of the final review, which no ReFS
+share at hand could settle; the README states it). Names that no listing
+returned (the target, the file a companion accompanies) rely on the identity
+comparisons that the walk makes anyway. Local volumes need none of this: the
+kernel binds a relative open to the handle.
 
 Errors
 ------
@@ -310,13 +412,17 @@ error code; the Win32 functions report one through ``GetLastError``. Both
 become :class:`OSError` as CPython's own functions make them
 (``OSError(errno, message, filename, winerror)``, so ``errno``,
 ``winerror`` and the subclass are CPython's), except for four statuses
-whose meaning the code alone would lose: ``STATUS_DELETE_PENDING`` and
-``STATUS_FILE_DELETED`` (an entry that someone is deleting or has deleted:
-reported as :class:`FileNotFoundError`, an entry that has gone, never as
-junk that this removal removed, and the walk skips it; if it lingers, its
-directory refuses its own removal), ``STATUS_FILE_IS_A_DIRECTORY``
+whose meaning the code alone would lose: ``STATUS_DELETE_PENDING`` (an entry
+that someone is deleting and still holds:
+:class:`~junk_cleaner._backend.BeingDeletedError`, gone for every operation,
+refused by the check), ``STATUS_FILE_DELETED`` (an entry that someone has
+deleted: :class:`FileNotFoundError`, an entry that has gone, never counted
+as removed by this removal), ``STATUS_FILE_IS_A_DIRECTORY``
 (:class:`IsADirectoryError`) and ``STATUS_SHARING_VIOLATION``
-(``errno.EBUSY``, not a refusal of access).
+(``errno.EBUSY``, not a refusal of access). The refusals that the check
+foresees, and those of the waiter, are
+:class:`~junk_cleaner._backend.RefusalError`, with the words of the Rust
+crate, which the walk reports as they are.
 
 Interrupts
 ----------
@@ -330,11 +436,22 @@ or a folder from being renamed). So: ``NtOpenFile`` writes the handle into
 an out-parameter, and whatever is raised between the call and the return of
 the handle closes it (both opens, relative and by path, go through
 ``NtOpenFile``; ``CreateFileW`` returns its handle, which an interrupt
-would lose); every method that opens a handle holds it in ``try`` from the
-very next instruction; the walk does the same with every directory it
-opens; and the handles are closed by ``CloseHandle`` called directly, with
-no Python function between the caller and the system, so that no interrupt
-can arrive between the decision to close a handle and its closing.
+would lose; so does ``OpenThread``, and the waiter's thread is opened for
+its cancellation with ``NtOpenThread`` instead); every method that opens a
+handle holds it in ``try`` from the very next instruction (the holder of a
+deletion's handle, :class:`_Held`, is built inside that block); the walk
+does the same with every directory it opens; and the handles are closed by
+``CloseHandle`` called directly, with no Python function between the caller
+and the system, so that no interrupt can arrive between the decision to
+close a handle and its closing.
+
+An interrupt only ever reaches the walk's own thread, never the waiter's.
+While a call is with the waiter, an interrupt settles the call before it is
+raised further (:meth:`_Waiter.run`): a call not taken yet is withdrawn, and
+one under way is cancelled until it answers (a further interrupt meanwhile
+is let pass, and the settling goes on), so that no handle is ever closed
+while a call may still use it (the number of a closed handle can be given to
+another object at once).
 
 What remains
 ------------
@@ -349,10 +466,16 @@ What remains
   decide), so a program that rewrites a junk file under its junk name, in
   the tree, has it deleted, as anyone able to write it could have deleted
   it.
+- **The check's mark.** For the instant between the check's mark and its
+  clearing, a junk entry that the check has judged is marked for deletion:
+  a program that opens it in that instant is told that it is being
+  deleted, and if this process were killed in that instant, the entry
+  would go when its last handle closed (see "The check").
 - **Network shares.** Over SMB and other redirectors, the server resolves
   names; see "Remote volumes". The pinning of folders holds there as far
   as the server enforces the sharing of the handles it opens for the walk
-  (SMB servers do). Mount points cannot be told apart on a share whose
+  (a Windows server does, against every client; Samba, among its own
+  clients only). Mount points cannot be told apart on a share whose
   objects all report the volume serial number 0 (the Parallels share);
   removals there are refused anyway, as above.
 - **An interrupt at the very entry of a function of the caller's own** that
@@ -363,18 +486,37 @@ What remains
 Where it differs from the Rust crate
 ------------------------------------
 
-After the review of the Windows engines, the Rust crate's engine calls the
-system itself, through one audited module (``windows/system.rs``), with
-the design of this backend: names opened relative to handles, listings
-through handles, deletion through one handle that shares no deletion,
-dispositions through ``NtSetInformationFile``, the proof of a folder's
-deletion, the identities of ``FileIdInfo``, the refusal of named streams,
-the verification of names on remote volumes, pinned folders, and
-``FILE_COMPLETE_IF_OPLOCKED`` with its short retry. Where the two still
-differ:
+After the review of the Windows engines, and the final review that followed,
+the Rust crate's engine calls the system itself, through one audited module
+(``windows/system.rs``), with the design of this backend: names opened
+relative to handles, listings through handles, deletion through one handle
+that shares no deletion, dispositions through ``NtSetInformationFile`` on a
+thread that cancels them, the check's mark and its clearing, the foreseeing
+of lingering files on classic volumes, the proof of a folder's deletion and
+the look after every removal, the identities of ``FileIdInfo``, the refusal
+of named streams, the verification of names on remote volumes, pinned
+folders, ``FILE_COMPLETE_IF_OPLOCKED`` with its short retry, and the one list
+of the Windows codes that foretell a refusal. The same words in every
+refusal. Where the two still differ:
 
-- The in-use refusal: ``errno.EBUSY`` here, ``ErrorKind::ResourceBusy``
-  there; the same words.
+- The kind of each refusal: an ``errno`` here, an ``io::ErrorKind`` there,
+  one for the other (``EBUSY`` for ``ResourceBusy``, ``EACCES`` for
+  ``PermissionDenied``, ``EROFS`` for ``ReadOnlyFilesystem``, ``ETIMEDOUT``
+  for ``TimedOut``, ``ETXTBSY`` for ``ExecutableFileBusy``), except a mark
+  that could not be cleared: ``EIO`` here, ``Other`` there, which has no
+  ``errno``.
+- The parent of the target is opened here with ``NtOpenFile`` on the NT
+  form of its path (``RtlDosPathNameToNtPathName_U_WithStatus``, Win32's
+  rules); the Rust crate finds it with ``CreateFileW``, through the
+  standard library, for its attributes alone, then opens it again through
+  that handle with ``NtOpenFile``. Both open it pinned, completing at once
+  on an oplock.
+- A call abandoned to the waiter's thread takes the handle with it here
+  (:class:`_Held`: Python's integers cannot be shared); there the thread
+  shares the handle, and closes its share when the call returns.
+- An interrupt (Ctrl+C) settles a call with the waiter before it is
+  raised; a Rust program knows no such interrupt (Ctrl+C ends the process,
+  and the system ends the call with it).
 
 ``os.stat`` gives the same identities as this backend from Python 3.12 on;
 Python 3.11's gives the 32-bit serial number and the 64-bit file index,
@@ -386,23 +528,45 @@ Portability, and how it is tested
 Everything above is portable Python, written against :class:`_Native`, a
 protocol with one method for each system call; it runs, and is tested to
 the last branch, on every platform, against a model of the Windows system
-in the tests. Only :class:`_System`, which makes those calls through
-ctypes, and :func:`native` and :func:`full_path_name`, which use it, exist
-on Windows alone; they are measured on Windows, where the whole backend
-runs against the real system (see ``tests/coverage_platforms.py``).
+in the tests (the waiter included: the model's calls wait on an oplock until
+they are cancelled, or until the test releases them). Only :class:`_System`,
+which makes those calls through ctypes, and :func:`native` and
+:func:`full_path_name`, which use it, exist on Windows alone; they are
+measured on Windows, where the whole backend runs against the real system
+(see ``tests/coverage_platforms.py``).
 """
 
 from __future__ import annotations
 
 import errno
+import queue
 import struct
 import sys
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final, NewType, Protocol
 
-from ._backend import MOVED, HeldOpenError, Meta, NamedStreamsError
+from ._backend import (
+    BEING_DELETED,
+    DENIED,
+    IN_USE,
+    LINGERING,
+    LOADED,
+    MOVED,
+    READ_ONLY,
+    SHARE_DENIED,
+    UNANSWERED,
+    UNCLEARED,
+    WAITED,
+    WRITE_PROTECTED,
+    BeingDeletedError,
+    HeldOpenError,
+    Meta,
+    NamedStreamsError,
+    RefusalError,
+)
 from ._is_junk import _NAME_SURROGATE, FileKind, _os_path
 
 #: A Windows handle, as an integer.
@@ -437,6 +601,14 @@ _SHARE_ALL: Final = 0x0000_0001 | 0x0000_0002 | 0x0000_0004
 #: ``FILE_SHARE_READ | FILE_SHARE_WRITE``: the sharing of the deletion's own
 #: handle, which no one else may use to rename or delete the entry.
 _SHARE_KEEP: Final = 0x0000_0001 | 0x0000_0002
+#: ``FILE_SHARE_DELETE``: the sharing whose absence makes an open one that
+#: another program's handle can conflict with (see :func:`_retrying`).
+_FILE_SHARE_DELETE: Final = 0x0000_0004
+#: No sharing at all: the check's last open of a file on a volume where a
+#: deletion takes effect only once every handle has closed, which fails if
+#: any other program holds the file with access to its data or the right to
+#: delete it (see "The check" in the module docs).
+_SHARE_NONE: Final = 0
 
 #: The open options of ``NtOpenFile``: the object must be a directory...
 _FILE_DIRECTORY_FILE: Final = 0x0000_0001
@@ -450,6 +622,10 @@ _FILE_COMPLETE_IF_OPLOCKED: Final = 0x0000_0100
 _FILE_OPEN_REPARSE_POINT: Final = 0x0020_0000
 #: The options of a handle that is listed: a directory, with synchronous I/O.
 _LISTED: Final = _FILE_DIRECTORY_FILE | _FILE_SYNCHRONOUS_IO_NONALERT
+#: The options of the check's last open of a file on a classic volume (see
+#: :meth:`WindowsBackend._lingering`): not a directory, never followed, and
+#: completing at once on an oplock.
+_PROBED: Final = _FILE_NON_DIRECTORY_FILE | _FILE_OPEN_REPARSE_POINT | _FILE_COMPLETE_IF_OPLOCKED
 
 #: ``OBJ_CASE_INSENSITIVE``: names are matched as Win32 matches them.
 _OBJ_CASE_INSENSITIVE: Final = 0x0000_0040
@@ -483,21 +659,37 @@ _FILE_DISPOSITION_INFORMATION_EX: Final = 64
 
 #: The flags of ``FILE_DISPOSITION_INFORMATION_EX``: delete, with POSIX
 #: semantics. ``FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE`` (0x10) is never
-#: used.
+#: used. No flag at all (``FILE_DISPOSITION_DO_NOT_DELETE``) clears a mark.
 _FILE_DISPOSITION_DELETE: Final = 0x0000_0001
 _FILE_DISPOSITION_POSIX_SEMANTICS: Final = 0x0000_0002
+_FILE_DISPOSITION_DO_NOT_DELETE: Final = 0
 
 #: ``FileFsDeviceInformation`` of ``FS_INFORMATION_CLASS``, and the
 #: characteristic of a device that a network redirector serves.
 _FILE_FS_DEVICE_INFORMATION: Final = 4
 _FILE_REMOTE_DEVICE: Final = 0x0000_0010
+#: ``FileFsAttributeInformation``: the attributes of a volume's file system,
+#: then its name; ``FILE_SUPPORTS_POSIX_UNLINK_RENAME`` says that it knows
+#: POSIX deletion (NTFS, ReFS; not FAT nor exFAT; a network redirector never
+#: reports it, and refuses the POSIX disposition whatever the server's file
+#: system). The buffer is far larger than any name, which a smaller one would
+#: make the call fail on (``STATUS_BUFFER_OVERFLOW``).
+_FILE_FS_ATTRIBUTE_INFORMATION: Final = 5
+_FILE_SUPPORTS_POSIX_UNLINK_RENAME: Final = 0x0000_0400
+_VOLUME_ATTRIBUTES_SIZE: Final = 512
 
 #: Windows error codes this backend decides on.
 _ERROR_INVALID_FUNCTION: Final = 1
 _ERROR_FILE_NOT_FOUND: Final = 2
+_ERROR_ACCESS_DENIED: Final = 5
 _ERROR_NO_MORE_FILES: Final = 18
+#: ``ERROR_WRITE_PROTECT``: a write-protected medium
+#: (``STATUS_MEDIA_WRITE_PROTECTED``).
+_ERROR_WRITE_PROTECT: Final = 19
 _ERROR_SHARING_VIOLATION: Final = 32
 _ERROR_LOCK_VIOLATION: Final = 33
+#: ``ERROR_NETWORK_ACCESS_DENIED``: a network share denies the access.
+_ERROR_NETWORK_ACCESS_DENIED: Final = 65
 #: ``ERROR_HANDLE_EOF``: what ``FileStreamInfo`` reports for an object that
 #: has no data stream at all (a folder without named streams).
 _ERROR_HANDLE_EOF: Final = 38
@@ -523,16 +715,32 @@ _HELD_OPEN: Final = frozenset({_ERROR_SHARING_VIOLATION, _ERROR_LOCK_VIOLATION})
 #: ``NTSTATUS`` codes whose meaning their Windows error code would lose (each
 #: becomes ``ERROR_ACCESS_DENIED`` or ``ERROR_SHARING_VIOLATION``), with the
 #: ``errno`` that keeps it (see "Errors" in the module docs).
+#: ``STATUS_DELETE_PENDING`` is :class:`~junk_cleaner._backend.BeingDeletedError`
+#: of its own (see :func:`_os_error`).
 _STATUS_DELETE_PENDING: Final = 0xC000_0056
 _STATUS_FILE_DELETED: Final = 0xC000_0123
 _STATUS_FILE_IS_A_DIRECTORY: Final = 0xC000_00BA
 _STATUS_SHARING_VIOLATION: Final = 0xC000_0043
 _STATUS_ERRNO: Final = {
-    _STATUS_DELETE_PENDING: errno.ENOENT,
     _STATUS_FILE_DELETED: errno.ENOENT,
     _STATUS_FILE_IS_A_DIRECTORY: errno.EISDIR,
     _STATUS_SHARING_VIOLATION: errno.EBUSY,
 }
+#: ``STATUS_CANCELLED``: a call cancelled (``CancelSynchronousIo``) while it
+#: waited, here on another program's opportunistic lock.
+_STATUS_CANCELLED: Final = 0xC000_0120
+#: ``STATUS_CANNOT_DELETE``: a read-only object, or one that a running
+#: program has mapped as its image; its code, ``ERROR_ACCESS_DENIED``, hides
+#: both.
+_STATUS_CANNOT_DELETE: Final = 0xC000_0121
+
+#: The Windows codes of a name that the system refused (``ERROR_BAD_PATHNAME``
+#: and ``ERROR_FILENAME_EXCED_RANGE``), which CPython reads as "not found",
+#: and which the walk would then take for an entry that has gone, and skip,
+#: unexamined: here an error (``errno.EINVAL``), as the Rust crate's
+#: ``InvalidFilename`` is (finding PW3 of the final review). Built without
+#: the code, from which CPython would derive ``ENOENT`` again.
+_REJECTED_NAMES: Final = frozenset({161, _ERROR_FILENAME_EXCED_RANGE})
 
 #: The ``errno`` that CPython gives each Windows error code this backend
 #: meets (``winerror_to_errno`` of CPython's ``PC/errmap.h``), so that an
@@ -542,14 +750,31 @@ _STATUS_ERRNO: Final = {
 _DOS_ERRNO: Final = {
     _ERROR_FILE_NOT_FOUND: errno.ENOENT,
     3: errno.ENOENT,  # ERROR_PATH_NOT_FOUND
-    5: errno.EACCES,  # ERROR_ACCESS_DENIED
+    _ERROR_ACCESS_DENIED: errno.EACCES,
     6: errno.EBADF,  # ERROR_INVALID_HANDLE
     _ERROR_NO_MORE_FILES: errno.ENOENT,
+    _ERROR_WRITE_PROTECT: errno.EACCES,
     _ERROR_SHARING_VIOLATION: errno.EACCES,
     _ERROR_LOCK_VIOLATION: errno.EACCES,
+    _ERROR_NETWORK_ACCESS_DENIED: errno.EACCES,
     145: errno.ENOTEMPTY,  # ERROR_DIR_NOT_EMPTY
     _ERROR_FILENAME_EXCED_RANGE: errno.ENOENT,
     267: errno.ENOTDIR,  # ERROR_DIRECTORY
+}
+
+#: The one list of the Windows codes on which the check foresees a refusal,
+#: each with its ``errno`` and its words: the same list as the Rust crate's
+#: (``windows_info::foreseen``), decided on the Windows code itself, never
+#: on the ``errno`` that CPython derives from it, which makes a refusal of
+#: many codes that foretell nothing (a device that is not ready, a general
+#: failure; finding TP4 of the final review). Every other code foretells
+#: nothing, and the removal meets whatever it then meets.
+_FORESEEN: Final = {
+    _ERROR_ACCESS_DENIED: (errno.EACCES, DENIED),
+    _ERROR_WRITE_PROTECT: (errno.EROFS, WRITE_PROTECTED),
+    _ERROR_NETWORK_ACCESS_DENIED: (errno.EACCES, SHARE_DENIED),
+    _ERROR_SHARING_VIOLATION: (errno.EBUSY, IN_USE),
+    _ERROR_LOCK_VIOLATION: (errno.EBUSY, IN_USE),
 }
 
 #: The longest name, in bytes of UTF-16, that a ``UNICODE_STRING`` can hold.
@@ -562,6 +787,10 @@ _HELD_OPEN_RETRIES: Final = 5
 #: further attempt (see :func:`_retrying`): with :data:`_HELD_OPEN_RETRIES`,
 #: about 100 milliseconds in all.
 _HELD_OPEN_PAUSE: Final = 0.020
+
+#: ``THREAD_TERMINATE``: the right on a thread that ``CancelSynchronousIo``
+#: needs (see :meth:`_Native.cancel`).
+_THREAD_TERMINATE: Final = 0x0000_0001
 
 # --- Layouts of the structures the system fills ---------------------------------
 #
@@ -592,6 +821,9 @@ _STREAMS_SIZE: Final = 16 * 1024
 #: ``FILE_FS_DEVICE_INFORMATION``: the type of the device and its
 #: characteristics.
 _DEVICE: Final = struct.Struct("<II")
+#: The head of ``FILE_FS_ATTRIBUTE_INFORMATION``: the attributes of the file
+#: system (its maximum name length and its name follow, unread).
+_FLAGS: Final = struct.Struct("<I")
 #: The head of every entry of a directory listing: the offset of the next
 #: entry (0 for the last) and, at offset 60 in both classes used, the length
 #: of the name in bytes.
@@ -638,7 +870,11 @@ _NOT_EMPTY: Final = "it was not empty when it was to be deleted"
 #: A folder's disposition accepted, and no deletion marked pending: what
 #: happened, which is not known to be that the folder was not empty.
 _UNMARKED: Final = "the system accepted its deletion, but did not mark it for deletion"
-_PENDING: Final = "it is being deleted, or has been, by another program"
+#: A file whose deletion the system accepted, still there, unmarked, once
+#: the deleting handle closed (the Rust crate's ``windows_info::KEPT``).
+_KEPT: Final = "the system accepted its deletion, and it is still there"
+#: An entry that someone else deleted while it was open.
+_DELETED: Final = "it has been deleted by another program"
 _STREAMS: Final = (
     "it carries named data streams, which are not entries and may hold data that is not junk"
 )
@@ -647,8 +883,7 @@ _STREAMS: Final = (
 #: statuses (``windows_info::Failure::into_error``). A sharing violation
 #: keeps the system's own description, which is right.
 _STATUS_TEXT: Final = {
-    _STATUS_DELETE_PENDING: _PENDING,
-    _STATUS_FILE_DELETED: _PENDING,
+    _STATUS_FILE_DELETED: _DELETED,
     _STATUS_FILE_IS_A_DIRECTORY: "it is a directory",
 }
 #: The refusal of a remote directory whose listing identifies no entries.
@@ -684,41 +919,75 @@ class _SystemError(OSError):
 def _os_error(failure: _SystemError, filename: str | None) -> OSError:
     """The :class:`OSError` for ``failure``, as CPython would raise it, about ``filename``.
 
-    Four statuses keep their own meaning through the ``errno`` of
-    ``_STATUS_ERRNO``, three of them with the words of ``_STATUS_TEXT`` (the
+    An entry that another program has marked for deletion, and still holds
+    open (``STATUS_DELETE_PENDING``), is a
+    :class:`~junk_cleaner._backend.BeingDeletedError`: gone for every
+    operation, but refused by the check (finding TP2 of the final review).
+    Three statuses keep their own meaning through the ``errno`` of
+    ``_STATUS_ERRNO``, two of them with the words of ``_STATUS_TEXT`` (the
     Rust crate's), which the system's description of their Windows error
-    code ("access is denied") would belie; every other failure is built as
-    CPython builds the errors of its own Windows functions, from the Windows
-    error code.
+    code ("access is denied") would belie; a name that the system refused
+    (:data:`_REJECTED_NAMES`) is ``errno.EINVAL``, never "not found"; every
+    other failure is built as CPython builds the errors of its own Windows
+    functions, from the Windows error code.
     """
     text = failure.text
     if failure.status is not None:
+        if failure.status == _STATUS_DELETE_PENDING:
+            return BeingDeletedError(errno.ENOENT, BEING_DELETED, filename)
         text = f"{text} (NTSTATUS 0x{failure.status:08X})"
         kept = _STATUS_ERRNO.get(failure.status)
         if kept is not None:
             return OSError(kept, _STATUS_TEXT.get(failure.status, text), filename)
+    if failure.code in _REJECTED_NAMES:
+        return OSError(errno.EINVAL, text, filename)
     return OSError(_DOS_ERRNO.get(failure.code, errno.EINVAL), text, filename, failure.code)
 
 
-def _retrying(access: int, open_: Callable[[], Handle], pause: Callable[[float], None]) -> Handle:
-    """Open through ``open_``, retrying a ``DELETE`` open while another program holds the entry.
+def _deletion_check(failure: _SystemError, name: str) -> OSError | None:
+    """The refusal that a failure of the check's open, or of its mark, foretells; None if none.
 
-    After a sharing or a lock violation, an open whose ``access`` asks for
-    ``DELETE`` is tried again, up to :data:`_HELD_OPEN_RETRIES` more times,
-    each after ``pause`` has waited :data:`_HELD_OPEN_PAUSE` seconds (about
-    100 milliseconds in all); then the refusal stands (the last
+    An entry that another program is deleting is refused as such (its
+    folder cannot go while it stays); an entry deleted under the handle, or
+    a directory met where a file was asked for, foretells nothing, whatever
+    its code says; every other failure is read from the one list of
+    :data:`_FORESEEN`, by its Windows code. As the Rust crate's
+    ``windows_info::deletion_check``.
+    """
+    error = _os_error(failure, name)
+    if isinstance(error, BeingDeletedError):
+        return error
+    if failure.status in _STATUS_TEXT:
+        return None
+    found = _FORESEEN.get(failure.code)
+    if found is None:
+        return None
+    number, reason = found
+    if number == errno.EBUSY:
+        return HeldOpenError(number, reason, name)
+    return RefusalError(number, reason, name)
+
+
+def _retrying(share: int, open_: Callable[[], Handle], pause: Callable[[float], None]) -> Handle:
+    """Open through ``open_``, retrying an open that shares no deletion while the entry is held.
+
+    After a sharing or a lock violation, an open whose ``share`` leaves out
+    deletion (the check's, the deletion's, a folder's pin, the check's last
+    look) is tried again, up to :data:`_HELD_OPEN_RETRIES` more times, each
+    after ``pause`` has waited :data:`_HELD_OPEN_PAUSE` seconds (about 100
+    milliseconds in all); then the refusal stands (the last
     :class:`_SystemError` is raised). Any other outcome, and every outcome
-    of an open that does not ask for ``DELETE``, is returned or raised at
-    once. As the Rust crate's ``windows_info::retrying``.
+    of an open that shares everything, is returned or raised at once. As
+    the Rust crate's ``windows_info::retrying``.
 
     Why: with ``FILE_COMPLETE_IF_OPLOCKED``, an open that breaks the
-    opportunistic lock of a program that shares no deletion fails at once
-    with a sharing violation, even when that program would close its handle
-    a fraction of a millisecond after the break (see the module docs);
+    opportunistic lock of a program that holds the entry fails at once with
+    a sharing violation, even when that program would close its handle a
+    fraction of a millisecond after the break (see the module docs);
     ``pause`` is the thread's sleep, a parameter so that the tests do not
     sleep.
     """
-    retries = _HELD_OPEN_RETRIES if access & _DELETE else 0
+    retries = 0 if share & _FILE_SHARE_DELETE else _HELD_OPEN_RETRIES
     for _attempt in range(retries):
         try:
             return open_()
@@ -727,6 +996,22 @@ def _retrying(access: int, open_: Callable[[], Handle], pause: Callable[[float],
                 raise
         pause(_HELD_OPEN_PAUSE)
     return open_()
+
+
+def _classic(remote: bool, attributes: bytes | None) -> bool:  # noqa: FBT001 - a decision on two facts
+    """Whether a deletion on a volume takes effect only once every handle has closed.
+
+    True on a network share (``remote``), whose redirector refuses the
+    POSIX disposition whatever its server's file system, and on a volume
+    whose ``FileFsAttributeInformation`` (``attributes``, None where it did
+    not answer) lacks ``FILE_SUPPORTS_POSIX_UNLINK_RENAME`` (FAT, exFAT); a
+    volume that does not answer is taken to be classic. As the Rust crate's
+    ``windows_info::classic`` (finding RW-2 of the final review).
+    """
+    if remote or attributes is None or len(attributes) < _FLAGS.size:
+        return True
+    (flags,) = _FLAGS.unpack_from(attributes)
+    return not flags & _FILE_SUPPORTS_POSIX_UNLINK_RENAME
 
 
 def _not_plain(wanted: FileKind, found: FileKind, name: str) -> OSError:
@@ -775,20 +1060,22 @@ def _kind(attributes: int, tag: int, file_type: int) -> FileKind:
     """The kind of an object, from its attributes, its reparse tag and its type.
 
     Decided as :func:`junk_cleaner._is_junk._kind_of` decides it from
-    ``os.lstat`` of the same object, and as the Rust crate's ``FileKind::of``
-    does for a reparse point: a reparse point whose tag is a name surrogate
-    (a symbolic link, a junction, a volume mount point) is a symbolic link;
-    any other reparse point (a cloud placeholder, a deduplicated file) is a
-    reparse point; then an object that is not on a disk is a character
-    device, a pipe or something else; then a directory, then a regular file.
+    ``os.lstat`` of the same object, and in the order of the Rust crate's
+    ``windows_kind`` (finding TP11 of the final review: the two decided the
+    directory and the type in opposite orders): a reparse point whose tag is
+    a name surrogate (a symbolic link, a junction, a volume mount point) is a
+    symbolic link; any other reparse point (a cloud placeholder, a
+    deduplicated file) is a reparse point; then a directory; then a file on
+    a disk is a regular file; and what is none of these is a character
+    device, a pipe or something else, by its type.
     """
     if attributes & _FILE_ATTRIBUTE_REPARSE_POINT:
         return FileKind.SYMLINK if tag & _NAME_SURROGATE else FileKind.REPARSE_POINT
-    if file_type != _FILE_TYPE_DISK:
-        return _OTHER_TYPES.get(file_type, FileKind.OTHER)
     if attributes & _FILE_ATTRIBUTE_DIRECTORY:
         return FileKind.DIRECTORY
-    return FileKind.REGULAR_FILE
+    if file_type == _FILE_TYPE_DISK:
+        return FileKind.REGULAR_FILE
+    return _OTHER_TYPES.get(file_type, FileKind.OTHER)
 
 
 def _is_directory(attributes: int, tag: int) -> bool:
@@ -882,14 +1169,16 @@ def _pinned_error(failure: _SystemError, shown: str) -> OSError:
     """The error of the open of a folder that the walk was to hold, pinned (see "Pinned folders").
 
     A sharing or a lock violation means that another program holds the
-    folder in a way that the pinning cannot share (with the right to
-    delete it): :class:`~junk_cleaner._backend.HeldOpenError`, which the
-    walk reports as held open by another program. Anything else is the
-    error CPython would raise (see :func:`_os_error`). As the Rust crate's
-    ``windows_info::pinned``.
+    folder in a way that the pinning cannot share (with the right to delete
+    it, whether or not it shares its deletion, or without sharing its
+    reading; findings RW-7 and PW6 of the final review):
+    :class:`~junk_cleaner._backend.HeldOpenError`, with the words
+    :data:`~junk_cleaner._backend.IN_USE`, which the walk reports as they
+    are. Anything else is the error CPython would raise (see
+    :func:`_os_error`). As the Rust crate's ``windows_info::pinned``.
     """
     if failure.code in _HELD_OPEN:
-        return HeldOpenError(errno.EBUSY, failure.text, shown)
+        return HeldOpenError(errno.EBUSY, IN_USE, shown)
     return _os_error(failure, shown)
 
 
@@ -1004,6 +1293,15 @@ class _Native(Protocol):
     def set_information(self, handle: int, info_class: int, payload: bytes) -> None:
         """``NtSetInformationFile``: set the native ``info_class`` to ``payload``."""
 
+    def cancel(self, thread: int) -> None:
+        """``CancelSynchronousIo`` of the thread whose native identifier is ``thread``.
+
+        Cancels the call that thread is waiting in, if it waits at a point
+        that can be cancelled (another program's opportunistic lock is one);
+        whether anything was cancelled is of no consequence, and no failure
+        is raised (see :class:`_Waiter`).
+        """
+
     def close(self, handle: int) -> None:
         """``CloseHandle``."""
 
@@ -1018,16 +1316,271 @@ class _Directory(int):
 
     remote: bool
     """Whether the folder lies on a remote volume (see "Remote volumes")."""
+    classic: bool
+    """Whether a deletion on its volume takes effect only once every handle to
+    the object has closed (a network share, FAT, exFAT: see :func:`_classic`);
+    read once for the parent of the target, and handed down, since the whole
+    tree lies on its volume."""
     listed: dict[str, int] | None
     """The file identifier of each name of its latest listing, or None before
     any listing, or when the listing gave no identifiers."""
 
-    def __new__(cls, handle: int, *, remote: bool) -> _Directory:
-        """The directory of ``handle``, not listed yet, on a remote volume or not."""
+    def __new__(cls, handle: int, *, remote: bool, classic: bool) -> _Directory:
+        """The directory of ``handle``, not listed yet, remote or not, classic or not."""
         directory = super().__new__(cls, handle)
         directory.remote = remote
+        directory.classic = classic
         directory.listed = None
         return directory
+
+
+# --- Calls that may wait on another program -----------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _Limits:
+    """How long a call that may wait on another program is waited for, and how it is cancelled."""
+
+    wait: float = 0.100
+    """How long, in seconds, the call is waited for before it is cancelled."""
+    pause: float = 0.010
+    """How long the call is given after each attempt to cancel it."""
+    give_up: float = 1.0
+    """How long, from the first attempt to cancel it, the call is waited for before it is
+    abandoned to its thread."""
+
+
+#: The limits of the removal (findings RW-1, PW1 and PW2 of the final review;
+#: the owner's decision of 1st December 2026): a call that waits on another
+#: program's opportunistic lock is waited for about a tenth of a second,
+#: then cancelled every hundredth of a second until it returns, and
+#: abandoned only if a whole second of that does not end it. The Rust
+#: crate's ``windows_info::LIMITS``.
+_LIMITS: Final = _Limits()
+
+
+class _Held:
+    """The handle of a deletion (or of the check's mark), and whether the walk still owns it.
+
+    A call abandoned to the waiter's thread (see :class:`_Waiter`) takes the
+    handle with it: the thread closes it once the system answers the call,
+    and the walk never closes it again, nor uses it (the Rust crate shares
+    the handle with the thread instead, which Python's plain integers
+    cannot do).
+    """
+
+    __slots__ = ("handle", "owned")
+
+    def __init__(self, handle: int) -> None:
+        """Hold ``handle``, owned by the walk."""
+        self.handle = handle
+        """The handle."""
+        self.owned = True
+        """Whether the walk owns it (and closes it), rather than the waiter's thread."""
+
+
+class _Call:
+    """One call handed to a waiter's thread, and what became of it.
+
+    Its state moves, under its lock, from ``waiting`` to ``running`` (the
+    thread took it) and to ``done``; or from ``waiting`` to ``withdrawn``
+    (the walk took it back before the thread did, after an interrupt), or
+    from ``running`` to ``orphaned`` (the walk gave up on it, and the thread
+    closes its handle once it returns).
+    """
+
+    __slots__ = ("answer", "close", "done", "function", "held", "lock", "raised", "state")
+
+    def __init__(
+        self,
+        function: Callable[[], _SystemError | None],
+        held: _Held,
+        close: Callable[[int], None],
+    ) -> None:
+        """A call of ``function`` through the handle of ``held``, which ``close`` closes."""
+        self.function = function
+        """The call: it returns its failure, or None when it succeeded."""
+        self.held = held
+        """The handle that the call uses."""
+        self.close = close
+        """``CloseHandle``, with which the waiter's thread closes the handle of a call
+        abandoned to it, once the system has answered it."""
+        self.lock = threading.Lock()
+        """What settles the state between the walk's thread and the waiter's."""
+        self.done = threading.Event()
+        """Set once the call has returned."""
+        self.state = "waiting"
+        """Where the call stands (see the class docs)."""
+        self.answer: _SystemError | None = None
+        """The failure that the call returned, or None."""
+        self.raised: BaseException | None = None
+        """Whatever the call raised instead of returning, which the walk raises."""
+
+
+class _Waiter:
+    """A thread that makes, one at a time, the calls that may wait on another program.
+
+    The Rust crate's ``windows_info::Waiter``, with the same limits and the
+    same settlement: a call such as ``NtSetInformationFile`` that breaks
+    another program's opportunistic lock waits until that program
+    acknowledges the break, and a local break has no timeout (findings RW-1
+    and PW1 of the final review: a reader of one junk file, or a lister of
+    one junk folder, stalled a removal part-way, and Ctrl+C could not be
+    delivered, the walk's thread being inside a foreign call). The call is
+    made on this thread; the walk's thread waits for it in short slices (so
+    that an interrupt is delivered within a hundredth of a second), cancels
+    it after :attr:`_Limits.wait` (``CancelSynchronousIo``, through the
+    ``cancel`` it is given) every :attr:`_Limits.pause` until it answers,
+    and abandons it after :attr:`_Limits.give_up`.
+
+    How the race between the call's own completion and its cancellation is
+    settled: the walk's thread keeps cancelling until the call answers, and
+    takes whatever it answers; a cancellation that reaches no wait cancels
+    nothing, and since the walk sends no other call before it has this one's
+    answer, none can reach a later call. What a cancelled call did is then
+    read from the system, never assumed.
+
+    An interrupt (Ctrl+C) in the walk's thread while a call is with the
+    thread settles the call before it is raised further: a call not taken
+    yet is withdrawn, and one under way is cancelled until it answers, so
+    that no handle is ever closed while a call may still use it (the number
+    of a closed handle can be given to another object at once).
+    """
+
+    def __init__(self) -> None:
+        """Start the thread, a daemon that never keeps the interpreter from exiting."""
+        self._calls: queue.SimpleQueue[_Call] = queue.SimpleQueue()
+        self._thread = threading.Thread(target=self._serve, name="junk_cleaner waiter", daemon=True)
+        self._thread.start()
+        # Set before start() returns (CPython sets it as the thread starts).
+        self.native_id = self._thread.native_id or 0
+        """The native identifier of the thread, which ``cancel`` is given."""
+        self.retired = False
+        """Whether a call was abandoned to the thread, which is then never used again."""
+
+    def _serve(self) -> None:
+        """Make the calls, one at a time, for as long as the process lives (or until retired)."""
+        while True:
+            call = self._calls.get()
+            with call.lock:
+                if call.state == "withdrawn":
+                    continue
+                call.state = "running"
+            try:
+                call.answer = call.function()
+            except BaseException as raised:  # noqa: BLE001 - handed to the walk, which raises it
+                call.raised = raised
+            with call.lock:
+                orphaned = call.state == "orphaned"
+                call.state = "done"
+            call.done.set()
+            if orphaned:
+                # The walk gave the call up: the handle is this thread's to
+                # close, now that the system has answered, and this thread
+                # serves no other call.
+                call.close(call.held.handle)
+                return
+
+    def run(self, call: _Call, limits: _Limits, cancel: Callable[[int], None]) -> bool:
+        """Make ``call`` on the thread; True once it has answered, False if it was abandoned.
+
+        Waits for it for ``limits.wait``, then cancels it every
+        ``limits.pause`` until it answers or ``limits.give_up`` has passed,
+        when it is abandoned to the thread (which then owns its handle, see
+        :class:`_Held`). Whatever interrupts the wait settles the call first,
+        and is then raised.
+        """
+        try:
+            self._calls.put(call)
+            return self._waited(call, limits, cancel)
+        except BaseException:
+            self._settle(call, limits, cancel)
+            raise
+
+    def _waited(self, call: _Call, limits: _Limits, cancel: Callable[[int], None]) -> bool:
+        """Wait for ``call`` for ``limits.wait``, in short slices, then cancel it."""
+        deadline = time.monotonic() + limits.wait
+        while not call.done.wait(min(max(deadline - time.monotonic(), 0.0), limits.pause)):
+            if time.monotonic() >= deadline:
+                return self._cancelled(call, limits, cancel)
+        return True
+
+    def _cancelled(self, call: _Call, limits: _Limits, cancel: Callable[[int], None]) -> bool:
+        """Cancel ``call`` again and again until it answers (True), or abandon it (False).
+
+        Abandoned once ``limits.give_up`` has passed: the call becomes the
+        thread's (its handle no longer the walk's), unless it answered in
+        that very instant. Further interrupts meanwhile are kept, and the
+        first is raised once the call is settled.
+        """
+        give_up = time.monotonic() + limits.give_up
+        kept: BaseException | None = None
+        answered = True
+        while not call.done.is_set():
+            try:
+                if time.monotonic() >= give_up:
+                    answered = self._abandoned(call)
+                    break
+                cancel(self.native_id)
+                call.done.wait(limits.pause)
+            except BaseException as interrupt:  # noqa: BLE001 - kept, and raised once settled
+                kept = kept or interrupt
+        if kept is not None:
+            raise kept
+        return answered
+
+    def _abandoned(self, call: _Call) -> bool:
+        """Give ``call`` up to the thread, unless it has just answered (then True)."""
+        with call.lock:
+            if call.state == "done":
+                return True
+            call.state = "orphaned"
+            call.held.owned = False
+            self.retired = True
+        return False
+
+    def _settle(self, call: _Call, limits: _Limits, cancel: Callable[[int], None]) -> None:
+        """Settle ``call`` after an interrupt: withdraw it if not taken, else see it end.
+
+        Settled means withdrawn, done or abandoned; until it is, a further
+        interrupt (Python offers no way to keep one out) is let pass, and the
+        settling goes on, so that the interrupt raised afterwards never
+        leaves a call running on a handle that the walk is about to close.
+        """
+        while True:
+            try:
+                with call.lock:
+                    if call.state == "waiting":
+                        call.state = "withdrawn"
+                    if call.state != "running":
+                        return
+                self._cancelled(call, limits, cancel)
+            except BaseException:  # noqa: BLE001, S112 - an interrupt within: settle all the same
+                continue
+
+
+#: The waiter of the process, started at the first call that needs one, and the lock
+#: that hands it to one walk at a time (two removals in two threads take turns).
+_WAITERS: list[_Waiter] = []
+_WAITERS_LOCK: Final = threading.Lock()
+
+
+def _with_waiter(call: _Call, limits: _Limits, cancel: Callable[[int], None]) -> bool:
+    """Make ``call`` through the waiter of the process, starting one if there is none.
+
+    A waiter that had to abandon a call is never used again (see
+    :attr:`_Waiter.retired`). True once the call has answered, False if it
+    was abandoned.
+    """
+    with _WAITERS_LOCK:
+        if not _WAITERS:
+            _WAITERS.append(_Waiter())
+        waiter = _WAITERS[0]
+        try:
+            return waiter.run(call, limits, cancel)
+        finally:
+            if waiter.retired:
+                _WAITERS.clear()
 
 
 # --- The backend ------------------------------------------------------------------
@@ -1046,15 +1599,24 @@ class WindowsBackend:
     directly, so that no interrupt can come between a caller's decision to
     close a handle and its closing (see "Interrupts" in the module docs)."""
 
-    def __init__(self, native: _Native, pause: Callable[[float], None] = time.sleep) -> None:
-        """Use the system calls of ``native``, and ``pause`` to wait between retried opens.
+    def __init__(
+        self,
+        native: _Native,
+        pause: Callable[[float], None] = time.sleep,
+        limits: _Limits = _LIMITS,
+    ) -> None:
+        """Use the system calls of ``native``, ``pause`` between retried opens, and ``limits``.
 
-        ``pause`` waits the seconds it is given before an open that asks for
-        ``DELETE`` is tried again (see :func:`_retrying`): the thread's own
+        ``pause`` waits the seconds it is given before an open that shares no
+        deletion is tried again (see :func:`_retrying`): the thread's own
         sleep, unless the tests give another, so that they do not sleep.
+        ``limits`` bound the calls that may wait on another program (see
+        :class:`_Waiter`): the removal's own, unless the tests give shorter
+        ones.
         """
         self._native = native
         self._pause = pause
+        self._limits = limits
         self.close = native.close
 
     def pins_folders(self) -> bool:
@@ -1169,6 +1731,15 @@ class WindowsBackend:
         _device_type, characteristics = _DEVICE.unpack(raw)
         return bool(characteristics & _FILE_REMOTE_DEVICE)
 
+    def _volume_attributes(self, handle: int) -> bytes | None:
+        """``FileFsAttributeInformation`` of the volume of ``handle``, or None if not answered."""
+        try:
+            return self._native.query_volume(
+                handle, _FILE_FS_ATTRIBUTE_INFORMATION, _VOLUME_ATTRIBUTES_SIZE
+            )
+        except _SystemError:
+            return None
+
     def _verify_listed(self, directory: _Directory, name: str, handle: int) -> None:
         """On a remote volume, refuse what ``name`` opened unless the listing identified it so.
 
@@ -1188,33 +1759,141 @@ class WindowsBackend:
 
     # --- Deletion -------------------------------------------------------------
 
-    def _dispose(self, handle: int, shown: str) -> None:
-        """Ask for the deletion of the object of ``handle``: POSIX semantics, else classic.
+    def _waited(self, held: _Held, info_class: int, payload: bytes) -> _SystemError | bool | None:
+        """Set ``info_class`` of the object of ``held`` to ``payload``, through the waiter.
 
-        Through ``NtSetInformationFile``, which keeps the ``NTSTATUS``: an
-        object that someone else deleted under the handle reports
-        ``STATUS_FILE_DELETED``, which :func:`_os_error` reads as gone.
+        ``NtSetInformationFile`` is made on the waiter's thread (see
+        :class:`_Waiter`), which cancels it after the limits if another
+        program's opportunistic lock holds it. Returns the failure the call
+        answered (``STATUS_CANCELLED`` included), None if it succeeded, or
+        False if it was abandoned (the handle is then the thread's: see
+        :class:`_Held`).
         """
-        try:
-            self._native.set_information(
-                handle,
+        native = self._native
+
+        def call() -> _SystemError | None:
+            """The call itself, its failure returned rather than raised."""
+            try:
+                native.set_information(held.handle, info_class, payload)
+            except _SystemError as failure:
+                return failure
+            return None
+
+        made = _Call(call, held, native.close)
+        if not _with_waiter(made, self._limits, native.cancel):
+            return False
+        if made.raised is not None:
+            raise made.raised
+        return made.answer
+
+    def _settled(
+        self, held: _Held, info_class: int, payload: bytes, shown: str
+    ) -> _SystemError | None:
+        """Set ``info_class`` through the waiter, and settle a cancellation or an abandonment.
+
+        As the Rust crate's ``windows_info::settled``: the call's own outcome
+        stands (its failure is returned), but a cancelled call is judged by
+        what the system says of the object (marked: it took effect, None; not
+        marked: :data:`~junk_cleaner._backend.WAITED`, raised as a
+        :class:`~junk_cleaner._backend.RefusalError`, never counted, never
+        taken for deleted), and an abandoned one is unanswered
+        (:data:`~junk_cleaner._backend.UNANSWERED`, ``ETIMEDOUT``): it may
+        yet take effect.
+        """
+        outcome = self._waited(held, info_class, payload)
+        if outcome is False:
+            raise RefusalError(errno.ETIMEDOUT, UNANSWERED, shown)
+        if isinstance(outcome, _SystemError) and outcome.status == _STATUS_CANCELLED:
+            if self._pending(held.handle, shown):
+                return None
+            raise RefusalError(errno.EBUSY, WAITED, shown)
+        return outcome if isinstance(outcome, _SystemError) else None
+
+    def _dispose(self, held: _Held, shown: str, *, classic: bool) -> bool:
+        """Ask for the deletion of the object of ``held``; True if the disposition was classic.
+
+        Through ``NtSetInformationFile``, which keeps the ``NTSTATUS`` (an
+        object that someone else deleted under the handle reports
+        ``STATUS_FILE_DELETED``, which :func:`_os_error` reads as gone), on
+        the waiter's thread (see :meth:`_settled`). POSIX semantics first,
+        unless the volume is known to be ``classic`` (see :func:`_classic`),
+        and the classic disposition where the file system does not know them.
+        As the Rust crate's ``windows_info::dispose``.
+        """
+        if not classic:
+            failure = self._settled(
+                held,
                 _FILE_DISPOSITION_INFORMATION_EX,
                 struct.pack("<I", _FILE_DISPOSITION_DELETE | _FILE_DISPOSITION_POSIX_SEMANTICS),
+                shown,
             )
-        except _SystemError as failure:
+            if failure is None:
+                return False
             if failure.code not in _UNSUPPORTED:
-                raise _os_error(failure, shown) from None
-        else:
-            return
+                raise _os_error(failure, shown)
         # The file system knows neither the class nor POSIX semantics: the
         # classic disposition (a BOOLEAN DeleteFile), which takes effect when
         # the last handle to the object closes.
-        try:
-            self._native.set_information(
-                handle, _FILE_DISPOSITION_INFORMATION, struct.pack("<B", 1)
-            )
-        except _SystemError as failure:
-            raise _os_error(failure, shown) from None
+        failure = self._settled(held, _FILE_DISPOSITION_INFORMATION, struct.pack("<B", 1), shown)
+        if failure is not None:
+            raise _os_error(failure, shown)
+        return True
+
+    def _marked_and_unmarked(self, held: _Held, shown: str) -> None:
+        """Mark the object of ``held`` for deletion and clear the mark at once (the check's).
+
+        The classic mark (``FileDispositionInformationEx`` with
+        ``FILE_DISPOSITION_DELETE``, or ``FileDispositionInformation`` where
+        that class is unknown), through the check's own handle, which shares
+        no deletion: the system then answers what the deletion would meet,
+        which no open can tell (finding RW-3 of the final review; the owner's
+        decision of 1st December 2026). A mapped image
+        (``STATUS_CANNOT_DELETE``, the object not read-only) is
+        :data:`~junk_cleaner._backend.LOADED`; a read-only object,
+        :data:`~junk_cleaner._backend.READ_ONLY`; another program's oplock
+        not let go of, :data:`~junk_cleaner._backend.WAITED`; any other
+        failure as the open's would be read (see :func:`_deletion_check`).
+        As the Rust crate's ``windows_info::marked_and_unmarked``.
+        """
+        info_class = _FILE_DISPOSITION_INFORMATION_EX
+        failure = self._settled(
+            held, info_class, struct.pack("<I", _FILE_DISPOSITION_DELETE), shown
+        )
+        if failure is not None and failure.code in _UNSUPPORTED:
+            info_class = _FILE_DISPOSITION_INFORMATION
+            failure = self._settled(held, info_class, struct.pack("<B", 1), shown)
+        if failure is None:
+            self._unmarked(held, info_class, shown)
+            return
+        if failure.status == _STATUS_CANNOT_DELETE:
+            _kind, attributes = self._kind_of(held.handle, shown)
+            if attributes & _FILE_ATTRIBUTE_READONLY:
+                raise RefusalError(errno.EACCES, READ_ONLY, shown)
+            raise RefusalError(errno.ETXTBSY, LOADED, shown)
+        refusal = _deletion_check(failure, shown)
+        if refusal is not None:
+            raise refusal
+
+    def _unmarked(self, held: _Held, info_class: int, shown: str) -> None:
+        """Clear the mark that :meth:`_marked_and_unmarked` set through ``info_class``.
+
+        With no flag (the same 0 for both classes), through the waiter. A
+        clearing that does not answer at once is judged by what the system
+        says of the object: no longer marked, it was cleared; still marked,
+        or abandoned, :data:`~junk_cleaner._backend.UNCLEARED` stops the
+        check (the junk entry then goes when its last handle closes).
+        """
+        payload = (
+            struct.pack("<I", _FILE_DISPOSITION_DO_NOT_DELETE)
+            if info_class == _FILE_DISPOSITION_INFORMATION_EX
+            else struct.pack("<B", 0)
+        )
+        outcome = self._waited(held, info_class, payload)
+        if outcome is None:
+            return
+        if outcome is not False and not self._pending(held.handle, shown):
+            return
+        raise RefusalError(errno.EIO, UNCLEARED, shown)
 
     def _open_for_deletion(self, directory: int, name: str, options: int) -> Handle:
         """Open ``name`` relative to ``directory`` as its deletion does, and as the check asks.
@@ -1226,7 +1905,7 @@ class WindowsBackend:
         :class:`_SystemError`, which each caller reads in its own way.
         """
         return _retrying(
-            _DELETE_ACCESS,
+            _SHARE_KEEP,
             lambda: self._native.open_at(
                 directory,
                 name,
@@ -1244,19 +1923,24 @@ class WindowsBackend:
         kind: FileKind,
         options: int,
         expected: Meta | None,
-    ) -> tuple[int, int]:
+    ) -> tuple[tuple[int, int], bool]:
         """Open ``name`` once, examine it, and delete it through that one handle.
 
         The steps of "Deleting the object that was checked, through one
         handle" in the module docs: the handle shares no deletion, so the
         entry stays what and where it is until the handle closes. Returns
-        the identity of the object deleted.
+        the identity of the object deleted, and whether its disposition was
+        classic (it then goes once every handle to it has closed).
         """
         try:
             handle = self._open_for_deletion(directory, _single_name(name), options)
         except _SystemError as failure:
             raise _os_error(failure, name) from None
+        # Held from the next instruction on: the holder is built inside the
+        # block, since an interrupt may arrive as its construction begins.
+        held: _Held | None = None
         try:
+            held = _Held(handle)
             examined = self._examine(handle, name)
             if examined.kind is not kind:
                 raise _not_plain(kind, examined.kind, name)
@@ -1267,31 +1951,80 @@ class WindowsBackend:
                 raise OSError(None, MOVED, name)
             if self._pending(handle, name):
                 # Someone else's deletion: gone, and never counted as ours.
-                raise FileNotFoundError(errno.ENOENT, _PENDING, name)
+                raise BeingDeletedError(errno.ENOENT, BEING_DELETED, name)
             if kind is FileKind.DIRECTORY and self._carries_streams(handle, name):
                 raise NamedStreamsError(None, _STREAMS, name)
-            self._dispose(handle, name)
+            classic = self._dispose(held, name, classic=directory.classic)
             if kind is FileKind.DIRECTORY and not self._pending(handle, name):
                 # Accepted and not carried out: the directory stays, and says
                 # so (taken for one not empty, so that the walk looks again).
                 raise OSError(errno.ENOTEMPTY, _UNMARKED, name)
+            return (examined.device, examined.inode), classic
+        finally:
+            # Closed here, inline (a call to a function of the package would
+            # be an instant at which an interrupt could leave it open). A
+            # disposition abandoned to the waiter's thread took the handle with
+            # it: the thread closes it once the system answers, and the walk
+            # never closes it again (that disposition always raises).
+            if held is None or held.owned:
+                self._native.close(handle)
+
+    def _after_removal(
+        self, directory: _Directory, name: str, identity: tuple[int, int], *, folder: bool
+    ) -> None:
+        """Look at the name of an entry deleted, once its deleting handle has closed.
+
+        As the Rust crate's ``windows_info::after_removal``: nothing under the
+        name, or another object, is success; the entry still marked for
+        deletion (another program holds it, and it goes when that program
+        closes it) is not counted
+        (:class:`~junk_cleaner._backend.BeingDeletedError`, which the walk
+        takes for an entry that has gone); the very entry still there,
+        unmarked, was kept (a folder is reported as not empty, so that the
+        walk looks again; a file as kept); any failure of the look, a denial
+        of access included, is an error.
+        """
+        try:
+            handle = self._open(directory, name, _FILE_READ_ATTRIBUTES, _SHARE_ALL, 0, name)
+        except BeingDeletedError:
+            raise
+        except FileNotFoundError:
+            return
+        try:
+            now = self._examine(handle, name)
         finally:
             self._native.close(handle)
-        return examined.device, examined.inode
+        if (now.device, now.inode) == identity:
+            if folder:
+                raise OSError(errno.ENOTEMPTY, _NOT_EMPTY, name)
+            raise OSError(None, _KEPT, name)
+        # Something else has taken the name; the entry deleted went.
 
     # --- The operations of the backend ----------------------------------------
 
     def open_dir(self, path: str) -> _Directory:
         """Open a directory by path, following links (only ever the parent of the target).
 
-        Pinned, as every folder the walk holds (see "Pinned folders").
+        Pinned, as every folder the walk holds (see "Pinned folders"), and
+        completing at once on another program's opportunistic lock, tried
+        again briefly while another program holds it (finding PW2 of the
+        final review: this open waited, for as long as such a program
+        pleased, on its read-handle oplock). Whether its volume is remote, and
+        whether a deletion on it is classic, is read here once.
         """
         # A NUL would end the path early, in the system's eyes, and open
         # another folder; the os functions refuse it alike.
         if "\0" in path:
             raise ValueError("embedded null character in path")
+        os_path = _os_path(path)
         try:
-            handle = self._native.open_path(_os_path(path), _DIRECTORY_ACCESS, _SHARE_KEEP, _LISTED)
+            handle = _retrying(
+                _SHARE_KEEP,
+                lambda: self._native.open_path(
+                    os_path, _DIRECTORY_ACCESS, _SHARE_KEEP, _LISTED | _FILE_COMPLETE_IF_OPLOCKED
+                ),
+                self._pause,
+            )
         except _SystemError as failure:
             raise _pinned_error(failure, path) from None
         # From here on nothing else would close it: it is closed on any
@@ -1301,7 +2034,10 @@ class WindowsBackend:
                 self._query(handle, _FILE_ATTRIBUTE_TAG_INFO, _ATTRIBUTE_TAG.size, path)
             )
             _listable(attributes, tag, path)
-            return _Directory(handle, remote=self._remote(handle, path))
+            remote = self._remote(handle, path)
+            return _Directory(
+                handle, remote=remote, classic=_classic(remote, self._volume_attributes(handle))
+            )
         except BaseException:
             self._native.close(handle)
             raise
@@ -1314,15 +2050,21 @@ class WindowsBackend:
         again at once. It lies on the volume of its directory (a volume
         mounted on a folder is a reparse point, never entered). Pinned:
         shared for reading and writing, not for deletion, so that nobody can
-        move it while it is walked (see "Pinned folders").
+        move it while it is walked (see "Pinned folders"), completing at once
+        on an oplock, and tried again briefly while another program holds it.
         """
+        checked = _single_name(name)
         try:
-            handle = self._native.open_at(
-                directory,
-                _single_name(name),
-                _DIRECTORY_ACCESS,
+            handle = _retrying(
                 _SHARE_KEEP,
-                _LISTED | _FILE_OPEN_REPARSE_POINT,
+                lambda: self._native.open_at(
+                    directory,
+                    checked,
+                    _DIRECTORY_ACCESS,
+                    _SHARE_KEEP,
+                    _LISTED | _FILE_OPEN_REPARSE_POINT | _FILE_COMPLETE_IF_OPLOCKED,
+                ),
+                self._pause,
             )
         except _SystemError as failure:
             raise _pinned_error(failure, name) from None
@@ -1330,7 +2072,7 @@ class WindowsBackend:
             kind, _attributes = self._kind_of(handle, name)
             _plain_directory(kind, name)
             self._verify_listed(directory, name, handle)
-            return _Directory(handle, remote=directory.remote)
+            return _Directory(handle, remote=directory.remote, classic=directory.classic)
         except BaseException:
             self._native.close(handle)
             raise
@@ -1422,8 +2164,19 @@ class WindowsBackend:
         )
 
     def unlink_at(self, directory: _Directory, name: str, expected: Meta | None = None) -> None:
-        """Remove a plain file: opened, examined and deleted through one handle to it."""
-        self._delete(directory, name, FileKind.REGULAR_FILE, _FILE_NON_DIRECTORY_FILE, expected)
+        """Remove a plain file: opened, examined and deleted through one handle to it.
+
+        Where the disposition was classic, the name is looked at once the
+        handle has closed: a file that another program still holds is not
+        counted (it goes when that program closes it; see
+        :meth:`_after_removal`), as only a deletion that has taken effect is
+        (finding RW-2 of the final review).
+        """
+        identity, classic = self._delete(
+            directory, name, FileKind.REGULAR_FILE, _FILE_NON_DIRECTORY_FILE, expected
+        )
+        if classic:
+            self._after_removal(directory, name, identity, folder=False)
 
     def rmdir_at(self, directory: _Directory, name: str, expected: Meta | None = None) -> None:
         """Remove an empty plain directory: opened, examined and deleted through one handle to it.
@@ -1435,53 +2188,109 @@ class WindowsBackend:
         (:class:`~junk_cleaner._backend.NamedStreamsError`).
 
         Once the handle is closed, the name is looked at again, as the Rust
-        crate does: should the very directory deleted be there still, not
-        marked for deletion (a classic deletion cancelled meanwhile by a
-        program holding it), it is reported as not empty. Only "gone" (or
-        "being deleted", until the walk's own handle closes) or another
-        object under the name counts as success; any failure of the look,
-        a denial of access included, is an error.
+        crate does (see :meth:`_after_removal`): should the very directory
+        deleted be there still, not marked for deletion (a classic deletion
+        cancelled meanwhile by a program holding it), it is reported as not
+        empty; still marked, another program holds it, and it is not counted.
         """
-        identity = self._delete(directory, name, FileKind.DIRECTORY, _FILE_DIRECTORY_FILE, expected)
-        try:
-            handle = self._open(directory, name, _FILE_READ_ATTRIBUTES, _SHARE_ALL, 0, name)
-        except FileNotFoundError:
-            return
-        try:
-            now = self._examine(handle, name)
-        finally:
-            self._native.close(handle)
-        if (now.device, now.inode) == identity:
-            raise OSError(errno.ENOTEMPTY, _NOT_EMPTY, name)
-        # Something else has taken the name; the directory deleted went.
+        identity, _classic = self._delete(
+            directory, name, FileKind.DIRECTORY, _FILE_DIRECTORY_FILE, expected
+        )
+        self._after_removal(directory, name, identity, folder=True)
 
     def check_writable(self, directory: _Directory) -> None:
         """Do nothing: Windows decides each deletion by the entry (see check_deletable)."""
 
     def check_deletable(self, directory: _Directory, name: str) -> None:
-        """Raise PermissionError if the system refuses the deletion of ``name`` now.
+        """Raise if the system will refuse the deletion of ``name`` (see "The check").
 
-        The deletion's own open (access, sharing and options) is made and
-        released at once: a refusal now is a refusal then. A denial of
-        access is a :class:`PermissionError`; another program that holds
-        the entry open without sharing its deletion is a
-        :class:`~junk_cleaner._backend.HeldOpenError`. Anything else (the
-        entry has gone, someone else is deleting it, a name that cannot be
-        opened) is not a refusal that can be predicted, and surfaces, if it
-        lasts, when the removal is attempted.
+        The deletion's own open (access, sharing and options) is made: a
+        failure that foretells a refusal (:func:`_deletion_check`) is that
+        refusal. On a remote volume, what the server opened must be the
+        entry the listing identified, or nothing more is asked of it. Then,
+        through that handle, the entry is marked for deletion and unmarked at
+        once (:meth:`_marked_and_unmarked`), and the handle is closed. On a
+        classic volume, a file is opened once more, sharing nothing (see
+        :meth:`_lingering`). Anything else (the entry has gone, a name that
+        cannot be opened) is not a refusal that can be predicted, and
+        surfaces, if it lasts, when the removal is attempted.
         """
         try:
             checked = _single_name(name)
         except OSError:
             return
+        if self._marked_and_unmarked_through_its_own_handle(directory, checked, name) and (
+            directory.classic
+        ):
+            self._lingering(directory, checked, name)
+
+    def _marked_and_unmarked_through_its_own_handle(
+        self, directory: _Directory, name: str, shown: str
+    ) -> bool:
+        """The first part of the check: the deletion's own open, then the mark and its clearing.
+
+        Returns whether the entry was asked about (False if it could not be
+        opened for a reason that foretells nothing, or if the server opened
+        another object than the listing identified for the name); raises the
+        refusal foreseen. The handle is closed before this returns, so that
+        the check's last look (see :meth:`_lingering`) meets no handle of
+        its own.
+        """
         try:
-            handle = self._open_for_deletion(directory, checked, 0)
+            handle = self._open_for_deletion(directory, name, 0)
+        except _SystemError as failure:
+            refusal = _deletion_check(failure, shown)
+            if refusal is not None:
+                raise refusal from None
+            return False
+        # Held from the next instruction on: the holder is built inside the
+        # block, since an interrupt may arrive as its construction begins.
+        held: _Held | None = None
+        try:
+            held = _Held(handle)
+            try:
+                self._verify_listed(directory, shown, handle)
+            except OSError:
+                # The server reached another object: nothing is asked of it,
+                # and the removal refuses it when it gets there.
+                return False
+            self._marked_and_unmarked(held, shown)
+            return True
+        finally:
+            # Inline, and skipped for a mark abandoned to the waiter's thread
+            # (which always raises), as in :meth:`_delete`.
+            if held is None or held.owned:
+                self._native.close(handle)
+
+    def _lingering(self, directory: _Directory, name: str, shown: str) -> None:
+        """Refuse a file that another program holds open, on a classic volume.
+
+        The check's last open, with the deletion's access and no sharing at
+        all, retried briefly as every open that shares no deletion is: a
+        sharing violation means another program holds the file with access
+        to its data, or the right to delete it, and the file would stay,
+        marked, until that program closed it, its folder with it
+        (:data:`~junk_cleaner._backend.LINGERING`; finding RW-2 of the final
+        review). A folder (this look is for files), or anything else, is no
+        refusal; nor is a program that holds the file for its attributes
+        alone, which takes no part in sharing. As the Rust crate's
+        ``windows_info::lingering``.
+        """
+        try:
+            handle = _retrying(
+                _SHARE_NONE,
+                lambda: self._native.open_at(
+                    directory,
+                    name,
+                    _DELETE_ACCESS,
+                    _SHARE_NONE,
+                    _PROBED,
+                ),
+                self._pause,
+            )
         except _SystemError as failure:
             if failure.code in _HELD_OPEN:
-                raise HeldOpenError(errno.EBUSY, failure.text, name) from None
-            error = _os_error(failure, name)
-            if isinstance(error, PermissionError):
-                raise error from None
+                raise RefusalError(errno.EBUSY, LINGERING, shown) from None
             return
         self._native.close(handle)
 
@@ -1522,6 +2331,11 @@ if sys.platform == "win32":  # pragma: windows only
         """``IO_STATUS_BLOCK``, which the native calls fill and the backend never reads."""
 
         _fields_ = (("Status", ctypes.c_void_p), ("Information", ctypes.c_size_t))
+
+    class _ClientId(ctypes.Structure):
+        """``CLIENT_ID``: a process and a thread, by their identifiers (``NtOpenThread``)."""
+
+        _fields_ = (("UniqueProcess", ctypes.c_void_p), ("UniqueThread", ctypes.c_void_p))
 
     class _System:
         """The system calls of the backend, through ctypes: one method, one call.
@@ -1577,6 +2391,12 @@ if sys.platform == "win32":  # pragma: windows only
             self._close_handle.restype = ctypes.c_int
             self._close_handle.errcheck = self._closed
             self.close = self._close_handle
+            self._nt_open_thread = ntdll.NtOpenThread
+            self._nt_open_thread.argtypes = (pointer, u32, pointer, pointer)
+            self._nt_open_thread.restype = status
+            self._cancel_io = kernel32.CancelSynchronousIo
+            self._cancel_io.argtypes = (pointer,)
+            self._cancel_io.restype = ctypes.c_int
 
         @staticmethod
         def _failure(code: int, status: int | None = None) -> _SystemError:
@@ -1671,10 +2491,17 @@ if sys.platform == "win32":  # pragma: windows only
             anything is raised before it is.
             """
             name = _UnicodeString()
+            # The address is taken before anything can need freeing: the
+            # finally clause below then makes one foreign call and nothing
+            # else, so that no interrupt can come between the decision to
+            # free the string and its freeing (finding PW7 of the final
+            # review: CPython delivers an interrupt as a builtin returns,
+            # and the address was taken there, inside the clause).
+            address = ctypes.addressof(name)
             opened = ctypes.c_void_p()
             try:
                 try:
-                    status = int(self._to_nt_path(path, ctypes.addressof(name), None, None))
+                    status = int(self._to_nt_path(path, address, None, None))
                     if status < 0:
                         raise self._status_failure(status)
                     self._nt_open(opened, None, name, access, share, options)
@@ -1684,7 +2511,7 @@ if sys.platform == "win32":  # pragma: windows only
                     # still zero (a failed conversion) it does nothing
                     # (verified on Windows 11). Called directly, a single call
                     # into the system, so that nothing can come between.
-                    self._free_string(ctypes.addressof(name))
+                    self._free_string(address)
                 return Handle(opened.value or 0)
             except BaseException:
                 if opened.value:
@@ -1754,6 +2581,39 @@ if sys.platform == "win32":  # pragma: windows only
             )
             if status < 0:
                 raise self._status_failure(status)
+
+        def cancel(self, thread: int) -> None:
+            """``CancelSynchronousIo`` of the thread whose native identifier is ``thread``.
+
+            The thread is opened for ``THREAD_TERMINATE``, the right the call
+            needs, and closed again; a thread that has ended (it cannot be
+            opened) has nothing to cancel. Whether anything was cancelled is
+            of no consequence (``ERROR_NOT_FOUND`` when the thread waits on
+            nothing): the waiter cancels again until the call answers.
+
+            Opened by ``NtOpenThread``, which writes the handle into memory
+            that this frame holds, as ``open_at`` does, rather than by
+            ``OpenThread``, which returns it: an interrupt delivered as the
+            call returns (where CPython delivers one) would otherwise lose
+            the handle before anything held it.
+            """
+            opened = ctypes.c_void_p()
+            attributes = _ObjectAttributes(ctypes.sizeof(_ObjectAttributes))
+            client = _ClientId(None, thread)
+            try:
+                status = int(
+                    self._nt_open_thread(
+                        ctypes.addressof(opened),
+                        _THREAD_TERMINATE,
+                        ctypes.addressof(attributes),
+                        ctypes.addressof(client),
+                    )
+                )
+                if status >= 0:
+                    self._cancel_io(opened.value)
+            finally:
+                if opened.value:
+                    self._close_handle(opened.value)
 
     @functools.cache
     def native() -> _Native:

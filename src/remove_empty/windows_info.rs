@@ -62,9 +62,14 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use super::backend::{Identity, MOVED, Meta};
+use super::backend::{
+    DENIED, IN_USE, Identity, LINGERING, LOADED, MOVED, Meta, READ_ONLY, Refusal, SHARE_DENIED,
+    UNANSWERED, UNCLEARED, WAITED, WRITE_PROTECTED, being_deleted, refusal, refused,
+};
 use crate::is_junk::{FileKind, windows_kind};
 
 // --- Access rights (winnt.h) --------------------------------------------------
@@ -116,6 +121,11 @@ pub(crate) const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHAR
 /// the target and every folder entered), which pins each where it is: no
 /// other program can rename, move or delete it while it is held.
 pub(crate) const SHARE_KEEP: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+/// The sharing of the check's last open of a file on a volume where a
+/// deletion takes effect only once every handle has closed: none at all, so
+/// that the open fails if any other program holds the file with access to
+/// its data or the right to delete it (see [`lingering`]).
+pub(crate) const SHARE_NONE: u32 = 0;
 
 // --- Options of NtOpenFile (ntifs.h) and attributes of the name ---------------
 
@@ -127,10 +137,12 @@ pub(crate) const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
 pub(crate) const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 /// `FILE_COMPLETE_IF_OPLOCKED`: an open that breaks another program's
 /// opportunistic lock completes at once (`STATUS_OPLOCK_BREAK_IN_PROGRESS`,
-/// a success) rather than waiting, for as long as that program pleases, for
-/// it to acknowledge the break (finding RS3 of the review of the Windows
-/// engines). Passed on every open that asks for `DELETE` (see
-/// [`open_options`]).
+/// a success, or the sharing violation that the break was for) rather than
+/// waiting, for as long as that program pleases, for it to acknowledge the
+/// break (finding RS3 of the review of the Windows engines, and PW2 of the
+/// final review). Passed on every open that shares no deletion (see
+/// [`open_options`]): those are the opens that another program's handle can
+/// conflict with, and so the opens that can wait on its lock.
 pub(crate) const FILE_COMPLETE_IF_OPLOCKED: u32 = 0x0000_0100;
 /// `FILE_OPEN_REPARSE_POINT`: a reparse point is opened itself, never
 /// followed or recalled.
@@ -197,9 +209,22 @@ pub(crate) const FILE_DISPOSITION_DELETE: u32 = 0x0000_0001;
 /// `FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE` (0x10) is never used: a
 /// read-only file or folder refuses its deletion, as the check predicts.
 pub(crate) const FILE_DISPOSITION_POSIX_SEMANTICS: u32 = 0x0000_0002;
+/// `FILE_DISPOSITION_DO_NOT_DELETE`: no flag at all, which clears a mark
+/// for deletion that the same class set (the classic class clears it with
+/// the `BOOLEAN` false, the same 0).
+pub(crate) const FILE_DISPOSITION_DO_NOT_DELETE: u32 = 0;
 /// `FileFsDeviceInformation` of `NtQueryVolumeInformationFile`: the type
 /// and the characteristics of the device that holds an object.
 pub(crate) const FILE_FS_DEVICE_INFORMATION: i32 = 4;
+/// `FileFsAttributeInformation`: the attributes of the file system of a
+/// volume, then its name.
+pub(crate) const FILE_FS_ATTRIBUTE_INFORMATION: i32 = 5;
+/// `FILE_SUPPORTS_POSIX_UNLINK_RENAME`, an attribute of a file system that
+/// knows the POSIX disposition (NTFS, `ReFS`; not FAT nor exFAT). Over a
+/// network share the redirector refuses the POSIX disposition whatever the
+/// server's file system (verified on Windows 11 through `\\localhost\C$`:
+/// `STATUS_INVALID_PARAMETER`), and reports the attributes without it.
+pub(crate) const FILE_SUPPORTS_POSIX_UNLINK_RENAME: u32 = 0x0000_0400;
 /// `FILE_REMOTE_DEVICE`, a characteristic of the device of every network
 /// share (verified on Windows 11 for SMB through `\\localhost\C$` and for
 /// the Parallels share `\\Mac\Home`, whose redirector answers neither
@@ -221,6 +246,12 @@ pub(crate) const STANDARD_INFO_SIZE: usize = 24;
 pub(crate) const BY_HANDLE_SIZE: usize = 52;
 /// The size of a `FILE_FS_DEVICE_INFORMATION`.
 pub(crate) const DEVICE_INFO_SIZE: usize = 8;
+/// The size of the buffer of a `FILE_FS_ATTRIBUTE_INFORMATION`: its fixed
+/// part (12 bytes) and the name of the file system, which is a few
+/// characters ("NTFS", "exFAT"); a buffer too small for the name would make
+/// the call fail (`STATUS_BUFFER_OVERFLOW`, a warning that counts as a
+/// failure), so it is far larger than any name.
+pub(crate) const VOLUME_ATTRIBUTES_SIZE: usize = 512;
 /// Where the name begins in a `FILE_ID_BOTH_DIR_INFO` (after the short name
 /// and the 64-bit file identifier).
 const ID_BOTH_NAME_OFFSET: usize = 104;
@@ -281,10 +312,10 @@ const _: () = assert!(MAX_NAME_UNITS * 2 <= u16::MAX as usize);
 
 // --- Opens refused because another program holds the object ------------------
 
-/// How many further attempts an open that asks for `DELETE` makes after it
-/// was refused with a sharing or a lock violation (see [`retrying`]).
+/// How many further attempts an open that shares no deletion makes after
+/// it was refused with a sharing or a lock violation (see [`retrying`]).
 pub(crate) const HELD_OPEN_RETRIES: usize = 5;
-/// How long an open that asks for `DELETE` waits before each further
+/// How long an open that shares no deletion waits before each further
 /// attempt (see [`retrying`]): with [`HELD_OPEN_RETRIES`], about 100
 /// milliseconds in all.
 pub(crate) const HELD_OPEN_PAUSE: Duration = Duration::from_millis(20);
@@ -295,8 +326,17 @@ pub(crate) const HELD_OPEN_PAUSE: Duration = Duration::from_millis(20);
 pub(crate) const ERROR_INVALID_FUNCTION: u32 = 1;
 /// `ERROR_FILE_NOT_FOUND`.
 pub(crate) const ERROR_FILE_NOT_FOUND: u32 = 2;
+/// `ERROR_ACCESS_DENIED`: the access control lists deny the access asked
+/// for (or the folder withholds `FILE_DELETE_CHILD`).
+pub(crate) const ERROR_ACCESS_DENIED: u32 = 5;
 /// `ERROR_NO_MORE_FILES`: the end of a listing.
 pub(crate) const ERROR_NO_MORE_FILES: u32 = 18;
+/// `ERROR_WRITE_PROTECT`: the medium is write-protected
+/// (`STATUS_MEDIA_WRITE_PROTECTED`).
+pub(crate) const ERROR_WRITE_PROTECT: u32 = 19;
+/// `ERROR_NETWORK_ACCESS_DENIED`: a network share denies the access
+/// (`STATUS_NETWORK_ACCESS_DENIED`).
+pub(crate) const ERROR_NETWORK_ACCESS_DENIED: u32 = 65;
 /// `ERROR_SHARING_VIOLATION`: another handle's sharing forbids the open.
 pub(crate) const ERROR_SHARING_VIOLATION: u32 = 32;
 /// `ERROR_LOCK_VIOLATION`: another process has locked a part of the file.
@@ -319,6 +359,14 @@ pub(crate) const STATUS_DELETE_PENDING: u32 = 0xC000_0056;
 pub(crate) const STATUS_FILE_IS_A_DIRECTORY: u32 = 0xC000_00BA;
 /// `STATUS_FILE_DELETED`: the object was deleted while it was open.
 pub(crate) const STATUS_FILE_DELETED: u32 = 0xC000_0123;
+/// `STATUS_CANCELLED`: the call was cancelled (`CancelSynchronousIo`)
+/// while it waited, here on another program's opportunistic lock.
+pub(crate) const STATUS_CANCELLED: u32 = 0xC000_0120;
+/// `STATUS_CANNOT_DELETE`: the object cannot be deleted: it is read-only,
+/// or a running program has it mapped as an image (an executable or a
+/// library that it runs). Its Windows error code is `ERROR_ACCESS_DENIED`,
+/// which would hide both.
+pub(crate) const STATUS_CANNOT_DELETE: u32 = 0xC000_0121;
 
 /// The codes with which a file system says that it does not know an
 /// information class or a flag: the cue to fall back to an older one, and
@@ -374,22 +422,23 @@ impl Failure {
     /// The error that the walk is told of.
     ///
     /// Three statuses keep a meaning that their Windows error code
-    /// (`ERROR_ACCESS_DENIED`) would lose: an object that someone else is
-    /// deleting, or has deleted, while it was open is one that has gone
-    /// (`NotFound`, which the walk skips and never counts as removed by
-    /// this removal; finding PC1 of the review of the Windows engines); a
-    /// directory met by an open that excludes directories is `IsADirectory`,
-    /// as the POSIX `unlinkat` reports `EISDIR`. Every other failure keeps
-    /// its Windows error code, which the standard library turns into the
-    /// right kind (`ERROR_ACCESS_DENIED` is `PermissionDenied`,
-    /// `ERROR_DIR_NOT_EMPTY` `DirectoryNotEmpty`) and which the check reads
-    /// for sharing violations.
+    /// (`ERROR_ACCESS_DENIED`) would lose: an object that someone else has
+    /// deleted while it was open has gone (`NotFound`, which the walk skips
+    /// and never counts as removed by this removal; finding PC1 of the
+    /// review of the Windows engines); an object that someone else has
+    /// marked for deletion, and still holds open, has gone too, but says so
+    /// ([`being_deleted`]: the check refuses it, since its folder cannot go
+    /// while it stays; finding TP2 of the final review); a directory met by
+    /// an open that excludes directories is `IsADirectory`, as the POSIX
+    /// `unlinkat` reports `EISDIR`. Every other failure keeps its Windows
+    /// error code, which the standard library turns into the right kind
+    /// (`ERROR_ACCESS_DENIED` is `PermissionDenied`, `ERROR_DIR_NOT_EMPTY`
+    /// `DirectoryNotEmpty`) and from which the check foresees its refusals
+    /// (see [`foreseen`]).
     pub(crate) fn into_error(self) -> io::Error {
         match self.status {
-            Some(STATUS_DELETE_PENDING | STATUS_FILE_DELETED) => io::Error::new(
-                io::ErrorKind::NotFound,
-                "it is being deleted, or has been, by another program",
-            ),
+            Some(STATUS_DELETE_PENDING) => being_deleted(),
+            Some(STATUS_FILE_DELETED) => io::Error::new(io::ErrorKind::NotFound, DELETED),
             Some(STATUS_FILE_IS_A_DIRECTORY) => {
                 io::Error::new(io::ErrorKind::IsADirectory, "it is a directory")
             }
@@ -400,6 +449,10 @@ impl Failure {
     }
 }
 
+/// The words of an object that another program deleted while it was open
+/// (`STATUS_FILE_DELETED`; the same words as the Python package's).
+pub(crate) const DELETED: &str = "it has been deleted by another program";
+
 /// Whether `error` is a sharing violation or a lock violation: another
 /// program holds the object open in a way that forbids the access asked
 /// for.
@@ -407,66 +460,111 @@ pub(crate) fn in_use(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(code) if u32::try_from(code).is_ok_and(|code| code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION))
 }
 
-/// The answer of `check_deletable`, from the result of the open that asks
-/// for exactly the deletion's access and sharing (`opened`).
+/// The refusal that the Windows error `code` of a failed open (or of a
+/// failed mark for deletion) foretells, if it foretells one: the one list
+/// of the codes on which the check refuses, the same in the Python package
+/// (`_FORESEEN`), decided on the Windows code itself and never on what a
+/// language makes of it (finding TP4 of the final review: the two
+/// libraries read the same codes differently through `ErrorKind` and
+/// `errno`).
 ///
-/// A denial of access is a refusal of the deletion (`PermissionDenied`, as
-/// it came). A sharing or lock violation is one too: the deletion's own open
-/// would meet it, for as long as the other program holds its handle, and a
-/// console holds its current folder so for as long as it runs (findings
-/// RA7 and RS2 of the review of the Windows engines); it is reported as
-/// `ResourceBusy`, the kind the walk gives its own reason. Anything else
-/// (the entry has gone, it is being deleted, a name the system rejects) is
-/// no refusal that can be predicted.
-pub(crate) fn deletion_check(opened: io::Result<()>) -> io::Result<()> {
-    match opened {
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Err(error),
-        Err(error) if in_use(&error) => Err(busy(error)),
-        _ => Ok(()),
+/// | Code                          | Reason              | Kind                 |
+/// |-------------------------------|---------------------|----------------------|
+/// | `ERROR_ACCESS_DENIED`         | [`DENIED`]          | `PermissionDenied`   |
+/// | `ERROR_WRITE_PROTECT`         | [`WRITE_PROTECTED`] | `ReadOnlyFilesystem` |
+/// | `ERROR_NETWORK_ACCESS_DENIED` | [`SHARE_DENIED`]    | `PermissionDenied`   |
+/// | `ERROR_SHARING_VIOLATION`     | [`IN_USE`]          | `ResourceBusy`       |
+/// | `ERROR_LOCK_VIOLATION`        | [`IN_USE`]          | `ResourceBusy`       |
+///
+/// Every other code is a failure that says nothing about whether the
+/// deletion would be refused (the entry has gone, the device is not ready,
+/// a name the system rejects): no refusal is foreseen, and the removal
+/// meets whatever it then meets.
+pub(crate) const fn foreseen(code: u32) -> Option<Refusal> {
+    let (kind, reason) = match code {
+        ERROR_ACCESS_DENIED => (io::ErrorKind::PermissionDenied, DENIED),
+        ERROR_WRITE_PROTECT => (io::ErrorKind::ReadOnlyFilesystem, WRITE_PROTECTED),
+        ERROR_NETWORK_ACCESS_DENIED => (io::ErrorKind::PermissionDenied, SHARE_DENIED),
+        ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION => (io::ErrorKind::ResourceBusy, IN_USE),
+        _ => return None,
+    };
+    Some(Refusal { kind, reason })
+}
+
+/// The answer of `check_deletable` from a failure of its open, which asks
+/// for exactly the deletion's access and sharing, or of its mark for
+/// deletion (`failed`).
+///
+/// A refusal that the error already carries (an entry that another program
+/// is deleting, [`being_deleted`]) stands; a Windows code that foretells
+/// one ([`foreseen`]: a denial, a write-protected medium, a read-only share,
+/// another program's handle, which a console holds on its current folder
+/// for as long as it runs; findings RA7 and RS2 of the review of the
+/// Windows engines) becomes that refusal. Anything else (the entry has
+/// gone, a name the system rejects, a failure that foretells nothing) is no
+/// refusal that can be predicted.
+pub(crate) fn deletion_check(failed: io::Error) -> io::Result<()> {
+    if refusal(&failed).is_some() {
+        return Err(failed);
+    }
+    match failed
+        .raw_os_error()
+        .and_then(|code| u32::try_from(code).ok())
+        .and_then(foreseen)
+    {
+        Some(found) => Err(refused(found.kind, found.reason)),
+        None => Ok(()),
     }
 }
 
-/// The error of an open refused because another program holds the object
-/// (see [`in_use`]), as the walk understands it: `ResourceBusy`, which it
-/// reports with its own reason, wrapping the system's error.
-fn busy(error: io::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::ResourceBusy, error)
-}
-
 /// The result of an open of a folder that the walk will hold (`opened`): a
-/// sharing or lock violation is `ResourceBusy`, anything else is as it came.
+/// sharing or lock violation is the refusal [`IN_USE`], anything else is as
+/// it came.
 ///
 /// Every folder the walk holds is opened sharing reading and writing but
-/// not deletion, which pins it where it is (see [`SHARE_KEEP`]). Such an
-/// open fails with a sharing violation where another program already holds
-/// the folder with the right to delete it (or shares no reading or writing
-/// with the walk's listing): a refusal that another program's handle
-/// causes, as `check_deletable` predicts it for an entry, which the walk
-/// reports with the same reason.
+/// not deletion, which pins it where it is (see [`SHARE_KEEP`]), and asking
+/// to list it. Such an open fails with a sharing violation where another
+/// program already holds the folder with the right to delete it, whether
+/// or not that program shares its deletion, or without sharing its reading
+/// (findings RW-7 and PW6 of the final review: a holder that shares
+/// everything but holds the right to delete is refused too): a refusal that
+/// another program's handle causes, as `check_deletable` predicts it for an
+/// entry, which the walk reports with the same reason.
 pub(crate) fn pinned<T>(opened: io::Result<T>) -> io::Result<T> {
-    opened.map_err(|error| if in_use(&error) { busy(error) } else { error })
+    opened.map_err(|error| {
+        if in_use(&error) {
+            refused(io::ErrorKind::ResourceBusy, IN_USE)
+        } else {
+            error
+        }
+    })
 }
 
-/// The open options of an open with the access `access`: `options`, with
-/// [`FILE_COMPLETE_IF_OPLOCKED`] wherever the access asks for `DELETE` (the
-/// check's open and the deletion's own). An open for attributes alone, or
-/// for listing, breaks no oplock that it could wait for, and is left as it
-/// is.
-pub(crate) const fn open_options(access: u32, options: u32) -> u32 {
-    if access & DELETE == 0 {
-        options
-    } else {
+/// The open options of an open with the sharing `share`: `options`, with
+/// [`FILE_COMPLETE_IF_OPLOCKED`] wherever the sharing leaves out deletion
+/// (the check's open and the deletion's own, and every open that holds a
+/// folder): those opens conflict with another program's handle that holds
+/// the right to delete, or that shares no deletion, and such a conflict
+/// breaks that program's handle oplock and waits for it, for as long as it
+/// pleases, unless the open completes at once (finding PW2 of the final
+/// review: the pinning opens waited so). An open that shares everything,
+/// for attributes alone, conflicts with no handle and breaks no oplock that
+/// it could wait for (measured: it never waits), and is left as it is.
+pub(crate) const fn open_options(share: u32, options: u32) -> u32 {
+    if share & FILE_SHARE_DELETE == 0 {
         options | FILE_COMPLETE_IF_OPLOCKED
+    } else {
+        options
     }
 }
 
 /// Opens through `open`, which asks the system once, retrying an open that
-/// asks for `DELETE` (`access`) as long as another program holds the
+/// shares no deletion (`share`) as long as another program holds the
 /// object: after a sharing or a lock violation, up to [`HELD_OPEN_RETRIES`]
 /// further attempts, each after `pause` has waited [`HELD_OPEN_PAUSE`]
 /// (about 100 milliseconds in all), after which the refusal stands. Any
-/// other outcome, and every outcome of an open that does not ask for
-/// `DELETE`, is returned at once.
+/// other outcome, and every outcome of an open that shares everything, is
+/// returned at once.
 ///
 /// Why: with [`FILE_COMPLETE_IF_OPLOCKED`], an open that breaks the
 /// opportunistic lock of a program that shares no deletion fails at once
@@ -478,14 +576,14 @@ pub(crate) const fn open_options(access: u32, options: u32) -> u32 {
 /// milliseconds, never stalling a removal for as long as it likes. `pause`
 /// is the thread's sleep, a parameter so that the tests do not sleep.
 pub(crate) fn retrying<T>(
-    access: u32,
+    share: u32,
     mut open: impl FnMut() -> Result<T, Failure>,
     mut pause: impl FnMut(Duration),
 ) -> Result<T, Failure> {
-    let retries = if access & DELETE == 0 {
-        0
-    } else {
+    let retries = if share & FILE_SHARE_DELETE == 0 {
         HELD_OPEN_RETRIES
+    } else {
+        0
     };
     let mut attempt = 0;
     loop {
@@ -645,11 +743,16 @@ pub(crate) fn by_handle(raw: &[u8]) -> io::Result<(u64, u128)> {
     Ok((u64::from(serial), u128::from(index)))
 }
 
-/// Whether a `FILE_STANDARD_INFO` says that a deletion is pending (the
-/// `DeletePending` byte at offset 20).
+/// Whether a `FILE_STANDARD_INFO` says that the object is going: its
+/// deletion pending (the `DeletePending` byte at offset 20), or no name
+/// left (`NumberOfLinks`, at offset 16, is 0: an object deleted while a
+/// handle keeps it). NTFS reports both while a deletion is pending (measured
+/// on Windows 11); the Python package reads both alike (finding TP11 of the
+/// final review).
 pub(crate) fn delete_pending(raw: &[u8]) -> io::Result<bool> {
+    let links = u32_at(raw, 16, INFORMATION)?;
     let [pending] = bytes_at::<1>(raw, 20).ok_or_else(|| malformed(INFORMATION))?;
-    Ok(pending != 0)
+    Ok(pending != 0 || links == 0)
 }
 
 /// The names of a chain of entries (an answer describing `what`), each
@@ -746,8 +849,8 @@ pub(crate) fn directory_entries(raw: &[u8], shape: Shape) -> io::Result<Vec<List
 
 /// Lists a directory through `query`, which asks the system for the next
 /// [`LISTING_SIZE`] bytes of a listing class of the directory's handle.
-/// Returns the entries, and whether the class that answered identifies them
-/// (gives each a file identifier).
+/// Returns the entries, and whether the listing identifies them (see
+/// [`identified`]).
 ///
 /// The class that restarts the listing is asked first, so that every call
 /// lists the directory from its first entry, then the class that continues
@@ -762,7 +865,6 @@ pub(crate) fn listing(
     mut query: impl FnMut(i32) -> Result<Vec<u8>, Failure>,
 ) -> io::Result<(Vec<Listed>, bool)> {
     for (restart, following, shape) in LISTING_CLASSES {
-        let identified = shape.id_offset.is_some();
         let first = match query(restart) {
             Ok(raw) => raw,
             Err(failure) if failure.unsupported() => continue,
@@ -771,7 +873,7 @@ pub(crate) fn listing(
             Err(failure)
                 if failure.code == ERROR_NO_MORE_FILES || failure.code == ERROR_FILE_NOT_FOUND =>
             {
-                return Ok((Vec::new(), identified));
+                return Ok(identified(Vec::new(), shape));
             }
             Err(failure) => return Err(failure.into_error()),
         };
@@ -780,7 +882,7 @@ pub(crate) fn listing(
             match query(following) {
                 Ok(more) => entries.extend(directory_entries(&more, shape)?),
                 Err(failure) if failure.code == ERROR_NO_MORE_FILES => {
-                    return Ok((entries, identified));
+                    return Ok(identified(entries, shape));
                 }
                 Err(failure) => return Err(failure.into_error()),
             }
@@ -790,6 +892,21 @@ pub(crate) fn listing(
         io::ErrorKind::Unsupported,
         "the file system offers no way to list a directory through its handle",
     ))
+}
+
+/// The entries of a listing whose class has the shape `shape`, with whether
+/// the listing identifies them: whether its class gives file identifiers,
+/// and every entry has one that is not 0.
+///
+/// MS-FSCC has a file system without 64-bit file identifiers report 0 for
+/// each in the `FileIdBothDirectory` classes; a listing of zeros identifies
+/// nothing, and on a network share the comparison of what a name opens
+/// with it would then hold every name to the same 0, which the server's
+/// own index might equal (finding TP3 of the final review; the Python
+/// package refused such a listing already).
+fn identified(entries: Vec<Listed>, shape: Shape) -> (Vec<Listed>, bool) {
+    let identified = shape.id_offset.is_some() && entries.iter().all(|entry| entry.id != Some(0));
+    (entries, identified)
 }
 
 /// The message of the refusal of a directory on a network share whose
@@ -808,6 +925,26 @@ pub(crate) const UNIDENTIFIED: &str = "it lies on a network share that does not 
 /// listing gave it (see [`listed_matches`]).
 pub(crate) fn remote(raw: &[u8]) -> io::Result<bool> {
     Ok(u32_at(raw, 4, INFORMATION)? & FILE_REMOTE_DEVICE != 0)
+}
+
+/// Whether a deletion on a volume takes effect only once every handle to
+/// the object has closed (the classic disposition), from whether the volume
+/// is remote and from the answer to `FileFsAttributeInformation`
+/// (`attributes`).
+///
+/// A network share refuses the POSIX disposition whatever its server's file
+/// system (finding RW-2 of the final review); a local volume knows it if
+/// its file system says `FILE_SUPPORTS_POSIX_UNLINK_RENAME` (NTFS and
+/// `ReFS` do, FAT and exFAT do not). A volume that does not answer is taken
+/// to be classic: on such a volume the check then also looks for programs
+/// that hold a file open (see [`lingering`]), which costs one open per file
+/// and refuses nothing that a POSIX volume would remove.
+pub(crate) fn classic(remote: bool, attributes: Result<Vec<u8>, Failure>) -> bool {
+    let posix = attributes
+        .ok()
+        .and_then(|raw| u32_at(&raw, 0, INFORMATION).ok())
+        .is_some_and(|attributes| attributes & FILE_SUPPORTS_POSIX_UNLINK_RENAME != 0);
+    remote || !posix
 }
 
 /// Refuses a directory on a network share (`remote`) whose listing did not
@@ -951,73 +1088,422 @@ pub(crate) fn refuse_streams(named: bool) -> io::Result<()> {
     }
 }
 
-/// Asks for the deletion of an object through `set`, which sets an
-/// information class of the deleting handle to a 32-bit value.
+// --- Calls that may wait on another program ---------------------------------------
+
+/// How long a call that may wait on another program is waited for, and how
+/// it is then cancelled (see [`Waiter::run`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Limits {
+    /// How long the call is waited for before it is cancelled.
+    pub(crate) wait: Duration,
+    /// How long the call is given, after each attempt to cancel it, before
+    /// the next attempt.
+    pub(crate) pause: Duration,
+    /// How long, from the first attempt to cancel it, the call is waited for
+    /// before it is abandoned to its thread.
+    pub(crate) give_up: Duration,
+}
+
+/// The limits of the removal (findings RW-1, PW1 and PW2 of the final
+/// review; the owner's decision of 1st December 2026): a call that waits on
+/// another program's opportunistic lock is waited for about a tenth of a
+/// second, then cancelled every hundredth of a second until it returns, and
+/// abandoned only if a whole second of that does not end it (a wait that
+/// the system cannot cancel, which no file system at hand has shown).
+pub(crate) const LIMITS: Limits = Limits {
+    wait: Duration::from_millis(100),
+    pause: Duration::from_millis(10),
+    give_up: Duration::from_secs(1),
+};
+
+/// What became of a call made through a [`Waiter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Waited<T> {
+    /// The call returned, with this answer: its own outcome, a cancellation
+    /// included (`STATUS_CANCELLED`), which the caller reads like any other.
+    Answered(T),
+    /// The call did not return although it was cancelled again and again
+    /// for [`Limits::give_up`]: it was left to its thread, which drops its
+    /// answer (and everything the call held) whenever the call returns.
+    Abandoned,
+}
+
+/// One call, made on a [`Waiter`]'s thread.
+pub(crate) type Job<T> = Box<dyn FnOnce() -> T + Send>;
+
+/// A thread that makes, one at a time, the calls that may wait on another
+/// program, so that the walk's own thread never waits on one for more than
+/// the [`Limits`] allow, and stays free to cancel it.
+///
+/// Why a thread: a call such as `NtSetInformationFile` that breaks another
+/// program's opportunistic lock waits until that program acknowledges the
+/// break, and a local break has no timeout, so a program that never
+/// acknowledges would hold the removal for as long as it wished (findings
+/// RW-1 and PW1 of the final review: a reader of one junk file, or a lister
+/// of one junk folder, could stall a removal part-way, with junk already
+/// gone). `CancelSynchronousIo` ends such a wait, but only another thread
+/// can call it: so the call is made here, and the walk's thread waits for
+/// its answer for [`Limits::wait`], then cancels it.
+///
+/// How the race between the call's own completion and its cancellation is
+/// settled: the walk's thread keeps cancelling until the call answers, and
+/// takes whatever it answers. A call that completed before a cancellation
+/// reached it answers its own outcome, and a cancellation that reaches no
+/// call (it came too early, or too late) cancels nothing; one that reaches
+/// the call while it waits makes it answer `STATUS_CANCELLED`. Since the
+/// walk's thread stops cancelling as soon as it has the answer, and sends
+/// the next call only after that, no cancellation can ever reach a later
+/// call. What a cancelled call did is then read from the system, never
+/// assumed (see [`settled`]).
+///
+/// The thread lives until the waiter is dropped (the walk keeps one for the
+/// whole process; see `windows.rs`); a waiter whose call it had to abandon
+/// is dropped at once, so that its thread, once the call returns, finds
+/// nobody to answer and ends, dropping the answer.
+pub(crate) struct Waiter<T> {
+    /// Where the calls are sent to the thread.
+    jobs: mpsc::Sender<Job<T>>,
+    /// Where the thread sends their answers.
+    answers: mpsc::Receiver<T>,
+    /// The thread, which `cancel` is given to cancel what it waits on.
+    thread: thread::JoinHandle<()>,
+}
+
+impl<T: Send + 'static> Waiter<T> {
+    /// Starts the thread of a new waiter.
+    pub(crate) fn start() -> io::Result<Self> {
+        let (jobs, inbox) = mpsc::channel::<Job<T>>();
+        let (outbox, answers) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("jetsam-waiter".to_owned())
+            .spawn(move || {
+                // One call at a time, until the waiter is dropped (no more
+                // calls) or abandons a call (nobody to answer).
+                for job in inbox {
+                    if outbox.send(job()).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            jobs,
+            answers,
+            thread,
+        })
+    }
+
+    /// Makes the call `job` on the waiter's thread and waits for its answer:
+    /// for `limits.wait`, then, calling `cancel` with the thread before each
+    /// further pause of `limits.pause`, until it answers or `limits.give_up`
+    /// has passed since the first cancellation, when it is abandoned.
+    ///
+    /// `cancel` is `CancelSynchronousIo` on Windows; the tests pass their
+    /// own, which stands for a wait that ends, or one that never does. A
+    /// thread that has died (a call that panicked) answers nothing, and its
+    /// call is abandoned at once.
+    pub(crate) fn run(
+        &self,
+        job: Job<T>,
+        limits: Limits,
+        mut cancel: impl FnMut(&thread::JoinHandle<()>),
+    ) -> Waited<T> {
+        if self.jobs.send(job).is_err() {
+            return Waited::Abandoned;
+        }
+        let mut patience = limits.wait;
+        let mut cancelling: Option<Instant> = None;
+        loop {
+            match self.answers.recv_timeout(patience) {
+                Ok(answer) => return Waited::Answered(answer),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Waited::Abandoned,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if cancelling.get_or_insert_with(Instant::now).elapsed() >= limits.give_up {
+                return Waited::Abandoned;
+            }
+            cancel(&self.thread);
+            patience = limits.pause;
+        }
+    }
+}
+
+/// Makes the call `job` through the waiter kept in `slot`, starting one if
+/// there is none (see [`Waiter::run`] for `limits` and `cancel`). A waiter
+/// that abandons its call is dropped, never used again: its thread may be
+/// stuck in that call for as long as the system pleases.
+///
+/// The slot is held for the whole call, so that two removals running at
+/// once in two threads of one process take turns.
+pub(crate) fn with_waiter<T: Send + 'static>(
+    slot: &Mutex<Option<Waiter<T>>>,
+    job: Job<T>,
+    limits: Limits,
+    cancel: impl FnMut(&thread::JoinHandle<()>),
+) -> io::Result<Waited<T>> {
+    let mut kept = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    let serving = match kept.take() {
+        Some(serving) => serving,
+        None => Waiter::start()?,
+    };
+    let outcome = serving.run(job, limits, cancel);
+    if matches!(outcome, Waited::Answered(_)) {
+        *kept = Some(serving);
+    }
+    Ok(outcome)
+}
+
+// --- Deletions ----------------------------------------------------------------------
+
+/// How a deletion takes effect, as the disposition that was accepted says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Semantics {
+    /// POSIX semantics: the name leaves its folder when the deleting handle
+    /// closes, whatever other handles remain.
+    Posix,
+    /// The classic disposition: the object goes when its last handle closes,
+    /// whoever holds it; until then its name stays, marked.
+    Classic,
+}
+
+/// The object of a deletion, held open by the handle that deletes it, as
+/// the decisions below need it: the backend's own (`windows.rs`), and the
+/// tests', which stand for answers that no file system at hand gives.
+pub(crate) trait Deleting {
+    /// Sets the information class `class` of the object to the 32-bit
+    /// `value` (`NtSetInformationFile`), through a [`Waiter`], so that a
+    /// wait on another program's opportunistic lock is cancelled after
+    /// [`LIMITS`]: its answer, or its abandonment. Fails only if no thread
+    /// could be started to make it.
+    fn set(&self, class: i32, value: u32) -> io::Result<Waited<Result<(), Failure>>>;
+
+    /// Whether the object is going now (`FileStandardInfo`; see
+    /// [`delete_pending`]).
+    fn pending(&self) -> io::Result<bool>;
+
+    /// The attributes of the object (`FileAttributeTagInfo`).
+    fn attributes(&self) -> io::Result<u32>;
+}
+
+/// Sets the class `class` of the object of `deletion` to `value`, and
+/// settles what the waiter answered (see [`Waiter`]).
+///
+/// The call's own outcome stands, but for two answers:
+///
+/// - **cancelled** (`STATUS_CANCELLED`, after [`LIMITS`]): another program
+///   held the object with an opportunistic lock and did not acknowledge its
+///   break. Whether the call took effect before the cancellation reached it
+///   is read from the system (`FileStandardInfo`): marked, it did, and that
+///   is success; not marked, it did not, and the object is refused as held
+///   by another program ([`WAITED`]), never counted, never taken for
+///   deleted;
+/// - **abandoned** (the wait could not be cancelled within a second): the
+///   call may still take effect, whenever the system answers it, so it is
+///   reported as unanswered ([`UNANSWERED`], `TimedOut`), neither refused
+///   nor counted.
+pub(crate) fn settled(
+    deletion: &impl Deleting,
+    class: i32,
+    value: u32,
+) -> io::Result<Result<(), Failure>> {
+    match deletion.set(class, value)? {
+        Waited::Answered(Err(failure)) if failure.status == Some(STATUS_CANCELLED) => {
+            if deletion.pending()? {
+                Ok(Ok(()))
+            } else {
+                Err(refused(io::ErrorKind::ResourceBusy, WAITED))
+            }
+        }
+        Waited::Answered(outcome) => Ok(outcome),
+        Waited::Abandoned => Err(refused(io::ErrorKind::TimedOut, UNANSWERED)),
+    }
+}
+
+/// Asks for the deletion of the object of `deletion`, through the handle
+/// that examined it, and says how it takes effect.
 ///
 /// `FileDispositionInformationEx` with `FILE_DISPOSITION_DELETE |
 /// FILE_DISPOSITION_POSIX_SEMANTICS` first: the name leaves its folder when
 /// the deleting handle closes, whatever other handles remain (an antivirus
-/// scanner's, the indexer's, the walk's own on a directory). Only where the
-/// file system does not know the class or the flag (FAT, exFAT, older
-/// releases: see [`UNSUPPORTED`]) is the classic `FileDispositionInformation`
-/// asked for (`DeleteFile` = 1, a `BOOLEAN` in the first byte); never after
-/// a refusal, which the classic disposition would meet as well. A directory
-/// that is not empty is refused (`ERROR_DIR_NOT_EMPTY`, which the standard
-/// library reports as `DirectoryNotEmpty`, on which the walk lists it
-/// again), and so is a read-only object (`STATUS_CANNOT_DELETE`, reported as
-/// access denied).
-pub(crate) fn dispose(mut set: impl FnMut(i32, u32) -> Result<(), Failure>) -> io::Result<()> {
-    match set(
-        FILE_DISPOSITION_INFORMATION_EX,
-        FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS,
-    ) {
-        Ok(()) => Ok(()),
-        Err(failure) if failure.unsupported() => {
-            set(FILE_DISPOSITION_INFORMATION, 1).map_err(Failure::into_error)
+/// scanner's, the indexer's, the walk's own on a directory). The classic
+/// `FileDispositionInformation` (`DeleteFile` = 1, a `BOOLEAN` in the first
+/// byte) is asked for where the volume is known to be `classic` (a network
+/// share, FAT, exFAT: see [`classic`]), so that it costs no refused call,
+/// and where the file system turns out not to know the class or the flag
+/// (see [`UNSUPPORTED`]); never after a refusal, which the classic
+/// disposition would meet as well. A directory that is not empty is refused
+/// (`ERROR_DIR_NOT_EMPTY`, which the standard library reports as
+/// `DirectoryNotEmpty`, on which the walk lists it again), and so is a
+/// read-only object (`STATUS_CANNOT_DELETE`, reported as access denied).
+/// Each call is bounded (see [`settled`]).
+pub(crate) fn dispose(deletion: &impl Deleting, classic: bool) -> io::Result<Semantics> {
+    if !classic {
+        match settled(
+            deletion,
+            FILE_DISPOSITION_INFORMATION_EX,
+            FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS,
+        )? {
+            Ok(()) => return Ok(Semantics::Posix),
+            Err(failure) if failure.unsupported() => {}
+            Err(failure) => return Err(failure.into_error()),
         }
-        Err(failure) => Err(failure.into_error()),
+    }
+    settled(deletion, FILE_DISPOSITION_INFORMATION, 1)?.map_err(Failure::into_error)?;
+    Ok(Semantics::Classic)
+}
+
+/// Learns, in the check, whether the system will let the object of
+/// `deletion` go, by marking it for deletion and unmarking it at once,
+/// through the check's own handle, which shares no deletion (finding RW-3 of
+/// the final review; the owner's decision of 1st December 2026).
+///
+/// The mark is the classic one, without POSIX semantics:
+/// `FileDispositionInformationEx` with `FILE_DISPOSITION_DELETE`, or, where
+/// the file system does not know that class, `FileDispositionInformation`;
+/// the unmark is the same class with no flag (`FILE_DISPOSITION_DO_NOT_DELETE`,
+/// or the `BOOLEAN` false). Between the two, the object is marked for an
+/// instant, so that another program opening it then is told that it is
+/// being deleted; only if this process were killed in that very instant
+/// would the object go, when its last handle closed, and it is a junk entry
+/// that the check has already judged.
+///
+/// What the mark answers:
+///
+/// - accepted: the object can go; it is unmarked (see [`unmarked`]);
+/// - `STATUS_CANNOT_DELETE`: a read-only object ([`READ_ONLY`], read from
+///   its `attributes`, which the walk saw already unless it was made
+///   read-only since), or a mapped image, which no one may delete while a
+///   running program has it loaded ([`LOADED`], `ExecutableFileBusy`):
+///   both predicted refusals, where before the refusal surfaced only in the
+///   removal, part-way;
+/// - cancelled and not marked: another program keeps an opportunistic lock
+///   that the deletion would have to break ([`WAITED`], see [`settled`]),
+///   or a wait that could not be cancelled ([`UNANSWERED`]);
+/// - anything else, as the open's failure would be read (see
+///   [`deletion_check`]): a folder that is not empty, an entry that has
+///   gone, and every failure that foretells nothing, are no refusals.
+pub(crate) fn marked_and_unmarked(deletion: &impl Deleting) -> io::Result<()> {
+    let mut class = FILE_DISPOSITION_INFORMATION_EX;
+    let mut marked = settled(deletion, class, FILE_DISPOSITION_DELETE)?;
+    if matches!(marked, Err(failure) if failure.unsupported()) {
+        class = FILE_DISPOSITION_INFORMATION;
+        marked = settled(deletion, class, 1)?;
+    }
+    match marked {
+        Ok(()) => unmarked(deletion, class),
+        Err(failure) if failure.status == Some(STATUS_CANNOT_DELETE) => {
+            Err(if deletion.attributes()? & FILE_ATTRIBUTE_READONLY == 0 {
+                refused(io::ErrorKind::ExecutableFileBusy, LOADED)
+            } else {
+                refused(io::ErrorKind::PermissionDenied, READ_ONLY)
+            })
+        }
+        Err(failure) => deletion_check(failure.into_error()),
     }
 }
+
+/// Clears the mark for deletion that [`marked_and_unmarked`] set through
+/// the class `class`: with no flag (the same 0 for both classes), through a
+/// waiter like any disposition. A clearing that does not answer at once is
+/// judged by what the system says of the object: no longer marked, it was
+/// cleared; still marked, or abandoned, the error [`UNCLEARED`] stops the
+/// check, and the junk entry goes when its last handle closes.
+fn unmarked(deletion: &impl Deleting, class: i32) -> io::Result<()> {
+    let cleared = match deletion.set(class, FILE_DISPOSITION_DO_NOT_DELETE)? {
+        Waited::Answered(Ok(())) => true,
+        Waited::Answered(Err(_)) => !deletion.pending()?,
+        Waited::Abandoned => false,
+    };
+    if cleared {
+        Ok(())
+    } else {
+        Err(refused(io::ErrorKind::Other, UNCLEARED))
+    }
+}
+
+/// The answer of the check's last open of a file on a volume where a
+/// deletion takes effect only once every handle has closed (see
+/// [`classic`]): an open with the deletion's access that shares nothing
+/// (`probe`).
+///
+/// A sharing violation means that another program holds the file with
+/// access to its data, or the right to delete it (the check's own handle
+/// is closed by then): deleted, the file would stay in its folder, marked,
+/// until that program closed it, and its folder could not be removed (the
+/// removal would stop part-way on a tree that did not change; finding RW-2
+/// of the final review). It is refused as such ([`LINGERING`]). Anything
+/// else is no refusal: the file can go now, or it has gone, or the open
+/// met a folder (this look is for files: a folder held open by a program
+/// that shares its deletion, such as Explorer watching it, lets it go when
+/// told that it is being deleted). A program that holds the file for its
+/// attributes alone takes no part in sharing, and cannot be seen so: such a
+/// file still lingers, and is then not counted (see [`after_removal`]).
+pub(crate) fn lingering(probe: io::Result<()>) -> io::Result<()> {
+    match probe {
+        Err(error) if in_use(&error) => Err(refused(io::ErrorKind::ResourceBusy, LINGERING)),
+        _ => Ok(()),
+    }
+}
+
+/// The words of a directory whose disposition the system accepted without
+/// marking it (the same words as the Python package's).
+pub(crate) const UNMARKED: &str =
+    "the system accepted its deletion, but did not mark it for deletion";
 
 /// Proves, from a `FILE_STANDARD_INFO` read through the deleting handle
 /// after its disposition was set (`answer`), that the system marked the
 /// object for deletion: success is never assumed. A server that accepts a
 /// disposition and then ignores it (finding RA3 of the review of the
 /// Windows engines: a folder kept over SMB and reported removed) is caught
-/// here.
+/// here, and the folder is taken for one that is not empty, which the walk
+/// lists again (`DirectoryNotEmpty`, as the Python package reports it:
+/// finding TP11 of the final review).
 pub(crate) fn proven_pending(answer: Result<Vec<u8>, Failure>) -> io::Result<()> {
     if delete_pending(&answer.map_err(Failure::into_error)?)? {
         Ok(())
     } else {
-        Err(io::Error::other(
-            "the system accepted its deletion, but did not mark it for deletion",
-        ))
+        Err(io::Error::new(io::ErrorKind::DirectoryNotEmpty, UNMARKED))
     }
 }
 
-/// Judges the look taken at a directory's name once the handle that
+/// Judges the look taken at the name of an entry once the handle that
 /// deleted it has closed: `look` is the identity of what holds the name now,
-/// or why nothing could be read, and `deleted` that of the directory
-/// deleted.
+/// or why nothing could be read, `deleted` that of the entry deleted, and
+/// `directory` whether it was a directory. Taken after every directory's
+/// deletion, and after a file's where the disposition was classic.
 ///
-/// Nothing under the name (`NotFound`, which an entry still pending
-/// deletion reports too, see [`Failure::into_error`]) is success, and so is
-/// another object under it (the directory deleted went; something else took
-/// its name). The very directory still there was kept, although it was
-/// marked: it is reported as not empty, as a file system that keeps a folder
-/// at the close does for a folder that is not. Any other failure (access
-/// denied included) proves nothing, and is reported as it is.
-pub(crate) fn after_removal(look: io::Result<Identity>, deleted: Identity) -> io::Result<()> {
+/// Nothing under the name is success, and so is another object under it
+/// (the entry deleted went; something else took its name). An entry still
+/// marked for deletion ([`being_deleted`]) has not gone yet: another
+/// program holds it, and it goes when that program closes it (the classic
+/// disposition); its error, `NotFound`, tells the walk not to count it,
+/// since only a deletion that has taken effect is counted (finding RW-2 of
+/// the final review), and its folder cannot be removed meanwhile. The very
+/// entry still there, unmarked, was kept: a directory is reported as not
+/// empty, as a file system that keeps a folder at the close does for a
+/// folder that is not, and a file as kept. Any other failure (access denied
+/// included) proves nothing, and is reported as it is.
+pub(crate) fn after_removal(
+    look: io::Result<Identity>,
+    deleted: Identity,
+    directory: bool,
+) -> io::Result<()> {
     match look {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && refusal(&error).is_none() => {
+            Ok(())
+        }
         Err(error) => Err(error),
-        Ok(now) if !now.differs(deleted) => Err(io::Error::new(
+        Ok(now) if !now.differs(deleted) && directory => Err(io::Error::new(
             io::ErrorKind::DirectoryNotEmpty,
             "it was not empty when it was to be deleted",
         )),
+        Ok(now) if !now.differs(deleted) => Err(io::Error::other(KEPT)),
         Ok(_) => Ok(()),
     }
 }
+
+/// The words of a file that the system accepted to delete and kept (the
+/// same words as the Python package's).
+pub(crate) const KEPT: &str = "the system accepted its deletion, and it is still there";
 
 // --- Kinds and metadata -----------------------------------------------------------
 
@@ -1155,6 +1641,8 @@ mod tests {
     //! system gives built by hand: on every platform, including the answers
     //! that no file system at hand can be made to give.
 
+    use std::cell::RefCell;
+
     use super::*;
 
     /// A failure of a Win32 call.
@@ -1228,16 +1716,106 @@ mod tests {
         text.encode_utf16().collect()
     }
 
+    /// What a staged call of [`Deleting::set`] answers.
+    #[derive(Debug, Clone, Copy)]
+    enum Answer {
+        /// The call succeeded.
+        Done,
+        /// The call failed (or was cancelled: `STATUS_CANCELLED`).
+        Failed(Failure),
+        /// The call was abandoned to its thread.
+        Abandoned,
+        /// No thread could be started to make the call.
+        NoThread,
+    }
+
+    /// A deletion staged by hand, as no file system at hand answers: each
+    /// call of `set` takes the next of its answers and records what it was
+    /// asked; `pending` says what the system would say of the mark (`None`:
+    /// it cannot be read), and `attributes` what attributes it has.
+    struct Staged {
+        /// The answers still to give, in order.
+        answers: RefCell<Vec<Answer>>,
+        /// What was asked: each class and value.
+        asked: RefCell<Vec<(i32, u32)>>,
+        /// Whether the entry is marked, or `None` if that cannot be read.
+        marked: Option<bool>,
+        /// Its attributes.
+        attributes: u32,
+    }
+
+    impl Staged {
+        /// A deletion whose calls answer `answers`, in order, marked if
+        /// asked, with no attribute.
+        fn new(answers: Vec<Answer>) -> Self {
+            Self {
+                answers: RefCell::new(answers),
+                asked: RefCell::default(),
+                marked: Some(true),
+                attributes: 0,
+            }
+        }
+
+        /// The same, marked as `marked` says (or unreadable).
+        fn marked(mut self, marked: Option<bool>) -> Self {
+            self.marked = marked;
+            self
+        }
+
+        /// The same, with the attributes `attributes`.
+        fn attributes(mut self, attributes: u32) -> Self {
+            self.attributes = attributes;
+            self
+        }
+
+        /// Every class and value asked so far.
+        fn asked(&self) -> Vec<(i32, u32)> {
+            self.asked.borrow().clone()
+        }
+    }
+
+    impl Deleting for Staged {
+        fn set(&self, class: i32, value: u32) -> io::Result<Waited<Result<(), Failure>>> {
+            self.asked.borrow_mut().push((class, value));
+            match self.answers.borrow_mut().remove(0) {
+                Answer::Done => Ok(Waited::Answered(Ok(()))),
+                Answer::Failed(failure) => Ok(Waited::Answered(Err(failure))),
+                Answer::Abandoned => Ok(Waited::Abandoned),
+                Answer::NoThread => Err(io::Error::other("no thread")),
+            }
+        }
+
+        fn pending(&self) -> io::Result<bool> {
+            self.marked.ok_or_else(|| io::Error::from_raw_os_error(6))
+        }
+
+        fn attributes(&self) -> io::Result<u32> {
+            Ok(self.attributes)
+        }
+    }
+
     /// Every status that keeps its own meaning becomes its own kind; every
     /// other failure keeps its Windows error code; unsupported classes are
     /// recognised, and nothing else is.
     #[test]
     fn failures_become_the_errors_the_walk_understands() {
-        for status in [STATUS_DELETE_PENDING, STATUS_FILE_DELETED] {
-            let error = Failure::native(status.cast_signed(), 5).into_error();
-            assert_eq!(error.kind(), io::ErrorKind::NotFound, "{status:#x}");
-            assert_eq!(error.raw_os_error(), None);
-        }
+        // Deleted under the handle: gone, and nothing more.
+        let deleted = Failure::native(STATUS_FILE_DELETED.cast_signed(), 5).into_error();
+        assert_eq!(deleted.kind(), io::ErrorKind::NotFound);
+        assert_eq!(deleted.raw_os_error(), None);
+        assert_eq!(deleted.to_string(), DELETED);
+        assert_eq!(refusal(&deleted), None);
+        // Being deleted by another program, which still holds it: gone, but
+        // saying so, with the refusal that the check reports.
+        let pending = Failure::native(STATUS_DELETE_PENDING.cast_signed(), 5).into_error();
+        assert_eq!(pending.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            refusal(&pending),
+            Some(Refusal {
+                kind: io::ErrorKind::ResourceBusy,
+                reason: crate::remove_empty::backend::BEING_DELETED
+            })
+        );
         let directory = Failure::native(STATUS_FILE_IS_A_DIRECTORY.cast_signed(), 5).into_error();
         assert_eq!(directory.kind(), io::ErrorKind::IsADirectory);
         // STATUS_SHARING_VIOLATION keeps ERROR_SHARING_VIOLATION.
@@ -1267,44 +1845,71 @@ mod tests {
         assert!(!in_use(&io::Error::from(io::ErrorKind::ResourceBusy)));
     }
 
-    /// The check refuses on a denial and on a violation, each with its own
-    /// kind, and passes everything else.
+    /// The check foresees its refusals from the Windows code alone, in one
+    /// list shared with the Python package (finding TP4 of the final
+    /// review): a denial, a write-protected medium, a read-only share, and
+    /// another program's handle, each with its own words and kind; a refusal
+    /// that the error carries already stands; every other failure foretells
+    /// nothing, whatever kind a language makes of it (19 is a read-only file
+    /// system to Rust, 21, 31 and 65 are uncategorised; 161 and 206 are
+    /// invalid names, which `CPython` takes for "not found").
     #[test]
     fn deletion_checks_refuse_denials_and_violations() {
-        assert!(deletion_check(Ok(())).is_ok());
-        let denied = deletion_check(Err(io::Error::from(io::ErrorKind::PermissionDenied)))
-            .expect_err("denied");
-        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
-        for code in [32, 33] {
-            let busy = deletion_check(Err(io::Error::from_raw_os_error(code))).expect_err("busy");
-            assert_eq!(busy.kind(), io::ErrorKind::ResourceBusy, "{code}");
+        let expected = [
+            (5, io::ErrorKind::PermissionDenied, DENIED),
+            (19, io::ErrorKind::ReadOnlyFilesystem, WRITE_PROTECTED),
+            (65, io::ErrorKind::PermissionDenied, SHARE_DENIED),
+            (32, io::ErrorKind::ResourceBusy, IN_USE),
+            (33, io::ErrorKind::ResourceBusy, IN_USE),
+        ];
+        for (code, kind, reason) in expected {
+            assert_eq!(foreseen(code), Some(Refusal { kind, reason }), "{code}");
+            let refused = deletion_check(io::Error::from_raw_os_error(code.cast_signed()))
+                .expect_err("a refusal");
+            assert_eq!(refused.kind(), kind, "{code}");
+            assert_eq!(refused.to_string(), reason, "{code}");
+        }
+        for code in [
+            2, 3, 16, 20, 21, 31, 82, 83, 87, 108, 123, 145, 161, 206, 1117,
+        ] {
+            assert_eq!(foreseen(code), None, "{code}");
+            assert!(
+                deletion_check(io::Error::from_raw_os_error(code.cast_signed())).is_ok(),
+                "{code}"
+            );
         }
         for unanswered in [
             io::Error::from(io::ErrorKind::NotFound),
             io::Error::from(io::ErrorKind::InvalidInput),
+            io::Error::other(MOVED),
         ] {
-            assert!(deletion_check(Err(unanswered)).is_ok());
+            assert!(deletion_check(unanswered).is_ok());
         }
+        let pending = deletion_check(being_deleted()).expect_err("being deleted");
+        assert_eq!(pending.kind(), io::ErrorKind::NotFound);
+        assert!(refusal(&pending).is_some());
     }
 
-    /// An open that asks for `DELETE` meets a sharing or lock violation and
-    /// is tried again, up to five more times, each after a pause of 20
+    /// An open that shares no deletion meets a sharing or lock violation
+    /// and is tried again, up to five more times, each after a pause of 20
     /// milliseconds; it succeeds as soon as the holder steps aside, and the
     /// refusal stands once the attempts are spent. Any other failure, and
-    /// every open that does not ask for `DELETE`, is returned at once. The
-    /// pauses are recorded, never slept.
+    /// every open that shares deletion, is returned at once. The pauses are
+    /// recorded, never slept.
     #[test]
     fn opens_for_deletion_wait_briefly_for_their_holders() {
         assert_eq!(HELD_OPEN_RETRIES, 5);
         assert_eq!(HELD_OPEN_PAUSE, Duration::from_millis(20));
-        // A holder that steps aside after the third attempt.
-        for (access, code) in [
-            (DELETING_ACCESS, ERROR_SHARING_VIOLATION),
-            (DELETE, ERROR_LOCK_VIOLATION),
+        // A holder that steps aside after the third attempt, met by the
+        // deletion's open, a folder's pin, or the check's last look.
+        for (share, code) in [
+            (SHARE_KEEP, ERROR_SHARING_VIOLATION),
+            (SHARE_KEEP, ERROR_LOCK_VIOLATION),
+            (SHARE_NONE, ERROR_SHARING_VIOLATION),
         ] {
             let (mut attempts, mut pauses) = (0, Vec::new());
             let opened = retrying(
-                access,
+                share,
                 || {
                     attempts += 1;
                     if attempts < 3 {
@@ -1322,7 +1927,7 @@ mod tests {
         // milliseconds in all), and the violation stands.
         let (mut attempts, mut pauses) = (0, Vec::new());
         let refused = retrying(
-            DELETING_ACCESS,
+            SHARE_KEEP,
             || -> Result<(), Failure> {
                 attempts += 1;
                 Err(failure(ERROR_SHARING_VIOLATION))
@@ -1332,17 +1937,17 @@ mod tests {
         assert_eq!(refused, Err(failure(ERROR_SHARING_VIOLATION)));
         assert_eq!(attempts, HELD_OPEN_RETRIES + 1);
         assert_eq!(pauses.iter().sum::<Duration>(), Duration::from_millis(100));
-        // Another failure, and any failure of an open that does not ask for
-        // DELETE: at once, no pause.
-        for (access, code) in [
-            (DELETING_ACCESS, 5),
-            (LISTING_ACCESS, ERROR_SHARING_VIOLATION),
-            (EXAMINING_ACCESS, ERROR_LOCK_VIOLATION),
+        // Another failure, and any failure of an open that shares deletion:
+        // at once, no pause.
+        for (share, code) in [
+            (SHARE_KEEP, 5),
+            (SHARE_ALL, ERROR_SHARING_VIOLATION),
+            (SHARE_ALL, ERROR_LOCK_VIOLATION),
         ] {
             // One attempt, so no pause (a pause comes only before a retry).
             let mut attempts = 0;
             let outcome = retrying(
-                access,
+                share,
                 || -> Result<(), Failure> {
                     attempts += 1;
                     Err(failure(code))
@@ -1350,50 +1955,47 @@ mod tests {
                 drop,
             );
             assert_eq!(outcome, Err(failure(code)));
-            assert_eq!(attempts, 1, "{access:#x} {code}");
+            assert_eq!(attempts, 1, "{share:#x} {code}");
         }
         assert!(failure(32).held_open() && failure(33).held_open());
         assert!(!failure(5).held_open() && !failure(145).held_open());
     }
 
-    /// Every open that asks for `DELETE` completes at once if it breaks an
-    /// oplock; every other open is left as it is.
+    /// Every open that shares no deletion (the check's, the deletion's, a
+    /// folder's pin, the check's last look) completes at once if it breaks
+    /// an oplock (findings RS3 and PW2); an open that shares everything,
+    /// for attributes alone, is left as it is.
     #[test]
     fn opens_for_deletion_never_wait_on_oplocks() {
-        for (access, options) in [
-            (DELETING_ACCESS, FILE_NON_DIRECTORY_FILE),
-            (DELETING_ACCESS, FILE_DIRECTORY_FILE),
-            (DELETING_ACCESS, 0),
+        for (share, options) in [
+            (SHARE_KEEP, FILE_NON_DIRECTORY_FILE),
+            (SHARE_KEEP, FILE_DIRECTORY_FILE),
+            (SHARE_KEEP, 0),
+            (
+                SHARE_KEEP,
+                FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            ),
+            (SHARE_NONE, FILE_NON_DIRECTORY_FILE),
         ] {
             assert_eq!(
-                open_options(access, options),
+                open_options(share, options),
                 options | FILE_COMPLETE_IF_OPLOCKED
             );
         }
-        for (access, options) in [
-            (
-                LISTING_ACCESS,
-                FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-            ),
-            (EXAMINING_ACCESS, 0),
-        ] {
-            assert_eq!(open_options(access, options), options);
-        }
+        assert_eq!(open_options(SHARE_ALL, 0), 0);
     }
 
     /// An open of a folder to be held (pinned) that meets another program's
-    /// handle is `ResourceBusy`, wrapping the system's error; anything else
-    /// is as it came.
+    /// handle is the refusal of a folder held so, in its own words;
+    /// anything else is as it came.
     #[test]
     fn pinned_opens_tell_held_folders_apart() {
         assert_eq!(pinned(Ok(7)).ok(), Some(7));
         for code in [32, 33] {
             let busy = pinned::<()>(Err(io::Error::from_raw_os_error(code))).expect_err("held");
             assert_eq!(busy.kind(), io::ErrorKind::ResourceBusy, "{code}");
-            assert!(
-                busy.to_string().contains(&format!("os error {code}")),
-                "{busy}"
-            );
+            assert_eq!(busy.to_string(), IN_USE);
+            assert!(refusal(&busy).is_some());
         }
         let denied = pinned::<()>(Err(io::Error::from_raw_os_error(5))).expect_err("denied");
         assert_eq!(denied.raw_os_error(), Some(5));
@@ -1458,11 +2060,18 @@ mod tests {
         assert_eq!(by_handle(&classic).expect("read"), (0xBEEF, (3 << 32) | 9));
         assert!(by_handle(&classic[..51]).is_err());
 
+        // One link and no deletion pending; then pending; then no link left
+        // (NTFS reports both while a deletion is pending).
         let mut standard = vec![0_u8; STANDARD_INFO_SIZE];
+        standard[16..20].copy_from_slice(&1_u32.to_le_bytes());
         assert!(!delete_pending(&standard).expect("read"));
         standard[20] = 1;
         assert!(delete_pending(&standard).expect("read"));
+        standard[20] = 0;
+        standard[16..20].copy_from_slice(&0_u32.to_le_bytes());
+        assert!(delete_pending(&standard).expect("read"));
         assert!(delete_pending(&standard[..20]).is_err());
+        assert!(delete_pending(&standard[..19]).is_err());
     }
 
     /// A listing's buffer gives its names exactly, unpaired surrogates
@@ -1651,7 +2260,9 @@ mod tests {
 
     /// A remote device is told by its characteristics; on a share, a
     /// listing must identify its entries, and a name it identified must
-    /// open the entry with that identifier.
+    /// open the entry with that identifier. A volume is classic (a deletion
+    /// waits for every handle) on a share, and wherever its file system
+    /// does not say that it knows POSIX deletion, or does not answer.
     #[test]
     fn shares_hold_names_to_their_listings() {
         let mut device = 7_u32.to_le_bytes().to_vec();
@@ -1692,6 +2303,20 @@ mod tests {
         // An identifier is compared in full: the high bits of a 128-bit
         // index are never ignored.
         assert!(listed_matches(Some(5), || Ok(5 | (1 << 64))).is_err());
+
+        // FileFsAttributeInformation: NTFS on Windows 11 (0x03E7_2EFF, which
+        // has FILE_SUPPORTS_POSIX_UNLINK_RENAME), and the same server's NTFS
+        // through \\localhost\C$ (0x00C7_00FE, which has not).
+        let attributes = |value: u32| {
+            let mut raw = value.to_le_bytes().to_vec();
+            raw.extend([0; 8]);
+            Ok(raw)
+        };
+        assert!(!classic(false, attributes(0x03E7_2EFF)));
+        assert!(classic(false, attributes(0x00C7_00FE)));
+        assert!(classic(true, attributes(0x03E7_2EFF)));
+        assert!(classic(false, Err(failure(ERROR_INVALID_PARAMETER))));
+        assert!(classic(false, Ok(vec![0xFF, 0x04])));
     }
 
     /// A final path is asked for again with the capacity it needs, and
@@ -1803,55 +2428,63 @@ mod tests {
 
     /// The disposition asks for POSIX semantics, falls back to the classic
     /// one only where the class or the flag is unknown, and never after a
-    /// refusal.
+    /// refusal; on a volume known to be classic it asks the classic one at
+    /// once. It says which took effect.
     #[test]
     fn dispositions_fall_back_only_where_unsupported() {
-        let mut asked = Vec::new();
-        dispose(|class, value| {
-            asked.push((class, value));
-            Ok(())
-        })
-        .expect("disposed");
-        assert_eq!(asked, [(64, 3)]);
+        let posix = Staged::new(vec![Answer::Done]);
+        assert_eq!(dispose(&posix, false).expect("disposed"), Semantics::Posix);
+        assert_eq!(posix.asked(), [(64, 3)]);
 
-        let mut asked = Vec::new();
-        dispose(|class, value| {
-            asked.push((class, value));
-            if class == FILE_DISPOSITION_INFORMATION_EX {
-                Err(failure(ERROR_INVALID_PARAMETER))
-            } else {
-                Ok(())
-            }
-        })
-        .expect("disposed classically");
-        assert_eq!(asked, [(64, 3), (13, 1)]);
+        let fallback = Staged::new(vec![
+            Answer::Failed(failure(ERROR_INVALID_PARAMETER)),
+            Answer::Done,
+        ]);
+        assert_eq!(
+            dispose(&fallback, false).expect("disposed classically"),
+            Semantics::Classic
+        );
+        assert_eq!(fallback.asked(), [(64, 3), (13, 1)]);
+
+        let known = Staged::new(vec![Answer::Done]);
+        assert_eq!(
+            dispose(&known, true).expect("classic at once"),
+            Semantics::Classic
+        );
+        assert_eq!(known.asked(), [(13, 1)]);
 
         for refusal in [5, 32, 145] {
-            let mut asked = 0;
-            let error = dispose(|_, _| {
-                asked += 1;
-                Err(failure(refusal))
-            })
-            .expect_err("refused");
+            let refused = Staged::new(vec![Answer::Failed(failure(refusal))]);
+            let error = dispose(&refused, false).expect_err("refused");
             assert_eq!(error.raw_os_error(), Some(refusal.cast_signed()));
-            assert_eq!(asked, 1, "{refusal}: no fallback after a refusal");
+            assert_eq!(
+                refused.asked().len(),
+                1,
+                "{refusal}: no fallback after a refusal"
+            );
         }
-        let classic = dispose(|class, _| {
-            if class == FILE_DISPOSITION_INFORMATION_EX {
-                Err(failure(ERROR_NOT_SUPPORTED))
-            } else {
-                Err(failure(5))
-            }
-        })
-        .expect_err("refused classically");
-        assert_eq!(classic.raw_os_error(), Some(5));
+        let classic = Staged::new(vec![
+            Answer::Failed(failure(ERROR_NOT_SUPPORTED)),
+            Answer::Failed(failure(5)),
+        ]);
+        let error = dispose(&classic, false).expect_err("refused classically");
+        assert_eq!(error.raw_os_error(), Some(5));
+        // No thread to make the call: the error stands.
+        let unstarted = Staged::new(vec![Answer::NoThread]);
+        assert!(dispose(&unstarted, false).is_err());
     }
 
-    /// A deletion is proven only by the mark the system set.
+    /// A deletion is proven only by the mark the system set (or the last
+    /// name gone); a folder accepted and not marked is taken for one that is
+    /// not empty, as the Python package takes it, so that the walk looks
+    /// again.
     #[test]
     fn deletions_must_be_proven() {
         let mut standard = vec![0_u8; STANDARD_INFO_SIZE];
-        assert!(proven_pending(Ok(standard.clone())).is_err());
+        standard[16..20].copy_from_slice(&1_u32.to_le_bytes());
+        let unmarked = proven_pending(Ok(standard.clone())).expect_err("unmarked");
+        assert_eq!(unmarked.kind(), io::ErrorKind::DirectoryNotEmpty);
+        assert_eq!(unmarked.to_string(), UNMARKED);
         standard[20] = 1;
         assert!(proven_pending(Ok(standard)).is_ok());
         assert_eq!(
@@ -1862,32 +2495,48 @@ mod tests {
         );
     }
 
-    /// After a directory's deletion, what holds its name decides: nothing
-    /// (or an entry still pending deletion) is success; another object
-    /// means the one deleted went; the same directory was kept; any other
-    /// failure, access denied included, proves nothing.
+    /// After a deletion, what holds the name decides: nothing is success;
+    /// an entry still marked for deletion has not gone yet, and is not
+    /// counted (`NotFound`, carrying its refusal); another object means the
+    /// one deleted went; the same directory was kept, as one not empty, and
+    /// the same file as kept; any other failure, access denied included,
+    /// proves nothing.
     #[test]
     fn removals_are_judged_by_what_holds_the_name() {
         let deleted = Identity {
             device: Some(7),
             inode: Some(42),
         };
-        assert!(after_removal(Err(io::Error::from(io::ErrorKind::NotFound)), deleted).is_ok());
-        let pending = Failure::native(STATUS_DELETE_PENDING.cast_signed(), 5).into_error();
-        assert!(after_removal(Err(pending), deleted).is_ok());
-        let denied = after_removal(
-            Err(io::Error::from(io::ErrorKind::PermissionDenied)),
-            deleted,
-        )
-        .expect_err("not proven");
-        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
-        let kept = after_removal(Ok(deleted), deleted).expect_err("kept");
+        for directory in [true, false] {
+            assert!(
+                after_removal(
+                    Err(io::Error::from(io::ErrorKind::NotFound)),
+                    deleted,
+                    directory
+                )
+                .is_ok()
+            );
+            let pending = Failure::native(STATUS_DELETE_PENDING.cast_signed(), 5).into_error();
+            let lingers = after_removal(Err(pending), deleted, directory).expect_err("lingers");
+            assert_eq!(lingers.kind(), io::ErrorKind::NotFound);
+            assert!(refusal(&lingers).is_some());
+            let denied = after_removal(
+                Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                deleted,
+                directory,
+            )
+            .expect_err("not proven");
+            assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+            let other = Identity {
+                inode: Some(43),
+                ..deleted
+            };
+            assert!(after_removal(Ok(other), deleted, directory).is_ok());
+        }
+        let kept = after_removal(Ok(deleted), deleted, true).expect_err("kept");
         assert_eq!(kept.kind(), io::ErrorKind::DirectoryNotEmpty);
-        let other = Identity {
-            inode: Some(43),
-            ..deleted
-        };
-        assert!(after_removal(Ok(other), deleted).is_ok());
+        let kept = after_removal(Ok(deleted), deleted, false).expect_err("kept");
+        assert_eq!(kept.to_string(), KEPT);
     }
 
     /// Kinds are decided as the standard library decides them, and the
@@ -1936,6 +2585,13 @@ mod tests {
             ((0, 0, FILE_TYPE_CHAR), FileKind::CharDevice),
             ((0, 0, FILE_TYPE_PIPE), FileKind::Fifo),
             ((0, 0, 0), FileKind::Other),
+            // The order of the decisions, the Python package's too (finding
+            // TP11 of the final review): a directory before the type.
+            (
+                (FILE_ATTRIBUTE_DIRECTORY, 0, FILE_TYPE_CHAR),
+                FileKind::Directory,
+            ),
+            ((FILE_ATTRIBUTE_DIRECTORY, 0, 0), FileKind::Directory),
         ];
         for ((attributes, tag, file_type), kind) in cases {
             assert_eq!(
@@ -2022,5 +2678,280 @@ mod tests {
             entered.to_string(),
             "it is not a plain directory: it is a junction, a link or another reparse point, which is never entered or removed"
         );
+    }
+
+    /// A listing whose class gives identifiers, but that gives 0 for an
+    /// entry (a file system without 64-bit file identifiers, which MS-FSCC
+    /// has report 0), identifies nothing: on a share it is refused, as the
+    /// Python package refuses it (finding TP3 of the final review). An empty
+    /// listing identifies all it has.
+    #[test]
+    fn listings_with_zero_identifiers_identify_nothing() {
+        let mut zeros = listing_buffer(&[&wide("a.temp")], ID_BOTH_SHAPE);
+        zeros[ID_BOTH_FILE_ID_OFFSET..ID_BOTH_FILE_ID_OFFSET + 8].copy_from_slice(&[0; 8]);
+        let mut calls = 0;
+        let (entries, identified) = listing(|_| {
+            calls += 1;
+            if calls == 1 {
+                Ok(zeros.clone())
+            } else {
+                Err(failure(ERROR_NO_MORE_FILES))
+            }
+        })
+        .expect("listed");
+        assert_eq!(entries, listed(&[wide("a.temp")], Some(0)));
+        assert!(!identified);
+        assert!(require_identified(true, identified).is_err());
+        let (none, identified) = listing(|_| Err(failure(ERROR_NO_MORE_FILES))).expect("empty");
+        assert!(none.is_empty() && identified);
+    }
+
+    /// A disposition that another program's oplock held, cancelled after
+    /// the limits, is judged by what the system says of the entry: marked,
+    /// it took effect; not marked, it is refused as held by another program
+    /// that did not let go (never counted); one that a second of cancelling
+    /// did not end is unanswered, neither refused nor counted. A failure to
+    /// read the mark is an error.
+    #[test]
+    fn dispositions_cancelled_are_judged_by_the_system() {
+        let cancelled = Answer::Failed(Failure::native(STATUS_CANCELLED.cast_signed(), 995));
+        let late = Staged::new(vec![cancelled]).marked(Some(true));
+        assert_eq!(
+            dispose(&late, false).expect("it took effect"),
+            Semantics::Posix
+        );
+        let held = Staged::new(vec![cancelled]).marked(Some(false));
+        let refused = dispose(&held, false).expect_err("held");
+        assert_eq!(refused.kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(refused.to_string(), WAITED);
+        assert_eq!(held.asked().len(), 1, "never retried classically");
+        let unread = Staged::new(vec![cancelled]).marked(None);
+        assert!(dispose(&unread, false).is_err());
+        let stuck = Staged::new(vec![Answer::Abandoned]);
+        let unanswered = dispose(&stuck, false).expect_err("abandoned");
+        assert_eq!(unanswered.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(unanswered.to_string(), UNANSWERED);
+    }
+
+    /// The check marks an entry and clears the mark at once, through the
+    /// same class (the extended one, or the classic one where that is
+    /// unknown), and foresees from the mark what the deletion would meet: a
+    /// mapped image, a read-only entry (by its attributes), an oplock that
+    /// is not let go, a wait that cannot be cancelled, a denial; a folder
+    /// that is not empty, or an entry that has gone, foretells nothing. A
+    /// mark that cannot be cleared stops the check, unless the system says
+    /// that it is cleared after all.
+    #[test]
+    fn marks_are_cleared_and_their_refusals_foreseen() {
+        let plain = Staged::new(vec![Answer::Done, Answer::Done]);
+        marked_and_unmarked(&plain).expect("marked and cleared");
+        assert_eq!(plain.asked(), [(64, 1), (64, 0)]);
+
+        let older = Staged::new(vec![
+            Answer::Failed(failure(ERROR_INVALID_PARAMETER)),
+            Answer::Done,
+            Answer::Done,
+        ]);
+        marked_and_unmarked(&older).expect("marked and cleared classically");
+        assert_eq!(older.asked(), [(64, 1), (13, 1), (13, 0)]);
+
+        let image = Failure::native(STATUS_CANNOT_DELETE.cast_signed(), 5);
+        let loaded = Staged::new(vec![Answer::Failed(image)]);
+        let refused = marked_and_unmarked(&loaded).expect_err("loaded");
+        assert_eq!(refused.kind(), io::ErrorKind::ExecutableFileBusy);
+        assert_eq!(refused.to_string(), LOADED);
+        let read_only =
+            Staged::new(vec![Answer::Failed(image)]).attributes(FILE_ATTRIBUTE_READONLY);
+        let refused = marked_and_unmarked(&read_only).expect_err("read-only");
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(refused.to_string(), READ_ONLY);
+
+        let cancelled = Answer::Failed(Failure::native(STATUS_CANCELLED.cast_signed(), 995));
+        let held = Staged::new(vec![cancelled]).marked(Some(false));
+        assert_eq!(
+            marked_and_unmarked(&held).expect_err("held").to_string(),
+            WAITED
+        );
+        let stuck = Staged::new(vec![Answer::Abandoned]);
+        assert_eq!(
+            marked_and_unmarked(&stuck).expect_err("stuck").to_string(),
+            UNANSWERED
+        );
+        let denied = Staged::new(vec![Answer::Failed(failure(5))]);
+        assert_eq!(
+            marked_and_unmarked(&denied)
+                .expect_err("denied")
+                .to_string(),
+            DENIED
+        );
+        for nothing in [
+            failure(145),
+            Failure::native(STATUS_FILE_DELETED.cast_signed(), 5),
+            failure(1117),
+        ] {
+            let staged = Staged::new(vec![Answer::Failed(nothing)]);
+            marked_and_unmarked(&staged).expect("nothing foretold");
+        }
+        let pending = Staged::new(vec![Answer::Failed(Failure::native(
+            STATUS_DELETE_PENDING.cast_signed(),
+            5,
+        ))]);
+        let refused = marked_and_unmarked(&pending).expect_err("being deleted");
+        assert!(refusal(&refused).is_some());
+
+        // The clearing: refused but cleared after all; refused and still
+        // marked; abandoned.
+        let cleared =
+            Staged::new(vec![Answer::Done, Answer::Failed(failure(5))]).marked(Some(false));
+        marked_and_unmarked(&cleared).expect("cleared after all");
+        for staged in [
+            Staged::new(vec![Answer::Done, Answer::Failed(failure(5))]).marked(Some(true)),
+            Staged::new(vec![Answer::Done, Answer::Abandoned]),
+        ] {
+            let kept = marked_and_unmarked(&staged).expect_err("still marked");
+            assert_eq!(kept.to_string(), UNCLEARED);
+        }
+        let no_thread = Staged::new(vec![Answer::Done, Answer::NoThread]);
+        assert!(marked_and_unmarked(&no_thread).is_err());
+    }
+
+    /// On a classic volume, a sharing violation of the check's last open
+    /// (which shares nothing) means another program holds the file, which
+    /// would linger: refused, in its own words; anything else is no refusal.
+    #[test]
+    fn lingering_files_are_refused() {
+        assert!(lingering(Ok(())).is_ok());
+        for code in [32, 33] {
+            let refused = lingering(Err(io::Error::from_raw_os_error(code))).expect_err("held");
+            assert_eq!(refused.kind(), io::ErrorKind::ResourceBusy);
+            assert_eq!(refused.to_string(), LINGERING);
+        }
+        assert!(lingering(Err(io::Error::from(io::ErrorKind::IsADirectory))).is_ok());
+        assert!(lingering(Err(io::Error::from_raw_os_error(5))).is_ok());
+    }
+
+    /// A waiter's thread answers a call at once without a cancellation;
+    /// cancels a call that waits until the waiter's thread is cancelled
+    /// (an oplock's wait), and takes its answer; abandons a call that no
+    /// cancellation ends, after the limits; and abandons every call of a
+    /// thread that has died. Limits shorter than the removal's keep the
+    /// test short.
+    #[test]
+    fn waiters_answer_cancel_and_abandon() {
+        let limits = Limits {
+            wait: Duration::from_millis(30),
+            pause: Duration::from_millis(5),
+            give_up: Duration::from_millis(80),
+        };
+        assert_eq!(LIMITS.wait, Duration::from_millis(100));
+        assert_eq!(LIMITS.pause, Duration::from_millis(10));
+        assert_eq!(LIMITS.give_up, Duration::from_secs(1));
+        let waiter = Waiter::<u32>::start().expect("a thread");
+        let mut cancels = 0;
+        assert_eq!(
+            waiter.run(Box::new(|| 7), limits, |_| cancels += 1),
+            Waited::Answered(7)
+        );
+        assert_eq!(cancels, 0);
+        // A call that waits until it is cancelled.
+        let (wake, wait) = mpsc::channel::<()>();
+        let started = Instant::now();
+        let answered = waiter.run(
+            Box::new(move || {
+                wait.recv_timeout(Duration::from_secs(30))
+                    .map_or(0, |()| 995)
+            }),
+            limits,
+            |thread| {
+                assert_eq!(thread.thread().name(), Some("jetsam-waiter"));
+                cancels += 1;
+                wake.send(()).expect("the call is waiting");
+            },
+        );
+        assert_eq!(answered, Waited::Answered(995));
+        assert_eq!(cancels, 1);
+        assert!(started.elapsed() >= limits.wait);
+        // The waiter serves the next call.
+        assert_eq!(
+            waiter.run(Box::new(|| 8), limits, |_| ()),
+            Waited::Answered(8)
+        );
+        // A call that no cancellation ends: abandoned, after the wait and a
+        // give-up's worth of cancellations; the waiter is never used again,
+        // and its thread ends once the call returns.
+        let (release, stuck) = mpsc::channel::<()>();
+        let started = Instant::now();
+        let mut cancels = 0;
+        let abandoned = waiter.run(
+            Box::new(move || {
+                let _released = stuck.recv();
+                1
+            }),
+            limits,
+            |_| cancels += 1,
+        );
+        assert_eq!(abandoned, Waited::Abandoned);
+        assert!(started.elapsed() >= limits.wait + limits.give_up);
+        assert!(cancels >= 2, "{cancels}");
+        drop(waiter);
+        drop(release);
+        // A thread that has died answers nothing: its call is abandoned at
+        // once, and so is every later one, which nothing receives.
+        let dead = Waiter::<u32>::start().expect("a thread");
+        assert_eq!(
+            dead.run(
+                Box::new(|| std::panic::resume_unwind(Box::new("the call failed"))),
+                limits,
+                |_| ()
+            ),
+            Waited::Abandoned
+        );
+        assert_eq!(dead.run(Box::new(|| 9), limits, |_| ()), Waited::Abandoned);
+    }
+
+    /// The process keeps one waiter, started at its first call and used for
+    /// every call after it, until one call is abandoned: that waiter is
+    /// dropped, and the next call starts another.
+    #[test]
+    fn waiters_are_kept_and_replaced() {
+        let limits = Limits {
+            wait: Duration::from_millis(20),
+            pause: Duration::from_millis(5),
+            give_up: Duration::from_millis(40),
+        };
+        let slot: Mutex<Option<Waiter<u32>>> = Mutex::new(None);
+        let thread_of = |slot: &Mutex<Option<Waiter<u32>>>| {
+            slot.lock()
+                .expect("the slot")
+                .as_ref()
+                .map(|waiter| waiter.thread.thread().id())
+        };
+        let answered = with_waiter(&slot, Box::new(|| 1), limits, |_| ()).expect("started");
+        assert_eq!(answered, Waited::Answered(1));
+        let first = thread_of(&slot).expect("kept");
+        assert_eq!(
+            with_waiter(&slot, Box::new(|| 2), limits, |_| ()).expect("kept"),
+            Waited::Answered(2)
+        );
+        assert_eq!(thread_of(&slot), Some(first));
+        let (release, stuck) = mpsc::channel::<()>();
+        let abandoned = with_waiter(
+            &slot,
+            Box::new(move || {
+                let _released = stuck.recv();
+                3
+            }),
+            limits,
+            |_| (),
+        )
+        .expect("run");
+        assert_eq!(abandoned, Waited::Abandoned);
+        assert_eq!(thread_of(&slot), None);
+        drop(release);
+        assert_eq!(
+            with_waiter(&slot, Box::new(|| 4), limits, |_| ()).expect("another"),
+            Waited::Answered(4)
+        );
+        assert_ne!(thread_of(&slot), Some(first));
     }
 }

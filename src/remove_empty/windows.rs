@@ -46,7 +46,7 @@
 //! # How it is met
 //!
 //! This backend never resolves a path inside the tree. The parent of the
-//! target is opened once by path (following links, as a path through a
+//! target is found once by path (following links, as a path through a
 //! linked folder still names that folder); from then on, every entry is
 //! opened by its single name **relative to the handle of the directory that
 //! holds it** (`NtOpenFile` with that handle as the `RootDirectory` of the
@@ -66,28 +66,45 @@
 //!
 //! # Pinned folders
 //!
-//! Every folder the walk holds (the parent of the target, opened by path,
-//! the target and every folder it enters) is opened sharing reading and
-//! writing but **not deletion**. Renaming, moving or deleting a folder needs
-//! an open that asks for `DELETE`, which that sharing refuses, so while the
-//! walk holds a folder no other program can take it out of its place (the
-//! open fails with a sharing violation); SMB servers enforce sharing too,
-//! so this holds on a network share. So no folder the walk works in can
-//! leave the tree in mid-removal, and the walk looks at no chain of folders
-//! before its deletions (finding RA2 of the review of the Windows engines;
-//! see `walk.rs` and [`Backend::pins_folders`]). A folder's own handle is
-//! given up just before the folder's removal, which opens it afresh with
-//! `DELETE` (it would otherwise meet that very sharing); the removal then
-//! holds the name to the identity of the folder walked, so a folder moved
-//! in that instant, and another put in its place, is never deleted.
+//! Every folder the walk holds (the parent of the target, the target and
+//! every folder it enters) is opened sharing reading and writing but **not
+//! deletion**. Renaming, moving or deleting a folder needs an open that
+//! asks for `DELETE`, which that sharing refuses, so while the walk holds a
+//! folder no other program can take it out of its place (the open fails
+//! with a sharing violation). Windows enforces that sharing against every
+//! program of the computer, and a Windows server against every client of a
+//! share (verified through `\\localhost\C$`); a server that enforces it
+//! among its own clients only (Samba, against the programs of the server
+//! itself or its NFS clients) pins nothing against those, which the README
+//! states. So no folder the walk works in can leave the tree in
+//! mid-removal, and the walk looks at no chain of folders before its
+//! deletions (finding RA2 of the review of the Windows engines; see
+//! `walk.rs` and [`Backend::pins_folders`]). A folder's own handle is given
+//! up just before the folder's removal, which opens it afresh with `DELETE`
+//! (it would otherwise meet that very sharing); the removal then holds the
+//! name to the identity of the folder walked, so a folder moved in that
+//! instant, and another put in its place, is never deleted.
+//!
+//! The parent of the target is found by its path with `CreateFileW`,
+//! through the standard library (which takes care of long paths and of
+//! every form a path may have), for its attributes alone and sharing
+//! everything, a look that conflicts with no other program's handle; then
+//! it is opened again through that look's handle (the empty name relative
+//! to it, as `ReOpenFile` opens it) with `NtOpenFile`, pinned as every
+//! folder the walk holds, and completing at once on another program's
+//! opportunistic lock, which `CreateFileW` cannot ask for (finding PW2 of
+//! the final review; see "Opportunistic locks" below).
 //!
 //! **A side effect, intended:** during a removal, other programs cannot
 //! rename, move or delete the folders being worked in, nor the parent of
 //! the target; they get a sharing violation until the walk lets each go. A
 //! folder that another program already holds with the right to delete it
-//! cannot be pinned (the walk's open meets that program's access), and is
-//! refused as held open by another program, the same refusal that the check
-//! predicts for an entry held without shared deletion.
+//! (whether or not that program shares its deletion), or without sharing
+//! its reading, cannot be pinned (the walk's open meets that program's
+//! handle), and is refused as held open by another program, the refusal
+//! that the check predicts for an entry so held (findings RW-7 and PW6 of
+//! the final review: the reason given before said "without sharing its
+//! deletion", which was wrong for a holder that shares it).
 //!
 //! The listing, too, goes through the handle (`GetFileInformationByHandleEx`
 //! with `FileIdBothDirectoryRestartInfo`, then `FileIdBothDirectoryInfo`,
@@ -123,21 +140,29 @@
 //!    refused); a directory must carry no named data stream;
 //! 3. through that same handle, the deletion is asked for:
 //!    `FileDispositionInformationEx` with `FILE_DISPOSITION_DELETE |
-//!    FILE_DISPOSITION_POSIX_SEMANTICS`, falling back to the classic
-//!    `FileDispositionInformation` only where the file system does not know
-//!    the class or the flag (never after a refusal), and never with
-//!    `FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE`: a read-only file or
-//!    folder refuses its deletion, as the check predicts;
+//!    FILE_DISPOSITION_POSIX_SEMANTICS`, or the classic
+//!    `FileDispositionInformation` on a volume known not to have POSIX
+//!    semantics (a network share, FAT, exFAT) and where the file system
+//!    turns out not to know the class or the flag (never after a refusal),
+//!    and never with `FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE`: a
+//!    read-only file or folder refuses its deletion, as the check predicts.
+//!    The call is made on a thread of its own, and cancelled if another
+//!    program's opportunistic lock holds it for longer than about a tenth
+//!    of a second (see "Opportunistic locks");
 //! 4. for a directory, the handle is asked whether the deletion is now
 //!    pending (`FileStandardInfo`): success is proven, never assumed. A
 //!    directory that is not empty is refused at step 3 with
 //!    `ERROR_DIR_NOT_EMPTY`, which the walk takes for `DirectoryNotEmpty`
 //!    and on which it lists the directory again (verified on Windows 11
 //!    NTFS: the disposition is refused, and the mark is not set). Once the
-//!    handle is closed, the name is looked at once more: the very directory
-//!    still there, unmarked, was kept, and is reported as not empty; access
-//!    denied proves nothing and is reported as it is (an SMB server that
-//!    kept a folder answered so, and was taken for success; finding RA3).
+//!    handle is closed, the name is looked at once more (and a file's too,
+//!    where the disposition was classic): the very entry still there,
+//!    unmarked, was kept, and is reported as such; still there and marked,
+//!    another program holds it and it goes when that program closes it, so
+//!    it is not counted (finding RW-2 of the final review: only a deletion
+//!    that has taken effect is counted); access denied proves nothing and
+//!    is reported as it is (an SMB server that kept a folder answered so,
+//!    and was taken for success; finding RA3).
 //!
 //! **POSIX semantics, and why.** With the classic disposition an object is
 //! deleted only when the last handle to it closes: a junk file that another
@@ -146,7 +171,42 @@
 //! could not be removed. With POSIX semantics the name leaves the folder the
 //! moment the deleting handle closes, whatever other handles remain (NTFS
 //! keeps the object, nameless, until they close); a directory goes while the
-//! walk's own handle to it is still open.
+//! walk's own handle to it is still open. Where the volume has no POSIX
+//! semantics (a network share, whose redirector refuses them, FAT, exFAT),
+//! the check foresees the lingering instead (see `check_deletable` below).
+//!
+//! # The check, and what it foresees
+//!
+//! `check_deletable` asks what the deletion will ask, and changes nothing
+//! that outlasts it:
+//!
+//! 1. it opens the entry with the deletion's own access, sharing and
+//!    options, retried as the deletion's open is: a failure that foretells
+//!    a refusal (a denial of access, by the entry's list and its folder's
+//!    `FILE_DELETE_CHILD`, which Windows weighs together; a write-protected
+//!    medium; a read-only share; a sharing or lock violation: another
+//!    program's handle, which a console holds on its current folder) is a
+//!    predicted refusal, decided on the Windows code itself, from the one
+//!    list that the Python package shares (`windows_info::foreseen`;
+//!    findings RA7, RS2 and TP4);
+//! 2. through that handle it **marks the entry for deletion and unmarks it
+//!    at once** (the classic disposition, without POSIX semantics, then the
+//!    same class with no flag; the owner's decision of 1st December 2026,
+//!    finding RW-3): the system then answers what the deletion would meet,
+//!    which no open can tell, above all that a running program has the file
+//!    loaded as an image (`STATUS_CANNOT_DELETE`), and that another program
+//!    keeps an opportunistic lock that the deletion would wait on. For that
+//!    instant the entry is marked, so that a program opening it then is
+//!    told that it is being deleted; only if this process were killed in
+//!    that very instant would the entry go, when its last handle closed, and
+//!    it is junk that the check has already judged. A mark that could not
+//!    be cleared stops the check, saying so;
+//! 3. on a volume where a deletion takes effect only once every handle has
+//!    closed, it opens a file once more, sharing nothing: another program
+//!    that holds the file with access to its data, or the right to delete
+//!    it, would make it linger, marked, and its folder could not go; that
+//!    is refused too (finding RW-2). A program that holds the file for its
+//!    attributes alone takes no part in sharing, and cannot be seen so.
 //!
 //! # The flags, and why each is there
 //!
@@ -156,13 +216,13 @@
 //!
 //! | Operation         | Access                                        | Sharing     | Options |
 //! |-------------------|-----------------------------------------------|-------------|---------|
-//! | `open_dir`        | `FILE_LIST_DIRECTORY`, `FILE_READ_ATTRIBUTES` | read, write | by path (`CreateFileW`, which adds `SYNCHRONIZE` and synchronous I/O), `FILE_FLAG_BACKUP_SEMANTICS`, following links |
-//! | `open_dir_at`     | `FILE_LIST_DIRECTORY`, `FILE_READ_ATTRIBUTES`, `SYNCHRONIZE` | read, write | `FILE_DIRECTORY_FILE`, `FILE_SYNCHRONOUS_IO_NONALERT` |
+//! | `open_dir`        | `FILE_READ_ATTRIBUTES`, then `FILE_LIST_DIRECTORY`, `FILE_READ_ATTRIBUTES`, `SYNCHRONIZE` | all, then read, write | by path (`CreateFileW`, `FILE_FLAG_BACKUP_SEMANTICS`, following links), then the same object again (`NtOpenFile`): `FILE_DIRECTORY_FILE`, `FILE_SYNCHRONOUS_IO_NONALERT`, `FILE_COMPLETE_IF_OPLOCKED` |
+//! | `open_dir_at`     | `FILE_LIST_DIRECTORY`, `FILE_READ_ATTRIBUTES`, `SYNCHRONIZE` | read, write | `FILE_DIRECTORY_FILE`, `FILE_SYNCHRONOUS_IO_NONALERT`, `FILE_COMPLETE_IF_OPLOCKED` |
 //! | `stat_at`         | `FILE_READ_ATTRIBUTES`                        | all         | none |
 //! | `stat_path`       | `FILE_READ_ATTRIBUTES`                        | all         | by path, following links |
 //! | `unlink_at`       | `DELETE`, `FILE_READ_ATTRIBUTES`              | read, write | `FILE_NON_DIRECTORY_FILE`, `FILE_COMPLETE_IF_OPLOCKED` |
 //! | `rmdir_at`        | `DELETE`, `FILE_READ_ATTRIBUTES`              | read, write | `FILE_DIRECTORY_FILE`, `FILE_COMPLETE_IF_OPLOCKED` |
-//! | `check_deletable` | `DELETE`, `FILE_READ_ATTRIBUTES`              | read, write | `FILE_COMPLETE_IF_OPLOCKED` |
+//! | `check_deletable` | `DELETE`, `FILE_READ_ATTRIBUTES`              | read, write; then none, for a file on a classic volume | `FILE_COMPLETE_IF_OPLOCKED`; then `FILE_NON_DIRECTORY_FILE` too |
 //!
 //! - `SYNCHRONIZE` with `FILE_SYNCHRONOUS_IO_NONALERT` only where a handle
 //!   is listed, which needs synchronous I/O: Windows grants `SYNCHRONIZE`
@@ -171,7 +231,8 @@
 //!   `FILE_DELETE_CHILD` grants `DELETE`; asked for everywhere, it would
 //!   refuse junk that Windows lets the user delete (finding PC3). The
 //!   queries and the disposition need no synchronous handle: the system
-//!   waits for them itself.
+//!   waits for them itself. That the deleting handle is not synchronous
+//!   matters too: a call on it waits on no lock of the handle's own.
 //! - `FILE_DIRECTORY_FILE` and `FILE_NON_DIRECTORY_FILE`: an object of the
 //!   wrong kind fails the open itself (`NotADirectory`; `IsADirectory`, as
 //!   the POSIX `unlinkat` reports `EISDIR`), so no file is ever opened with
@@ -183,26 +244,21 @@
 //!   deletes (see above), on the check's open, which stands for it, and on
 //!   every folder the walk holds, which pins it (see "Pinned folders"); the
 //!   walk gives up a folder's handle before the folder's own deletion.
-//! - `FILE_COMPLETE_IF_OPLOCKED` on every open that asks for `DELETE`, and
+//! - `FILE_COMPLETE_IF_OPLOCKED` on every open that shares no deletion, and
 //!   a short retry of such an open while another program holds the entry
 //!   (see "Opportunistic locks" below).
 //! - No `FILE_OPEN_FOR_BACKUP_INTENT` on relative opens: with the backup or
 //!   restore privilege enabled it would grant what the access control lists
 //!   deny, and `check_deletable` must ask exactly what the deletion asks.
-//! - `check_deletable` asks for exactly the access and sharing of the
-//!   deletion, and closes the handle at once: a denial of access now (by
-//!   the entry's list and its folder's `FILE_DELETE_CHILD`, which Windows
-//!   weighs together) is a denial then, and so is a sharing or lock
-//!   violation (another program holds the entry open without sharing its
-//!   deletion; a console holds its current folder so): both are predicted
-//!   refusals, so that nothing is removed (findings RA7 and RS2).
 //!
 //! # Errors
 //!
 //! `NtOpenFile` and `NtSetInformationFile` report an `NTSTATUS`, which is
-//! kept: `STATUS_DELETE_PENDING` and `STATUS_FILE_DELETED` (an entry that
-//! someone else is deleting, or has deleted) are `NotFound`, an entry that
-//! has gone, never counted as removed by this removal;
+//! kept: `STATUS_FILE_DELETED` (an entry that someone else has deleted) is
+//! `NotFound`, an entry that has gone, never counted as removed by this
+//! removal; `STATUS_DELETE_PENDING` (an entry that someone else is
+//! deleting, and still holds) is `NotFound` too, but says so, and the check
+//! refuses it, since its folder cannot go while it stays (finding TP2);
 //! `STATUS_FILE_IS_A_DIRECTORY` is `IsADirectory`; every other status keeps
 //! its Windows error code (see `windows_info::Failure::into_error`).
 //!
@@ -217,9 +273,14 @@
 //! that the directory's own listing (through its handle, which the server
 //! does bind to the directory) reported for it; an open that reaches any
 //! other object is refused ([`MOVED`](super::backend::MOVED)), before
-//! anything is asked of it. A share whose listings give no identifiers (the
-//! Parallels share `\\Mac\Home` refuses the `FileIdBothDirectory` classes)
-//! is refused altogether. Names that no listing gave (the target in its
+//! anything is asked of it. A share whose listings identify nothing (the
+//! Parallels share `\\Mac\Home` refuses the `FileIdBothDirectory` classes,
+//! and a file system without 64-bit identifiers reports 0 for each, finding
+//! TP3) is refused altogether. The identifiers compared are the 64-bit ones
+//! of the listing class: on a share served from `ReFS`, whose 64-bit
+//! identifiers need not be unique, two objects could share one (finding
+//! PW9 of the final review, which no `ReFS` share at hand could settle; the
+//! README states it). Names that no listing gave (the target in its
 //! parent, a companion's file) are held to the walk's own comparisons of
 //! identities. On such a share the identity of every object reports the
 //! volume serial number 0, so a volume mounted inside it cannot be told
@@ -234,29 +295,50 @@
 //!   the deletion handle holds cannot be moved or renamed while it is held,
 //!   so the object deleted is the object examined, in its place in the
 //!   tree, under the name the removal judged junk.
-//! - **Opportunistic locks.** Every open with `DELETE` access breaks a batch
-//!   or handle oplock that another program holds on the entry; without
-//!   `FILE_COMPLETE_IF_OPLOCKED` it would wait until that program
-//!   acknowledges the break or closes its handle, and a local break has no
-//!   timeout, so a writer of the tree could hold a check or a removal for as
-//!   long as it wished (finding RS3). Both engines therefore pass the flag
-//!   on every open that asks for `DELETE` (the check's and the deletion's):
-//!   the open completes at once (`STATUS_OPLOCK_BREAK_IN_PROGRESS`, a
-//!   success) and the disposition through it goes through while the break
-//!   proceeds, so a holder that shares deletion sees its file removed
-//!   promptly. Against a holder that does not share deletion, the open then
-//!   fails at once with a sharing violation, even where that holder would
-//!   close its handle a fraction of a millisecond after the break (the
-//!   search indexer steps aside exactly so), where the plain open would have
-//!   waited for it. So an open that asks for `DELETE` and meets a sharing or
+//! - **Opportunistic locks.** An open that conflicts with another program's
+//!   handle breaks that program's batch or handle oplock (a read-handle
+//!   oplock is the modern one, which any reader of a file, or lister of a
+//!   folder, may take, and which the SMB server takes for its clients'
+//!   leases); without `FILE_COMPLETE_IF_OPLOCKED` it would wait until that
+//!   program acknowledges the break or closes its handle, and a local break
+//!   has no timeout, so any program that may read one junk file of the tree
+//!   could hold a check or a removal for as long as it wished (finding RS3,
+//!   and PW2 of the final review for the opens that hold folders). Every
+//!   open that shares no deletion (the check's, the deletion's, and every
+//!   open that holds a folder) therefore passes the flag: it completes at
+//!   once (`STATUS_OPLOCK_BREAK_IN_PROGRESS`, a success), or fails at once
+//!   with the sharing violation that the break was for, even where that
+//!   holder would close its handle a fraction of a millisecond after the
+//!   break (the search indexer steps aside exactly so), where the plain
+//!   open would have waited for it. So such an open that meets a sharing or
 //!   lock violation is tried again, up to five times, 20 milliseconds apart
 //!   (`windows_info::retrying`): a holder that steps aside on the break is
 //!   waited for, and one that keeps its handle is refused within about 100
-//!   milliseconds, as held open by another program (in the check, a
-//!   predicted refusal, nothing removed). The opens that only examine or
-//!   list break no oplock that they could wait for (measured: they never
-//!   wait), and folders take only read oplocks on NTFS, which never make an
-//!   open wait.
+//!   milliseconds, as held open by another program.
+//!
+//!   The disposition itself, and the check's mark, also break a read-handle
+//!   or write-caching oplock and wait for its acknowledgement, and
+//!   `NtSetInformationFile` has no flag to complete at once (findings RW-1
+//!   and PW1 of the final review: a reader of one junk file, or a lister of
+//!   one junk folder, stalled a removal part-way, for as long as it
+//!   pleased). So every disposition, mark and unmark is made on a thread of
+//!   its own (`windows_info::Waiter`, one for the process), which the
+//!   walk's thread waits for about a tenth of a second, then cancels
+//!   (`CancelSynchronousIo`) every hundredth of a second until the call
+//!   returns. The call's own answer decides: done, it is done; cancelled,
+//!   the system is asked whether the entry is marked for deletion
+//!   (`FileStandardInfo`), and it is either done (the cancellation came
+//!   too late) or refused as held open by another program that did not let
+//!   go (`backend::WAITED`), never counted, never taken for deleted. A wait
+//!   that a second of cancelling does not end (none has been seen) is
+//!   abandoned to its thread, which keeps a handle on the entry until the
+//!   system answers, and the entry is reported as unanswered
+//!   (`backend::UNANSWERED`): it may yet be deleted. In the check, the
+//!   mark meets the same oplock, so a holder there at the check is a
+//!   predicted refusal, and nothing is removed. The opens that only examine
+//!   (attributes alone, sharing everything) conflict with no handle and
+//!   break no oplock that they could wait for (measured: they never wait),
+//!   and the queries and listings break none.
 //!
 //! # Unsafe code
 //!
@@ -265,7 +347,7 @@
 //! returns is taken in `windows_info.rs`, which is compiled and tested on
 //! every platform. What is left here is safe glue between the two.
 
-mod system;
+pub(super) mod system;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -276,10 +358,11 @@ use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::{AsHandle as _, BorrowedHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use super::backend::{Backend, Identity, Meta};
-use super::windows_info::{self as info, Examined, Failure};
+use super::windows_info::{self as info, Deleting, Examined, Failure, Semantics, Waited, Waiter};
 use crate::is_junk::FileKind;
 
 /// The backend that works through open directory handles on Windows.
@@ -294,17 +377,25 @@ pub(crate) struct Directory {
     /// Whether it lies on a network share, where an open by name is not
     /// bound to this handle (see "Network shares" in the module docs).
     remote: bool,
+    /// Whether a deletion on its volume takes effect only once every handle
+    /// to the object has closed (see `windows_info::classic`): a network
+    /// share, FAT, exFAT. The whole tree lies on the volume of the parent of
+    /// the target (a volume mounted inside is a reparse point, never
+    /// entered), so it is read once, there, and handed down.
+    classic: bool,
     /// The file identifiers of its latest listing, by name: kept on a
     /// network share only, and empty elsewhere.
     listed: RefCell<HashMap<Vec<u16>, u64>>,
 }
 
 impl Directory {
-    /// The directory open as `handle`, on a share or not (`remote`).
-    fn new(handle: OwnedHandle, remote: bool) -> Self {
+    /// The directory open as `handle`, on a share or not (`remote`), on a
+    /// volume with POSIX deletion or not (`classic`).
+    fn new(handle: OwnedHandle, remote: bool, classic: bool) -> Self {
         Self {
             handle,
             remote,
+            classic,
             listed: RefCell::default(),
         }
     }
@@ -330,10 +421,10 @@ fn units(name: &OsStr) -> Vec<u16> {
 /// sharing `share` (see the module docs), without holding it to its
 /// directory's listing.
 ///
-/// An open that asks for `DELETE` (the check's, and the deletion's own)
-/// adds `FILE_COMPLETE_IF_OPLOCKED`, and is tried again for about 100
-/// milliseconds while another program holds the entry without sharing its
-/// deletion (see "Opportunistic locks" in the module docs, and
+/// An open that shares no deletion (the check's, the deletion's own, and
+/// every open that holds a folder) adds `FILE_COMPLETE_IF_OPLOCKED`, and is
+/// tried again for about 100 milliseconds while another program holds the
+/// entry (see "Opportunistic locks" in the module docs, and
 /// `windows_info::retrying`, which decides; the pause is the thread's own
 /// sleep).
 fn open_named(
@@ -344,9 +435,9 @@ fn open_named(
     share: u32,
 ) -> io::Result<OwnedHandle> {
     let name = info::single_name(name)?;
-    let options = info::open_options(access, options) | info::FILE_OPEN_REPARSE_POINT;
+    let options = info::open_options(share, options) | info::FILE_OPEN_REPARSE_POINT;
     info::retrying(
-        access,
+        share,
         || system::open_relative(dir.handle(), name, access, share, options),
         thread::sleep,
     )
@@ -439,10 +530,60 @@ fn streams(handle: BorrowedHandle<'_>) -> io::Result<bool> {
     ))
 }
 
-/// Asks for the deletion of the object that `handle` holds (see the module
-/// docs and `windows_info::dispose`).
-fn dispose(handle: BorrowedHandle<'_>) -> io::Result<()> {
-    info::dispose(|class, value| system::set_information(handle, class, value))
+/// The thread that makes the calls of deletions that may wait on another
+/// program's opportunistic lock (see `windows_info::Waiter`): started at
+/// the first, kept for the life of the process, replaced only after it had
+/// to abandon a call.
+static WAITER: Mutex<Option<Waiter<Result<(), Failure>>>> = Mutex::new(None);
+
+/// The object of a deletion, or of the check's mark, held by the handle that
+/// examined it, as the decisions of `windows_info` see it (see
+/// [`Deleting`]).
+///
+/// The handle is shared with the waiter's thread for each call: should a
+/// call be abandoned (see `windows_info::Waited`), the thread keeps its
+/// share of the handle until the system answers, and the handle closes only
+/// then, so that no call is ever left with a handle that has been closed
+/// (or whose number has been given to another object).
+struct Held(Arc<OwnedHandle>);
+
+impl Held {
+    /// The object that `handle` holds.
+    fn new(handle: OwnedHandle) -> Self {
+        Self(Arc::new(handle))
+    }
+
+    /// Its handle, borrowed.
+    fn handle(&self) -> BorrowedHandle<'_> {
+        self.0.as_handle()
+    }
+}
+
+impl Deleting for Held {
+    fn set(&self, class: i32, value: u32) -> io::Result<Waited<Result<(), Failure>>> {
+        let handle = Arc::clone(&self.0);
+        info::with_waiter(
+            &WAITER,
+            Box::new(move || system::set_information(handle.as_handle(), class, value)),
+            info::LIMITS,
+            |thread| system::cancel_synchronous_io(thread.as_handle()),
+        )
+    }
+
+    fn pending(&self) -> io::Result<bool> {
+        info::delete_pending(
+            &system::query(
+                self.handle(),
+                info::FILE_STANDARD_INFO,
+                info::STANDARD_INFO_SIZE,
+            )
+            .map_err(Failure::into_error)?,
+        )
+    }
+
+    fn attributes(&self) -> io::Result<u32> {
+        Ok(kind_of(self.handle())?.1)
+    }
 }
 
 /// Opens the entry `name` of `dir` for its deletion, as an object of the
@@ -452,7 +593,8 @@ fn open_for_deletion(dir: &Directory, name: &OsStr, options: u32) -> io::Result<
 }
 
 /// The identity of what holds the name `name` in `dir` now, looked at after
-/// a deletion (an entry still pending deletion is `NotFound`).
+/// a deletion (an entry still marked for deletion is `NotFound`, carrying
+/// the refusal of an entry being deleted; see `backend::being_deleted`).
 fn identity_at(dir: &Directory, name: &OsStr) -> io::Result<Identity> {
     let opened = open_named(
         dir,
@@ -477,22 +619,38 @@ impl Backend for WindowsBackend {
     fn open_dir(&self, path: &Path) -> io::Result<Directory> {
         // Used only for the parent of the target, where following links is
         // expected (a path through a linked folder is still that folder),
-        // and by the tests. Pinned, as every folder the walk holds.
-        let file = info::pinned(by_path(
-            path,
-            info::FILE_LIST_DIRECTORY | info::FILE_READ_ATTRIBUTES,
+        // and by the tests. First a look, by path: attributes alone, sharing
+        // everything, which conflicts with no handle and waits on no oplock.
+        let look = by_path(path, info::FILE_READ_ATTRIBUTES, info::SHARE_ALL)?;
+        // Then the very folder found, opened again through the look's handle
+        // as every folder the walk holds is opened: pinned, to be listed,
+        // completing at once on an oplock, tried again briefly while
+        // another program holds it. A file found by the path fails here
+        // (FILE_DIRECTORY_FILE: NotADirectory).
+        let options = info::open_options(
             info::SHARE_KEEP,
-        ))?;
-        if !file.metadata()?.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotADirectory,
-                "it is not a directory",
-            ));
-        }
-        let handle = OwnedHandle::from(file);
-        // Whether the whole tree lies on a network share: everything below
-        // is opened relative to this handle, on the same volume (a volume
-        // mounted inside is a reparse point, never entered).
+            info::FILE_DIRECTORY_FILE | info::FILE_SYNCHRONOUS_IO_NONALERT,
+        );
+        let handle = info::pinned(
+            info::retrying(
+                info::SHARE_KEEP,
+                || {
+                    system::reopen(
+                        look.as_handle(),
+                        info::LISTING_ACCESS,
+                        info::SHARE_KEEP,
+                        options,
+                    )
+                },
+                thread::sleep,
+            )
+            .map_err(Failure::into_error),
+        )?;
+        drop(look);
+        // Whether the whole tree lies on a network share, and whether its
+        // volume has POSIX deletion: everything below is opened relative to
+        // this handle, on the same volume (a volume mounted inside is a
+        // reparse point, never entered).
         let device = system::query_volume(
             handle.as_handle(),
             info::FILE_FS_DEVICE_INFORMATION,
@@ -500,7 +658,15 @@ impl Backend for WindowsBackend {
         )
         .map_err(Failure::into_error)?;
         let remote = info::remote(&device)?;
-        Ok(Directory::new(handle, remote))
+        let classic = info::classic(
+            remote,
+            system::query_volume(
+                handle.as_handle(),
+                info::FILE_FS_ATTRIBUTE_INFORMATION,
+                info::VOLUME_ATTRIBUTES_SIZE,
+            ),
+        );
+        Ok(Directory::new(handle, remote, classic))
     }
 
     fn open_dir_at(&self, dir: &Directory, name: &OsStr) -> io::Result<Directory> {
@@ -508,7 +674,8 @@ impl Backend for WindowsBackend {
         // plain directory is ever entered: a file fails the open itself,
         // and a junction, a directory link or any other reparse point is
         // closed again at once. Pinned: shared for reading and writing, not
-        // for deletion, so that nobody can move it while it is walked.
+        // for deletion, so that nobody can move it while it is walked, and
+        // completing at once on an oplock (see open_named).
         let handle = info::pinned(open_entry(
             dir,
             name,
@@ -519,7 +686,7 @@ impl Backend for WindowsBackend {
         if kind_of(handle.as_handle())?.0 != FileKind::Directory {
             return Err(info::not_entered());
         }
-        Ok(Directory::new(handle, dir.remote))
+        Ok(Directory::new(handle, dir.remote, dir.classic))
     }
 
     fn stat_at(&self, dir: &Directory, name: &OsStr) -> io::Result<Meta> {
@@ -566,30 +733,37 @@ impl Backend for WindowsBackend {
     }
 
     fn unlink_at(&self, dir: &Directory, name: &OsStr, expected: Identity) -> io::Result<()> {
-        // One handle, from the check to the deletion (see the module docs).
-        let opened = open_for_deletion(dir, name, info::FILE_NON_DIRECTORY_FILE)?;
-        let handle = opened.as_handle();
-        info::verified(&examine(handle)?, FileKind::RegularFile, expected)?;
-        dispose(handle)
+        // One handle, from the check to the deletion (see the module docs);
+        // where the disposition was classic, the name is looked at once the
+        // handle has closed, and a file that another program still holds is
+        // not counted (it goes when that program closes it).
+        let held = Held::new(open_for_deletion(dir, name, info::FILE_NON_DIRECTORY_FILE)?);
+        let examined = examine(held.handle())?;
+        info::verified(&examined, FileKind::RegularFile, expected)?;
+        let semantics = info::dispose(&held, dir.classic)?;
+        drop(held);
+        if semantics == Semantics::Classic {
+            info::after_removal(identity_at(dir, name), examined.identity(), false)?;
+        }
+        Ok(())
     }
 
     fn rmdir_at(&self, dir: &Directory, name: &OsStr, expected: Identity) -> io::Result<()> {
         // As unlink_at, for a plain directory without named data streams;
         // then the mark is proven, and the name looked at once the handle
-        // has closed.
-        let opened = open_for_deletion(dir, name, info::FILE_DIRECTORY_FILE)?;
-        let handle = opened.as_handle();
-        let examined = examine(handle)?;
+        // has closed, whatever the semantics.
+        let held = Held::new(open_for_deletion(dir, name, info::FILE_DIRECTORY_FILE)?);
+        let examined = examine(held.handle())?;
         info::verified(&examined, FileKind::Directory, expected)?;
-        info::refuse_streams(streams(handle)?)?;
-        dispose(handle)?;
+        info::refuse_streams(streams(held.handle())?)?;
+        info::dispose(&held, dir.classic)?;
         info::proven_pending(system::query(
-            handle,
+            held.handle(),
             info::FILE_STANDARD_INFO,
             info::STANDARD_INFO_SIZE,
         ))?;
-        drop(opened);
-        info::after_removal(identity_at(dir, name), examined.identity())
+        drop(held);
+        info::after_removal(identity_at(dir, name), examined.identity(), true)
     }
 
     fn check_writable(&self, _dir: &Directory) -> io::Result<()> {
@@ -601,11 +775,30 @@ impl Backend for WindowsBackend {
     }
 
     fn check_deletable(&self, dir: &Directory, name: &OsStr) -> io::Result<()> {
-        // The deletion's own access and sharing, asked for and released at
-        // once: a denial or a sharing violation now is one then.
-        info::deletion_check(
-            open_entry(dir, name, info::DELETING_ACCESS, 0, info::SHARE_KEEP).map(drop),
-        )
+        // The deletion's own access and sharing (see "The check" in the
+        // module docs): a refusal of the open now is one then.
+        let held = match open_entry(dir, name, info::DELETING_ACCESS, 0, info::SHARE_KEEP) {
+            Ok(opened) => Held::new(opened),
+            Err(failed) => return info::deletion_check(failed),
+        };
+        // The mark for deletion, and its clearing, through that handle.
+        info::marked_and_unmarked(&held)?;
+        drop(held);
+        // On a volume without POSIX deletion, a file that another program
+        // holds would linger: an open that shares nothing tells.
+        if dir.classic {
+            info::lingering(
+                open_entry(
+                    dir,
+                    name,
+                    info::DELETING_ACCESS,
+                    info::FILE_NON_DIRECTORY_FILE,
+                    info::SHARE_NONE,
+                )
+                .map(drop),
+            )?;
+        }
+        Ok(())
     }
 
     fn effective_uid(&self) -> Option<u32> {
@@ -618,9 +811,12 @@ impl Backend for WindowsBackend {
 #[cfg(test)]
 mod tests {
     //! Tests of the pieces of the Windows backend that the scenarios of
-    //! `super::super::tests` cannot reach through the walk.
+    //! `super::super::tests` cannot reach through the walk, and of the
+    //! branches that NTFS reaches only where a test stands for another
+    //! volume (a classic one, where a deletion waits for every handle).
 
     use super::*;
+    use crate::remove_empty::backend::{LINGERING, READ_ONLY, refusal};
 
     /// The classic identity of an object agrees with the low 64 bits of
     /// `FileIdInfo` on NTFS, and the file index is the same number; a
@@ -640,6 +836,35 @@ mod tests {
         let opened = WindowsBackend.stat_dir(&dir).expect("opened");
         assert_eq!(by_path.identity(), opened.identity());
         assert!(!dir.remote);
+        // NTFS knows POSIX deletion.
+        assert!(!dir.classic);
+    }
+
+    /// The parent is found by its path and held as every folder the walk
+    /// holds: pinned (nobody may rename it meanwhile), whatever form its
+    /// path has; a file found by the path is no directory.
+    #[test]
+    fn parents_are_found_by_path_and_held_pinned() {
+        let guard = tempfile::tempdir().expect("a temporary directory");
+        let folder = guard.path().join("held");
+        fs::create_dir(&folder).expect("create a folder");
+        fs::write(guard.path().join("file.temp"), b"").expect("create a file");
+        let verbatim = fs::canonicalize(&folder).expect("a verbatim path");
+        for path in [folder.clone(), verbatim] {
+            let dir = WindowsBackend.open_dir(&path).expect("open");
+            let moved =
+                fs::rename(&folder, guard.path().join("away")).expect_err("pinned while held");
+            assert_eq!(moved.raw_os_error(), Some(32), "{moved}");
+            drop(dir);
+        }
+        let file = WindowsBackend
+            .open_dir(&guard.path().join("file.temp"))
+            .expect_err("a file");
+        assert_eq!(file.kind(), io::ErrorKind::NotADirectory, "{file}");
+        let missing = WindowsBackend
+            .open_dir(&guard.path().join("missing"))
+            .expect_err("nothing");
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound, "{missing}");
     }
 
     /// A file system without `FileIdInfo` (FAT, the Parallels share) is
@@ -694,13 +919,17 @@ mod tests {
             ("a.temp", info::FILE_NON_DIRECTORY_FILE),
             ("d", info::FILE_DIRECTORY_FILE),
         ] {
-            let held = open_for_deletion(&dir, OsStr::new(name), options).expect("opened");
+            let held =
+                Held::new(open_for_deletion(&dir, OsStr::new(name), options).expect("opened"));
             let moved = fs::rename(root.join(name), root.join("away")).expect_err("not movable");
             assert_eq!(moved.raw_os_error(), Some(32), "{name}: {moved}");
             let deleted =
                 fs::remove_file(root.join(name)).or_else(|_| fs::remove_dir(root.join(name)));
             assert!(deleted.is_err(), "{name}: deleted by another program");
-            dispose(held.as_handle()).expect("disposed");
+            assert_eq!(
+                info::dispose(&held, false).expect("disposed"),
+                Semantics::Posix
+            );
             drop(held);
             assert!(!root.join(name).exists(), "{name}: deleted in its place");
             assert!(
@@ -708,5 +937,140 @@ mod tests {
                 "{name}: nothing went elsewhere"
             );
         }
+    }
+
+    /// Opens `path` as another program would, with `access` and sharing
+    /// everything (a folder too).
+    fn holder(path: &Path, access: u32) -> fs::File {
+        by_path(path, access, info::SHARE_ALL).expect("held by another program")
+    }
+
+    /// The check marks an entry for deletion and unmarks it at once: the
+    /// entry stays, unmarked, whether a file, an empty folder or a folder
+    /// with entries (whose mark the system refuses, which foretells
+    /// nothing); a read-only file is refused as such, by its attributes,
+    /// read through the check's own handle.
+    #[test]
+    fn the_check_marks_and_unmarks() {
+        let guard = tempfile::tempdir().expect("a temporary directory");
+        let root = guard.path();
+        fs::write(root.join("a.temp"), b"").expect("create a file");
+        fs::create_dir(root.join("empty")).expect("create a folder");
+        fs::create_dir(root.join("full")).expect("create a folder");
+        fs::write(root.join("full").join("b.temp"), b"").expect("create a file");
+        fs::write(root.join("ro.temp"), b"").expect("create a file");
+        let writable = fs::metadata(root.join("ro.temp"))
+            .expect("its status")
+            .permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(root.join("ro.temp"), read_only).expect("read-only");
+        let dir = WindowsBackend.open_dir(root).expect("open");
+        for name in ["a.temp", "empty", "full"] {
+            WindowsBackend
+                .check_deletable(&dir, OsStr::new(name))
+                .expect(name);
+            assert!(root.join(name).exists(), "{name} stays");
+            // Not left marked: another program may open it for deletion.
+            drop(holder(&root.join(name), info::DELETE));
+        }
+        let refused = WindowsBackend
+            .check_deletable(&dir, OsStr::new("ro.temp"))
+            .expect_err("read-only");
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(refused.to_string(), READ_ONLY);
+        fs::set_permissions(root.join("ro.temp"), writable).expect("writable again");
+    }
+
+    /// On a volume where a deletion takes effect only once every handle has
+    /// closed (a network share, FAT, exFAT; staged here on NTFS by taking
+    /// the directory for one, which makes the backend ask the classic
+    /// disposition), the check refuses a file that another program holds
+    /// with access to its data, which would linger (finding RW-2 of the
+    /// final review), and lets one held for its attributes alone, which it
+    /// cannot see, and a folder, through; the removal of such a file then
+    /// is not counted (it goes when its holder closes it), while a file
+    /// that nobody holds is deleted and looked at gone.
+    #[test]
+    fn classic_volumes_foresee_files_that_would_linger() {
+        let guard = tempfile::tempdir().expect("a temporary directory");
+        let root = guard.path();
+        for name in ["a.temp", "b.temp", "c.temp"] {
+            fs::write(root.join(name), b"junk").expect("create a file");
+        }
+        fs::create_dir(root.join("sub")).expect("create a folder");
+        let mut dir = WindowsBackend.open_dir(root).expect("open");
+        dir.classic = true;
+        let unknown = Identity {
+            device: None,
+            inode: None,
+        };
+        // A reader of the file's data: it would linger.
+        let reader = holder(&root.join("a.temp"), 0x8000_0000);
+        let refused = WindowsBackend
+            .check_deletable(&dir, OsStr::new("a.temp"))
+            .expect_err("it would linger");
+        assert_eq!(refused.kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(refused.to_string(), LINGERING);
+        drop(reader);
+        WindowsBackend
+            .check_deletable(&dir, OsStr::new("a.temp"))
+            .expect("nobody holds it now");
+        // A folder is not looked at so; a holder for attributes alone is
+        // not seen.
+        let watcher = holder(&root.join("sub"), info::FILE_LIST_DIRECTORY);
+        WindowsBackend
+            .check_deletable(&dir, OsStr::new("sub"))
+            .expect("a folder");
+        drop(watcher);
+        let looker = holder(&root.join("b.temp"), info::FILE_READ_ATTRIBUTES);
+        WindowsBackend
+            .check_deletable(&dir, OsStr::new("b.temp"))
+            .expect("not seen");
+        // Its classic deletion is asked for, and it stays, marked, until
+        // the looker closes it: not counted (NotFound, the refusal of an
+        // entry being deleted).
+        let lingers = WindowsBackend
+            .unlink_at(&dir, OsStr::new("b.temp"), unknown)
+            .expect_err("it lingers");
+        assert_eq!(lingers.kind(), io::ErrorKind::NotFound);
+        assert!(refusal(&lingers).is_some(), "{lingers}");
+        assert!(
+            WindowsBackend
+                .list(&dir)
+                .expect("listed")
+                .contains(&OsString::from("b.temp"))
+        );
+        drop(looker);
+        assert!(!root.join("b.temp").exists(), "gone with its last handle");
+        // Nobody holds the third: deleted, and looked at gone.
+        WindowsBackend
+            .unlink_at(&dir, OsStr::new("c.temp"), unknown)
+            .expect("deleted");
+        assert!(!root.join("c.temp").exists());
+    }
+
+    /// The waiter's thread makes every disposition, so that a stall on
+    /// another program's oplock can be cancelled: a deletion that nothing
+    /// holds goes through it at once, and the thread is kept for the next.
+    #[test]
+    fn dispositions_go_through_the_waiter() {
+        let guard = tempfile::tempdir().expect("a temporary directory");
+        let root = guard.path();
+        fs::write(root.join("a.temp"), b"").expect("create a file");
+        fs::write(root.join("b.temp"), b"").expect("create a file");
+        let dir = WindowsBackend.open_dir(root).expect("open");
+        let unknown = Identity {
+            device: None,
+            inode: None,
+        };
+        WindowsBackend
+            .unlink_at(&dir, OsStr::new("a.temp"), unknown)
+            .expect("deleted");
+        assert!(WAITER.lock().expect("the waiter").is_some(), "kept");
+        WindowsBackend
+            .unlink_at(&dir, OsStr::new("b.temp"), unknown)
+            .expect("deleted");
+        assert!(!root.join("a.temp").exists() && !root.join("b.temp").exists());
     }
 }

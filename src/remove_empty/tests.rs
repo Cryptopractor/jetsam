@@ -45,7 +45,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::RemoveOutcome;
-use super::backend::{Backend, Identity, MOVED, Meta};
+use super::backend::{Backend, IN_USE, Identity, MOVED, Meta, refused as refused_as};
 #[cfg(unix)]
 use super::fd::FdBackend;
 use super::portable::PortableBackend;
@@ -1259,6 +1259,288 @@ both_backends!(
     describers_go_last => describer_gate
 );
 
+/// Finding WALK-2 of the final review of the Windows engines: the look
+/// comes before **each** describer, not before the first alone. A photo
+/// that arrives while a describer folder (`.AppleDouble`) is being emptied,
+/// entry by entry, keeps the next describer (`.DS_Store`, which may hold its
+/// Finder comment) where it is; without an arrival, each describer goes
+/// after its own look.
+fn each_describer_gate<B: Backend + Copy>(backend: B) {
+    let (_guard, root) = tree(&[
+        ".AppleDouble/",
+        ".AppleDouble/a.jpg",
+        ".AppleDouble/b.jpg",
+        ".DS_Store",
+        "x.temp",
+    ]);
+    let photo = root.join("photo.jpg");
+    let racing = Faulty::new(backend).on(move |op, name| {
+        if op == Op::Unlink && name == "a.jpg" {
+            fs::write(&photo, b"a photo").expect("the photo arrives");
+        }
+        None
+    });
+    let result = run(&racing, &root, false, true);
+    assert!(
+        matches!(
+            &result,
+            Err(JetsamError::Incomplete { removed, source })
+                if counts(*removed) == (1, 3)
+                    && matches!(&**source, JetsamError::ContainsNonJunk { path, reason: NonJunkReason::Unlisted }
+                        if path == &root.join("photo.jpg"))
+        ),
+        "{result:?}"
+    );
+    assert!(root.join(".DS_Store").exists(), "the describer stays");
+
+    // No arrival: in the removal, the folder is listed once on its
+    // opening, then once before each of its two describers.
+    let (_guard, root) = tree(&[".AppleDouble/", ".AppleDouble/a.jpg", ".DS_Store", "x.temp"]);
+    let listings = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counted = std::rc::Rc::clone(&listings);
+    let mut removing = false;
+    let watched = Faulty::new(backend).on(move |op, _| {
+        removing |= op == Op::Unlink;
+        if removing && op == Op::List {
+            counted.set(counted.get() + 1);
+        }
+        None
+    });
+    assert_eq!(
+        counts(run(&watched, &root, false, true).expect("removed")),
+        (2, 3)
+    );
+    // Two looks before the describers, and the listing of .AppleDouble.
+    assert_eq!(listings.get(), 3);
+}
+both_backends!(
+    /// Each describer waits for a fresh look at its directory.
+    each_describer_waits_for_a_fresh_look => each_describer_gate
+);
+
+/// Finding WALK-6 of the final review of the Windows engines: the file
+/// that a companion accompanies is judged by the name its folder stores.
+/// On a case-insensitive volume (macOS, Windows), `._Thumbs.db` finds a
+/// `THUMBS.DB` that arrived after the check, which the rules do not call
+/// junk: the companion stays. On a case-sensitive one (Linux), `Thumbs.db`
+/// is not there, the companion goes, and `THUMBS.DB` stops the removal.
+fn companions_by_stored_names<B: Backend + Copy>(backend: B) {
+    let (_guard, root) = tree(&["._Thumbs.db", "a.temp"]);
+    let arrival = root.join("THUMBS.DB");
+    let racing = Faulty::new(backend).on(move |op, name| {
+        if op == Op::Unlink && name == "a.temp" {
+            fs::write(&arrival, b"not junk by its name").expect("the file arrives");
+        }
+        None
+    });
+    let result = run(&racing, &root, false, true);
+    let insensitive = root.join("thumbs.db").exists();
+    if insensitive {
+        assert!(
+            matches!(&result, Err(JetsamError::Incomplete { source, .. })
+                if matches!(&**source, JetsamError::ContainsNonJunk { path, reason: NonJunkReason::Accompanies(_) }
+                    if path == &root.join("._Thumbs.db"))),
+            "{result:?}"
+        );
+        assert!(root.join("._Thumbs.db").exists(), "the companion stays");
+    } else {
+        assert!(
+            matches!(&result, Err(JetsamError::Incomplete { source, .. })
+                if matches!(&**source, JetsamError::ContainsNonJunk { path, reason: NonJunkReason::Unlisted }
+                    if path == &root.join("THUMBS.DB"))),
+            "{result:?}"
+        );
+    }
+    assert!(root.join("THUMBS.DB").exists());
+
+    // The look at the stored names failing stops the removal, naming the
+    // companion. A companion of a companion is staged: in the removal the
+    // plain junk goes first, then the companions in byte order, so that
+    // `._._Thumbs.db` is judged while `._Thumbs.db`, which it accompanies,
+    // is still there. Each phase lists the target (1 and 2); the third
+    // listing is that look (the same case as the Python package's
+    // `test_companions_whose_listing_fails_stop_the_removal`).
+    let (_guard, root) = tree(&["._._Thumbs.db", "._Thumbs.db", "Thumbs.db"]);
+    let mut listings = 0;
+    let failing = Faulty::new(backend).on(move |op, _| {
+        if op == Op::List {
+            listings += 1;
+            if listings == 3 {
+                return Some(error(io::ErrorKind::PermissionDenied));
+            }
+        }
+        None
+    });
+    let result = run(&failing, &root, false, true);
+    assert!(
+        matches!(&result, Err(JetsamError::Incomplete { removed, source })
+            if counts(*removed) == (0, 1)
+                && matches!(&**source, JetsamError::Io { path, source }
+                    if path == &root.join("._._Thumbs.db")
+                        && source.kind() == io::ErrorKind::PermissionDenied)),
+        "{result:?}"
+    );
+    assert!(root.join("._._Thumbs.db").exists() && root.join("._Thumbs.db").exists());
+}
+both_backends!(
+    /// Companions are judged by the stored name of the file they accompany.
+    companions_are_judged_by_stored_names => companions_by_stored_names
+);
+
+/// Finding TP2 of the final review of the Windows engines: an entry that
+/// another program has marked for deletion, and still holds open, stays in
+/// its folder until that program closes it, so the check refuses it (in
+/// the backend's words), and nothing is removed; in the removal, where it
+/// is met only if it was marked after the check, it has gone as far as the
+/// removal is concerned, and is not counted. The state comes from the
+/// Windows backend; here it is injected, so that the walk's decision is
+/// tested on every backend.
+fn being_deleted_by_others<B: Backend + Copy>(backend: B) {
+    let (_guard, root) = tree(&["a.temp", "p.temp"]);
+    let mut seen = 0;
+    let marked = Faulty::new(backend).on(move |op, name| {
+        if op == Op::StatAt && name == "p.temp" {
+            seen += 1;
+            if seen == 1 {
+                return Some(super::backend::being_deleted());
+            }
+        }
+        None
+    });
+    let result = run(&marked, &root, false, true);
+    assert!(
+        matches!(&result, Err(JetsamError::Io { path, source })
+            if path == &root.join("p.temp")
+                && source.kind() == io::ErrorKind::ResourceBusy
+                && source.to_string() == super::backend::BEING_DELETED),
+        "{result:?}"
+    );
+    assert!(root.join("a.temp").exists(), "nothing removed");
+    // Marked between the phases, and closed at once: skipped, not counted,
+    // then removed when its folder is listed again.
+    let mut seen = 0;
+    let later = Faulty::new(backend).on(move |op, name| {
+        if op == Op::StatAt && name == "p.temp" {
+            seen += 1;
+            if seen == 2 {
+                return Some(super::backend::being_deleted());
+            }
+        }
+        None
+    });
+    assert_eq!(
+        counts(run(&later, &root, false, true).expect("removed")),
+        (1, 2)
+    );
+    assert!(!root.exists());
+}
+both_backends!(
+    /// Entries being deleted by others are refused by the check.
+    entries_being_deleted_by_others_are_refused_beforehand => being_deleted_by_others
+);
+
+/// Findings WALK-5 and TP9 of the final review of the Windows engines: the
+/// parent of the target, moved during the removal (here into a volume's
+/// Trash, a folder above it along), is noticed before the next deletion,
+/// and the removal stops there; whether something else then lies at its
+/// path, or nothing, or the look itself fails. A backend that pins its
+/// folders (Windows) holds the parent, so the move fails, and the removal
+/// finishes where it was.
+fn moved_parents<B: Backend + Copy>(backend: B) {
+    for after in ["nothing", "another", "unreadable"] {
+        let guard = tempfile::tempdir().expect("a temporary directory");
+        let base = guard.path();
+        let project = base.join("project");
+        let build = project.join("build");
+        fs::create_dir_all(build.join("sub")).expect("create the tree");
+        for file in ["a.temp", "b.temp", "sub/c.temp"] {
+            fs::write(build.join(file), b"junk").expect("a junk file");
+        }
+        let trash = base.join(".Trashes").join("501");
+        fs::create_dir_all(&trash).expect("create a Trash");
+        let (from, to) = (project.clone(), trash.join("project"));
+        let moved = std::rc::Rc::new(std::cell::Cell::new(None));
+        let told = std::rc::Rc::clone(&moved);
+        let mut failing = false;
+        let racing = Faulty::new(backend).on(move |op, _| {
+            if op == Op::Unlink && told.get().is_none() {
+                let outcome = fs::rename(&from, &to);
+                told.set(Some(
+                    outcome.as_ref().map_err(io::Error::raw_os_error).copied(),
+                ));
+                if outcome.is_ok() && after == "another" {
+                    fs::create_dir(&from).expect("another folder in its place");
+                }
+                // The looks by path fail only once the parent has gone: where the
+                // move failed (a backend that pins), nothing is staged.
+                failing = outcome.is_ok() && after == "unreadable";
+            }
+            (failing && op == Op::StatPath).then(|| error(io::ErrorKind::PermissionDenied))
+        });
+        let result = run(&racing, &build, true, true);
+        // A backend that pins its folders holds the parent: the move fails.
+        if let Some(Err(code)) = moved.get() {
+            assert!(matches!(code, Some(32 | 5)), "{after}: {code:?}");
+            assert_eq!(counts(result.expect("removed in place")), (2, 3), "{after}");
+            continue;
+        }
+        assert_eq!(moved.get(), Some(Ok(())), "{after}");
+        let trashed = trash.join("project").join("build");
+        // Whatever else, nothing was emptied inside the Trash.
+        assert!(
+            trashed.join("b.temp").exists() && trashed.join("sub/c.temp").exists(),
+            "{after}: emptied inside the Trash ({result:?})"
+        );
+        // The path-based backend of Windows knows no identities: another
+        // folder at the parent's path is one it cannot tell, and it finds
+        // nothing of the tree under it (nothing is removed there either).
+        if after == "another" && !reports_inodes(&backend) {
+            assert!(
+                matches!(result, Ok(outcome) if counts(outcome) == (0, 0)),
+                "{result:?}"
+            );
+            continue;
+        }
+        // The first file went in the instant after its look (through the
+        // descriptor that follows its folder; the path-based backend found
+        // nothing at its path), and the next look found the parent gone
+        // from its place.
+        let (removed, stopped) = match &result {
+            Err(JetsamError::Incomplete { removed, source }) => (counts(*removed), &**source),
+            Err(error) => ((0, 0), error),
+            Ok(outcome) => panic!("{after}: removed {outcome}"),
+        };
+        assert!(
+            removed == (0, 1) || removed == (0, 0),
+            "{after}: {result:?}"
+        );
+        assert!(
+            matches!(stopped, JetsamError::Io { path, source }
+            if path == &project
+                && if after == "unreadable" {
+                    source.kind() == io::ErrorKind::PermissionDenied
+                } else {
+                    source.to_string() == MOVED
+                }),
+            "{after}: {result:?}"
+        );
+    }
+}
+/// Parents moved during the removal stop it, on every backend that does
+/// not pin its folders, and cannot be moved where one does (a backend that
+/// claims to pin without doing so has the walk look at nothing, by design,
+/// so it is not run here).
+#[test]
+fn parents_moved_during_the_removal_stop_it() {
+    moved_parents(PortableBackend);
+    #[cfg(unix)]
+    moved_parents(FdBackend);
+    #[cfg(windows)]
+    moved_parents(WindowsBackend);
+    #[cfg(windows)]
+    moved_parents(Claiming::<_, false>(WindowsBackend));
+}
+
 /// Whether `backend` reports an identity (an inode or a file identifier)
 /// for the directories it opens, which is what lets the walk notice a
 /// directory replaced between its examination and its opening.
@@ -1888,54 +2170,67 @@ both_backends!(
 );
 
 /// A folder that cannot be opened because another program holds it in a
-/// way that the walk's pinning cannot share (`ResourceBusy` from the
-/// backend) is the refusal that another program's handle causes, with its
-/// own reason: the parent of the target, the target in either phase, a
-/// subfolder, and a folder opened again after its removal was refused
-/// (then after something was removed).
+/// way that the walk's pinning cannot share (the refusal that a pinning
+/// backend makes of it) is the refusal that another program's handle
+/// causes, with its own reason: the parent of the target, the target in
+/// either phase, a subfolder, and a folder opened again after its removal
+/// was refused (then after something was removed). A busy device of Unix
+/// (`EBUSY`, which a FUSE file system may return) is no such refusal, and is
+/// reported as it came (finding WALK-9 of the final review of the Windows
+/// engines).
 fn folders_held_by_others<B: Backend + Copy>(backend: B) {
-    for (op, name, nth, refused, shown) in [
-        (Op::OpenDir, "", 1, false, ".."),
-        (Op::OpenDirAt, "t", 1, false, ""),
-        (Op::OpenDirAt, "t", 2, false, ""),
-        (Op::OpenDirAt, "sub", 1, false, "sub"),
-        (Op::OpenDirAt, "sub", 3, true, "sub"),
-    ] {
-        let (_guard, root) = tree(&["sub/", "sub/a.temp"]);
-        let (mut seen, mut rmdirs) = (0, 0);
-        let held = Faulty::new(backend).on(move |current, current_name| {
-            if refused && current == Op::Rmdir && current_name == "sub" {
-                rmdirs += 1;
-                if rmdirs == 1 {
-                    return Some(error(io::ErrorKind::DirectoryNotEmpty));
+    for plain in [false, true] {
+        for (op, name, nth, refused, shown) in [
+            (Op::OpenDir, "", 1, false, ".."),
+            (Op::OpenDirAt, "t", 1, false, ""),
+            (Op::OpenDirAt, "t", 2, false, ""),
+            (Op::OpenDirAt, "sub", 1, false, "sub"),
+            (Op::OpenDirAt, "sub", 3, true, "sub"),
+        ] {
+            let (_guard, root) = tree(&["sub/", "sub/a.temp"]);
+            let (mut seen, mut rmdirs) = (0, 0);
+            let held = Faulty::new(backend).on(move |current, current_name| {
+                if refused && current == Op::Rmdir && current_name == "sub" {
+                    rmdirs += 1;
+                    if rmdirs == 1 {
+                        return Some(error(io::ErrorKind::DirectoryNotEmpty));
+                    }
                 }
-            }
-            if current == op && (name.is_empty() || current_name == name) {
-                seen += 1;
-                if seen == nth {
-                    return Some(error(io::ErrorKind::ResourceBusy));
+                if current == op && (name.is_empty() || current_name == name) {
+                    seen += 1;
+                    if seen == nth {
+                        return Some(if plain {
+                            io::Error::from_raw_os_error(16)
+                        } else {
+                            refused_as(io::ErrorKind::ResourceBusy, IN_USE)
+                        });
+                    }
                 }
-            }
-            None
-        });
-        let result = run(&held, &root, true, true);
-        let expected = match shown {
-            "" => root.clone(),
-            ".." => root.parent().expect("a parent").to_path_buf(),
-            entry => root.join(entry),
-        };
-        let refusal = match &result {
-            Err(JetsamError::Incomplete { source, .. }) if refused => &**source,
-            Err(error) if !refused => error,
-            other => panic!("{op:?} {name:?} #{nth}: {other:?}"),
-        };
-        assert!(
-            matches!(refusal, JetsamError::Io { path, source }
+                None
+            });
+            let result = run(&held, &root, true, true);
+            let expected = match shown {
+                "" => root.clone(),
+                ".." => root.parent().expect("a parent").to_path_buf(),
+                entry => root.join(entry),
+            };
+            let refusal = match &result {
+                Err(JetsamError::Incomplete { source, .. }) if refused => &**source,
+                Err(error) if !refused => error,
+                other => panic!("{op:?} {name:?} #{nth}: {other:?}"),
+            };
+            assert!(
+                matches!(refusal, JetsamError::Io { path, source }
                 if *path == expected
-                    && source.kind() == io::ErrorKind::ResourceBusy
-                    && source.to_string() == "another program holds it open without sharing its deletion (a console's current folder, for example)"),
-            "{op:?} {name:?} #{nth}: {result:?}"
-        );
+                    && if plain {
+                        source.raw_os_error() == Some(16)
+                    } else {
+                        source.kind() == io::ErrorKind::ResourceBusy
+                            && source.to_string() == "another program holds it open in a way that the removal cannot share (a console's current folder, for example)"
+                    }),
+                "{plain} {op:?} {name:?} #{nth}: {result:?}"
+            );
+        }
     }
 }
 both_backends!(
@@ -2339,6 +2634,44 @@ mod unix {
         assert!(root.join("a.temp").exists());
     }
 
+    /// Finding WALK-8 of the final review of the Windows engines: a parent
+    /// of the target marked immutable is refused in the words of the
+    /// prediction ("its directory is marked immutable or append-only",
+    /// `PermissionDenied`), as the Python package refuses it, never as the
+    /// bare `EPERM` of the access check that the flag causes; nothing is
+    /// removed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn immutable_parents_are_predicted() {
+        let guard = tempfile::tempdir().expect("a temporary directory");
+        let parent = guard.path().join("p");
+        let target = parent.join("target");
+        fs::create_dir_all(&target).expect("create the tree");
+        fs::write(target.join("a.temp"), b"").expect("a junk file");
+        let flag = |value: &str| {
+            Command::new("chflags")
+                .arg(value)
+                .arg(&parent)
+                .status()
+                .expect("run chflags")
+                .success()
+        };
+        assert!(flag("uchg"));
+        let fd = run(&FdBackend, &target, false, true);
+        let portable = run(&PortableBackend, &target, false, true);
+        assert!(flag("nouchg"));
+        for result in [fd, portable] {
+            assert!(
+                matches!(&result, Err(JetsamError::Io { path, source })
+                    if path == &target
+                        && source.kind() == io::ErrorKind::PermissionDenied
+                        && source.to_string() == "its directory is marked immutable or append-only"),
+                "{result:?}"
+            );
+        }
+        assert!(target.join("a.temp").exists());
+    }
+
     /// An access control list that denies the deletion of a file, or of
     /// every entry of its directory, is predicted to refuse the removal, and
     /// nothing is removed. macOS puts such a list on ~/Desktop by default.
@@ -2389,16 +2722,43 @@ mod windows {
     //!
     //! Junctions need no privilege (`mklink /J`), so every test that uses
     //! one runs everywhere and fails loudly if one cannot be made. Symbolic
-    //! links need developer mode or administrator rights, and the
-    //! administrative share needs the server service; the tests that use
-    //! them say so and stop cleanly where they cannot be had.
+    //! links need developer mode or administrator rights, the administrative
+    //! share needs the server service, and 8.3 short names a volume that
+    //! makes them: a test that cannot stage its case **fails**, saying why,
+    //! unless the environment variable `JETSAM_ALLOW_SKIP` names that case
+    //! (`links`, `smb`, `short-names`, separated by commas), when it says
+    //! that it skipped it and passes without it (see [`unstaged`]; finding
+    //! TP6 of the final review: such tests returned early and were reported
+    //! "ok" though they had proven nothing).
 
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsHandle as _;
     use std::os::windows::process::CommandExt;
     use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::remove_empty::backend::{
+        BEING_DELETED, LINGERING, LOADED, WAITED, refusal as refusal_of,
+    };
+    use crate::remove_empty::windows::system::{images, oplocks};
+
+    /// Fails the test, saying `why` its case `case` cannot be staged here,
+    /// unless the environment variable `JETSAM_ALLOW_SKIP` names that case,
+    /// when it says so on the standard error and returns, so that the
+    /// caller can skip the case. A test that cannot stage what it claims to
+    /// test is never reported as a pass that proved it (finding TP6 of the
+    /// final review).
+    fn unstaged(case: &str, why: &dyn std::fmt::Display) {
+        let allowed = std::env::var("JETSAM_ALLOW_SKIP").unwrap_or_default();
+        assert!(
+            allowed.split(',').any(|named| named.trim() == case),
+            "{why}: this test cannot stage its case here; set JETSAM_ALLOW_SKIP={case} to skip it knowingly"
+        );
+        eprintln!("skipped, as JETSAM_ALLOW_SKIP allows: {why}");
+    }
 
     /// Creates a junction at `link` to the directory `target`, and checks
     /// that the standard library sees it as the walk must (a symbolic link).
@@ -2430,8 +2790,9 @@ mod windows {
     }
 
     /// Creates a symbolic link at `link` to the directory or file `target`.
-    /// Returns false, and says so, where this process may not create one
-    /// (without developer mode or administrator rights).
+    /// Where this process may not create one (without developer mode or
+    /// administrator rights), fails the test, unless `JETSAM_ALLOW_SKIP`
+    /// names `links`, when it returns false (see [`unstaged`]).
     fn symbolic_link(link: &Path, target: &Path, directory: bool) -> bool {
         let made = if directory {
             std::os::windows::fs::symlink_dir(target, link)
@@ -2441,7 +2802,10 @@ mod windows {
         match made {
             Ok(()) => true,
             Err(error) => {
-                eprintln!("skipped: symbolic links cannot be created here ({error})");
+                unstaged(
+                    "links",
+                    &format!("symbolic links cannot be created here ({error})"),
+                );
                 false
             }
         }
@@ -3232,29 +3596,35 @@ mod windows {
         assert_eq!(fs::read(verbatim.join("CON")).expect("kept"), b"data");
     }
 
-    /// Pinned folders: while the walk holds a folder, neither that folder
-    /// nor any folder above it, up to the parent of the target, can be
-    /// renamed by another program (a sharing violation, or access denied).
-    /// The walk's own work is unaffected: it lists, examines and deletes
-    /// the folder's entries, then the folder itself, and the tree goes
-    /// whole.
+    /// Pinned folders: while the walk holds a folder, no other program can
+    /// rename it, and the system says so with a sharing violation (32), the
+    /// answer of a pin; each level is tried at a moment when nothing below
+    /// it is open, so that the answer could only be that of a pin (NTFS
+    /// refuses the rename of any folder below which a handle is open with
+    /// access denied, 5, pinned or not; finding TP7 of the final review: the
+    /// test accepted either at every level, and proved the pin of the
+    /// deepest folder alone). The parent of the target is tried when only it
+    /// is held (as the check asks about the target), the target when it has
+    /// just been opened, `a` and `a/b` as the walk examines their first
+    /// entries. The walk's own work is unaffected, and the tree goes whole.
     #[test]
     fn folders_are_pinned_while_they_are_walked() {
         let (guard, root) = tree(&["a/", "a/b/", "a/b/x.temp", "a/b/y.temp", "a/z.temp"]);
-        let levels = [
-            root.join("a").join("b"),
-            root.join("a"),
-            root.clone(),
-            guard.path().to_path_buf(),
+        let moments = [
+            (Op::Deletable, "t", guard.path().to_path_buf()),
+            (Op::List, "", root.clone()),
+            (Op::StatAt, "b", root.join("a")),
+            (Op::StatAt, "x.temp", root.join("a").join("b")),
         ];
         let tried = std::rc::Rc::new(RefCell::new(Vec::new()));
         let record = std::rc::Rc::clone(&tried);
-        let mut staged = false;
         let racing = Faulty::new(WindowsBackend).on(move |op, name| {
-            // In the removal, inside a/b, as its first file is to go.
-            if op == Op::Unlink && name == "x.temp" && !staged {
-                staged = true;
-                for level in &levels {
+            for (moment, wanted, level) in &moments {
+                let first = !record
+                    .borrow()
+                    .iter()
+                    .any(|(tried, _): &(PathBuf, _)| tried == level);
+                if op == *moment && name == *wanted && first {
                     let mut moved = level.as_os_str().to_owned();
                     moved.push("-moved");
                     let outcome = fs::rename(level, PathBuf::from(moved));
@@ -3270,23 +3640,26 @@ mod windows {
         let tried = tried.borrow();
         assert_eq!(tried.len(), 4, "{tried:?}");
         for (level, outcome) in tried.iter() {
-            assert!(
-                matches!(outcome, Err(Some(32 | 5))),
-                "{}: {outcome:?}",
-                level.display()
-            );
+            assert_eq!(outcome, &Err(Some(32)), "{}", level.display());
         }
         assert_eq!(counts(result.expect("removed, untouched")), (3, 3));
         assert!(!root.exists());
     }
 
-    /// A folder that another program holds with the right to delete it
-    /// cannot be pinned: the walk's open meets that program's access, and
-    /// the folder is refused as held open by another program, the reason
-    /// the check gives for an entry held without shared deletion, in either
-    /// phase: the parent of the target, and a subfolder taken just as the
-    /// walk is about to open it (after the check has asked about its
-    /// deletion). Nothing is removed.
+    /// A folder that another program holds with the right to delete it,
+    /// whether or not that program shares its deletion (it shares
+    /// everything here), cannot be pinned: the walk's open meets that
+    /// program's access, and the folder is refused as held open by another
+    /// program, in the words of the check's refusal of an entry so held
+    /// (findings RW-7 and PW6 of the final review: the words claimed that the
+    /// holder did not share its deletion). The parent of the target is
+    /// refused before anything is looked at, in the check and in the
+    /// removal alike; a subfolder taken just as the check is about to enter
+    /// it (after the check has asked about its deletion) is refused in the
+    /// check, and nothing is removed; one taken between the phases, as the
+    /// removal is about to enter it, is refused in the removal, after the
+    /// junk beside it has gone (finding RW-6: the test claimed the second
+    /// phase, and staged neither case there).
     #[test]
     fn folders_held_with_the_right_to_delete_cannot_be_pinned() {
         /// Opens the folder `path` as a program that may delete it would,
@@ -3299,7 +3672,7 @@ mod windows {
                 .open(path)
                 .expect("hold the folder with the right to delete it")
         }
-        let reason = "another program holds it open without sharing its deletion (a console's current folder, for example)";
+        let reason = "another program holds it open in a way that the removal cannot share (a console's current folder, for example)";
         let (guard, root) = tree(&["a.temp"]);
         let holder = hold(guard.path());
         for remove in [false, true] {
@@ -3315,26 +3688,45 @@ mod windows {
         drop(holder);
         assert!(root.join("a.temp").exists(), "nothing removed");
 
-        let (_guard, root) = tree(&["sub/", "sub/a.temp"]);
-        let sub = root.join("sub");
-        let taken = std::rc::Rc::new(RefCell::new(None));
-        let keep = std::rc::Rc::clone(&taken);
-        let held = Faulty::new(WindowsBackend).on(move |op, name| {
-            if op == Op::OpenDirAt && name == "sub" && keep.borrow().is_none() {
-                *keep.borrow_mut() = Some(hold(&sub));
-            }
-            None
-        });
-        let result = run(&held, &root, true, true);
-        assert!(
-            matches!(&result, Err(JetsamError::Io { path, source })
-                if path == &root.join("sub")
-                    && source.kind() == io::ErrorKind::ResourceBusy
-                    && source.to_string() == reason),
-            "{result:?}"
-        );
-        drop(taken);
-        assert!(root.join("sub").join("a.temp").exists(), "nothing removed");
+        for (nth, removed) in [(1, false), (2, true)] {
+            let (_guard, root) = tree(&["a.temp", "sub/", "sub/b.temp"]);
+            let sub = root.join("sub");
+            let taken = std::rc::Rc::new(RefCell::new(None));
+            let keep = std::rc::Rc::clone(&taken);
+            let mut seen = 0;
+            let held = Faulty::new(WindowsBackend).on(move |op, name| {
+                if op == Op::OpenDirAt && name == "sub" {
+                    seen += 1;
+                    if seen == nth {
+                        *keep.borrow_mut() = Some(hold(&sub));
+                    }
+                }
+                None
+            });
+            let result = run(&held, &root, true, true);
+            let refusal = match &result {
+                Err(JetsamError::Incomplete {
+                    removed: outcome,
+                    source,
+                }) if removed => {
+                    assert_eq!(counts(*outcome), (0, 1), "the junk beside it went");
+                    &**source
+                }
+                Err(error) if !removed => error,
+                other => panic!("#{nth}: {other:?}"),
+            };
+            assert!(
+                matches!(refusal, JetsamError::Io { path, source }
+                    if path == &root.join("sub")
+                        && source.kind() == io::ErrorKind::ResourceBusy
+                        && source.to_string() == reason),
+                "#{nth}: {result:?}"
+            );
+            assert!(taken.borrow().is_some(), "#{nth}: taken");
+            drop(taken);
+            assert_eq!(root.join("a.temp").exists(), !removed, "#{nth}");
+            assert!(root.join("sub").join("b.temp").exists(), "#{nth}");
+        }
     }
 
     /// A directory held open by another program without sharing its
@@ -3393,7 +3785,7 @@ mod windows {
     /// holder steps aside: so a refusal takes that long at least.
     #[test]
     fn entries_held_without_shared_deletion_are_refused_beforehand() {
-        let reason = "another program holds it open without sharing its deletion (a console's current folder, for example)";
+        let reason = "another program holds it open in a way that the removal cannot share (a console's current folder, for example)";
         let (_guard, root) = tree(&["a.temp", "b.temp"]);
         let held = fs::OpenOptions::new()
             .read(true)
@@ -3401,7 +3793,7 @@ mod windows {
             .open(root.join("b.temp"))
             .expect("hold b.temp");
         for remove in [false, true] {
-            let started = std::time::Instant::now();
+            let started = Instant::now();
             let result = run(&WindowsBackend, &root, false, remove);
             let waited = started.elapsed();
             assert!(
@@ -3412,7 +3804,7 @@ mod windows {
                 "{remove}: {result:?}"
             );
             assert!(
-                waited >= std::time::Duration::from_millis(100),
+                waited >= Duration::from_millis(100),
                 "{remove}: refused after {waited:?}, without the retry"
             );
         }
@@ -3430,7 +3822,7 @@ mod windows {
             .spawn()
             .expect("start a console in sub");
         // The console holds its current folder once it has started.
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(500));
         let result = run(&WindowsBackend, &root, true, true);
         let _ = console.kill();
         let _ = console.wait();
@@ -3623,14 +4015,17 @@ mod windows {
         );
     }
 
-    /// Finding RA3: a listing is that of the directory the handle holds,
-    /// never of a path. Before folders were pinned, the test renamed the
-    /// folder and put a decoy where it was; now the folder held cannot be
-    /// renamed at all (a sharing violation, or access denied), nor can the
-    /// folder above it, and the listing is the folder's own. The path read
+    /// Held folders are listed through their own handles (finding RA3: a
+    /// listing is that of the directory the handle holds, never of a path).
+    /// Before folders were pinned, a test of this name renamed the folder
+    /// and put a decoy where it was; now neither the folder held nor the
+    /// folder above it can be renamed at all, each pinned (a sharing
+    /// violation, the answer of a pin, at both levels; finding TP7 of the
+    /// final review: a decoy can no longer be staged, so this test says
+    /// what it proves), and the listing is the folder's own. The path read
     /// back from the handle is absolute, and names where the folder is.
     #[test]
-    fn listings_follow_the_handle_never_a_path() {
+    fn held_folders_are_listed_through_their_handles() {
         let guard = tempfile::tempdir().expect("a temporary directory");
         let parent = guard.path().join("parent");
         fs::create_dir_all(parent.join("dir")).expect("create the folders");
@@ -3642,10 +4037,7 @@ mod windows {
         for (from, to) in [("parent/dir", "parent/renamed"), ("parent", "renamed")] {
             let refused =
                 fs::rename(guard.path().join(from), guard.path().join(to)).expect_err("pinned");
-            assert!(
-                matches!(refused.raw_os_error(), Some(32 | 5)),
-                "{from}: {refused}"
-            );
+            assert_eq!(refused.raw_os_error(), Some(32), "{from}: {refused}");
         }
         assert_eq!(
             WindowsBackend.list(&child).expect("listed"),
@@ -3688,8 +4080,10 @@ mod windows {
     }
 
     /// An entry that someone else is deleting (marked for deletion, a handle
-    /// to it still open) has gone, for every operation: never an error,
-    /// never counted as removed by this removal (finding PC1); once the last
+    /// to it still open) has gone, for every operation of the removal:
+    /// never an error, never counted as removed by this removal (finding
+    /// PC1); but the check refuses it, saying so, since its folder cannot
+    /// go while it stays (finding TP2 of the final review); once the last
     /// handle closes, it is gone indeed.
     #[test]
     fn entries_being_deleted_have_gone() {
@@ -3708,14 +4102,22 @@ mod windows {
         let name = OsStr::new("p.temp");
         let stat = WindowsBackend.stat_at(&dir, name).expect_err("pending");
         assert_eq!(stat.kind(), io::ErrorKind::NotFound, "{stat}");
+        assert_eq!(stat.to_string(), BEING_DELETED);
         let unlink = WindowsBackend
             .unlink_at(&dir, name, Identity::UNKNOWN)
             .expect_err("pending");
         assert_eq!(unlink.kind(), io::ErrorKind::NotFound, "{unlink}");
-        assert!(WindowsBackend.check_deletable(&dir, name).is_ok());
+        let checked = WindowsBackend
+            .check_deletable(&dir, name)
+            .expect_err("refused by the check");
+        assert_eq!(
+            refusal_of(&checked).map(|found| found.reason),
+            Some(BEING_DELETED)
+        );
         drop(kept);
         let gone = WindowsBackend.stat_at(&dir, name).expect_err("deleted");
         assert_eq!(gone.kind(), io::ErrorKind::NotFound, "{gone}");
+        assert_eq!(refusal_of(&gone), None, "gone, not being deleted");
     }
 
     /// Finding RA5: a parent path longer than 260 characters that leads
@@ -3763,8 +4165,14 @@ mod windows {
             .expect("ask for the short name");
         let short = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
         // Where the volume makes no 8.3 names, the short name is the long
-        // one, and the test still holds.
-        eprintln!("the short form of .Trashes: {}", short.display());
+        // one, and nothing about short names would be proven.
+        if short.file_name() == trash.file_name() {
+            unstaged(
+                "short-names",
+                &format!("the volume gave .Trashes no 8.3 name ({})", short.display()),
+            );
+            return;
+        }
         let result = run(&WindowsBackend, &short.join("501").join("t"), false, true);
         assert!(
             matches!(&result, Err(JetsamError::ContainsNonJunk { reason: NonJunkReason::InsideUnsafe(rule), .. })
@@ -3776,7 +4184,9 @@ mod windows {
 
     /// The path of `local` through the administrative share of its drive on
     /// this computer (`\\localhost\C$\...`), if that share can be reached;
-    /// says so, and gives nothing, where it cannot (no server service).
+    /// where it cannot (no server service), fails the test, unless
+    /// `JETSAM_ALLOW_SKIP` names `smb`, when it gives nothing (see
+    /// [`unstaged`]).
     fn through_loopback(local: &Path) -> Option<PathBuf> {
         let text = local.to_str().expect("a temporary path in UTF-8");
         let (drive, rest) = text.split_at(2);
@@ -3784,7 +4194,7 @@ mod windows {
         if fs::metadata(&shared).is_ok() {
             Some(shared)
         } else {
-            eprintln!("skipped: {} cannot be reached", shared.display());
+            unstaged("smb", &format!("{} cannot be reached", shared.display()));
             None
         }
     }
@@ -3833,5 +4243,441 @@ mod windows {
                 "{op:?} {name:?} #{nth}: the removal went through the junction"
             );
         }
+    }
+
+    /// `GENERIC_READ`: the access of a program that reads a file's data.
+    const GENERIC_READ: u32 = 0x8000_0000;
+    /// `FILE_FLAG_OVERLAPPED`, which an oplock's handle needs.
+    const OVERLAPPED_IO: u32 = 0x4000_0000;
+    /// `FILE_FLAG_BACKUP_SEMANTICS`, which lets a folder be opened.
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    /// How long a removal that meets an oplock may take, at most, in these
+    /// tests: generously more than the tenth of a second it waits and the
+    /// retries of its opens, so that a slow computer never fails the test,
+    /// and far less than an oplock's holder that never lets go would hold
+    /// it.
+    const BOUND: Duration = Duration::from_secs(5);
+
+    /// Opens `path` (a file or a folder) as another program that takes an
+    /// opportunistic lock would: with `access`, sharing everything, for
+    /// overlapped I/O, and requests an oplock of `level` on it, which must
+    /// be granted. The oplock lasts until it breaks or the handle closes.
+    fn oplocked(path: &Path, access: u32, level: u32) -> (fs::File, oplocks::Oplock) {
+        let file = fs::OpenOptions::new()
+            .access_mode(access)
+            .share_mode(0x0000_0007)
+            .custom_flags(OVERLAPPED_IO | BACKUP_SEMANTICS)
+            .open(path)
+            .expect("open as the holder");
+        let oplock = oplocks::request(file.as_handle(), level).expect("the oplock is granted");
+        (file, oplock)
+    }
+
+    /// Runs the check (or, with `remove`, the removal) of `root` on a
+    /// thread of its own, with the backend that `backend` makes there (a
+    /// backend with hooks cannot cross threads), and returns what it
+    /// returned with how long it took, if it ended within [`BOUND`]; `None`
+    /// if it did not (the thread is left to end once the holder lets go).
+    fn bounded<B: Backend>(
+        root: &Path,
+        recursive: bool,
+        remove: bool,
+        backend: impl FnOnce() -> B + Send + 'static,
+    ) -> Option<(crate::error::Result<RemoveOutcome>, Duration)> {
+        let (sender, receiver) = mpsc::channel();
+        let root = root.to_path_buf();
+        std::thread::spawn(move || {
+            let backend = backend();
+            let started = Instant::now();
+            let result = run(&backend, &root, recursive, remove);
+            let _ = sender.send((result, started.elapsed()));
+        });
+        receiver.recv_timeout(BOUND).ok()
+    }
+
+    /// Whether `result` is the refusal, naming `path`, of an entry that
+    /// another program holds with an oplock that it does not let go of,
+    /// whether in the check (nothing removed) or in the removal (`removed`
+    /// already gone).
+    fn waited_on(
+        result: &crate::error::Result<RemoveOutcome>,
+        path: &Path,
+        removed: (usize, usize),
+    ) -> bool {
+        let refusal = match result {
+            Err(JetsamError::Incomplete {
+                removed: gone,
+                source,
+            }) if counts(*gone) == removed => &**source,
+            Err(error) if removed == (0, 0) => error,
+            _ => return false,
+        };
+        matches!(refusal, JetsamError::Io { path: shown, source }
+            if shown == path
+                && source.kind() == io::ErrorKind::ResourceBusy
+                && source.to_string() == WAITED)
+    }
+
+    /// Findings RW-1 and PW1 of the final review: an opportunistic lock that
+    /// its holder never lets go of (a reader's read-handle lock, a writer's
+    /// write-caching one) on a junk file never stalls a check or a removal.
+    /// The deletion, and the check's mark, must break it, and wait for the
+    /// break to be acknowledged, which a local break never times out; the
+    /// wait is cancelled after about a tenth of a second, and the file is
+    /// refused as held by another program that did not let go. Held at the
+    /// check, it is a predicted refusal, and nothing is removed; taken
+    /// between the phases, the removal stops at it, after the junk before
+    /// it. The holder needs nothing but the right to read the file's
+    /// attributes. Every outcome comes within [`BOUND`].
+    #[test]
+    fn oplocks_never_stall_a_removal() {
+        use oplocks::{HANDLE, READ, WRITE};
+        for (level, access) in [
+            (READ | HANDLE, GENERIC_READ),
+            (READ | WRITE | HANDLE, GENERIC_READ),
+            (READ | HANDLE, 0x0000_0080),
+        ] {
+            let (_guard, root) = tree(&["a.temp", "x.temp"]);
+            let (holder, _oplock) = oplocked(&root.join("x.temp"), access, level);
+            for remove in [false, true] {
+                let (result, took) = bounded(&root, false, remove, || WindowsBackend)
+                    .unwrap_or_else(|| panic!("{level} {access:#x} {remove}: stalled"));
+                assert!(
+                    waited_on(&result, &root.join("x.temp"), (0, 0)),
+                    "{level} {access:#x} {remove}: {result:?} after {took:?}"
+                );
+            }
+            drop(holder);
+            assert!(root.join("a.temp").exists(), "{level}: nothing removed");
+
+            // Taken between the phases, as the first file goes.
+            let (_guard, root) = tree(&["a.temp", "x.temp"]);
+            let file = root.join("x.temp");
+            let (result, took) = bounded(&root, false, true, move || {
+                let held = RefCell::new(None);
+                Faulty::new(WindowsBackend).on(move |op, name| {
+                    if op == Op::Unlink && name == "a.temp" && held.borrow().is_none() {
+                        *held.borrow_mut() = Some(oplocked(&file, access, level));
+                    }
+                    None
+                })
+            })
+            .unwrap_or_else(|| panic!("{level} {access:#x}: stalled in the removal"));
+            assert!(
+                waited_on(&result, &root.join("x.temp"), (0, 1)),
+                "{level} {access:#x}: {result:?} after {took:?}"
+            );
+            assert!(root.join("x.temp").exists());
+        }
+    }
+
+    /// A holder that lets go of its oplock as soon as it is told of the
+    /// break (as the search indexer, or a client of a network share, does)
+    /// never stops a removal: the break is acknowledged before the wait is
+    /// cancelled, and the file goes.
+    #[test]
+    fn oplocks_let_go_of_promptly_never_stop_a_removal() {
+        use oplocks::{HANDLE, READ};
+        let (_guard, root) = tree(&["a.temp", "x.temp"]);
+        let (holder, oplock) = oplocked(&root.join("x.temp"), GENERIC_READ, READ | HANDLE);
+        let (sender, receiver) = mpsc::channel();
+        let path = root.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(run(&WindowsBackend, &path, false, true));
+        });
+        // The holder steps aside on the break: it closes its handle.
+        oplocks::broken(holder.as_handle(), &oplock).expect("the break comes");
+        drop(holder);
+        let result = receiver.recv_timeout(BOUND).expect("the removal ends");
+        assert_eq!(counts(result.expect("removed")), (1, 2));
+        assert!(!root.exists());
+    }
+
+    /// Findings PW1 and PW2 of the final review, for folders. A lister of a
+    /// junk folder that holds a read-handle oplock on it, never let go of,
+    /// is a predicted refusal (the check's mark of the folder must break
+    /// it). A holder with the right to delete the parent of the target, or
+    /// a folder of the tree taken between the phases, and a read-handle
+    /// oplock on it, never stalls the walk's open that holds the folder
+    /// (which completes at once on the oplock, and meets the holder's
+    /// access): the folder is refused as held open, within [`BOUND`].
+    #[test]
+    fn oplocked_folders_never_stall_a_removal() {
+        use oplocks::{HANDLE, READ};
+        let reason = "another program holds it open in a way that the removal cannot share (a console's current folder, for example)";
+        let listing = 0x0000_0001 | 0x0000_0080;
+        let (_guard, root) = tree(&["a.temp", "sub/", "sub/b.temp"]);
+        let (holder, _oplock) = oplocked(&root.join("sub"), listing, READ | HANDLE);
+        let (result, _) = bounded(&root, true, true, || WindowsBackend).expect("not stalled");
+        assert!(waited_on(&result, &root.join("sub"), (0, 0)), "{result:?}");
+        drop(holder);
+        assert!(root.join("a.temp").exists());
+
+        let (guard, root) = tree(&["a.temp"]);
+        let (holder, _oplock) = oplocked(guard.path(), listing | 0x0001_0000, READ | HANDLE);
+        for remove in [false, true] {
+            let (result, _) =
+                bounded(&root, false, remove, || WindowsBackend).expect("not stalled");
+            assert!(
+                matches!(&result, Err(JetsamError::Io { path, source })
+                    if path == guard.path() && source.to_string() == reason),
+                "{remove}: {result:?}"
+            );
+        }
+        drop(holder);
+        assert!(root.join("a.temp").exists());
+
+        let (_guard, root) = tree(&["a.temp", "sub/", "sub/b.temp"]);
+        let sub = root.join("sub");
+        let (result, _) = bounded(&root, true, true, move || {
+            let held = RefCell::new(None);
+            Faulty::new(WindowsBackend).on(move |op, name| {
+                if op == Op::Unlink && name == "a.temp" && held.borrow().is_none() {
+                    *held.borrow_mut() = Some(oplocked(&sub, listing | 0x0001_0000, READ | HANDLE));
+                }
+                None
+            })
+        })
+        .expect("not stalled");
+        assert!(
+            matches!(&result, Err(JetsamError::Incomplete { removed, source })
+                if counts(*removed) == (0, 1)
+                    && matches!(&**source, JetsamError::Io { path, source }
+                        if path == &root.join("sub") && source.to_string() == reason)),
+            "{result:?}"
+        );
+        assert!(root.join("sub").join("b.temp").exists());
+    }
+
+    /// Not a test of its own: the running program that
+    /// `images_loaded_by_programs_are_refused_beforehand` needs. That test
+    /// runs this very test program, with this test alone, so that an image
+    /// stays loaded for as long as that test needs it (that test ends it):
+    /// either a copy of the program itself, named like junk, which is the
+    /// image of the running program; or the program as it is, told by
+    /// `JETSAM_IMAGE` to load a copy of a DLL, named like junk, and keep it
+    /// loaded, as an installer keeps loaded a DLL it extracted. Ignored, so
+    /// that nothing else runs it.
+    #[test]
+    #[ignore = "run by images_loaded_by_programs_are_refused_beforehand, as a running program"]
+    fn image_holder() {
+        if let Some(image) = std::env::var_os("JETSAM_IMAGE") {
+            images::load(Path::new(&image)).expect("load the DLL");
+            println!("loaded");
+        }
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    /// Finding RW-3 of the final review: a junk file that a running program
+    /// has loaded as an image (an installer runs what it extracted into a
+    /// folder of temporary files, and loads its DLLs) cannot be deleted
+    /// while it is loaded; the check's mark for deletion meets that refusal,
+    /// and predicts it, so nothing is removed. The programs here are a copy
+    /// of this test program, running, and this test program running with a
+    /// copy of a DLL of the system loaded (the Python package's test loads
+    /// the same DLL through ctypes). Once the program has ended, the tree
+    /// goes.
+    #[test]
+    fn images_loaded_by_programs_are_refused_beforehand() {
+        let system32 =
+            PathBuf::from(std::env::var_os("SYSTEMROOT").expect("SYSTEMROOT")).join("System32");
+        for dll in [false, true] {
+            let (_guard, root) = tree(&["a.temp"]);
+            let image = root.join("x.temp");
+            let this = std::env::current_exe().expect("this program");
+            let mut command = if dll {
+                fs::copy(system32.join("version.dll"), &image).expect("a copy of a DLL");
+                let mut command = Command::new(&this);
+                command.env("JETSAM_IMAGE", &image);
+                command
+            } else {
+                fs::copy(&this, &image).expect("a copy of this program");
+                Command::new(&image)
+            };
+            let mut running = command
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "--nocapture",
+                    "remove_empty::tests::windows::image_holder",
+                ])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("run the holder");
+            if dll {
+                // Wait until the holder says that the DLL is loaded.
+                let mut said = String::new();
+                let mut lines = io::BufReader::new(running.stdout.take().expect("its output"));
+                while !said.contains("loaded") {
+                    said.clear();
+                    let read = io::BufRead::read_line(&mut lines, &mut said).expect("read");
+                    assert!(read > 0, "the holder ended before it loaded the DLL");
+                }
+            } else {
+                // The image of a program is mapped as its process is created,
+                // before spawn returns: it can no longer be deleted.
+                assert!(fs::remove_file(&image).is_err(), "the image is mapped");
+            }
+            for remove in [false, true] {
+                let result = run(&WindowsBackend, &root, false, remove);
+                assert!(
+                    matches!(&result, Err(JetsamError::Io { path, source })
+                        if path == &image
+                            && source.kind() == io::ErrorKind::ExecutableFileBusy
+                            && source.to_string() == LOADED),
+                    "{dll} {remove}: {result:?}"
+                );
+            }
+            let _ = running.kill();
+            let _ = running.wait();
+            assert!(root.join("a.temp").exists(), "{dll}: nothing removed");
+            assert_eq!(
+                counts(run(&WindowsBackend, &root, false, true).expect("removed")),
+                (1, 2),
+                "{dll}"
+            );
+        }
+    }
+
+    /// Finding TP2 of the final review, on the real system: a junk file that
+    /// another program has marked for deletion (the classic disposition, as
+    /// on FAT, or a deletion on close), while a handle to it stays open,
+    /// stays in its folder, so the folder cannot go: the check refuses it,
+    /// and nothing is removed; once the handle closes, the tree goes.
+    #[test]
+    fn entries_being_deleted_are_refused_beforehand() {
+        let (_guard, root) = tree(&["a.temp", "p.temp"]);
+        let kept = fs::OpenOptions::new()
+            .access_mode(0x0000_0080)
+            .share_mode(0x0000_0007)
+            .open(root.join("p.temp"))
+            .expect("keep a handle");
+        drop(
+            fs::OpenOptions::new()
+                .access_mode(0x0001_0080)
+                .share_mode(0x0000_0007)
+                .custom_flags(0x0400_0000)
+                .open(root.join("p.temp"))
+                .expect("delete it on close"),
+        );
+        for remove in [false, true] {
+            let result = run(&WindowsBackend, &root, false, remove);
+            assert!(
+                matches!(&result, Err(JetsamError::Io { path, source })
+                    if path == &root.join("p.temp")
+                        && source.kind() == io::ErrorKind::ResourceBusy
+                        && source.to_string() == BEING_DELETED),
+                "{remove}: {result:?}"
+            );
+        }
+        assert!(root.join("a.temp").exists(), "nothing removed");
+        drop(kept);
+        assert_eq!(
+            counts(run(&WindowsBackend, &root, false, true).expect("removed")),
+            (1, 1)
+        );
+    }
+
+    /// Findings RW-4, WALK-10 and TP10 of the final review: a target given in
+    /// the form of the NT object namespace (`\??\C:\...`), which Windows
+    /// takes exactly, as it takes the verbatim form, is removed as the
+    /// Python package removes it, a trailing dot of its name included,
+    /// never read as a path on the current drive.
+    #[test]
+    fn targets_in_the_nt_form_are_taken_exactly() {
+        let guard = tempfile::tempdir().expect("a temporary directory");
+        let verbatim = fs::canonicalize(guard.path()).expect("a verbatim path");
+        for name in ["album", "album."] {
+            fs::create_dir(verbatim.join(name)).expect("create a folder");
+            fs::write(verbatim.join(name).join("x.temp"), b"").expect("a junk file");
+        }
+        let text = verbatim.to_str().expect("a temporary path in UTF-8");
+        let nt = PathBuf::from(format!(r"\??\{}", &text[4..]));
+        assert_eq!(
+            counts(run(&WindowsBackend, &nt.join("album."), false, true).expect("removed")),
+            (1, 1)
+        );
+        assert!(verbatim.join("album").exists(), "its sibling stays");
+        assert_eq!(
+            counts(run(&WindowsBackend, &nt.join("album"), false, false).expect("checked")),
+            (1, 1)
+        );
+        assert_eq!(
+            counts(run(&WindowsBackend, &nt.join("album"), false, true).expect("removed")),
+            (1, 1)
+        );
+        assert!(!verbatim.join("album").exists());
+    }
+
+    /// Findings WALK-1 and TP1 of the final review: a companion whose
+    /// accompanied name holds an unpaired surrogate (which NTFS allows) is
+    /// looked for under that very name, not under the empty one: alone, it
+    /// is junk, and a tree holding it goes whole, as the check promised and
+    /// as the Python package removes it; beside its junk file, both go.
+    /// `classify` calls it junk too.
+    #[test]
+    fn companions_of_names_that_are_not_valid_utf16() {
+        let companion = wide_name(&[0x2E, 0x5F, 0xD800], "x.jpg");
+        let (_guard, root) = tree(&["a.temp"]);
+        fs::write(root.join(&companion), b"metadata").expect("a companion");
+        assert!(matches!(
+            crate::is_junk::classify(root.join(&companion)),
+            Ok(crate::is_junk::NameVerdict::Junk(_))
+        ));
+        assert_eq!(
+            counts(run(&WindowsBackend, &root, false, false).expect("checked")),
+            (1, 2)
+        );
+        assert_eq!(
+            counts(run(&WindowsBackend, &root, false, true).expect("removed")),
+            (1, 2)
+        );
+        assert!(!root.exists());
+
+        let companion = wide_name(&[0x2E, 0x5F, 0xD800], "x.temp");
+        let accompanied = wide_name(&[0xD800], "x.temp");
+        let (_guard, root) = tree(&["a.temp"]);
+        fs::write(root.join(&companion), b"metadata").expect("a companion");
+        fs::write(root.join(&accompanied), b"junk").expect("its file");
+        assert_eq!(
+            counts(run(&WindowsBackend, &root, false, true).expect("removed")),
+            (1, 3)
+        );
+    }
+
+    /// Finding RW-2 of the final review, through a network share (the
+    /// computer's own, `\\localhost\C$`), where the redirector refuses the
+    /// POSIX deletion and a file is deleted only once every handle to it
+    /// has closed: a junk file that another program reads, sharing its
+    /// deletion, would stay, marked, and its folder could not go; the check
+    /// refuses it, and nothing is removed. Once that program closes it, the
+    /// tree goes through the share.
+    #[test]
+    fn files_that_would_linger_over_smb_are_refused() {
+        let (_guard, root) = tree(&["a.temp", "sub/", "sub/x.temp"]);
+        let Some(shared) = through_loopback(&root) else {
+            return;
+        };
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x0000_0007)
+            .open(root.join("sub").join("x.temp"))
+            .expect("read the file");
+        let result = run(&WindowsBackend, &shared, true, true);
+        assert!(
+            matches!(&result, Err(JetsamError::Io { path, source })
+                if path == &shared.join("sub").join("x.temp")
+                    && source.kind() == io::ErrorKind::ResourceBusy
+                    && source.to_string() == LINGERING),
+            "{result:?}"
+        );
+        assert!(root.join("a.temp").exists(), "nothing removed");
+        drop(reader);
+        assert_eq!(
+            counts(run(&WindowsBackend, &shared, true, true).expect("removed over SMB")),
+            (2, 2)
+        );
+        assert!(!root.exists());
     }
 }

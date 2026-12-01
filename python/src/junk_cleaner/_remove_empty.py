@@ -46,13 +46,19 @@ step for step, and is written once for both backends. It has two phases:
    and, on Windows, a directory that carries named data streams
    (:attr:`NonJunkReason.NAMED_STREAMS`: they are not entries, and may hold
    what is not junk). The refusals that can be predicted are predicted here
-   too, each saying why: directories this process may not modify, macOS
-   flags, sticky directories, access control lists that deny a deletion (of
-   macOS, and of Windows through the handle backend), Windows read-only
-   files and folders, and, on Windows, an entry that another program holds
-   open without sharing its deletion (a console's current folder; the
-   refusal's ``errno`` is ``EBUSY``). If anything is refused, the error
-   names the first offending entry and nothing has been removed.
+   too, each saying why, in the words of the Rust crate: directories this
+   process may not modify, macOS flags, sticky directories, access control
+   lists that deny a deletion (of macOS, and of Windows through the handle
+   backend), Windows read-only files and folders, a write-protected medium
+   and a read-only network share, and, on Windows, an entry that another
+   program holds open in a way that the removal cannot share (a console's
+   current folder; the refusal's ``errno`` is ``EBUSY``), one that another
+   program is deleting and still holds, one that a running program has
+   loaded, one that another program's opportunistic lock would hold, and,
+   on a volume where a deletion waits for every handle to close, one that
+   another program holds open (see :mod:`junk_cleaner._windows`, "The
+   check"). If anything is refused, the error names the first offending
+   entry and nothing has been removed.
 2. **Remove.** The tree is walked again and every entry is checked again at
    the moment it is removed: only junk is unlinked, and directories are
    removed with ``rmdir``, which refuses a directory that is not empty. Junk
@@ -71,26 +77,35 @@ as the Rust crate's do:
   has entered) through a handle that shares no deletion: no other program
   can rename, move or delete any of them while it is held, so none can
   leave its place, and the walk looks at no chain. A folder that another
-  program already holds with the right to delete it cannot be pinned, and
-  is refused as held open by another program (the refusal the check
-  predicts for an entry held without shared deletion).
+  program already holds with the right to delete it (whether or not that
+  program shares its deletion), or without sharing its reading, cannot be
+  pinned, and is refused as held open by another program (the refusal the
+  check predicts for an entry so held; findings RW-7 and PW6 of the final
+  review). Windows enforces the sharing against every program of the
+  computer, and a Windows server against every client of a share; a server
+  that enforces it among its own clients only (Samba) pins nothing against
+  the programs of the server itself.
 - **Any other backend** (the descriptor backend, whose ``rename`` no open
   descriptor can refuse, and the path backend) has the walk look at the
   whole chain, before an entry is deleted, before a directory is listed
-  again (after a refused ``rmdir``, or before its describers), and before a
-  directory is removed: what holds each name, from the parent of the target
-  down, must be a directory with the identity that the directory's own
-  handle reported when it was opened; anything else there stops the
-  removal ("it was moved or replaced while it was being removed"). A
-  directory whose name nothing holds any more when it is itself to be
-  removed is done with, as one that ``rmdir`` finds gone. Backends that
-  report no identity compare the kind alone. The whole chain is looked at,
-  because a folder moved out of the tree before the walk entered one of its
-  subfolders would otherwise have the subfolder emptied where it lies. The
-  cost is one look by name per level of the chain for each deletion,
-  relisting and removal (half a million for fifty thousand files ten levels
-  deep); pinning makes the move impossible instead, cheaper and stronger,
-  where the system offers it.
+  again (after a refused ``rmdir``, or before each of its describers), and
+  before a directory is removed. The parent of the target is looked at
+  first, by the path at which it was located (see :func:`_parent_location`;
+  findings WALK-5 and TP9 of the final review: it was never looked at, and
+  a parent moved into a Trash had the tree emptied there): what that path
+  names must be a directory with the parent's identity. Then what holds
+  each name, from the target down, must be a directory with the identity
+  that the directory's own handle reported when it was opened; anything
+  else there stops the removal ("it was moved or replaced while it was
+  being removed"). A directory whose name nothing holds any more when it is
+  itself to be removed is done with, as one that ``rmdir`` finds gone.
+  Backends that report no identity compare the kind alone. The whole chain
+  is looked at, because a folder moved out of the tree before the walk
+  entered one of its subfolders would otherwise have the subfolder emptied
+  where it lies. The cost is one look by path and one look by name per
+  level of the chain for each deletion, relisting and removal (half a
+  million for fifty thousand files ten levels deep); pinning makes the move
+  impossible instead, cheaper and stronger, where the system offers it.
 
 Every backend gives up a directory's own handle just before the directory
 is removed (a backend that pins would otherwise meet its own sharing), and,
@@ -114,12 +129,17 @@ the entries of each directory in three groups, ordinary entries first, then
 companions, then describers (bytewise within each), and makes sure of each
 group as it goes:
 
-- just before a companion is unlinked, its ``NAME`` is looked for again; if
-  it is there and is not junk (it arrived after the check), the companion
-  stays and the removal stops (:attr:`NonJunkReason.ACCOMPANIES`);
-- before the first describer is removed, the directory is listed again, and
+- just before a companion is unlinked, its ``NAME`` is looked for again,
+  and judged by the name its folder stores (on a case-insensitive volume,
+  ``._Thumbs.db`` finds a ``THUMBS.DB``, which is not junk; finding WALK-6
+  of the final review); if it is there and is not junk (it arrived after
+  the check), the companion stays and the removal stops
+  (:attr:`NonJunkReason.ACCOMPANIES`);
+- before each describer is removed, the directory is listed again, and
   anything that arrived meanwhile is dealt with first, so a describer goes
-  only when nothing it could describe is left.
+  only when nothing it could describe is left (finding WALK-2 of the final
+  review: one look before the first describer let the rest go on its
+  word).
 
 What remains is the instant between the last look and the removal itself,
 which no program can close on a live file system.
@@ -134,14 +154,17 @@ decided where the parent that was opened lies, as the system reads its path
 back from the open handle or descriptor (finding RA5: deciding on a second
 resolution of the path given let a toggled junction, a path too long to be
 made canonical or an 8.3 short name run a removal inside ``$RECYCLE.BIN``);
-where the system cannot say, on the canonical path, once it is shown to name
-the parent opened; where neither can be had, the target is refused, never
-judged by the path as typed (see :func:`_parent_location`).
+for a backend that does not pin its folders, that path must name the parent
+opened. Where the system cannot say (``F_GETPATH`` failing included), or
+that path does not name the parent, the canonical path serves, once it is
+shown to name the parent opened; where neither can be had, the target is
+refused, never judged by the path as typed (see :func:`_parent_location`).
 
 On Windows, the path given is first named as Win32 names it (trailing dots
 and spaces stripped, as ``GetFullPathNameW`` strips them), unless it is a
-verbatim path (``\\?\``), whose names are taken exactly; names inside the
-tree are always exact (see :func:`_as_win32_names`).
+verbatim path (``\\?\``) or a path in the form of the NT namespace
+(``\??\``), whose names are taken exactly, as the Rust crate takes them;
+names inside the tree are always exact (see :func:`_as_win32_names`).
 
 Interrupts: every directory the walk opens is held, from the instruction
 that follows its opening, by a ``try`` that closes it on anything raised, a
@@ -173,7 +196,7 @@ never follows a symbolic link, so a directory replaced by a link during a
 removal cannot redirect it: the technique the Rust standard library adopted
 after CVE-2022-21658. On Windows the same is done through directory handles
 (:mod:`junk_cleaner._windows`, through ctypes, as the Rust crate does
-through cap-std): every entry is opened by its single name relative to the
+through its own bindings): every entry is opened by its single name relative to the
 handle of its directory, never following a junction, a symbolic link or any
 other reparse point, checked, and deleted through a handle to that very
 object, so a junk directory swapped for a junction in mid-removal cannot
@@ -211,7 +234,17 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, Generic
 
-from ._backend import MOVED, Backend, D, HeldOpenError, Meta, NamedStreamsError
+from ._backend import (
+    BEING_DELETED,
+    DENIED,
+    MOVED,
+    Backend,
+    BeingDeletedError,
+    D,
+    Meta,
+    NamedStreamsError,
+    RefusalError,
+)
 from ._data import Rule, directories
 from ._is_junk import (
     FileKind,
@@ -251,15 +284,10 @@ _BLOCKING_FLAGS: Final = stat.UF_IMMUTABLE | stat.UF_APPEND | stat.SF_IMMUTABLE 
 #: whether an entry may be deleted, access control lists included.
 _DELETE_OK: Final = 0x1000
 
-#: The message of a refusal that an access check predicts.
-_DENIED: Final = "the system denies its deletion (an access control list, for example)"
-#: The message of a refusal predicted because another program holds the
-#: entry open without sharing its deletion (Windows); the same words as the
-#: Rust crate's.
-_HELD_OPEN: Final = (
-    "another program holds it open without sharing its deletion "
-    "(a console's current folder, for example)"
-)
+#: The message of a refusal that an access check predicts (the reasons of the
+#: refusals live in :mod:`junk_cleaner._backend`, shared with the Windows
+#: backend, as the Rust crate's live in its ``backend.rs``).
+_DENIED: Final = DENIED
 #: The message of a directory replaced between its status and its opening.
 _REPLACED: Final = "it was replaced while it was being examined"
 #: The message of a directory that has left its place, or been replaced,
@@ -430,18 +458,73 @@ def _denied() -> PermissionError:  # pragma: macos only
     return PermissionError(errno.EACCES, os.strerror(errno.EACCES))
 
 
+def _deletable_at(directory: int, name: str) -> None:  # pragma: macos only
+    """Raise PermissionError if macOS says the entry ``name`` of ``directory`` may not be deleted.
+
+    ``_DELETE_OK`` asks the very question, access control lists included,
+    and ``follow_symlinks=False`` asks about a link itself
+    (``AT_SYMLINK_NOFOLLOW``). ``os.access`` hides why: an entry that has
+    vanished meanwhile is not a refusal (the Rust crate ignores ENOENT
+    here), anything else is.
+    """
+    if not os.access(name, _DELETE_OK, dir_fd=directory, follow_symlinks=False):
+        try:
+            os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        raise _denied()
+
+
+def _deletable_by_path(path: str) -> None:  # pragma: macos only
+    """Raise PermissionError if macOS says the entry at ``path`` may not be deleted.
+
+    The question of :func:`_deletable_at`, asked by path, relative to the
+    current directory rather than to a descriptor.
+    """
+    if not os.access(path, _DELETE_OK, follow_symlinks=False):
+        # As for the descriptor backend: a vanished entry is not a refusal.
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return
+        raise _denied()
+
+
+def _nothing_to_ask(*_arguments: object) -> None:  # pragma: not macos
+    """Nothing: elsewhere than on macOS, no system answers the question of a deletion beforehand.
+
+    Linux keeps its immutable attribute out of ``stat``, and has no access
+    control lists that deny one deletion; Windows is asked by its own
+    backend. A refusal there surfaces when the removal is attempted.
+    """
+
+
+#: How each backend asks whether an entry may be deleted: the platform's
+#: question, chosen once (a choice made here, and not in a condition that
+#: every platform evaluates, so that each line of it runs on the platforms
+#: its marker names, and is measured there; finding TP13 of the final
+#: review).
+_ASK_DELETABLE_AT: Final[Callable[[int, str], None]] = (
+    _deletable_at if _DELETE_AT else _nothing_to_ask
+)
+_ASK_DELETABLE_BY_PATH: Final[Callable[[str], None]] = (
+    _deletable_by_path if _DELETE_BY_PATH else _nothing_to_ask
+)
+
+
 def _mount_id(
     directory: int, platform: str = sys.platform, fdinfo: str = "/proc/self/fdinfo"
 ) -> int | None:
     """The mount ID of the open directory ``directory`` on Linux, or None.
 
-    The Rust crate asks ``statx`` for ``STATX_MNT_ID``; Python has no
-    ``statx``, and reads the same number from the ``mnt_id`` line of
-    ``/proc/self/fdinfo/<fd>`` (Linux 3.15 and later), which describes the
-    open descriptor itself, whatever has happened to its name. Other
-    systems have no mount ID (their mount points have devices of their
-    own), and a kernel or a sandbox that does not say leaves it unknown, in
-    which case only the device is compared.
+    The Rust crate asks ``statx`` for ``STATX_MNT_ID`` (Linux 5.8 and
+    later), and where the kernel does not give it there, reads the
+    ``mnt_id`` line of ``/proc/self/fdinfo/<fd>`` as this does; Python has
+    no ``statx``, and reads that line alone (Linux 3.15 and later), which
+    describes the open descriptor itself, whatever has happened to its
+    name. Other systems have no mount ID (their mount points have devices
+    of their own), and a kernel or a sandbox that does not say leaves it
+    unknown, in which case only the device is compared, in both libraries.
     """
     if platform not in ("linux", "android"):
         return None
@@ -484,7 +567,9 @@ class FdBackend:  # pragma: not windows
             # fail if a file was swapped in; Python opens descriptors
             # non-inheritable (PEP 446).
             return os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-        raise OSError(errno.ENOSYS, _NO_DESCRIPTORS, path)  # pragma: windows only
+        # Never run anywhere: the class is never built on Windows, and this
+        # is the only line that mypy, checking as Windows, sees.
+        raise OSError(errno.ENOSYS, _NO_DESCRIPTORS, path)  # pragma: no cover
 
     def open_dir_at(self, directory: int, name: str) -> int:
         """Open a subdirectory, refusing a symbolic link."""
@@ -499,7 +584,9 @@ class FdBackend:  # pragma: not windows
             # outside the tree.
             flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
             return os.open(name, flags, dir_fd=directory)
-        raise OSError(errno.ENOSYS, _NO_DESCRIPTORS, name)  # pragma: windows only
+        # Never run anywhere: the class is never built on Windows, and this
+        # is the only line that mypy, checking as Windows, sees.
+        raise OSError(errno.ENOSYS, _NO_DESCRIPTORS, name)  # pragma: no cover
 
     def stat_at(self, directory: int, name: str) -> Meta:
         """Read the metadata of an entry without following it."""
@@ -563,20 +650,8 @@ class FdBackend:  # pragma: not windows
             raise OSError(code, os.strerror(code))
 
     def check_deletable(self, directory: int, name: str) -> None:
-        """Raise PermissionError if macOS says the entry may not be deleted."""
-        # _DELETE_OK asks the very question, access control lists included, and
-        # follow_symlinks=False asks about a link itself (AT_SYMLINK_NOFOLLOW).
-        # The access control lists of macOS (see _DELETE_AT): measured there.
-        if _DELETE_AT and not os.access(  # pragma: macos only
-            name, _DELETE_OK, dir_fd=directory, follow_symlinks=False
-        ):
-            # os.access hides why: an entry that has vanished meanwhile is not a
-            # refusal (the Rust crate ignores ENOENT here), anything else is.
-            try:
-                os.stat(name, dir_fd=directory, follow_symlinks=False)
-            except FileNotFoundError:
-                return
-            raise _denied()
+        """Raise PermissionError if macOS says the entry may not be deleted (``_deletable_at``)."""
+        _ASK_DELETABLE_AT(directory, name)
 
     def effective_uid(self) -> int | None:
         """The effective user of this process (none on Windows, as the handle backend says)."""
@@ -603,13 +678,14 @@ def _descriptor_path(  # pragma: not windows
     from the link ``/proc/self/fd/<fd>``, which the kernel keeps on the open
     descriptor itself, whatever has happened to the path it was opened by.
     Elsewhere, or where ``/proc`` is not there, or for a directory that has
-    been deleted (the kernel then adds `` (deleted)``), None: the caller
-    falls back on the canonical path, checked by identity.
+    been deleted (the kernel then adds `` (deleted)``), or where
+    ``F_GETPATH`` fails, None: the caller falls back on the canonical path,
+    checked by identity, as the Rust crate does (finding WALK-7 of the final
+    review: a failure of ``F_GETPATH`` refused the removal here, and fell
+    back there).
     """
-    # The test of sys.platform is one that mypy follows: checking as
-    # Windows, it does not look at fcntl, which Windows lacks.
-    if sys.platform != "win32" and platform == "darwin":  # pragma: macos only
-        return _f_getpath(directory)
+    if platform == "darwin":
+        return _getpath_or_none(directory)  # pragma: macos only
     if platform not in ("linux", "android"):
         return None
     try:
@@ -768,19 +844,8 @@ class PathBackend:
         """Do nothing: there is no portable way to ask beforehand."""
 
     def check_deletable(self, directory: _PathDir, name: str) -> None:
-        """Raise PermissionError if macOS says the entry may not be deleted (by path)."""
-        path = _os_path(os.path.join(directory.path, name))
-        # The same question as the descriptor backend asks, relative to the
-        # current directory rather than to a descriptor.
-        if _DELETE_BY_PATH and not os.access(  # pragma: macos only
-            path, _DELETE_OK, follow_symlinks=False
-        ):
-            # As in the descriptor backend: a vanished entry is not a refusal.
-            try:
-                os.lstat(path)
-            except FileNotFoundError:
-                return
-            raise _denied()
+        """Raise PermissionError if macOS says the entry may not be deleted, asked by path."""
+        _ASK_DELETABLE_BY_PATH(_os_path(os.path.join(directory.path, name)))
 
     def effective_uid(self) -> int | None:
         """No user is known."""
@@ -802,9 +867,9 @@ def _default_backend() -> Backend[Any]:
 
     Windows works through directory handles (:mod:`junk_cleaner._windows`);
     a POSIX system with every ``dir_fd`` function through descriptors; any
-    other platform through paths. Each line of this function runs on one
-    kind of platform only, and is measured there (see ``exclude_also`` in
-    ``pyproject.toml``).
+    other platform through paths. Each arm of this function runs on one kind
+    of platform only, and is measured there, as its marker says (see
+    ``tests/coverage_platforms.py``).
     """
     if sys.platform == "win32":  # pragma: windows only
         backend: Backend[Any] = WindowsBackend(native())
@@ -931,29 +996,45 @@ def _canonical(directory: str, platform: str = sys.platform) -> str:
     case-insensitive volume, for a spelling with the long s (U+017F) in
     place of an s, which such a volume folds into an s. Python's
     :func:`os.path.realpath` keeps the spelling given, so on macOS the path
-    is read back from an open descriptor (``F_GETPATH``), which gives the
-    same answer as the C library for a directory; elsewhere the two agree
-    (glibc keeps the spelling given, and Windows gives the stored names to
-    both).
+    is read back from an open descriptor (``F_GETPATH``, see
+    :func:`_canonical_darwin`), which gives the same answer as the C library
+    for a directory; elsewhere the two agree (glibc keeps the spelling
+    given, and Windows gives the stored names to both).
 
     Raises:
         OSError: The directory cannot be reached or opened.
         ValueError: The path holds a NUL character.
     """
-    # The test of sys.platform changes nothing at run time (on Windows the
-    # platform is not "darwin" either); it tells mypy, checking as Windows,
-    # that the block (fcntl, O_DIRECTORY) is never reached there.
-    if sys.platform != "win32" and platform == "darwin":  # pragma: macos only
-        # O_EVTONLY opens for event notification only, which needs no
-        # permission to read the directory, only to search the path, as
-        # realpath needs.
+    if platform == "darwin":
+        return _canonical_darwin(directory)  # pragma: macos only
+    return os.path.realpath(directory, strict=True)
+
+
+def _canonical_darwin(directory: str) -> str:  # pragma: macos only
+    """The canonical path of an existing directory on macOS, read back by ``F_GETPATH``.
+
+    O_EVTONLY opens for event notification only, which needs no permission
+    to read the directory, only to search the path, as ``realpath`` needs.
+    """
+    # The test of sys.platform is one that mypy follows: checking as
+    # Windows, it leaves the block unchecked (O_DIRECTORY does not exist
+    # there), and the raise below, which is never reached, is all it sees.
+    if sys.platform != "win32":
         flags = getattr(os, "O_EVTONLY", os.O_RDONLY) | os.O_DIRECTORY
         descriptor = os.open(directory, flags)
         try:
             return _f_getpath(descriptor)
         finally:
             os.close(descriptor)
-    return os.path.realpath(directory, strict=True)
+    raise OSError(errno.ENOSYS, "F_GETPATH is macOS's")  # pragma: no cover
+
+
+def _getpath_or_none(descriptor: int) -> str | None:  # pragma: macos only
+    """The path of the open ``descriptor`` by ``F_GETPATH``, or None where it cannot be read."""
+    try:
+        return _f_getpath(descriptor)
+    except OSError:
+        return None
 
 
 def _f_getpath(descriptor: int) -> str:  # pragma: macos only
@@ -967,7 +1048,9 @@ def _f_getpath(descriptor: int) -> str:  # pragma: macos only
 
         stored = fcntl.fcntl(descriptor, _F_GETPATH, bytes(_MAXPATHLEN))
         return os.fsdecode(stored.split(b"\0", 1)[0])
-    raise OSError(errno.ENOSYS, "F_GETPATH is macOS's")  # pragma: windows only
+    # Never run anywhere: macOS alone calls this, and this is the only line
+    # that mypy, checking as Windows, sees.
+    raise OSError(errno.ENOSYS, "F_GETPATH is macOS's")  # pragma: no cover
 
 
 def _unsafe_directory_named(name: bytes) -> Rule | None:
@@ -1028,12 +1111,18 @@ def _parent_location(
     now (finding RA5: a junction toggled between two resolutions of the path
     let a removal run inside ``$RECYCLE.BIN``; a path too long for the
     canonicalisation, or one through a short 8.3 name, let the refusal fall
-    back on the path as typed, and fail open). Where the system cannot say
-    (the path backend; Linux without ``/proc``), the canonical path of the
-    parent, in its form without a length limit, serves, once the status it
-    names (read after the parent was opened) has the parent's identity; a
-    backend that reports no identity cannot compare, and the canonical path
-    serves as it is.
+    back on the path as typed, and fail open). For a backend that does not
+    pin its folders, that path must name the very directory opened (its
+    status, by that path, must have the parent's identity), since the walk
+    looks at the parent there before every deletion (see :class:`_Place`).
+    Where the system cannot say (the path backend; Linux without
+    ``/proc``; ``F_GETPATH`` failing), or that path does not name the
+    parent, the canonical path of the parent, in its form without a length
+    limit, serves, once the status it names (read after the parent was
+    opened) has the parent's identity; a backend that reports no identity
+    cannot compare, and the canonical path serves as it is. The Rust crate's
+    ``located`` decides the same way at the same points (finding WALK-7 of
+    the final review).
 
     What remains, where the identity is compared: a parent swapped away and
     back between its opening and that status, which leaves the identity
@@ -1043,11 +1132,10 @@ def _parent_location(
         JunkCleanerIOError: Neither can be had (never falling back on the
             path given), or the canonical path names another directory.
     """
-    try:
-        located = backend.path_of(parent)
-    except OSError as error:
-        raise JunkCleanerIOError(None, _UNLOCATED, shown) from error
-    if located is not None:
+    located = backend.path_of(parent)
+    if located is not None and (
+        backend.pins_folders() or _names_parent(backend, located, parent_meta)
+    ):
         return located
     try:
         canonical = _canonical(_os_path(parent_path))
@@ -1057,6 +1145,43 @@ def _parent_location(
     if _differ(named.device, parent_meta.device) or _differ(named.inode, parent_meta.inode):
         raise JunkCleanerIOError(None, _MOVED, shown)
     return canonical
+
+
+def _names_parent(backend: Backend[D], path: str, parent_meta: Meta) -> bool:
+    """Whether ``path`` names the parent of the target, whose status is ``parent_meta``."""
+    try:
+        named = backend.stat_path(path)
+    except (OSError, ValueError):
+        return False
+    return (
+        named.kind is FileKind.DIRECTORY
+        and not _differ(named.device, parent_meta.device)
+        and not _differ(named.inode, parent_meta.inode)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _Place:
+    """Where the parent of the target lies: the path at which it was located, and its identity.
+
+    For a backend that does not pin its folders, the walk looks at the
+    parent there before every deletion, relisting and removal, with the rest
+    of the chain (see :meth:`_Walk._require_in_place`): the parent, or any
+    folder above it, moved during the removal (into a Trash, say) makes that
+    path name another directory, or none, and the removal stops before it
+    empties anything where the tree then lies (findings WALK-5 and TP9 of
+    the final review: the parent was never looked at). As the Rust crate's
+    ``Place``.
+    """
+
+    path: str
+    """The path at which the parent was located (see :func:`_parent_location`)."""
+    device: int | None
+    """The parent's device, read from its own handle."""
+    inode: int | None
+    """The parent's identity on that device, read from its own handle."""
+    shown: str
+    """The parent as the errors show it: the path given for it."""
 
 
 # --- The walk ------------------------------------------------------------------------
@@ -1156,27 +1281,35 @@ def _opening_error(path: str, error: OSError | ValueError) -> JunkCleanerIOError
 
     A backend that pins its folders opens each without sharing its
     deletion, so another program that holds the folder with the right to
-    delete it makes the open fail (:class:`HeldOpenError`): the refusal that
-    another program's handle causes, with its own reason, as the check
+    delete it, or without sharing its reading, makes the open fail
+    (:class:`~junk_cleaner._backend.HeldOpenError`, a refusal): the refusal
+    that another program's handle causes, with its own reason, as the check
     predicts it for an entry, in either phase. Anything else is reported as
-    it came. As the Rust crate's ``opening_error``.
+    it came: a busy device of POSIX (``EBUSY``, which a FUSE file system may
+    return) is no program's handle. As the Rust crate's ``opening_error``.
     """
-    if isinstance(error, HeldOpenError):
-        return _blocked(path, _HELD_OPEN, errno.EBUSY)
+    if isinstance(error, RefusalError):
+        return _blocked(path, error.reason, error.number)
     return _io_error(path, error)
 
 
 def _deletion_denied(backend: Backend[D], shown: str, directory: D, name: str) -> None:
     """Raise the predicted refusal if the system says ``name`` may not be deleted.
 
-    Each refusal says why: another program holding the entry open without
-    sharing its deletion (Windows), or a denial of access. Only a refusal
-    counts: a system that cannot answer the question is not taken to refuse.
+    Each refusal says why: the refusal that the backend says why it
+    foresees (:class:`~junk_cleaner._backend.RefusalError`, Windows), in its
+    own words and with its own ``errno``; an entry that another program is
+    deleting (its folder cannot go while it stays); or a plain denial of
+    access (the access control lists of macOS). Only a refusal counts: a
+    system that cannot answer the question is not taken to refuse. As the
+    Rust crate's ``deletion_denied``.
     """
     try:
         backend.check_deletable(directory, name)
-    except HeldOpenError as error:
-        raise _blocked(shown, _HELD_OPEN, errno.EBUSY) from error
+    except RefusalError as error:
+        raise _blocked(shown, error.reason, error.number) from error
+    except BeingDeletedError as error:
+        raise _blocked(shown, BEING_DELETED, errno.EBUSY) from error
     except PermissionError as error:
         raise _blocked(shown, _DENIED) from error
     except OSError:
@@ -1193,6 +1326,9 @@ class _Walk(Generic[D]):
     """The path as given, from which the paths in errors are built."""
     recursive: bool
     """Whether directories that are not junk directories are entered."""
+    place: _Place
+    """Where the parent of the target lies, looked at with the rest of the chain
+    by a backend that does not pin its folders (see :class:`_Place`)."""
     euid: int | None = field(default=None)
     """The effective user of the process, for the sticky rule."""
 
@@ -1237,6 +1373,29 @@ class _Walk(Generic[D]):
             raise JunkCleanerIOError(None, _MOVED, self._shown(frame.relative))
         return True
 
+    def _parent_in_place(self) -> None:
+        """Raise unless the parent of the target still lies where it was located.
+
+        What :attr:`_Place.path` names now must be a directory with the
+        parent's identity, or the removal stops, naming the parent ("it was
+        moved or replaced while it was being removed"); a failure to look is
+        reported for the parent. One look by path, which follows every folder
+        above the parent. As the Rust crate's ``parent_in_place``.
+        """
+        place = self.place
+        try:
+            now = self.backend.stat_path(place.path)
+        except (FileNotFoundError, NotADirectoryError) as error:
+            raise JunkCleanerIOError(None, _MOVED, place.shown) from error
+        except OSError as error:
+            raise _io_error(place.shown, error) from error
+        if (
+            now.kind is not FileKind.DIRECTORY
+            or _differ(now.device, place.device)
+            or _differ(now.inode, place.inode)
+        ):
+            raise JunkCleanerIOError(None, _MOVED, place.shown)
+
     def _require_in_place(self, parent: D, frames: Sequence[_Frame[D]]) -> None:
         """Raise unless every directory of ``frames`` still holds its name in the one above it.
 
@@ -1252,8 +1411,11 @@ class _Walk(Generic[D]):
         would otherwise have the subfolder emptied where it now lies). One
         look by name per level: the price of the guarantee where nothing
         pins the folders, since any level may have been moved on its own,
-        and only a look in the directory above it can tell.
+        and only a look in the directory above it can tell. The parent of the
+        target is looked at first, by the path at which it was located (see
+        :meth:`_parent_in_place`).
         """
+        self._parent_in_place()
         container = parent
         for frame in frames:
             if not self._in_place(container, frame):
@@ -1278,6 +1440,15 @@ class _Walk(Generic[D]):
         shown = self._shown(relative)
         try:
             meta = self.backend.stat_at(frame.directory, name)
+        except BeingDeletedError as error:
+            # Marked for deletion by another program, which still holds it
+            # (Windows): its name stays, so its folder cannot be removed until
+            # that program closes it, which the check foresees (finding TP2 of
+            # the final review). In the removal it has gone as far as this
+            # removal is concerned.
+            if phase is _Phase.CHECK:
+                raise _blocked(shown, BEING_DELETED, errno.EBUSY) from error
+            return None
         except FileNotFoundError:
             return None  # Gone since it was listed.
         except OSError as error:
@@ -1338,7 +1509,11 @@ class _Walk(Generic[D]):
         try:
             self.backend.unlink_at(frame.directory, name, meta)
         except FileNotFoundError:
-            return  # Removed by someone else meanwhile: not ours to count.
+            # Removed by someone else meanwhile, or (Windows, where the
+            # deletion takes effect only once every handle has closed) marked
+            # and still held by another program: not counted, since only a
+            # deletion that has taken effect is.
+            return
         except OSError as error:
             raise _io_error(shown, error) from error
         counts.files += 1
@@ -1348,34 +1523,53 @@ class _Walk(Generic[D]):
 
         Called just before the companion is unlinked: such a file arrived after
         the check, and the companion, which holds its metadata, must stay.
+        What is found is judged by the name the folder stores: on a
+        case-insensitive volume the look may find another spelling
+        (``THUMBS.DB`` for ``._Thumbs.db``), which the rules judge on its own,
+        so a file found that the folder does not store under exactly that
+        name keeps the companion (finding WALK-6 of the final review), as
+        :func:`~junk_cleaner.is_junk_file` keeps it. As the Rust crate's
+        ``accompanied``.
         """
         # A Companion verdict always has a target, so the empty default never
         # decides anything.
         target = _companion_target(rule, os.fsencode(name)) or b""
+        accompanied = os.fsdecode(target)
         try:
-            meta = self.backend.stat_at(frame.directory, os.fsdecode(target))
+            meta = self.backend.stat_at(frame.directory, accompanied)
         except FileNotFoundError:
             return  # Gone: the companion accompanies nothing.
         except OSError as error:
             raise _io_error(shown, error) from error
+        try:
+            stored = accompanied in self.backend.list(frame.directory)
+        except OSError as error:
+            raise _io_error(shown, error) from error
         # A companion of a companion counts with the files that will go;
         # anything else must be disposable by its own name.
-        disposable = _disposable_by_name(target, meta.kind) or (
-            meta.kind is FileKind.REGULAR_FILE
-            and _classify_bytes(target).verdict is Verdict.COMPANION
+        disposable = stored and (
+            _disposable_by_name(target, meta.kind)
+            or (
+                meta.kind is FileKind.REGULAR_FILE
+                and _classify_bytes(target).verdict is Verdict.COMPANION
+            )
         )
         if not disposable:
             raise ContainsNonJunkError(shown, NonJunkReason.ACCOMPANIES, rule=rule)
 
     def _gate(self, parent: D, stack: list[_Frame[D]]) -> None:
-        """List the deepest directory again before its first describer is removed.
+        """List the deepest directory again before its next describer is removed.
 
-        If only describers are left, the frame is marked gated and they go; if
-        anything else arrived meanwhile, it is dealt with first (a bounded
-        number of times), and the describers wait for the next look. Unless
-        the backend pins its folders, the directory, and every one above it,
-        is looked at first, and must still be where the removal found it
-        (finding RA2).
+        If only describers are left, the frame is marked gated, and that
+        describer goes (the walk keeps its own order of the entries, so that a
+        describer it could not remove, one that another program is deleting,
+        never brings the walk back to it); if anything else arrived
+        meanwhile, the entries are replaced by the fresh listing and the
+        newcomers are dealt with first (a bounded number of times), the
+        describers waiting for the next look. Unless the backend pins its
+        folders, the directory, and every one above it, is looked at first,
+        and must still be where the removal found it (finding RA2). As the
+        Rust crate's ``gate``.
         """
         frame = stack[-1]
         shown = self._shown(frame.relative)
@@ -1387,12 +1581,12 @@ class _Walk(Generic[D]):
             raise _io_error(shown, error) from error
         if all(_group(name) is _Group.DESCRIBER for name in entries):
             frame.gated = True
-        elif frame.relists >= MAX_RELISTS:
+            return
+        if frame.relists >= MAX_RELISTS:
             raise JunkCleanerIOError(
                 None, "entries kept arriving in it while it was being removed", shown
             )
-        else:
-            frame.relists += 1
+        frame.relists += 1
         frame.entries = entries
         frame.next = 0
 
@@ -1601,14 +1795,15 @@ class _Walk(Generic[D]):
         """
         frame = stack[-1]
         name = frame.entries[frame.next]
-        if (
-            phase is _Phase.REMOVE
-            and not frame.junk
-            and not frame.gated
-            and _group(name) is _Group.DESCRIBER
-        ):
+        describer = phase is _Phase.REMOVE and not frame.junk and _group(name) is _Group.DESCRIBER
+        if describer and not frame.gated:
             self._gate(parent, stack)
             return
+        # The look holds for this describer alone: the next waits for a fresh
+        # one, however long this one takes to go (a describer folder is
+        # emptied entry by entry; finding WALK-2 of the final review).
+        if describer:
+            frame.gated = False
         frame.next += 1
         confirm = functools.partial(self._require_in_place, parent, stack)
         child = self._visit(frame, confirm, name, phase, counts)
@@ -1692,14 +1887,15 @@ class _Walk(Generic[D]):
 
 def _open_target(
     backend: Backend[D], shown: str, parent_path: str, parent: D, name: str
-) -> tuple[Meta, Meta]:
+) -> tuple[Meta, Meta, str]:
     """Read the status of the parent and of the target, refusing a target that must not go.
 
     Refused: a target that is not a directory (a link to one included),
     one whose name an unsafe directory rule lists in any ASCII case, one
     inside such a directory (decided on where the parent that was opened
     lies: see :func:`_parent_location`), and one on another device than its
-    parent. Returns the status of the parent and of the target.
+    parent. Returns the status of the parent and of the target, and where
+    the parent lies.
     """
     try:
         parent_meta = backend.stat_dir(parent)
@@ -1732,7 +1928,7 @@ def _open_target(
     # fail (EBUSY) after its contents were gone, so it is refused up front.
     if _differ(parent_meta.device, root_meta.device):
         raise JunkCleanerIOError(errno.EBUSY, _MOUNTED, shown)
-    return parent_meta, root_meta
+    return parent_meta, root_meta, location
 
 
 def _open_root(
@@ -1822,17 +2018,21 @@ def _run(backend: Backend[D], path: PathArg, recursive: bool, remove: bool) -> R
         raise _opening_error(parent_path, error) from error
     # Held from the next instruction on (finding PC4).
     try:
-        parent_meta, root_meta = _open_target(backend, shown, parent_path, parent, name)
-        walk = _Walk(backend, shown, recursive, backend.effective_uid())
-        # Phase 1: the parent must let the directory itself be removed, and then
-        # the whole tree is checked.
+        parent_meta, root_meta, location = _open_target(backend, shown, parent_path, parent, name)
+        place = _Place(location, parent_meta.device, parent_meta.inode, parent_path)
+        walk = _Walk(backend, shown, recursive, place, backend.effective_uid())
+        # Phase 1: the target itself must be removable from its parent, and
+        # then the whole tree is checked. The flags come first: a parent marked
+        # immutable is reported as such, in the words of the Rust crate,
+        # rather than as the bare refusal of the access check that it causes
+        # (finding WALK-8 of the final review: EACCES here, EPERM there).
+        reason = _removal_blocker(parent_meta, root_meta, walk.euid)
+        if reason is not None:
+            raise _blocked(shown, reason)
         try:
             backend.check_writable(parent)
         except OSError as error:
             raise _io_error(parent_path, error) from error
-        reason = _removal_blocker(parent_meta, root_meta, walk.euid)
-        if reason is not None:
-            raise _blocked(shown, reason)
         _deletion_denied(backend, shown, parent, name)
         planned = _walk_root(walk, parent, parent_meta, name, _Phase.CHECK, root_meta)
         if not remove:

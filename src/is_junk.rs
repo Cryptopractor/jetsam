@@ -167,17 +167,19 @@ pub enum FileKind {
 }
 
 /// The kind of a Windows object, from what its metadata says of it: whether
-/// it is a symbolic link (the standard library and cap-std call a reparse
-/// point whose tag is a name surrogate, a junction included, a symbolic
-/// link), its attributes, and whether it is a directory or a file.
+/// it is a symbolic link (the standard library and the Windows backend call
+/// a reparse point whose tag is a name surrogate, a junction included, a
+/// symbolic link), its attributes, and whether it is a directory or a file.
 ///
 /// A link is a link before it is anything else; any other reparse point (a
 /// cloud placeholder, a deduplicated file) is a reparse point whatever else
 /// it claims to be, never entered and never junk; then a directory; then a
 /// file. The standard library calls everything that is neither a directory
-/// nor a link a file, so the last arm is reached only through cap-std, which
-/// tells a character device or a pipe apart through an open handle: nothing
-/// a tree on disk holds, and never junk.
+/// nor a link a file, so the last arm is reached only through the Windows
+/// backend, which tells a character device or a pipe apart through an open
+/// handle (`GetFileType`): nothing a tree on disk holds, and never junk. The
+/// Python package decides in the same order (finding TP11 of the final
+/// review of the Windows engines).
 ///
 /// Written once, for [`FileKind::of`] and for the Windows backend, and
 /// compiled wherever the tests run, so that every arm is tested on every
@@ -431,22 +433,44 @@ pub(crate) fn lstat_error(path: &Path, cause: io::Error) -> JetsamError {
     }
 }
 
-/// Rebuilds a name from bytes taken out of an encoded name.
+/// The name of the file that the companion called `name` accompanies under
+/// the companion rule `rule` (of the form `PREFIX*`), as a name the system
+/// can be asked about: what follows the prefix, unless that is empty, `.`
+/// or `..` (see [`companion_target`], which decides the same on the encoded
+/// bytes).
 ///
-/// On Unix the bytes are the name. Elsewhere only valid UTF-8 can be turned
-/// back into a name without unsafe code; anything else yields an empty name,
-/// which names no sibling, so a companion of it is kept (the safe outcome).
-pub(crate) fn name_from_bytes(bytes: &[u8]) -> OsString {
+/// The name is taken out of the companion's own name as the system stores
+/// it, never through text: on Unix its bytes, on Windows its UTF-16 units,
+/// which may hold an unpaired surrogate. The engine of Windows rebuilt it
+/// from its encoded bytes before, which only valid UTF-8 survives without
+/// unsafe code: a companion of a name with an unpaired surrogate (which
+/// NTFS allows) was looked for under the empty name, so a removal that its
+/// check had promised stopped part-way on a tree that did not change, and
+/// `classify` kept the companion where the Python package called it junk
+/// (findings WALK-1 and TP1 of the final review of the Windows engines).
+pub(crate) fn accompanied_name(rule: &Rule, name: &OsStr) -> Option<OsString> {
+    // The schema guarantees the form PREFIX* for companion patterns.
+    let prefix = &rule.key[..rule.key.len().saturating_sub(1)];
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let units: Vec<u16> = name.encode_wide().collect();
+        let prefix: Vec<u16> = prefix.encode_utf16().collect();
+        let target = units.strip_prefix(prefix.as_slice())?;
+        // ".", ".." and nothing at all name no file, in units as in bytes.
+        (!matches!(target, [] | [0x2E] | [0x2E, 0x2E])).then(|| OsString::from_wide(target))
+    }
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        OsStr::from_bytes(bytes).to_owned()
+        let target = name.as_bytes().strip_prefix(prefix.as_bytes())?;
+        (!matches!(target, b"" | b"." | b"..")).then(|| OsStr::from_bytes(target).to_owned())
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
-        std::str::from_utf8(bytes)
-            .map(OsString::from)
-            .unwrap_or_default()
+        // Elsewhere a name is text: only valid UTF-8 can be cut so.
+        let target = name.to_str()?.strip_prefix(prefix)?;
+        (!matches!(target, "" | "." | "..")).then(|| OsString::from(target))
     }
 }
 
@@ -520,11 +544,12 @@ fn resolve_companion_with(
 ) -> NameVerdict {
     let kept = NameVerdict::Companion(rule);
     // classify_bytes only returns Companion for a name with a valid target,
-    // so the target is always found; the default is never used but keeps
-    // the outcome safe if it ever were.
-    let name = path.file_name().unwrap_or_default().as_encoded_bytes();
-    let target = companion_target(rule, name).unwrap_or_default();
-    let own_name = name_from_bytes(target);
+    // which accompanied_name finds the same way, so the target is always
+    // found; the defaults are never used, but would name nothing found, and
+    // keep the outcome safe if they ever were.
+    let name = path.file_name().unwrap_or_default();
+    let own_name = accompanied_name(rule, name).unwrap_or_default();
+    let target = own_name.as_encoded_bytes();
     let own = path.with_file_name(&own_name);
     let disposable = match lstat(&own) {
         // Gone: the companion describes nothing any more.
@@ -825,11 +850,58 @@ mod tests {
         assert!(!is_junk_name("x.tmp"));
     }
 
-    /// Bytes of a name come back as the same name.
+    /// The name a companion accompanies is what follows its prefix, taken
+    /// out of the stored name itself: a name that is no valid text (an
+    /// unpaired surrogate on Windows, bytes that are not UTF-8 on Unix)
+    /// survives whole; nothing, `.` and `..` name nothing, and neither does
+    /// a name without the prefix. `companion_target` decides the same on the
+    /// encoded bytes.
     #[test]
-    fn names_round_trip_through_bytes() {
-        assert_eq!(name_from_bytes(b"photo.jpg"), OsString::from("photo.jpg"));
-        assert_eq!(name_from_bytes(b""), OsString::new());
+    fn accompanied_names_are_cut_from_the_stored_name() {
+        let rule = data::patterns()
+            .iter()
+            .find(|rule| rule.companion)
+            .expect("a companion rule");
+        assert_eq!(
+            accompanied_name(rule, OsStr::new("._photo.jpg")),
+            Some(OsString::from("photo.jpg"))
+        );
+        for nothing in ["._", "._.", "._..", "photo.jpg", "x._photo.jpg"] {
+            assert_eq!(
+                accompanied_name(rule, OsStr::new(nothing)),
+                None,
+                "{nothing:?}"
+            );
+            assert!(
+                companion_target(rule, nothing.as_bytes()).is_none(),
+                "{nothing:?}"
+            );
+        }
+        // A name that is no valid text, as each platform stores one.
+        #[cfg(windows)]
+        let (companion, accompanied) = {
+            use std::os::windows::ffi::OsStringExt;
+            (
+                OsString::from_wide(&[0x2E, 0x5F, 0xD800, 0x78]),
+                OsString::from_wide(&[0xD800, 0x78]),
+            )
+        };
+        #[cfg(unix)]
+        let (companion, accompanied) = {
+            use std::os::unix::ffi::OsStringExt;
+            (
+                OsString::from_vec(b"._\xFFx".to_vec()),
+                OsString::from_vec(b"\xFFx".to_vec()),
+            )
+        };
+        assert_eq!(
+            accompanied_name(rule, &companion),
+            Some(accompanied.clone())
+        );
+        assert_eq!(
+            companion_target(rule, companion.as_encoded_bytes()),
+            Some(accompanied.as_encoded_bytes())
+        );
     }
 
     /// A listing gives up on an entry it cannot read, skips one that has

@@ -98,7 +98,13 @@ windows-sys = { version = "0.61.2", features = [
     "Wdk_Storage_FileSystem",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    # CancelSynchronousIo, which bounds a wait on another program's
+    # opportunistic lock (and, for the tests, DeviceIoControl and
+    # GetOverlappedResult, which take and watch such a lock).
     "Win32_System_IO",
+    # FILE_SUPPORTS_POSIX_UNLINK_RENAME, checked at compile time against the
+    # value that windows_info.rs writes out.
+    "Win32_System_SystemServices",
 ] }
 
 # The data files are parsed and validated at build time only; the library
@@ -114,6 +120,14 @@ predicates = "3.1.4"
 serde = { version = "1.0.229", features = ["derive"] }
 tempfile = "3.27.0"
 toml = "1.2.3"
+
+# For the tests alone, on Windows: LoadLibraryW, with which a running test
+# program keeps a copy of a DLL loaded while the test of loaded images
+# (finding RW-3 of the final review) asks the removal about it. The same
+# version as the library's own, so no second copy of the bindings is built;
+# the feature is unified with the library's for the test builds only.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_LibraryLoader"] }
 
 [lints.rust]
 # Every item, public or private, is documented (see also the Clippy lint
