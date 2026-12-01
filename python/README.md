@@ -98,13 +98,24 @@ never junk.
   never follows a symbolic link, so a directory swapped for a link cannot
   redirect it, and a file system mounted in the tree is never entered.
 - On Windows it works through directory handles, through ctypes (no
-  dependency): every entry is opened by its single name relative to its
+  dependency): every entry is opened by its exact name relative to its
   folder's handle, never following a junction, a symbolic link or any other
-  reparse point, checked, and deleted through a handle to that very object
-  (with POSIX semantics where the file system has them), so a junk folder
-  swapped for a junction during the removal cannot send it outside the
-  tree. The path-based backend that Windows used before remains, for the
-  tests.
+  reparse point; every folder is listed through its own handle; and each
+  entry is examined and deleted through one handle that shares no deletion
+  (with POSIX semantics where the file system has them), so that no other
+  program can rename or delete it in between. A junk folder swapped for a
+  junction during the removal cannot send it outside the tree. On a network
+  share, where the server resolves names by path, every entry opened must be
+  the object its folder's listing identified, and a share whose listings
+  identify nothing is refused. A folder carrying named data streams, and an
+  entry another program holds open without sharing its deletion, are
+  refused before anything is removed. The path-based backend that Windows
+  used before remains, for the tests.
+- Before every deletion, every folder from the parent of the target down
+  must still be the folder under its name: a folder moved out of the tree
+  is never emptied where it went. Whether the target lies inside a folder
+  listed as unsafe (a volume's Trash) is decided on the path the system
+  reads back from the opened parent, never on the path as typed.
 - Without `recursive`, any ordinary subdirectory, even an empty one, blocks
   the removal; junk folders are removed whole either way.
 - A removal that is interrupted part-way (the tree changed, or the system

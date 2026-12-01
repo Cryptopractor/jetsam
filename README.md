@@ -391,11 +391,16 @@ backups), `.goutputstream-*` (an interrupted save of GLib), `._sync_*.db*`
    Anything else is refused: a file that is not junk, a folder listed as
    unsafe (`.Trashes`), a symbolic link or junction, a special file, a
    mount point (another device, or on Linux another mount of the same
-   device, a bind mount). The refusals that can be predicted are predicted
+   device, a bind mount), and on Windows a folder that carries named data
+   streams (`folder:notes`), which are not entries and may hold data that is
+   not junk. The refusals that can be predicted are predicted
    here too — a directory this process may not modify, the macOS immutable
    and append-only flags, a sticky directory owned by someone else, an access
    control list that denies deletion (macOS puts one on `~/Desktop`;
-   Windows ones are predicted too), a read-only file or folder on Windows — so that if anything
+   Windows ones are predicted too), a read-only file or folder on Windows,
+   a file or folder that another program holds open without sharing its
+   deletion (Windows; a console's current folder, for example: a holder
+   that lets go within about a tenth of a second is waited for) — so that if anything
    is refused, **nothing has been removed**, and the error names the first
    offending entry (entries are taken depth first, in bytewise order).
 2. **Remove.** The tree is walked again and every entry is checked again at
@@ -407,7 +412,10 @@ backups), `.goutputstream-*` (an interrupted save of GLib), `._sync_*.db*`
    left. Directories are removed with `rmdir`, which refuses a directory
    that is not empty. Junk that appears meanwhile (Finder writing a
    `.DS_Store` while the removal runs) is removed after a bounded relisting;
-   anything else stops the removal.
+   anything else stops the removal. Before every deletion, every relisting
+   and every removal of a folder, each folder from the parent of the target
+   down must still be the folder under its name: one moved out of the tree
+   is never emptied where it went, and the removal stops.
 
 The target itself is refused if it is a folder listed as unsafe in **any
 spelling** — case-insensitive volumes open `.Trashes` for `.trashes`, and
@@ -416,21 +424,35 @@ comparing its name without regard to case and its identity with the
 directory each unsafe rule names, or if it lies **inside** such a folder. A
 junk or describer folder named as the target is judged entry by entry, like
 any other: `.AppleDouble` describes the files beside it, which may still
-exist.
+exist. Whether the target lies inside an unsafe folder is decided where its
+opened parent really is, by the path the system reads back from the open
+folder (`GetFinalPathNameByHandleW` on Windows, `F_GETPATH` on macOS,
+`/proc/self/fd` on Linux), never by the path as typed, which a junction,
+an 8.3 short name or a path longer than 260 characters could mislead;
+where that path cannot be read, the removal is refused. On Windows the path
+given is read as Win32 reads it (trailing dots and spaces dropped from every
+name) unless it is verbatim (`\\?\`), when it is taken name for name.
 
 The invariant is that **nothing that is not junk is ever removed** — even if
 the tree changes during the removal. On Unix every operation is made
 relative to an open directory handle and never follows a symbolic link
 (`openat`, `fstatat`, `unlinkat` with `O_NOFOLLOW`, the technique the Rust
 standard library adopted after CVE-2022-21658). On Windows both libraries
-do the same through directory handles, the Rust crate through `cap-std` and
-the Python package through ctypes: every entry is opened relative to its
-folder's handle without following a reparse point, checked, and deleted
-through a handle to that very object. So replacing a directory with a link or a junction
-in mid-removal cannot redirect the removal outside the tree. Each directory
-opened is also compared with the status read before opening it, so one
-replaced in between is refused. What no program can close on a live file
-system is the instant between the last look at an entry and its removal.
+do the same through directory handles, the Rust crate through one audited
+module of system calls and the Python package through ctypes: every entry
+is opened by its exact name relative to its folder's handle without
+following a reparse point, every folder is listed through its own handle,
+and each entry is examined and deleted through one handle that shares no
+deletion, so that no other program can rename or delete it in between. So
+replacing a directory with a link or a junction in mid-removal cannot
+redirect the removal outside the tree. On a network share the server
+resolves names by path, so there every entry opened must be the very object
+its folder's listing identified (by its file ID), and a share whose
+listings identify nothing is refused. Each directory opened is also
+compared with the status read before opening it, so one replaced in between
+is refused. What no program can close on a live file system is the instant
+between the last look at an entry and its removal; on Windows that instant
+ends when the deletion opens the entry, which from then on cannot move.
 
 A tree that does not change is removed all or nothing. What no program can
 promise on a live file system is all-or-nothing in the face of *changes*:
@@ -468,6 +490,24 @@ proof that deleting a match loses user data or damages a system.
 - **New names:** 225 candidates, 180 after merging duplicates, of which 176
   were added (82 extensions, 15 file names, 61 directory names and 18
   patterns); a candidate is safe only where every verifier agreed it was.
+- **The Windows engines.** Both were rebuilt after the swarm had run, to
+  close its finding about junctions, so they had a review of their own: four
+  hostile reviewers, each engine seen as an attacker sees it and as its
+  system calls behave, every finding put to a skeptic who reproduced it on a
+  Windows 11 guest. 18 findings, all confirmed, all fixed: among them a
+  folder whose name ends in a dot, which the Rust engine listed as its
+  sibling (it now lists through the folder's handle), a folder moved out of
+  the tree and then emptied where it went (both walks now check every
+  folder's place), a renamed file deleted wherever it went (deletion now
+  goes through one handle that nobody may move), the recycle-bin refusal
+  decided on a second reading of the path, sharing violations that the
+  check saw and ignored, and the named streams of folders. The reviewer of
+  the Python engine's races was stopped by the safety filter of the model
+  that ran it; a narrower parity check took its place and found two more
+  defects, both fixed in both engines: a path longer than 260 characters
+  that escaped the recycle-bin refusal, and the junction swap succeeding
+  over a network share. The Rust engine now calls the Windows system itself,
+  in one audited module, the only place where the crate allows unsafe code.
 
 ## The Script Authoring Standards
 
@@ -533,7 +573,9 @@ jetsam/
 │   │   ├── walk.rs           the two-phase algorithm, written once
 │   │   ├── backend.rs        the Backend trait and the prediction of refusals
 │   │   ├── fd.rs             Unix backend: directory handles (rustix)
-│   │   ├── windows.rs        Windows backend: directory handles (cap-std)
+│   │   ├── windows.rs        Windows backend: directory handles
+│   │   ├── windows/system.rs the system calls, the only unsafe code (audited)
+│   │   ├── windows_info.rs   Windows decisions, pure and tested everywhere
 │   │   ├── portable.rs       path backend: the tests, and other platforms
 │   │   └── tests.rs          fault-injection tests against every backend
 │   ├── cli.rs                shared support of the two programs (hidden)
@@ -630,7 +672,7 @@ decisions taken in review (`decisions.toml`) and the head of the file
 |----------|------------|----------------|
 | macOS    | tested (Apple silicon): every test, every gate | tested (Apple silicon): every test, 100% coverage |
 | Linux    | tested by the pipeline (Ubuntu): every test | tested by the pipeline on Python 3.11 to 3.14 |
-| Windows  | tested on Windows 11 (ARM64, NTFS, Defender on): every test, the C2 attack included, and by the pipeline (x86-64); handle-based backend (`cap-std`) | tested on Windows 11 (ARM64, Python 3.13): every test, the C2 attack included, and by the pipeline; handle-based backend (ctypes) |
+| Windows  | tested on Windows 11 (ARM64, NTFS, Defender on): every test, the junction attack locally and over SMB (`\\localhost\C$`), the link tests as SYSTEM; by the pipeline (x86-64) with complete coverage; handle-based backend (`windows-sys`, one audited module) | tested on Windows 11 (ARM64, Python 3.13): every test with 100% coverage, the junction attack locally and over SMB, the link tests as SYSTEM; by the pipeline on Python 3.11 to 3.14; handle-based backend (ctypes) |
 
 The pipeline runs every Rust test on Linux, macOS and Windows with Rust 1.89
 and the current stable Rust, and every Python test on the three systems
@@ -679,9 +721,19 @@ IDs of Linux, both Windows backends) is measured where it runs. In Python,
 a line that only some platforms run says so with a marker,
 `# pragma: <platform> only` or `# pragma: not <platform>`, which the
 coverage plugin `python/tests/coverage_platforms.py` turns into exclusions
-on the other platforms. The crate forbids `unsafe` code: its Windows
-backend calls the system through `cap-std`; the Python package's calls it
-through ctypes.
+on the other platforms.
+
+The crate denies `unsafe` code everywhere but in one Windows module,
+`src/remove_empty/windows/system.rs`, where each unsafe block makes one
+system call and carries a `SAFETY` argument that proves its preconditions
+(Clippy's `undocumented_unsafe_blocks` and `multiple_unsafe_ops_per_block`
+reject any other); every decision on what those calls return is taken in
+`windows_info.rs`, in pure functions tested on every platform. Since a
+crate-wide `forbid` admits no exception, the limit to one module is enforced
+by a test, `tests/unsafe_policy.rs`, which fails if any other source of the
+package holds unsafe code or an attribute allowing it, or if the manifest
+loosens the lints. The Python package calls the Windows system through
+ctypes.
 
 The digit grouping of the programs comes from a table derived from CLDR 48
 through ICU; `.agent/scripts/cldr-grouping` holds the programs that derive
@@ -721,8 +773,9 @@ The changes of the hostile review of 30th November 2026:
 
 - Data schema 3: the required `describer` key; `.DS_Store`, `.AppleDouble`
   and `@eaDir` are describers. New API: `NameVerdict::Describer`,
-  `Rule::describer`, `NonJunkReason::Accompanies` and
-  `NonJunkReason::InsideUnsafe`.
+  `Rule::describer`, `NonJunkReason::Accompanies`,
+  `NonJunkReason::InsideUnsafe` and `NonJunkReason::NamedStreams` (in
+  Python `NonJunkReason.NAMED_STREAMS`; conformance word `named-streams`).
 - An unsafe pattern or extension now outranks a safe pattern.
 - `tmp`, `download`, `glh` and `lai` are no longer safe; `imgcache.*` gave
   way to exact names; 176 names were added, and guards for Vim, Kate,
@@ -731,10 +784,19 @@ The changes of the hostile review of 30th November 2026:
   after a fresh listing; unsafe targets refused in any spelling and from
   inside; late mounts, bind mounts and replaced directories refused; macOS
   access control lists and Windows read-only folders predicted.
-- Windows: a backend that works through directory handles (`cap-std`), so a
-  junction swapped in cannot redirect a removal; the Python package
-  likewise, through ctypes (POSIX deletion semantics, listing through the
-  handle).
+- Windows: both libraries work through directory handles, so a junction
+  swapped in cannot redirect a removal: the Rust crate through one audited
+  module of system calls, the Python package through ctypes. Folders are
+  listed through their handles; each entry is examined and deleted through
+  one handle that shares no deletion, with POSIX semantics where the file
+  system has them; over network shares every entry opened must be the one
+  its listing identified. Folders carrying named streams, and entries held
+  open without shared deletion, are refused beforehand.
+- Removal, after the review of the Windows engines: every folder's place
+  checked before each deletion, relisting and removal; the recycle-bin
+  refusal decided on the path read back from the opened parent, and refused
+  when it cannot be read; on Windows the path given read as Win32 reads it.
+- `tests/unsafe_policy.rs` enforces that unsafe code lives in one module.
 - Command-line programs: no panic on a closed pipe; digit grouping after
   CLDR 48; ASCII separators outside UTF-8 locales; a complete `--help`.
 - Python: every finding of the review for the package (exceptions that
@@ -788,18 +850,32 @@ at its own acceptance criteria. Each departure, and why:
 - **Races.** The invariant (nothing but junk is removed) holds under
   concurrent changes, up to the instant between the last look at an entry
   and its removal, which no program can close; all-or-nothing does not
-  hold under concurrent changes (see above).
+  hold under concurrent changes (see above). On Unix, a folder moved out of
+  the tree in that instant can still have the one entry being unlinked
+  deleted where it went; on Windows the deleting handle pins the entry.
 - **Predictions are best effort.** The Linux immutable attribute
   (`chattr +i`) is invisible to `stat`, so a removal meeting it stops with
   `Incomplete` rather than being refused up front; so does any other
   refusal that cannot be seen beforehand.
-- **Windows deletion in the Rust crate is classic, not POSIX.** A file that
-  another program (an antivirus, the indexer) holds open lingers, marked for
-  deletion, and the removal stops with `Incomplete`; the Python package
-  deletes with POSIX semantics where the file system has them. Names that
-  Windows reserves for devices (`aux.temp`, `CON`) cannot be opened by the
-  Rust crate, so a tree holding one is refused; the Python package opens
-  them exactly. Over SMB, the server resolves the relative names by path.
+- **Network shares.** The server resolves every name by path, so each name
+  a listing gave must open the object of the file ID that listing reported;
+  a share whose listings give no file IDs (the Parallels share
+  `\\Mac\Home`, for example) is refused. Mount points cannot be detected
+  on a share whose objects all report the volume serial number 0, as the
+  Parallels share's do.
+- **Streams and extended attributes.** On Windows a folder carrying named
+  data streams is refused. On macOS and Linux the extended attributes of a
+  folder are not examined, and go with a folder that is removed (Finder
+  sets them on ordinary folders, so refusing them would refuse almost
+  every folder a Mac has opened). A junk file's streams and attributes go
+  with it.
+- **Programs that hold files open.** On Windows a removal never waits on
+  another program's opportunistic lock: a holder that does not share
+  deletion and does not let go within about a tenth of a second refuses
+  the removal (predicted, so nothing is removed).
+- **Interrupts.** A Ctrl+C leaves no handle open in the Python package on
+  Windows; on POSIX, an interrupt delivered exactly as `os.open` returns
+  loses that one descriptor, which Python offers no way to recover.
 - **Names only.** File contents are never examined, by design; an unusual
   file that happens to carry a safe name (`notes.temp`) is treated as junk,
   and everything inside a junk folder is treated as junk. Checking the
