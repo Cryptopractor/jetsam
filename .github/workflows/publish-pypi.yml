@@ -1,0 +1,151 @@
+# ***************************************************************************
+# jetsam — detect junk and temporary files by name, and remove directory trees
+# that contain nothing else
+#
+# Publishing of the Python package, junk-cleaner, to PyPI: on a version tag,
+# the source distribution and the wheel are built, checked, tested as built,
+# and published through PyPI's trusted publishing (no token is stored).
+#
+# Authors: Chris Morrison
+#
+# Copyright (C) 2026 Xanagobe Development Operations
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see https://www.gnu.org/licenses/.
+# ***************************************************************************
+#
+# How a release reaches PyPI. A signed tag vX.Y.Z on a commit of main starts
+# this workflow; the Rust crate of the same commit is published to crates.io
+# by hand. The build job makes both distributions, checks their metadata,
+# makes sure their version is the tag's, and runs the whole test suite
+# against the wheel as installed, so that what is uploaded is what was
+# tested. The publish job then uploads them through trusted publishing: PyPI
+# trusts this repository, this workflow file and the environment "pypi"
+# (configured once on pypi.org as a publisher of junk-cleaner), and GitHub
+# proves the job's identity with a short-lived token, so no secret is kept.
+# The environment can require the owner's approval before each upload.
+#
+# Started by hand (Actions tab, "Run workflow"), the workflow rehearses a
+# release: it builds, checks and tests, and publishes nothing.
+#
+# Every action is pinned to a full commit hash, with its version in a comment
+# beside it; Dependabot (.github/dependabot.yml) moves both together.
+
+name: Publish to PyPI
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# Nothing but reading by default; the publish job alone asks for the token.
+permissions:
+  contents: read
+
+# Two releases are never published at once, and one in progress is never
+# cancelled half-way.
+concurrency:
+  group: publish-pypi-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  build:
+    name: Build, check and test the distributions
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The whole history, to confirm below that a tag lies on main.
+          fetch-depth: 0
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      # A tag publishes only if it names a version (vX.Y.Z) and its commit is
+      # already on main: a tag pushed by mistake, or on a side branch, stops
+      # here, before anything is built.
+      - name: The tag names a version on main
+        if: github.ref_type == 'tag'
+        run: |
+          set -eu
+          case "${GITHUB_REF_NAME}" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::${GITHUB_REF_NAME} does not name a version (vX.Y.Z)"; exit 1 ;;
+          esac
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
+            echo "::error::${GITHUB_REF_NAME} is not on main"
+            exit 1
+          fi
+      - name: Install the build tools
+        run: python -m pip install --upgrade pip build twine
+      - name: Build the source distribution and the wheel
+        run: python -m build python --outdir dist
+      - name: Check the distributions' metadata
+        run: python -m twine check --strict dist/*
+      # The package's version (junk_cleaner.__version__) must be the tag's,
+      # so that PyPI and crates.io carry the same release under one number.
+      - name: The version is the tag's
+        if: github.ref_type == 'tag'
+        run: |
+          set -eu
+          version="${GITHUB_REF_NAME#v}"
+          ls "dist/junk_cleaner-${version}.tar.gz" "dist/junk_cleaner-${version}-py3-none-any.whl"
+      # The tests of the source distribution run against the wheel as it will
+      # be installed: only tests/ is collected, so junk_cleaner (and its data
+      # files) are imported from the installed wheel, not from the sources.
+      - name: Test the wheel as installed
+        run: |
+          set -eu
+          python -m venv "${RUNNER_TEMP}/venv"
+          . "${RUNNER_TEMP}/venv/bin/activate"
+          python -m pip install --upgrade pip
+          python -m pip install dist/*.whl "pytest>=8"
+          mkdir "${RUNNER_TEMP}/sdist"
+          tar -xzf dist/*.tar.gz -C "${RUNNER_TEMP}/sdist" --strip-components=1
+          cd "${RUNNER_TEMP}/sdist"
+          python -c "import junk_cleaner; assert 'site-packages' in junk_cleaner.__file__, junk_cleaner.__file__"
+          python -m pytest -p no:cacheprovider tests
+      - name: Keep the distributions for the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: distributions
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish to PyPI
+    # Only a version tag publishes; a run started by hand stops after the
+    # build job, as a rehearsal.
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/junk-cleaner/
+    permissions:
+      # The short-lived token of trusted publishing, and nothing else.
+      id-token: write
+    steps:
+      - name: Fetch the distributions that were tested
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: distributions
+          path: dist/
+      - name: Publish through trusted publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
