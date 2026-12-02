@@ -462,8 +462,31 @@ pub(crate) fn resolve_target(path: &Path) -> Result<std::result::Result<Target, 
     // A path that leads to something other than a directory is refused by
     // open_target, which examines the target itself.
     fs::metadata(path).map_err(|cause| lstat_error(path, cause))?;
-    let canonical = fs::canonicalize(path).map_err(|cause| lstat_error(path, cause))?;
+    let canonical = fs::canonicalize(path).map_err(|cause| {
+        lstat_error(path, canonical_error(cause, cfg!(target_vendor = "apple")))
+    })?;
     Ok(split(&canonical).ok_or(canonical))
+}
+
+/// The words of a path that could not be made canonical because it is
+/// longer than macOS can report (the same words as the Python package's).
+pub(crate) const TOO_LONG: &str = "its path is longer than macOS can report (MAXPATHLEN: 1,024 bytes, the terminating NUL included)";
+
+/// `ERANGE` of `<errno.h>` ("Result too large"), the same on macOS and Linux.
+const ERANGE: i32 = 34;
+
+/// The error of a path that could not be made canonical (`cause`): on macOS
+/// (`apple`), where the C library's `realpath` answers `ERANGE` ("Result too
+/// large") for a path reached from a current folder that lies deeper than
+/// `MAXPATHLEN` (1,024 bytes), an error in words of its own ([`TOO_LONG`],
+/// of the kind of `ENAMETOOLONG`), as the Python package reports it; any
+/// other, and anything elsewhere, as it came.
+fn canonical_error(cause: io::Error, apple: bool) -> io::Error {
+    if apple && cause.raw_os_error() == Some(ERANGE) {
+        io::Error::new(io::ErrorKind::InvalidFilename, TOO_LONG)
+    } else {
+        cause
+    }
 }
 
 /// Whether the path whose encoded bytes are `path` goes through its last
@@ -1917,6 +1940,23 @@ mod tests {
     //! algorithm itself is tested in `super::super::tests`.
 
     use super::*;
+
+    /// A path that cannot be made canonical because it lies deeper than
+    /// macOS can report is refused in words of its own on macOS, and only
+    /// there; any other failure is as it came.
+    #[test]
+    fn paths_too_long_for_macos_are_said_so() {
+        let too_large = || io::Error::from_raw_os_error(ERANGE);
+        let said = canonical_error(too_large(), true);
+        assert_eq!(said.kind(), io::ErrorKind::InvalidFilename);
+        assert_eq!(said.to_string(), TOO_LONG);
+        assert_eq!(
+            canonical_error(too_large(), false).raw_os_error(),
+            Some(ERANGE)
+        );
+        let denied = canonical_error(io::Error::from(io::ErrorKind::PermissionDenied), true);
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+    }
 
     /// A path ending in a normal name splits into its parent and name; the
     /// path given is split as it is outside Windows, and as Windows reads it

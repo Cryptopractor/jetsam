@@ -1552,7 +1552,7 @@ def unguarded_jumps(module: Any) -> list[str]:
     return found
 
 
-@pytest.mark.parametrize("module", ["_remove_empty", "_clean_dir", "_backend"])
+@pytest.mark.parametrize("module", ["_remove_empty", "_clean_dir", "_backend", "_windows"])
 def test_no_loop_leaves_its_guard_on_an_interrupt(module: str) -> None:
     """No backward jump in a ``try`` or ``with`` of the modules that hold directories is unguarded.
 
@@ -1561,9 +1561,10 @@ def test_no_loop_leaves_its_guard_on_an_interrupt(module: str) -> None:
     CPython delivers there leaves the function without running its
     ``finally`` clause (measured under real signals: the clean-up of the
     cleaning's walk was skipped, and the folders it held stayed open). The
-    walks therefore take their turns in functions of their own, and the
-    mount ID is read without a loop inside its ``with``; this holds them to
-    it on whichever interpreter runs the tests.
+    walks therefore take their turns in functions of their own, the mount ID
+    is read without a loop inside its ``with``, and the waiter of the
+    Windows engine cancels and settles a call in turns of their own too;
+    this holds them to it on whichever interpreter runs the tests.
     """
     assert unguarded_jumps(importlib.import_module(f"junk_cleaner.{module}")) == []
 

@@ -2191,7 +2191,7 @@ def test_handles_are_closed_on_every_path(model: Model) -> None:
 #: The folder of the package, whose Python functions an interrupt can enter.
 PACKAGE = os.path.dirname(os.path.abspath(_windows.__file__))
 #: The modules of the package that open, hold or close handles.
-HANDLING = frozenset({"_remove_empty.py", "_windows.py", "_backend.py"})
+HANDLING = frozenset({"_remove_empty.py", "_clean_dir.py", "_windows.py", "_backend.py"})
 #: The files of the modules of the standard library whose Python code a thread
 #: runs when it waits through their locks (``threading``: ``Event``,
 #: ``Condition``, ``Thread.start``; ``queue``: its Python queues): finding
@@ -2365,6 +2365,71 @@ def test_no_interrupt_leaves_a_handle_open() -> None:
                 ),
             )
             handed_back(fresh, before)
+
+
+def cleaned(model: Model, path: str, *, remove: bool) -> Callable[[], object]:
+    """The recursive cleaning (or its check) of ``path``, by the Windows engine over ``model``."""
+    return functools.partial(
+        _clean,
+        WindowsBackend(model, limits=SWEEP),
+        path,
+        recursive=True,
+        unsafe=False,
+        remove=remove,
+    )
+
+
+def test_no_interrupt_leaves_a_handle_open_in_a_cleaning() -> None:
+    """An interrupt at any instant of a cleaning leaves no handle open, and none closed twice.
+
+    As the removal is swept (see
+    :func:`test_no_interrupt_leaves_a_handle_open`): the cleaning of the
+    tree of every kind of entry, the oplocked file among them, is run once to
+    count the instants at which CPython could deliver an interrupt (in the
+    cleaning's own code too), then once for each instant, with the interrupt
+    raised there, under a watchdog; after each, the model holds no handle
+    but those it held before (a handle handed to the waiter's thread once
+    its call is over).
+    """
+    model = Model()
+    path = swept(model)
+    counter = Interrupter(None, model_instants)
+    watched(counter, cleaned(model, path, remove=True))
+    top = (model.root.children or {})["t"]
+    assert "z.temp" not in (top.children or {}), "the counting run cleaned the tree"
+    assert counter.seen > 500
+    for at in range(1, counter.seen + 1):
+        fresh = Model()
+        path = swept(fresh)
+        before = dict(fresh.handles)
+        with no_leaks(fresh):
+            watched(Interrupter(at, model_instants), cleaned(fresh, path, remove=True))
+            handed_back(fresh, before)
+
+
+def test_no_interrupt_makes_a_dry_cleaning_change_anything() -> None:
+    """An interrupt at any instant of a cleaning's check leaves the tree as it was, and no handle.
+
+    As the removal's dry run is swept (see
+    :func:`test_no_interrupt_makes_a_dry_run_change_anything`): after each
+    interrupted check the tree holds every entry, none marked for deletion,
+    no handle is left open, and no disposition was asked for.
+    """
+    model = Model()
+    path = swept(model)
+    counter = Interrupter(None, model_instants)
+    watched(counter, cleaned(model, path, remove=False))
+    assert counter.seen > 100
+    for at in range(1, counter.seen + 1):
+        fresh = Model()
+        path = swept(fresh)
+        nodes = every_node(fresh.root)
+        asked = recording(fresh)
+        with no_leaks(fresh):
+            watched(Interrupter(at, model_instants), cleaned(fresh, path, remove=False))
+        assert every_node(fresh.root) == nodes, f"an entry went at instant {at}"
+        assert not any(node.pending for node in nodes), f"an entry was marked at instant {at}"
+        assert "set_information" not in asked, f"a disposition at instant {at}"
 
 
 def handed_back(model: Model, before: dict[int, Node]) -> None:

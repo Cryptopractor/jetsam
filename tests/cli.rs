@@ -1213,6 +1213,40 @@ fn clean_dir_carries_on_past_a_file_held_open() {
     assert!(root.join("b.temp").exists() && !root.join("c.temp").exists());
 }
 
+/// On macOS, `.` given from a current folder that lies deeper than macOS can
+/// report (`MAXPATHLEN`, 1,024 bytes) is refused in words of its own, as the
+/// Python package refuses it, and never as the C library's "Result too
+/// large"; nothing is removed. The chain of folders is made, and entered,
+/// a short name at a time, since no system call takes a path that long.
+#[cfg(target_os = "macos")]
+#[test]
+fn paths_longer_than_macos_reports_are_refused_in_their_own_words() {
+    let (_guard, root) = fresh();
+    let name = "d".repeat(200);
+    let levels = 1_024 / (name.len() + 1) + 1;
+    let deepen = format!("for level in $(seq {levels}); do mkdir {name}; cd {name}; done");
+    for program in ["clean-dir", "remove-empty-dir"] {
+        let output = process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "set -e; cd \"$1\"; rm -rf {name}; {deepen}; : > a.temp; exec \"$2\" ."
+            ))
+            .arg("sh")
+            .arg(&root)
+            .arg(assert_cmd::cargo::cargo_bin(program))
+            .env("LC_ALL", "en_GB.UTF-8")
+            .output()
+            .expect("run");
+        assert_eq!(output.status.code(), Some(2), "{}", errors_of(&output));
+        assert_eq!(
+            errors_of(&output),
+            format!(
+                "{program}: error: I/O error on '.': its path is longer than macOS can report (MAXPATHLEN: 1,024 bytes, the terminating NUL included)\n"
+            )
+        );
+    }
+}
+
 /// --unsafe makes clean-dir remove overridable files, and nothing that any
 /// other unsafe rule matches.
 #[test]
