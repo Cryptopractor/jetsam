@@ -107,7 +107,7 @@ from junk_cleaner._backend import (
     RefusalError,
 )
 from junk_cleaner._clean_dir import _clean
-from junk_cleaner._remove_empty import MAX_RELISTS, PathBackend, _resolve, _run
+from junk_cleaner._remove_empty import MAX_RELISTS, PathBackend, _pending_here, _resolve, _run
 from junk_cleaner._windows import (
     Handle,
     WindowsBackend,
@@ -6561,3 +6561,22 @@ def test_the_list_of_reboot_operations_is_queried_from_the_registry(
         assert opened == [
             (winreg.HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\Session Manager")
         ]
+
+
+@windows_only
+def test_the_public_judgements_read_the_list_of_the_system(tmp_path: Path) -> None:
+    """``classify`` and ``is_junk_file`` read the system's own list, which names no new file.
+
+    A reading alone: nothing is written to the registry (the value is absent
+    on most systems, and only an administrator may write it; the tests that
+    need a list inject one). The list is read without error, as a list or
+    as one that cannot be read, and a junk file made now is not on it, so it
+    is junk, and its verdict is junk.
+    """
+    pending, age_by = _pending_here()
+    assert age_by in {"modified", "newest"}
+    file = tmp_path / "a.temp"
+    file.write_bytes(b"")
+    assert not _is_junk._held_for_restart(pending, file)
+    assert _is_junk.classify(file).verdict is _is_junk.Verdict.JUNK
+    assert _is_junk.is_junk_file(file)

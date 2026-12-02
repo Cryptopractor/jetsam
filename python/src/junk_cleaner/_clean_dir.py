@@ -343,14 +343,15 @@ class _Cleaning(Generic[D]):
         judge = self._judge
         encoded = os.fsencode(name)
         age = judge.age_from(meta.modified, meta.newest)
-        # Inside a junk folder every file is junk; elsewhere the judgement
-        # decides, companions and describers by what lies beside them.
         # A file that Windows' list of operations pending at the next restart
         # names is never junk, whatever its name or age (the owner's decision
-        # 15): kept, which is no failure.
-        if not (
+        # 15, as amended): kept, which is no failure, before its name is
+        # judged (as classify). Inside a junk folder every other file is
+        # junk; elsewhere the judgement decides, companions and describers by
+        # what lies beside them.
+        if self.walk._held_for_restart(frame, name, meta) or not (
             frame.junk or self._judged_junk(frame, name, meta, relative, age)
-        ) or self.walk._held_for_restart(frame, name, meta):
+        ):
             return None
         shown = self.walk._shown(relative)
         if not self.remove:

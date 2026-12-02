@@ -106,7 +106,12 @@ a file (a backup, an indexer, a virus scanner) changes. A time in the future
 makes a file young, and so does a file of which no time is known: the
 judgement fails closed. On Windows a file on the system's list of
 operations pending at the next restart (``PendingFileRenameOperations``,
-see :mod:`junk_cleaner._pending`) is never junk, whatever its name or age; where that
+see :mod:`junk_cleaner._pending`) is never junk, whatever its name or age:
+judged on disk, its verdict is :attr:`Verdict.PENDING_REBOOT` (the owner's
+decision 15, as amended), which a name alone, knowing nothing of the list,
+never has; one of which it cannot be told whether the list names it
+(neither its identity nor its final path can be had) is taken to be named
+(it fails closed). Where that
 list cannot be read, every age of that call is reckoned from the **newest**
 of the modification time, the status-change time (POSIX ``ctime``; on
 Windows the creation time that ``st_ctime`` holds up to Python 3.14) and
@@ -145,7 +150,9 @@ a describer too (``.AppleDouble``, ``@eaDir``).
 
 On disk, only a **regular file** is ever junk; symbolic links are never
 followed. :func:`classify` settles a companion by looking beside it for the
-file it accompanies, and a describer by listing its folder.
+file it accompanies, and a describer by listing its folder, each with the
+list of reboot operations: a companion of a listed file is kept, as is a
+describer beside one.
 """
 
 from __future__ import annotations
@@ -173,15 +180,19 @@ from ._data import (
     patterns,
 )
 from ._matching import extension, glob_matches, glob_matches_ignoring_ascii_case
-from ._pending import AgeBy
-from .exceptions import JunkCleanerIOError, NotAFileError, PathNotFoundError
+from ._pending import _NO_PENDING, AgeBy, _Pending
+from .exceptions import JunkCleanerIOError, NonJunkReason, NotAFileError, PathNotFoundError
 
 #: A path as the os module accepts it.
 PathArg: TypeAlias = str | bytes | os.PathLike[str] | os.PathLike[bytes]
 
 
 class Verdict(enum.StrEnum):
-    """The verdict on a name, in the vocabulary of the conformance tests."""
+    """The verdict on a name, or on a file on disk, in the vocabulary of the conformance tests.
+
+    :attr:`PENDING_REBOOT` was added in 0.4.0: a test of the verdicts needs a
+    case for those that a later release may add.
+    """
 
     JUNK = "junk"
     """The name matches a rule marked safe."""
@@ -205,16 +216,32 @@ class Verdict(enum.StrEnum):
     """
     UNLISTED = "unlisted"
     """The name matches no rule."""
+    PENDING_REBOOT = "pending-reboot"
+    """The file is named in the system's list of files to rename or delete at the next restart.
+
+    Windows' ``PendingFileRenameOperations``, where installers stage the
+    files that they could not replace while they were in use: it is kept
+    whatever its name or its age, and is never junk (the owner's decision 15
+    of 2nd December 2026, as amended). Only the judgement of a file on disk
+    gives it (:func:`classify`, :func:`is_junk_file`, a removal and a
+    cleaning), never a name alone, which cannot know the list; only on
+    Windows, the one system that has it. Where it cannot be told whether a
+    file is listed (neither its identity nor its final path can be had), it
+    is taken to be. As the Rust crate's ``NameVerdict::PendingReboot``.
+    """
 
 
 @dataclass(frozen=True, slots=True)
 class NameVerdict:
-    """The verdict on a name, with the rule that decided it."""
+    """The verdict on a name, or on a file on disk, with the rule that decided it."""
 
     verdict: Verdict
-    """Junk, unsafe, companion, describer or unlisted."""
+    """Junk, unsafe, companion, describer, unlisted, or pending a restart (a file on disk alone)."""
     rule: Rule | None
-    """The deciding rule; None when the name is unlisted."""
+    """The deciding rule; None when the name is unlisted, and for a file pending a restart.
+
+    No rule decides that a file is pending a restart: the list of the system does.
+    """
 
     @property
     def is_junk(self) -> bool:
@@ -224,6 +251,28 @@ class NameVerdict:
 
 #: The verdict on a name that matches no rule.
 _UNLISTED: Final = NameVerdict(Verdict.UNLISTED, None)
+#: The verdict on a file that the list of reboot operations names (or of which it
+#: cannot be told whether it does).
+_PENDING_REBOOT: Final = NameVerdict(Verdict.PENDING_REBOOT, None)
+
+#: The reason for which a file of each verdict that refuses a removal refuses it.
+_REFUSALS: Final = {
+    Verdict.UNSAFE: NonJunkReason.UNSAFE,
+    Verdict.UNLISTED: NonJunkReason.UNLISTED,
+    Verdict.PENDING_REBOOT: NonJunkReason.PENDING_REBOOT,
+}
+
+
+def _refusal(verdict: NameVerdict) -> NonJunkReason | None:
+    """Why a file of ``verdict`` refuses a removal, if it does.
+
+    A junk file, a companion and a describer do not (whatever they describe
+    is in the tree, and must pass the removal's check itself); an unsafe
+    one does, with the verdict's rule, which the error names; an unlisted
+    one does, and one pending a restart. The one mapping of verdicts to
+    reasons, as the Rust crate's ``NameVerdict::refusal``.
+    """
+    return _REFUSALS.get(verdict.verdict)
 
 
 class FileKind(enum.StrEnum):
@@ -894,6 +943,12 @@ def classify_name(name: str | bytes) -> NameVerdict:
     a name does not have, can make it junk beside a file that stays
     (:attr:`~junk_cleaner.Rule.fork_check`).
 
+    A name alone cannot know the list of the files that Windows renames or
+    deletes at its next restart: only the judgement of a file on disk
+    (:func:`classify`) can, so the verdict here is never
+    :attr:`Verdict.PENDING_REBOOT`, and a name that is junk here is not junk
+    on disk where the list names the file.
+
     >>> classify_name("report.TEMP").is_junk
     True
     >>> classify_name("report.tmp").verdict
@@ -956,6 +1011,11 @@ def is_junk_name(name: str | bytes, *, unsafe: bool = False) -> bool:
     that is not overridable also matches is not, and an exact file name
     decides alone.
 
+    A name alone cannot know the list of the files that Windows renames or
+    deletes at its next restart: only the judgement of a file on disk
+    (:func:`is_junk_file`) can, and a file that the list names is never junk,
+    whatever its name.
+
     >>> is_junk_name("report.TEMP")
     True
     >>> is_junk_name("report.bak"), is_junk_name("report.bak", unsafe=True)
@@ -1002,12 +1062,15 @@ class _Neighbour:
     """
 
 
-def _listing(folder: bytes) -> list[_Neighbour] | None:
+def _listing(folder: bytes, pending: _Pending = _NO_PENDING) -> list[_Neighbour] | None:
     """The entries of ``folder`` with their kinds and times, read without following links.
 
     The names are the stored names (bytes). None if the folder, or any
     entry still in it, cannot be read: callers then keep whatever they were
-    settling, which is the safe outcome.
+    settling, which is the safe outcome. Each regular file on the list of
+    reboot operations ``pending`` is marked kept (see :attr:`_Neighbour.kept`):
+    a describer stays beside it. As the Rust crate's ``listing_held`` and
+    ``collect_listing``.
     """
     try:
         names = os.listdir(_os_path(folder))
@@ -1021,8 +1084,12 @@ def _listing(folder: bytes) -> list[_Neighbour] | None:
             continue  # Gone since the folder was read: it no longer counts.
         except OSError:
             return None
+        kind = _kind_of(status)
+        kept = kind is FileKind.REGULAR_FILE and _held_for_restart(
+            pending, os.path.join(folder, name)
+        )
         entries.append(
-            _Neighbour(name, _kind_of(status), _newest_of_status(status), status.st_mtime_ns)
+            _Neighbour(name, kind, _newest_of_status(status), status.st_mtime_ns, kept=kept)
         )
     return entries
 
@@ -1084,12 +1151,14 @@ def _describer_released(
     return True
 
 
-def _resolve_companion(path: bytes, rule: Rule, judge: _Judge) -> NameVerdict:
+def _resolve_companion(path: bytes, rule: Rule, judge: _Judge, pending: _Pending) -> NameVerdict:
     """Settle a companion by looking beside it for the file it accompanies, as ``judge`` judges.
 
     The companion is junk if that file is gone, or is a junk regular file
     (its own companion or describer settled in turn; an overridable one with
-    the unsafe option), a junk directory or a describer directory, stored
+    the unsafe option; not on the list of reboot operations ``pending``,
+    which keeps a file and so its companion), a junk directory or a
+    describer directory, stored
     under exactly the name the companion implies. Anything else that is
     there keeps the companion, which would otherwise lose that thing's
     metadata, unless the judgement reads the companion (off macOS, the
@@ -1111,8 +1180,8 @@ def _resolve_companion(path: bytes, rule: Rule, judge: _Judge) -> NameVerdict:
         return kept  # Present but unreadable: nothing can be known; keep it.
     kind = _kind_of(status)
     if kind is FileKind.REGULAR_FILE:
-        # Judged as a file on disk, its own age included.
-        disposable = _is_junk(own, judge)
+        # Judged as a file on disk, its own age and the list included.
+        disposable = _is_junk(own, judge, pending)
     else:
         # The metadata of a junk or describer folder is no more worth keeping
         # than the folder; anything else (a link, a pipe) keeps it.
@@ -1130,18 +1199,19 @@ def _resolve_companion(path: bytes, rule: Rule, judge: _Judge) -> NameVerdict:
     return kept
 
 
-def _resolve_describer(path: bytes, rule: Rule, judge: _Judge) -> NameVerdict:
+def _resolve_describer(path: bytes, rule: Rule, judge: _Judge, pending: _Pending) -> NameVerdict:
     """Settle a describer by listing its folder, as ``judge`` judges.
 
     The describer is junk if every other entry is another describer, a junk
-    regular file (an overridable one with the unsafe option), a junk
+    regular file (an overridable one with the unsafe option; none that the
+    list of reboot operations ``pending`` names, which stays), a junk
     directory, or a companion that accompanies this describer, nothing, or
     something itself disposable. Anything else keeps the describer, whose
     metadata (Finder comments, resource forks, extended attributes) may
     exist nowhere else.
     """
     kept = NameVerdict(Verdict.DESCRIBER, rule)
-    entries = _listing(_folder_of(path))
+    entries = _listing(_folder_of(path), pending)
     if entries is None:
         return kept
     # Junk and describer folders count as disposable here, as a removal,
@@ -1185,22 +1255,46 @@ def classify(path: PathArg) -> NameVerdict:
     reading it shows, with certainty, that it holds no resource fork with
     content (an orphaned one is junk everywhere, without being read).
 
+    The list of the files that Windows renames or deletes at its next
+    restart (``PendingFileRenameOperations``) is read once, and consulted
+    for every verdict (the owner's decision 15 of 2nd December 2026, as
+    amended): a file that it names is :attr:`Verdict.PENDING_REBOOT`,
+    whatever its name or age, and so is one of which it cannot be told
+    whether the list names it (it fails closed); a companion of such a file,
+    and a describer beside one, are kept. Where the list cannot be read,
+    ages are reckoned from the newest of the modification, change and
+    creation times.
+
     Raises:
         PathNotFoundError: Nothing exists at ``path``.
         NotAFileError: ``path`` names something other than a regular file.
         JunkCleanerIOError: The file system cannot be asked, for example for
             lack of permission.
     """
-    # Imported here: the removal imports this module. The list of reboot
-    # operations decides how ages are reckoned; whether the file is on it,
-    # is_junk_file asks.
+    return _classify_here(path)
+
+
+def _classify_here(path: PathArg, *, unsafe: bool = False) -> NameVerdict:
+    """Classify the file at ``path`` as :func:`classify` does, with the unsafe option ``unsafe``.
+
+    With the list of reboot operations of this system, read once (see
+    :mod:`junk_cleaner._pending`): a file on it is
+    :attr:`Verdict.PENDING_REBOOT`, and a list that cannot be read makes
+    ages be reckoned from the newest of a file's times. What
+    :func:`classify` and :func:`is_junk_file` answer; as the Rust crate's
+    ``classify_here``.
+
+    Raises:
+        As :func:`classify`.
+    """
+    # Imported here: the removal imports this module.
     from ._remove_empty import _pending_here  # noqa: PLC0415
 
-    _pending, age_by = _pending_here()
-    return _classify(path, _Judge.here().reckoning(age_by))
+    pending, age_by = _pending_here()
+    return _classify(path, _Judge.here(unsafe=unsafe).reckoning(age_by), pending)
 
 
-def _classify(path: PathArg, judge: _Judge) -> NameVerdict:
+def _classify(path: PathArg, judge: _Judge, pending: _Pending = _NO_PENDING) -> NameVerdict:
     """Classify the file at ``path`` as :func:`classify` does, as ``judge`` judges.
 
     A name that the unsafe option makes junk is junk (see
@@ -1208,7 +1302,12 @@ def _classify(path: PathArg, judge: _Judge) -> NameVerdict:
     ``._NAME`` off macOS is read before it is kept, and companions and
     describers are settled by the same judge,
     so that an overridable file beside a describer counts as junk there too.
-    What :func:`is_junk_file` answers; as the Rust crate's ``classify_with``.
+    A regular file on the list of reboot operations ``pending`` (none by
+    default) is :attr:`Verdict.PENDING_REBOOT`, whatever verdict its name
+    and age would give, and so is one of which it cannot be told (see
+    :meth:`~junk_cleaner._pending._Pending.holds`); a companion of such a
+    file, and a describer beside one, are kept. As the Rust crate's
+    ``classify_listed`` (``classify_with`` without a list).
 
     Raises:
         As :func:`classify`.
@@ -1226,6 +1325,9 @@ def _classify(path: PathArg, judge: _Judge) -> NameVerdict:
     kind = _kind_of(status)
     if kind is not FileKind.REGULAR_FILE:
         raise NotAFileError(_shown(path), kind)
+    # The list first: a file that it names is kept whatever its name gives.
+    if _held_for_restart(pending, raw):
+        return _PENDING_REBOOT
     name = _judged_name(raw)
     if name is None:
         return _UNLISTED
@@ -1235,18 +1337,45 @@ def _classify(path: PathArg, judge: _Judge) -> NameVerdict:
     age = judge.age_from(status.st_mtime_ns, _newest_of_status(status))
     verdict = _classify_aged(name, judge, age)
     if verdict.verdict is Verdict.COMPANION and verdict.rule is not None:
-        return _resolve_companion(judged, verdict.rule, judge)
+        return _resolve_companion(judged, verdict.rule, judge, pending)
     if verdict.verdict is Verdict.DESCRIBER and verdict.rule is not None:
-        return _resolve_describer(judged, verdict.rule, judge)
+        return _resolve_describer(judged, verdict.rule, judge, pending)
     return verdict
 
 
-def _is_junk(path: PathArg, judge: _Judge) -> bool:
-    """Whether the file at ``path`` is junk as ``judge`` judges; any failure answers False."""
+def _is_junk(path: PathArg, judge: _Judge, pending: _Pending = _NO_PENDING) -> bool:
+    """Whether the file at ``path`` is junk as ``judge`` judges, with the list ``pending``.
+
+    Any failure answers False.
+    """
     try:
-        return _classify(path, judge).is_junk
+        return _classify(path, judge, pending).is_junk
     except (PathNotFoundError, NotAFileError, JunkCleanerIOError):
         return False
+
+
+def _held_for_restart(pending: _Pending, path: PathArg) -> bool:
+    """Whether the file at ``path`` is on the list of reboot operations ``pending``.
+
+    By its identity (through the backend of the platform), or by its final
+    path (its canonical path, as the Rust crate's ``fs::canonicalize`` gives
+    it); taken to be where neither can be had (it fails closed). Never
+    where the list is empty, and nothing is then read. As the Rust crate's
+    ``held_for_restart`` of ``is_junk``.
+    """
+    if not pending:
+        return False
+    # Imported here: the removal imports this module.
+    from ._remove_empty import _identity_at  # noqa: PLC0415
+
+    def final_path() -> str | None:
+        """The canonical path of the file, if it can be had."""
+        try:
+            return os.path.realpath(_os_path(os.fsdecode(os.fspath(path))), strict=True)
+        except (OSError, ValueError):
+            return None
+
+    return pending.holds(_identity_at(path), final_path)
 
 
 def is_junk_file(path: PathArg, *, unsafe: bool = False) -> bool:
@@ -1272,17 +1401,16 @@ def is_junk_file(path: PathArg, *, unsafe: bool = False) -> bool:
     The file's age is the time since its last modification. On Windows a
     file that the system's list of operations pending at the next restart
     names (``PendingFileRenameOperations``) is never junk, whatever its name
-    or age; where that list cannot be read, ages are reckoned from the
-    newest of the modification, change and creation times (the owner's
-    decision 15 of 2nd December 2026). :func:`classify` reports the verdict
-    of the rules, without that list.
+    or age, and neither is its companion; where that list cannot be read,
+    ages are reckoned from the newest of the modification, change and
+    creation times (the owner's decision 15 of 2nd December 2026, as
+    amended). :func:`classify` gives such a file the verdict
+    :attr:`Verdict.PENDING_REBOOT`: this is whether that verdict is junk.
 
     The name is judged as given; on a case-insensitive volume, give it as
     the volume stores it (from a directory listing, for example).
     """
-    # Imported here: the removal imports this module.
-    from ._remove_empty import _held_for_restart, _pending_here  # noqa: PLC0415
-
-    pending, age_by = _pending_here()
-    judge = _Judge.here(unsafe=unsafe).reckoning(age_by)
-    return _is_junk(path, judge) and not _held_for_restart(pending, path)
+    try:
+        return _classify_here(path, unsafe=unsafe).is_junk
+    except (PathNotFoundError, NotAFileError, JunkCleanerIOError):
+        return False

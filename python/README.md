@@ -70,8 +70,8 @@ else:
 | Function | Answers |
 |----------|---------|
 | `is_junk_file(path, *, unsafe=False)` | Is it an existing regular file with a junk name? Any failure answers `False`. |
-| `classify(path)` | The same, with the verdict and the rule (which says whether it is overridable), raising for paths that do not exist or are not regular files. |
-| `classify_name(name)`, `is_junk_name(name, *, unsafe=False)` | Decide a file name alone, without touching the file system (so a `.tmp`, whose age a name does not give, is unsafe). |
+| `classify(path)` | The same, with the verdict and the rule (which says whether it is overridable), raising for paths that do not exist or are not regular files. On Windows a file on the system's list of files to rename or delete at the next restart is `Verdict.PENDING_REBOOT`, whatever its name or age, with no rule. |
+| `classify_name(name)`, `is_junk_name(name, *, unsafe=False)` | Decide a file name alone, without touching the file system (so a `.tmp`, whose age a name does not give, is unsafe; and the list of reboot operations, which a name cannot know, is not consulted). |
 | `classify_directory_name(name)` | Decide a folder name alone, exactly as a removal and a cleaning judge every folder. |
 | `remove_empty_dir(path, recursive=False, *, unsafe=False)` | Remove a directory, or a tree, that holds nothing but junk. |
 | `check_removable(path, recursive=False, *, unsafe=False)` | What `remove_empty_dir` would remove; changes nothing at all (it opens, reads and closes). |
@@ -128,9 +128,14 @@ else:
   time it was last read does not count. On Windows a file on the system's
   list of files to rename or delete at the next restart
   (`PendingFileRenameOperations`, where installers stage the libraries
-  they replace) is never junk; where that list cannot be read, ages are
-  reckoned from the newest of the modification, change and creation
-  times instead.
+  they replace) is never junk: every judgement of a file on disk consults
+  the list for every verdict, so `classify` answers
+  `Verdict.PENDING_REBOOT`, a removal refuses the file with
+  `NonJunkReason.PENDING_REBOOT` whatever its name, and a cleaning keeps
+  it, its companion and the describer of its folder; where it cannot be
+  told whether a file is listed, it is taken to be. Where that list cannot
+  be read, ages are reckoned from the newest of the modification, change
+  and creation times instead.
 - **The platform rule**: `.DS_Store` and `._NAME` keep their protection on
   macOS (`sys.platform == "darwin"`). On every other platform, where only a
   Mac would read them, a `.DS_Store` is plain junk, and a `._NAME` beside a
@@ -308,8 +313,9 @@ for Python, `jetsam = "0.3"` for Rust.
 The `unsafe` option, `.tmp` files judged by their age, the platform rule
 for the metadata of macOS (with the reading of a `._NAME` off macOS),
 `clean_dir` and `check_clean` with `CleanOutcome` and
-`IncompleteCleanError`, the reason `NonJunkReason.PENDING_REBOOT`, and the
-new fields of `Rule`. The README of the jetsam repository lists them in
+`IncompleteCleanError`, the verdict `Verdict.PENDING_REBOOT` and the
+reason `NonJunkReason.PENDING_REBOOT` (a file on Windows' list of files to
+rename or delete at the next restart), and the new fields of `Rule`. The README of the jetsam repository lists them in
 full.
 
 ## Exceptions

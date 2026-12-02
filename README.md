@@ -200,7 +200,11 @@ with 1 if it is not, and reports an error and exits with 2 if `PATH` does
 not exist, is not a regular file (a directory, a symbolic link, a device…)
 or cannot be examined. `--explain` adds the rule that decided, its category,
 what the verdict means (safe to delete, not safe to delete, safe to delete
-only with `--unsafe`, or kept until a condition is met) and why. The
+only with `--unsafe`, or kept until a condition is met) and why; on
+Windows, for a file on the system's list of files to rename or delete at
+the next restart, which no rule decides, it says "kept until the next
+restart: it is named in the system's list of files to rename or delete at
+the next restart". The
 examples were made on a Mac; the last two answer otherwise on every other
 platform (see [The platform rule](#the-platform-rule)).
 
@@ -353,8 +357,8 @@ status, 101.
 | Rust (`jetsam`)                                              | Python (`junk_cleaner`)                                     | Purpose |
 |--------------------------------------------------------------|-------------------------------------------------------------|---------|
 | `is_junk_file(path, &options) -> bool`                       | `is_junk_file(path, *, unsafe=False) -> bool`               | The brief's question; any failure answers `false`. |
-| `classify(path) -> Result<NameVerdict>`                      | `classify(path) -> NameVerdict`                             | The same, telling "not found", "not a regular file" and I/O errors apart, with the deciding rule (which says whether it is overridable); companions and describers settled by looking beside them, `.tmp` by its age. It takes no option: it reports the verdict of the rules. |
-| `classify_name(name)`, `is_junk_name(name, &options)`        | `classify_name(name)`, `is_junk_name(name, *, unsafe=False)` | Decide a file name alone, without touching the file system (so without an age: a `.tmp` is unsafe to them). |
+| `classify(path) -> Result<NameVerdict>`                      | `classify(path) -> NameVerdict`                             | The same, telling "not found", "not a regular file" and I/O errors apart, with the deciding rule (which says whether it is overridable); companions and describers settled by looking beside them, `.tmp` by its age. On Windows a file on the system's list of files to rename or delete at the next restart is `PendingReboot` (Python `Verdict.PENDING_REBOOT`), whatever its name or age. It takes no option: it reports the verdict of the rules and of that list. |
+| `classify_name(name)`, `is_junk_name(name, &options)`        | `classify_name(name)`, `is_junk_name(name, *, unsafe=False)` | Decide a file name alone, without touching the file system (so without an age: a `.tmp` is unsafe to them; and without the list of reboot operations, which a name cannot know). |
 | `classify_directory_name(name)`                              | `classify_directory_name(name)`                             | Decide a folder name alone (junk, describer, unsafe or unlisted), exactly as a removal and a cleaning judge every folder. |
 | `remove_empty_dir(path, &options) -> Result<RemoveOutcome>`  | `remove_empty_dir(path, recursive=False, *, unsafe=False) -> RemoveOutcome` | Remove a tree of junk. |
 | `check_removable(path, &options)`                            | `check_removable(path, recursive=False, *, unsafe=False)`   | What `remove_empty_dir` would remove; changes nothing at all (it opens, reads and closes). |
@@ -369,11 +373,19 @@ the path given joined with its place in the tree; Python: `removed`, a tuple
 of strings), in the order met, with `files_removed` and a display such as
 `3 files`.
 
-A verdict is `Junk`, `Unsafe`, `Companion`, `Describer` or `Unlisted` (Rust:
-the `NameVerdict` enum, each with its rule; Python: `NameVerdict.verdict`
-and `NameVerdict.rule`). `Companion` and `Describer` from a name alone mean
-"it depends on what lies beside it"; from `classify`, which has looked,
-they mean that something they describe is still there.
+A verdict is one of these (Rust: the `NameVerdict` enum, each with its
+rule where one decided, and `#[non_exhaustive]` since 0.4.0, so a `match`
+on it needs an arm for the verdicts a later release may add; Python:
+`NameVerdict.verdict`, a `Verdict`, and `NameVerdict.rule`):
+
+| Rust              | Python                   | Conformance word | Given by                         | Means |
+|-------------------|--------------------------|------------------|----------------------------------|-------|
+| `Junk(rule)`      | `Verdict.JUNK`           | `junk`           | a name, or a file on disk        | Safe to delete. |
+| `Unsafe(rule)`    | `Verdict.UNSAFE`         | `unsafe`         | a name, or a file on disk        | A known name, but what carries it is not junk (with the unsafe option, a rule that is not overridable). |
+| `Companion(rule)` | `Verdict.COMPANION`      | `companion`      | a name, or a file on disk        | From a name alone, "it depends on what it accompanies"; from `classify`, which has looked, the file it accompanies is still there and is not junk. |
+| `Describer(rule)` | `Verdict.DESCRIBER`      | `describer`      | a name, or a file on disk        | From a name alone, "it depends on what lies beside it"; from `classify`, something it describes is still there. |
+| `Unlisted`        | `Verdict.UNLISTED`       | `unlisted`       | a name, or a file on disk        | No rule matches the name. |
+| `PendingReboot`   | `Verdict.PENDING_REBOOT` | `pending-reboot` | a file on disk alone, on Windows | It is named in the system's list of files to rename or delete at the next restart: kept, whatever its name or age, and it has no rule. Also given where it cannot be told whether the file is listed (it fails closed). |
 
 Errors: Rust's `JetsamError` has the variants `NotFound`, `NotADirectory`,
 `NotAFile`, `ContainsNonJunk { path, reason }`, `Io { path, source }`,
@@ -558,13 +570,18 @@ changes over time). Where it cannot be read (other than being absent,
 which is an empty list), every age of that call is reckoned instead from
 the **newest** of the file's modification, change and creation times,
 which a staged library's fresh change and creation times keep young: the
-judgement fails closed. A removal refuses such a file
-(`PendingReboot`), a cleaning keeps it, and with it its companion and the
-describer of its folder, `is_junk_file` answers `false`,
-and `classify`, which reports the verdict of the rules, does not look at
-the list. Every function that looks at a file on disk judges its age;
-`is_junk_name` and `classify_name`, which see a name alone, cannot, so to
-them a `.tmp` is unsafe. A removal or a cleaning reads the age again at the
+judgement fails closed. Every function that judges a file on disk
+consults the list for every verdict it gives, before the name is judged:
+`classify` answers `PendingReboot` (Python `Verdict.PENDING_REBOOT`),
+`is_junk_file` answers `false`, a removal refuses such a file for that
+reason (`NonJunkReason::PendingReboot`) whatever its name, and a cleaning
+keeps it; the companion of such a file, and the describer of its folder,
+are kept by all of them. Where it cannot be told whether a file is listed
+(neither its identity nor its final path can be had), it is taken to be
+listed: the judgement fails closed. Every function that looks at a file on
+disk judges its age; `is_junk_name` and `classify_name`, which see a name
+alone, cannot, so to them a `.tmp` is unsafe, and they cannot know the
+list either. A removal or a cleaning reads the age again at the
 moment it deletes the file, through the handle or descriptor it deletes
 through, and a file that has changed since is young again, and stays.
 
@@ -1517,9 +1534,15 @@ section above says.
   On Windows a file on the list of reboot operations
   (`PendingFileRenameOperations`) is never junk, and where that list
   cannot be read, ages fall back to the newest of the modification, change
-  and creation times (`NonJunkReason::PendingReboot`, Python
-  `NonJunkReason.PENDING_REBOOT`, conformance word `pending-reboot`, for a
-  removal that meets such a file). Schema 5's `junk-after-hours` and
+  and creation times. Every judgement of a file on disk consults that list
+  for every verdict: `classify` gives a listed file the new verdict
+  `NameVerdict::PendingReboot` (Python `Verdict.PENDING_REBOOT`), which is
+  never junk and has no rule, and `is-junk-file --explain` says "kept until
+  the next restart" and why; a removal refuses it with
+  `NonJunkReason::PendingReboot` (Python `NonJunkReason.PENDING_REBOOT`),
+  whatever its name; a cleaning keeps it, its companion and the describer
+  of its folder (conformance word `pending-reboot` for both). Where it
+  cannot be told whether a file is listed, it is taken to be. Schema 5's `junk-after-hours` and
   `overridable-after-hours` (on `tmp` alone); `Rule::junk_after_hours` and
   `Rule::overridable_after_hours`.
 - **The platform rule**: off macOS, `.DS_Store` is plain junk and a
@@ -1542,8 +1565,13 @@ section above says.
   `clean_dir`, `check_clean`, `CleanOutcome`,
   `JetsamError::IncompleteClean`; the new fields of `Rule`; `Platform`,
   `ForkCheck`. `is_junk_name` and `is_junk_file` take `&Options`.
+  **`NameVerdict` gains `PendingReboot` and becomes `#[non_exhaustive]`**:
+  a `match` on it outside the crate needs a wildcard arm (a second break
+  for Rust callers who match every verdict, made once, so that a verdict
+  added later breaks none); `NonJunkReason::PendingReboot`.
 - **Python API**: `clean_dir`, `check_clean`, `CleanOutcome`,
-  `IncompleteCleanError` (which pickles, as every exception does), the
+  `IncompleteCleanError` (which pickles, as every exception does),
+  `Verdict.PENDING_REBOOT` and `NonJunkReason.PENDING_REBOOT`, the
   keyword argument `unsafe` on `is_junk_name`, `is_junk_file`,
   `remove_empty_dir` and `check_removable`, and `recursive` on the new
   functions; the new fields of `Rule`; `Platform` and `ForkCheck`.
@@ -1551,9 +1579,10 @@ section above says.
   that its check could not foresee (decision 5); describers keep the rule
   of 0.3.1, judged whole (decision 6).
 - The conformance file (schema 5) gains the keys `platform`, `unsafe`,
-  `age-hours` and `contents` (bytes in hexadecimal), and `[[clean]]` cases:
-  101 file names, 26 folder names, 34 files, 53 removals and 29
-  cleanings. The Rust runner moves into the crate, so that every case runs
+  `age-hours`, `contents` (bytes in hexadecimal) and `listed` (the entries
+  that an injected list of reboot operations names, on every platform),
+  and `[[clean]]` cases: 101 file names, 26 folder names, 38 files, 55
+  removals and 31 cleanings. The Rust runner moves into the crate, so that every case runs
   under both platforms on every platform. The extension assembler (2.2.0)
   takes `overridable` and the keys of age from the notes, and `sync-data`
   (2.2.0) reports the overridable rules.

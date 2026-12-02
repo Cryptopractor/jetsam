@@ -3649,6 +3649,33 @@ def test_files_on_the_reboot_list_refuse_a_removal(backend: Any, tmp_path: Path)
     assert counts(_run(backend, root, False, remove=True, reboot=[])) == (2, 2)
 
 
+def test_listed_files_are_refused_as_listed_whatever_their_names(
+    backend: Any, tmp_path: Path
+) -> None:
+    """A listed file is refused for the list, whatever its name: unsafe or unlisted.
+
+    The list is consulted before the name, as the verdict of
+    :func:`~junk_cleaner.classify` is, so that a listed file is refused for
+    that reason, in both phases, with the unsafe option too, which would
+    make ``report.bak`` junk; a cleaning keeps it, and removes the rest.
+    """
+    for index, name in enumerate(["report.bak", "notes.txt"]):
+        root = tree(tmp_path / f"t{index}", ["a.temp", name])
+        listed = [str(root / name)]
+        for remove in (False, True):
+            for unsafe in (False, True):
+                with pytest.raises(ContainsNonJunkError) as refused:
+                    _run(backend, root, False, remove=remove, unsafe=unsafe, reboot=listed)
+                assert (refused.value.path, refused.value.reason, refused.value.rule) == (
+                    os.path.join(root, name),
+                    NonJunkReason.PENDING_REBOOT,
+                    None,
+                )
+        cleaned = _clean(backend, root, recursive=True, unsafe=True, remove=True, reboot=listed)
+        assert [os.path.basename(path) for path in cleaned.removed] == ["a.temp"]
+        assert os.listdir(root) == [name]
+
+
 def test_tmp_ages_fall_back_where_the_reboot_list_is_unreadable(
     backend: Any, tmp_path: Path
 ) -> None:
