@@ -199,7 +199,12 @@
 //! `._NAME` read off macOS), its modification time and the newest of its
 //! times must be the same; anything else keeps the file, and the removal
 //! stops with [`MOVED`] or `CHANGED` (finding U1 of the hostile review of
-//! 0.4.0: a rename race deleted a young `.tmp` in 29 of 200 trials). What
+//! 0.4.0: a rename race deleted a young `.tmp` in 29 of 200 trials). Such a
+//! file of which no identity is known, at its judgement or at that look (the
+//! path-based backend reads none off Unix), cannot be shown to be the file
+//! judged, and is kept too, with `UNIDENTIFIED`: it fails closed. A file
+//! judged by its name alone is still deleted without an identity, which
+//! changes nothing of its judgement. What
 //! remains is the interval between that look (`fstatat`) and the unlink
 //! (`unlinkat`), two consecutive system calls on the same folder's
 //! descriptor: Unix has no call that unlinks a name only if it still names
@@ -248,7 +253,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::RemoveOutcome;
 use super::backend::{
-    Backend, CHANGED, DENIED, Identity, MOVED, MOVED_CLEANING, Meta, differ, refusal,
+    Backend, CHANGED, DENIED, Identity, MOVED, MOVED_CLEANING, Meta, UNIDENTIFIED, differ, refusal,
     removal_blocker, same,
 };
 use crate::data::Platform;
@@ -735,12 +740,17 @@ impl<B: Backend> Walk<'_, B> {
     /// see the module docs): what holds the name must be a regular file of
     /// the same identity, and, where its judgement rested on its times
     /// (`bound`: its age, or its content), with the same modification time
-    /// and the same newest time. `Ok(true)` if so; `Ok(false)` if nothing
-    /// holds the name any more (it is gone, and nothing is deleted); an
-    /// error to report, the file kept, otherwise ([`MOVED`] for another
-    /// object, `CHANGED` for a time that changed, or the failure to look).
-    /// Asked only where the backend does not pin its folders, whose
-    /// deletions it binds to the object itself.
+    /// and the same newest time, and an identity known both then and now
+    /// (one unknown cannot show that the file is the one judged, so the
+    /// file is kept: it fails closed). `Ok(true)` if so; `Ok(false)` if
+    /// nothing holds the name any more (it is gone, and nothing is deleted);
+    /// an error to report, the file kept, otherwise ([`MOVED`] for another
+    /// object, `CHANGED` for a time that changed, `UNIDENTIFIED` for an
+    /// identity unknown, or the failure to look). A file judged by its name
+    /// alone needs no identity, and is deleted without one, as before: what
+    /// holds its name is judged by that name too. Asked only where the
+    /// backend does not pin its folders, whose deletions it binds to the
+    /// object itself.
     pub(super) fn unchanged(
         &self,
         frame: &Frame<B::Dir>,
@@ -756,8 +766,16 @@ impl<B: Backend> Walk<'_, B> {
         if now.kind != FileKind::RegularFile || now.identity().differs(meta.identity()) {
             return Err(io::Error::other(MOVED));
         }
-        if bound && (now.modified != meta.modified || now.newest != meta.newest) {
-            return Err(io::Error::other(CHANGED));
+        if bound {
+            // A time that differs says what happened, so it is told first.
+            if now.modified != meta.modified || now.newest != meta.newest {
+                return Err(io::Error::other(CHANGED));
+            }
+            // Without an identity, then or now, nothing shows that the file
+            // is the one judged: it stays.
+            if !(meta.identity().known() && now.identity().known()) {
+                return Err(io::Error::other(UNIDENTIFIED));
+            }
         }
         Ok(true)
     }

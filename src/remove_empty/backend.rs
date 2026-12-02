@@ -75,6 +75,17 @@ pub(crate) const CHANGED: &str = "it was changed while it was being removed, and
 pub(crate) const UNTIMED: &str =
     "its times are not known, so it cannot be shown unchanged since it was judged, and it stays";
 
+/// The words of a file judged by its age or its contents of which no
+/// identity (device and inode) is known, at its judgement or at the look
+/// that the walk takes at it immediately before its unlink: it cannot be
+/// shown to be the file that was judged, and stays (it fails closed, as
+/// `UNTIMED` does for its times). A file judged by its name alone is
+/// deleted without one, as before. The Python package reports the same
+/// words. Only a backend that neither pins its folders nor reads
+/// identities can see it: the path-based backend, off Unix.
+pub(crate) const UNIDENTIFIED: &str =
+    "its identity is not known, so it cannot be shown to be the file that was judged, and it stays";
+
 // --- The reasons of the refusals --------------------------------------------------
 //
 // Each is the whole reason that a refusal gives, in the same words as the
@@ -290,6 +301,13 @@ impl Identity {
     /// differ.
     pub(crate) fn differs(self, other: Self) -> bool {
         differ(self.device, other.device) || differ(self.inode, other.inode)
+    }
+
+    /// Whether the whole identity is known: the device and the identity on
+    /// it, without which an object cannot be shown to be another one's
+    /// equal.
+    pub(crate) const fn known(self) -> bool {
+        self.device.is_some() && self.inode.is_some()
     }
 }
 

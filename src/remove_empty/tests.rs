@@ -50,7 +50,8 @@ use crate::pending::Pending;
 
 use super::RemoveOutcome;
 use super::backend::{
-    Backend, Excerpt, IN_USE, Identity, MOVED, MOVED_CLEANING, Meta, refused as refused_as,
+    Backend, Excerpt, IN_USE, Identity, MOVED, MOVED_CLEANING, Meta, UNIDENTIFIED,
+    refused as refused_as,
 };
 #[cfg(unix)]
 use super::fd::FdBackend;
@@ -387,6 +388,35 @@ fn tree(spec: &[&str]) -> (tempfile::TempDir, PathBuf) {
     (guard, root)
 }
 
+/// Whether `backend` deletes a file judged by its age or by its content (a
+/// `.tmp`, or a companion off macOS, whose deletion is bound to the file
+/// as it was judged): one that pins its folders binds the deletion itself,
+/// and any other needs the file's identity, at its judgement and at the
+/// look before its unlink (`Walk::unchanged`). The path-based backend reads
+/// none off Unix (the plain `PortableBackend` on Windows), and keeps every
+/// such file, refused with [`UNIDENTIFIED`]: it fails closed.
+fn deletes_bound<B: Backend>(backend: &B) -> bool {
+    let probe = tempfile::tempdir().expect("a temporary directory");
+    backend.pins_folders()
+        || backend
+            .stat_path(probe.path())
+            .is_ok_and(|meta| meta.identity().known())
+}
+
+/// Whether `error` is a refusal, or a set of refusals, of files kept with
+/// [`UNIDENTIFIED`] (see [`deletes_bound`]), a removal that stopped part-way
+/// on one included.
+fn unidentified(error: &JetsamError) -> bool {
+    match error {
+        JetsamError::Io { source, .. } => source.to_string() == UNIDENTIFIED,
+        JetsamError::Incomplete { source, .. } => unidentified(source),
+        JetsamError::IncompleteClean { failures, .. } => {
+            !failures.is_empty() && failures.iter().all(unidentified)
+        }
+        _ => false,
+    }
+}
+
 /// The judgement on macOS, where `.DS_Store` and `._NAME` are protected
 /// (the judgement that the scenarios of 0.3.x were written for, run so on
 /// every platform), with `options`, now.
@@ -596,15 +626,19 @@ both_backends!(
 /// ordinary junk, taken with the ordinary entries); a describer folder is
 /// protected everywhere; whatever is not junk refuses the tree on both. On
 /// macOS the describer waits for a fresh look at its folder (one listing
-/// more than elsewhere), and elsewhere it does not.
+/// more than elsewhere), and elsewhere it does not. Off macOS the deletion
+/// of a companion is bound to it, so a backend that cannot bind one keeps
+/// it (see [`deletes_bound`]).
 fn platforms<B: Backend + Copy>(backend: B) {
     for judge in [mac(Options::new()), elsewhere(Options::new())] {
         let (_guard, root) = tree(&[".DS_Store", "._a.temp", "a.temp", "._gone"]);
-        assert_eq!(
-            counts(walk::run(&backend, &root, judge, true).expect("removed")),
-            (1, 4),
-            "{judge:?}"
-        );
+        let removed = walk::run(&backend, &root, judge, true);
+        if judge.host.is_none() && !deletes_bound(&backend) {
+            assert!(removed.as_ref().is_err_and(unidentified), "{removed:?}");
+            assert!(root.join("._gone").exists() || root.join("._a.temp").exists());
+        } else {
+            assert_eq!(counts(removed.expect("removed")), (1, 4), "{judge:?}");
+        }
         let (_guard, root) = tree(&[".DS_Store", "keep.txt"]);
         assert!(matches!(
             walk::run(&backend, &root, judge, true),
@@ -647,7 +681,8 @@ both_backends!(
 /// same extension refuses it at any age; a .tmp whose status, read just
 /// before its deletion, is young again (staged here through the metadata
 /// hook) stops the removal; the removal deletes an aged file through
-/// `unlink_aged` and any other through `unlink_at`.
+/// `unlink_aged` and any other through `unlink_at` (a backend that cannot
+/// bind a deletion keeps the aged files: see [`deletes_bound`]).
 fn ages<B: Backend + Copy>(backend: B) {
     let plain = Options::new();
     let allowing = plain.allow_unsafe(true);
@@ -685,6 +720,11 @@ fn ages<B: Backend + Copy>(backend: B) {
             },
             true,
         );
+        if !deletes_bound(&backend) {
+            assert!(removed.as_ref().is_err_and(unidentified), "{removed:?}");
+            assert!(root.join("setup.tmp").exists());
+            continue;
+        }
         assert_eq!(counts(removed.expect("removed")), (2, 3), "{judge:?}");
         assert!(!root.exists());
     }
@@ -5249,7 +5289,9 @@ mod windows {
     /// for its data breaks and which that program never lets go of, holds
     /// neither the reading nor the cleaning beyond the limits: the reading
     /// fails (or the deletion that follows it is refused), the companion is
-    /// kept, and the cleaning reports it, all within [`BOUND`].
+    /// kept, and the cleaning reports it, all within [`BOUND`]. The
+    /// cleaning judges once the companion's quiet period has passed
+    /// ([`settled`]), so that the reading is reached.
     #[test]
     fn oplocks_never_stall_the_reading_of_a_companion() {
         use oplocks::{HANDLE, READ, WRITE};
@@ -5277,7 +5319,7 @@ mod windows {
             let cleaned = crate::remove_empty::clean::run(
                 &WindowsBackend,
                 &folder,
-                elsewhere(Options::new()),
+                settled(Options::new()),
                 true,
                 &mut |_| {},
             );
@@ -6059,7 +6101,8 @@ mod cleaning {
 
     /// The unsafe option: overridable files go with it alone; a name that a
     /// rule that is not overridable also matches never; folders never; a
-    /// .tmp by its age, with and without the option.
+    /// .tmp by its age, with and without the option (where the backend can
+    /// bind its deletion: see [`deletes_bound`]).
     fn options_and_ages<B: Backend + Copy>(backend: B) {
         let spec = [
             "report.bak",
@@ -6077,7 +6120,23 @@ mod cleaning {
             (later(allowing, 49), vec!["report.bak", "x.tmp"]),
         ] {
             let (_guard, root) = tree(&spec);
-            let cleaned = clean(&backend, &root, judge, true).expect("cleaned");
+            let cleaned = match clean(&backend, &root, judge, true) {
+                Err(JetsamError::IncompleteClean { cleaned, failures })
+                    if !deletes_bound(&backend) =>
+                {
+                    assert!(
+                        matches!(&failures[..], [failure] if unidentified(failure)),
+                        "{failures:?}"
+                    );
+                    assert!(root.join("x.tmp").exists());
+                    cleaned
+                }
+                result => result.expect("cleaned"),
+            };
+            let expected: Vec<&str> = expected
+                .into_iter()
+                .filter(|name| *name != "x.tmp" || deletes_bound(&backend))
+                .collect();
             assert_eq!(files(&root, &cleaned), expected, "{judge:?}");
             assert!(root.join(".#report.bak").exists() && root.join(".notes.swp").exists());
             assert!(root.join(".Trashes/y.bak").exists(), "folders never");
@@ -6161,7 +6220,17 @@ mod cleaning {
             let quiet = clean(&backend, &root, elsewhere(options), false).expect("checked");
             assert_eq!(quiet, CleanOutcome::default());
             let checked = clean(&backend, &root, settled(options), false).expect("checked");
-            let cleaned = clean(&backend, &root, settled(options), true).expect("cleaned");
+            assert_eq!(checked.removed.len(), usize::from(goes), "{content:?}");
+            // A backend that cannot bind the deletion keeps it (see
+            // deletes_bound).
+            let cleaned = match clean(&backend, &root, settled(options), true) {
+                Err(failed) if goes && !deletes_bound(&backend) => {
+                    assert!(unidentified(&failed), "{failed:?}");
+                    assert!(root.join("._photo.jpg").exists());
+                    continue;
+                }
+                result => result.expect("cleaned"),
+            };
             assert_eq!(checked.removed, cleaned.removed);
             assert_eq!(
                 files(&root, &cleaned).len(),
@@ -6708,8 +6777,22 @@ mod cleaning {
         fs::write(root.join("._x"), appledouble_file(None)).expect("write");
         let kept = clean(&backend, &root, elsewhere(options), false).expect("checked");
         assert_eq!(kept, CleanOutcome::default());
-        let cleaned = clean(&backend, &root, settled(options), true).expect("cleaned");
-        assert_eq!(files(&root, &cleaned), ["._._x", "._x"]);
+        // A backend that cannot bind the deletion of the companion read keeps
+        // it (see deletes_bound); its own companion, released by it and
+        // judged by its name, goes all the same, as it would were the
+        // deletion of the first to fail for any other reason.
+        let cleaned = clean(&backend, &root, settled(options), true);
+        if deletes_bound(&backend) {
+            assert_eq!(files(&root, &cleaned.expect("cleaned")), ["._._x", "._x"]);
+        } else {
+            assert!(
+                matches!(&cleaned, Err(JetsamError::IncompleteClean { cleaned, failures })
+                    if files(&root, cleaned) == ["._._x"]
+                        && matches!(&failures[..], [failure] if unidentified(failure))),
+                "{cleaned:?}"
+            );
+            assert!(root.join("._x").exists());
+        }
         // A describer and its companion: both go, unless anything stays.
         for (spec, goes) in [
             (&[".DS_Store", "._.DS_Store"][..], true),
@@ -7358,7 +7441,9 @@ mod reading {
     /// macOS, a `._NAME` whose file arrived meanwhile goes if it holds no
     /// resource fork with content, and stops the removal if it holds one
     /// (or cannot be read with certainty, or has changed since its status
-    /// was read); on macOS it stops the removal whatever it holds.
+    /// was read); on macOS it stops the removal whatever it holds. A
+    /// backend that cannot bind the deletion keeps one that would go (see
+    /// [`deletes_bound`]).
     fn rechecks<B: Backend + Copy>(backend: B) {
         for (content, host, goes) in [
             (appledouble_file(None), None, true),
@@ -7388,7 +7473,10 @@ mod reading {
                 ..settled(Options::new())
             };
             let result = walk::run(&faulty, &root, judge, true);
-            if goes {
+            if goes && !deletes_bound(&backend) {
+                assert!(result.as_ref().is_err_and(unidentified), "{result:?}");
+                assert!(root.join("._photo.jpg").exists());
+            } else if goes {
                 assert!(
                     matches!(&result, Err(JetsamError::Incomplete { removed, source })
                         if removed.files_removed == 1
@@ -7481,7 +7569,8 @@ mod hostile_review {
     /// which looks for the file again just before the companion goes (here
     /// it arrives then, listed by its path), and by the cleaning; not
     /// listed, the same companion goes off macOS once its quiet period has
-    /// passed.
+    /// passed (where the backend can bind its deletion: see
+    /// [`deletes_bound`]).
     fn companions_of_listed_files<B: Backend + Copy>(backend: B) {
         for listed in [true, false] {
             let (_guard, root) = tree(&["a.temp"]);
@@ -7514,11 +7603,14 @@ mod hostile_review {
                     "{result:?}"
                 );
                 assert!(root.join("._a.temp").exists());
-            } else {
+            } else if deletes_bound(&backend) {
                 assert!(
                     matches!(&result, Ok(removed) if removed.files_removed == 2),
                     "{result:?}"
                 );
+            } else {
+                assert!(result.as_ref().is_err_and(unidentified), "{result:?}");
+                assert!(root.join("._a.temp").exists());
             }
         }
         // The cleaning.
@@ -7554,19 +7646,28 @@ mod hostile_review {
     /// not the one judged is kept and reported (finding U1), on every
     /// backend that does not pin its folders (one that does binds its
     /// deletion to the object itself): another identity (`MOVED`), or, for a
-    /// file judged by its age, another modification time (`CHANGED`); a file
-    /// gone at that look is not removed, and nothing is reported.
+    /// file judged by its age, another modification time (`CHANGED`), or no
+    /// identity, then or now (`UNIDENTIFIED`: it cannot be shown to be the
+    /// file judged); a file gone at that look is not removed, and nothing
+    /// is reported. A backend that reads no identity at all (see
+    /// [`deletes_bound`]) cannot tell another identity, and says so.
     fn looks_before_unlinks<B: Backend + Copy>(backend: B) {
         let checks = !backend.pins_folders();
+        let replaced = if deletes_bound(&backend) {
+            MOVED
+        } else {
+            UNIDENTIFIED
+        };
         for (alter, words) in [
             (
                 (|meta: &mut Meta| meta.inode = meta.inode.map(|inode| inode + 1)) as fn(&mut Meta),
-                MOVED,
+                replaced,
             ),
             (
                 |meta: &mut Meta| meta.modified = Some(SystemTime::now()),
                 CHANGED,
             ),
+            (|meta: &mut Meta| meta.inode = None, UNIDENTIFIED),
         ] {
             // The removal: the third status of the file (the check's, the
             // removal's, and the look before the unlink) is altered.
@@ -7693,7 +7794,9 @@ mod hostile_review {
 
     /// A companion read off macOS is read only once the chain of folders
     /// has been looked at, and looked at again after its reading, before
-    /// its unlink, on every backend that does not pin its folders.
+    /// its unlink, on every backend that does not pin its folders (one
+    /// that cannot bind the deletion keeps it at that look, and unlinks
+    /// nothing: see [`deletes_bound`]).
     fn reads_after_the_chain<B: Backend + Copy>(backend: B) {
         let (_guard, root) = tree(&["photo.jpg"]);
         fs::write(root.join("._photo.jpg"), appledouble_file(None)).expect("write");
@@ -7710,7 +7813,12 @@ mod hostile_review {
             true,
             Pending::none(),
         );
-        assert_eq!(result.expect("cleaned").removed, [root.join("._photo.jpg")]);
+        let bound = deletes_bound(&backend);
+        if bound {
+            assert_eq!(result.expect("cleaned").removed, [root.join("._photo.jpg")]);
+        } else {
+            assert!(result.as_ref().is_err_and(unidentified), "{result:?}");
+        }
         let operations = operations.borrow();
         let at = |wanted: Op| {
             operations
@@ -7721,7 +7829,8 @@ mod hostile_review {
             .iter()
             .position(|(op, _)| *op == Op::Read)
             .expect("read");
-        let unlinked = at(Op::Unlink).expect("unlinked");
+        let unlinked = at(Op::Unlink);
+        assert_eq!(unlinked.is_some(), bound, "{operations:?}");
         if !backend.pins_folders() {
             // The look at the parent, by its path, comes just before.
             let looked = operations[..read]
@@ -7736,11 +7845,11 @@ mod hostile_review {
             );
             let looked_again = at(Op::StatAt).expect("looked at again");
             assert!(
-                read < looked_again && looked_again < unlinked,
+                read < looked_again && unlinked.is_none_or(|unlinked| looked_again < unlinked),
                 "{operations:?}"
             );
         }
-        assert!(read < unlinked);
+        assert!(unlinked.is_none_or(|unlinked| read < unlinked));
     }
     both_backends!(
         /// Companions are read after the chain is looked at.

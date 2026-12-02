@@ -510,9 +510,10 @@ fn the_unsafe_option_judges_overridable_files_as_junk() {
     assert_eq!(is_junk_file(&store, &allowing), !MAC);
 }
 
-/// Off macOS a `.DS_Store` and a `._NAME` are plain junk whatever lies
-/// beside them, and on macOS they keep their protection; the folder
-/// describers are describers everywhere.
+/// Off macOS a `.DS_Store` is plain junk whatever lies beside it, and a
+/// `._NAME` beside a file that stays is read once its quiet period has
+/// passed; on macOS both keep their protection; the folder describers are
+/// describers everywhere.
 #[test]
 fn the_macos_metadata_is_protected_on_macos_alone() {
     let dir = scratch();
@@ -522,18 +523,27 @@ fn the_macos_metadata_is_protected_on_macos_alone() {
     let plain = Options::new();
     assert_eq!(is_junk_file(&store, &plain), !MAC);
     assert_eq!(jetsam::is_junk_name(".DS_Store", &plain), !MAC);
-    // A ._NAME beside a file that stays: kept on macOS; elsewhere read, and
-    // kept unless it is an AppleDouble file without a resource fork with
-    // content (decision 14); by name alone a companion everywhere.
+    // A ._NAME beside a file that stays: kept on macOS; elsewhere read once
+    // its quiet period (ten minutes from the newest of its times) has
+    // passed, and kept unless it is an AppleDouble file without a resource
+    // fork with content (decision 14); by name alone a companion
+    // everywhere.
     assert!(!is_junk_file(&companion, &plain));
     assert!(!jetsam::is_junk_name("._notes.txt", &plain));
+    // One just written is within that period, and is kept everywhere
+    // whatever it holds. Its times cannot be set back past the period here:
+    // Unix sets the change time on every change, and the standard library
+    // of Windows sets no change time either. The reading of an older one is
+    // tested with the clock of the judgement set forward instead: the unit
+    // tests of src/is_junk.rs and the cleaning's, and the conformance cases
+    // that give `minutes-later`.
     let mut empty_of_forks = Vec::new();
     empty_of_forks.extend_from_slice(&0x0005_1607_u32.to_be_bytes());
     empty_of_forks.extend_from_slice(&0x0002_0000_u32.to_be_bytes());
     empty_of_forks.extend_from_slice(&[0; 16]);
     empty_of_forks.extend_from_slice(&0_u16.to_be_bytes());
     fs::write(&companion, &empty_of_forks).expect("write the companion");
-    assert_eq!(is_junk_file(&companion, &plain), !MAC);
+    assert!(!is_junk_file(&companion, &plain), "within its quiet period");
     for name in [".AppleDouble", "@eaDir"] {
         assert!(matches!(
             jetsam::classify_directory_name(name),
