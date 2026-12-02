@@ -851,7 +851,9 @@ def _root_key(path: str | bytes) -> str | None:
     Rust crate's ``root_key``.
     """
     text = os.fsdecode(path)
-    if text and all(character == "/" for character in text):
+    # Nothing but slashes: no generator left unfinished, which an interrupt
+    # at its closing would be lost in.
+    if text and not text.strip("/"):
         return "/"
     lowered = "".join(
         "\\" if character == "/" else character.lower() if character.isascii() else character

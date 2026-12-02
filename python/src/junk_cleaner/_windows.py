@@ -2075,25 +2075,55 @@ class _Waiter:
         instant. Further interrupts meanwhile are kept, and the first is
         raised once the call has answered, or been abandoned.
         """
-        kept: BaseException | None = None
-        unanswered = 0.0
-        while not (call.over or call.left):
-            try:
-                if unanswered >= limits.give_up:
-                    self._abandon(call)
-                    continue
-                cancel(self.native_id)
-                # The pause as it really lasted (a timed wait on Windows
-                # lasts at least a tick of its clock, about 15.6
-                # milliseconds), never the time inside the cancellation.
-                began = time.perf_counter()
-                if not self._within(call, limits.pause):
-                    unanswered += time.perf_counter() - began
-            except BaseException as interrupt:  # noqa: BLE001 - kept, and raised once settled
-                kept = kept or interrupt
+        kept = self._cancelling(call, limits, cancel, [0.0])
         if kept is not None:
             raise kept
         return not call.left
+
+    def _cancelling(
+        self,
+        call: _Call,
+        limits: _Limits,
+        cancel: Callable[[int], None],
+        unanswered: list[float],
+    ) -> BaseException | None:
+        """Cancel ``call`` until it is settled; the first interrupt meanwhile, kept, or None.
+
+        ``unanswered`` holds the pauses spent so far (see :meth:`_cancelled`).
+        The turns are taken in a function of their own, which holds no
+        ``try``, called inside this one's, and an interrupt takes them up
+        again in a call of this function, which keeps any further one: no
+        loop runs inside a ``try``, whose backward jump CPython 3.13 and 3.14
+        can leave out of the exception table, so that an interrupt there
+        would leave the call unsettled (as the walks of
+        :mod:`junk_cleaner._remove_empty` take their turns).
+        """
+        try:
+            self._cancel_turns(call, limits, cancel, unanswered)
+        except BaseException as interrupt:  # noqa: BLE001 - kept, and raised once settled
+            self._cancelling(call, limits, cancel, unanswered)
+            return interrupt
+        return None
+
+    def _cancel_turns(
+        self,
+        call: _Call,
+        limits: _Limits,
+        cancel: Callable[[int], None],
+        unanswered: list[float],
+    ) -> None:
+        """Cancel ``call``, pausing between, until it answers or is abandoned (no ``try``)."""
+        while not (call.over or call.left):
+            if unanswered[0] >= limits.give_up:
+                self._abandon(call)
+                return
+            cancel(self.native_id)
+            # The pause as it really lasted (a timed wait on Windows lasts at
+            # least a tick of its clock, about 15.6 milliseconds), never the
+            # time inside the cancellation.
+            began = time.perf_counter()
+            if not self._within(call, limits.pause):
+                unanswered[0] += time.perf_counter() - began
 
     def _abandon(self, call: _Call) -> None:
         """Leave ``call`` to the thread, unless it is over; retire the waiter.
@@ -2125,13 +2155,13 @@ class _Waiter:
                 call.over = True
             return call.over or call.left
 
-        while True:
-            try:
-                if _holding(call.lock, withdrawn):
-                    return
+        # No loop inside the try (see _cancelling): an interrupt within takes
+        # the settling up again in a call of this method, and is let pass.
+        try:
+            if not _holding(call.lock, withdrawn):
                 self._cancelled(call, limits, cancel)
-            except BaseException:  # noqa: BLE001, S112 - an interrupt within: settle all the same
-                continue
+        except BaseException:  # noqa: BLE001 - an interrupt within: settle all the same
+            self._settle(call, limits, cancel)
 
 
 #: The waiter of the process, started at the first call that needs one, and the lock
