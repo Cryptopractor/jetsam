@@ -459,10 +459,12 @@ pub(crate) fn resolve(path: &Path) -> Result<Target> {
 /// POSIX resolves it, the directory that the link leads to (`ls link/`),
 /// which is then made canonical like the paths below; the directory so
 /// reached is judged by its own name, path and identity as any target, and
-/// the link itself is never removed. On Windows the path is first read as
-/// Windows reads it (see [`as_windows_reads`]). A path that ends in `.`,
-/// `..` or a root is then made canonical, because those components name a
-/// directory only through another one.
+/// the link itself is never removed. Whether the path goes through its last
+/// name is read from the path as given: on Windows the path is then read as
+/// Windows reads it (see [`as_windows_reads`]), which makes `link` of
+/// `link\.`, so that `link\.` goes through there too, as it does on Unix. A
+/// path that ends in `.`, `..` or a root is then made canonical, because
+/// those components name a directory only through another one.
 pub(crate) fn resolve_target(
     path: &Path,
     trailing: Trailing,
@@ -470,11 +472,12 @@ pub(crate) fn resolve_target(
     if path.as_os_str().is_empty() {
         return Err(JetsamError::NotFound(path.to_path_buf()));
     }
+    let through =
+        trailing == Trailing::Directory && goes_through(path.as_os_str().as_encoded_bytes());
     let path = as_windows_reads(path).map_err(|cause| lstat_error(path, cause))?;
     let path = path.as_ref();
     if let Some(target) = split(path)
-        && !(trailing == Trailing::Directory
-            && goes_through(path.as_os_str().as_encoded_bytes())
+        && !(through
             && fs::symlink_metadata(target.parent.join(&target.name))
                 .is_ok_and(|found| found.file_type().is_symlink()))
     {
@@ -485,13 +488,15 @@ pub(crate) fn resolve_target(
     // directory at all: "file/.." does not, and canonicalize alone answers
     // that differently from one platform to another (macOS drops the ".."
     // against a file by text), so asking first makes every platform say
-    // "not found", as the Python package does.
+    // "not found", as the Python package does. Either failure is reported
+    // in the same way (a link that leads nowhere is not found).
     // A path that leads to something other than a directory is refused by
     // open_target, which examines the target itself.
-    fs::metadata(path).map_err(|cause| lstat_error(path, cause))?;
-    let canonical = fs::canonicalize(path).map_err(|cause| {
-        lstat_error(path, canonical_error(cause, cfg!(target_vendor = "apple")))
-    })?;
+    let canonical = fs::metadata(path)
+        .and_then(|_| fs::canonicalize(path))
+        .map_err(|cause| {
+            lstat_error(path, canonical_error(cause, cfg!(target_vendor = "apple")))
+        })?;
     Ok(split(&canonical).ok_or(canonical))
 }
 
@@ -502,7 +507,8 @@ pub(crate) const TOO_LONG: &str = "its path is longer than macOS can report (MAX
 /// `ERANGE` of `<errno.h>` ("Result too large"), the same on macOS and Linux.
 const ERANGE: i32 = 34;
 
-/// The error of a path that could not be made canonical (`cause`): on macOS
+/// The error of a path that could not be examined or made canonical
+/// (`cause`): on macOS
 /// (`apple`), where the C library's `realpath` answers `ERANGE` ("Result too
 /// large") for a path reached from a current folder that lies deeper than
 /// `MAXPATHLEN` (1,024 bytes), an error in words of its own ([`TOO_LONG`],

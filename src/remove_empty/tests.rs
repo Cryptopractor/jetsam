@@ -3996,6 +3996,48 @@ mod windows {
         junctions_are_never_followed => junctions
     );
 
+    /// A junction given with a trailing separator (`link\`, `link\.`): a
+    /// removal takes the junction itself, and refuses it as a link, removing
+    /// nothing; a cleaning takes the folder that it leads to, made canonical
+    /// (`link\.` too, which Windows reads as `link`: whether a path goes
+    /// through its last name is read from the path as given); one that leads
+    /// nowhere leads a cleaning nowhere. As the test of Unix in walk.rs,
+    /// `links_given_with_a_trailing_separator`.
+    #[test]
+    fn junctions_given_with_a_trailing_separator() {
+        let (_guard, root) = tree(&["real/", "real/a.temp"]);
+        junction(&root.join("link"), &root.join("real"));
+        let canonical = fs::canonicalize(root.join("real")).expect("canonical");
+        for given in ["link\\", "link\\."] {
+            let path = root.join(given);
+            assert_eq!(
+                walk::resolve(&path).expect("resolves").name,
+                OsString::from("link"),
+                "{given}"
+            );
+            assert!(
+                matches!(
+                    crate::check_removable(&path, &Options::new()),
+                    Err(JetsamError::NotADirectory {
+                        kind: FileKind::Symlink,
+                        ..
+                    })
+                ),
+                "{given}"
+            );
+            let cleaned = walk::resolve_target(&path, walk::Trailing::Directory)
+                .expect("resolves")
+                .expect("a folder with a parent");
+            assert_eq!(cleaned.parent.join(&cleaned.name), canonical, "{given}");
+        }
+        assert!(root.join("real").join("a.temp").exists());
+        junction(&root.join("nowhere"), &root.join("missing"));
+        assert!(matches!(
+            walk::resolve_target(&root.join("nowhere\\"), walk::Trailing::Directory),
+            Err(JetsamError::NotFound(_))
+        ));
+    }
+
     /// Symbolic links to a folder or to a file are never followed either,
     /// where this process may create them.
     fn symbolic_links<B: Backend>(backend: B) {

@@ -1295,10 +1295,15 @@ def _resolve_target(path: str, *, through_links: bool = False) -> tuple[str, str
     directory that the link leads to, which is then made canonical like the
     paths above, and judged by its own name, path and identity as any
     target, the link staying (a minor finding of the hostile review of
-    0.4.0). As the Rust crate's ``Trailing``.
+    0.4.0). Whether the path goes through its last name is read from the path
+    as given, before Win32 names it (which makes ``link`` of ``link\.``). As
+    the Rust crate's ``Trailing``.
     """
     if not path:
         raise PathNotFoundError(path)
+    # Read from the path as given: Win32 makes "link" of "link\.", which goes
+    # through all the same, as it does on POSIX (as the Rust crate's).
+    through = through_links and _goes_through(path)
     if sys.platform == "win32":  # pragma: windows only
         # Every name of the path as Win32 takes it (see _as_win32_names).
         try:
@@ -1306,9 +1311,7 @@ def _resolve_target(path: str, *, through_links: bool = False) -> tuple[str, str
         except OSError as error:
             raise _not_found_or_io(path, error) from error
     target = _split(path)
-    if target is not None and not (
-        through_links and _goes_through(path) and _is_link(os.path.join(*target))
-    ):
+    if target is not None and not (through and _is_link(os.path.join(*target))):
         return target
     try:
         status = os.stat(_os_path(path))
