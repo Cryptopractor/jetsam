@@ -907,6 +907,42 @@ pub fn render_error(error: &JetsamError, grouping: Grouping) -> String {
     text
 }
 
+/// What a program says, on standard error, where the unsafe option it was
+/// given is suspended (see [`CleanOutcome::unsafe_suspended`] and
+/// [`unsafe_suspended`]).
+///
+/// [`CleanOutcome::unsafe_suspended`]: crate::CleanOutcome::unsafe_suspended
+pub const UNSAFE_SUSPENDED: &str = "the unsafe option is suspended: the system's list of files to rename or delete at the next restart could not be read, so only safe junk goes";
+
+/// Whether the unsafe option, given in `options`, is suspended on this
+/// system now: on Windows, where the list of the files to rename or delete
+/// at the next restart cannot be read (read once more for the question; see
+/// `crate::pending`); never elsewhere, and never without the option.
+#[must_use]
+pub fn unsafe_suspended(options: &Options) -> bool {
+    options.allows_unsafe()
+        && crate::remove_empty::pending_here().1 == crate::is_junk::AgeBy::Newest
+}
+
+/// Says on standard error, as `program`, that the unsafe option is
+/// suspended, where it is (`suspended`); says nothing otherwise.
+pub fn report_suspension(program: &str, suspended: bool) {
+    if suspended {
+        print_message(program, UNSAFE_SUSPENDED);
+    }
+}
+
+/// What an explanation adds where the unsafe option is suspended
+/// (`suspended`): the clause that says so; nothing otherwise.
+#[must_use]
+pub fn suspension_suffix(suspended: bool) -> String {
+    if suspended {
+        format!("; {UNSAFE_SUSPENDED}")
+    } else {
+        String::new()
+    }
+}
+
 /// Classifies the file at `path` as [`classify`](crate::classify) does,
 /// under `options`: the verdict that [`is_junk_file`](crate::is_junk_file)
 /// answers with, which `is-junk-file` prints and explains (with
@@ -1616,6 +1652,7 @@ mod tests {
         );
         let mut cleaned = CleanOutcome {
             removed: vec![PathBuf::from("t/a.temp")],
+            ..CleanOutcome::default()
         };
         assert_eq!(
             cleaning(&cleaned, "would remove", comma),
@@ -1658,6 +1695,20 @@ mod tests {
             "{text}"
         );
         assert_eq!(exit_code(&inside), exit::NEGATIVE);
+    }
+
+    /// A suspended unsafe option is said, on standard error and in an
+    /// explanation; nothing is said of one that is not suspended, and off
+    /// Windows the option is never suspended, given or not.
+    #[test]
+    fn suspensions_are_said() {
+        assert_eq!(suspension_suffix(false), "");
+        assert_eq!(suspension_suffix(true), format!("; {UNSAFE_SUSPENDED}"));
+        report_suspension("jetsam-test", false);
+        report_suspension("jetsam-test", true);
+        assert!(!unsafe_suspended(&Options::new()));
+        #[cfg(not(windows))]
+        assert!(!unsafe_suspended(&Options::new().allow_unsafe(true)));
     }
 
     /// Verdicts explain themselves, with and without notes.

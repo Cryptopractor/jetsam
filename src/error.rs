@@ -78,6 +78,13 @@ pub enum NonJunkReason {
     /// kept whatever its name or age (the owner's decision 15 of 2nd
     /// December 2026). Only Windows has the list.
     PendingReboot,
+    /// A regular file that the unsafe option would let go (its name matched
+    /// only by overridable rules, or a `.tmp` old enough for the option), but
+    /// the option is suspended: Windows' list of the files to rename or
+    /// delete at its next start could not be read, and while it cannot, only
+    /// safe junk goes (the decisions on the review of 2nd December 2026).
+    /// The rule is the one that refuses the file without the option.
+    UnsafeSuspended(&'static Rule),
 }
 
 impl fmt::Display for NonJunkReason {
@@ -131,6 +138,12 @@ impl fmt::Display for NonJunkReason {
             ),
             Self::PendingReboot => formatter.write_str(
                 "it is named in the system's list of files to rename or delete at the next restart",
+            ),
+            // The same words as the Python package's.
+            Self::UnsafeSuspended(rule) => write!(
+                formatter,
+                "{rule} lists it as {}; the unsafe option would let it go, but it is suspended: the system's list of files to rename or delete at the next restart could not be read",
+                rule.category
             ),
         }
     }
@@ -266,6 +279,11 @@ mod tests {
         assert_eq!(
             NonJunkReason::PendingReboot.to_string(),
             "it is named in the system's list of files to rename or delete at the next restart"
+        );
+        let bak = find_extension("bak").expect("listed");
+        assert_eq!(
+            NonJunkReason::UnsafeSuspended(bak).to_string(),
+            "extension \"bak\" lists it as backup; the unsafe option would let it go, but it is suspended: the system's list of files to rename or delete at the next restart could not be read"
         );
     }
 

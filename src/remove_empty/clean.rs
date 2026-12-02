@@ -293,16 +293,24 @@ impl<B: Backend> Cleaning<'_, '_, B> {
             return Step::Next;
         }
         let shown = self.walk.shown(relative);
+        // A file judged by its age, or a companion judged by its content,
+        // is deleted only if it has not changed since (Backend::unlink_aged).
+        let bound =
+            !frame.junk && (junk_by_age(bytes, judge, age) || self.walk.read_companion(bytes));
         if !self.remove {
             // The check: the refusals that can be predicted, as the check
-            // of a removal predicts them for a file.
+            // of a removal predicts them for a file, a bound deletion's
+            // among them.
             if let Some(reason) = removal_blocker(&frame.meta, meta, self.walk.euid) {
                 self.fail(blocked(shown, reason));
                 return Step::Next;
             }
-            if let Err(failure) =
-                deletion_denied(&shown, self.walk.backend.check_deletable(&frame.dir, name))
-            {
+            let checked = if bound {
+                self.walk.backend.check_deletable_bound(&frame.dir, name)
+            } else {
+                self.walk.backend.check_deletable(&frame.dir, name)
+            };
+            if let Err(failure) = deletion_denied(&shown, checked) {
                 self.fail(failure);
                 return Step::Next;
             }
@@ -323,10 +331,6 @@ impl<B: Backend> Cleaning<'_, '_, B> {
         {
             return step;
         }
-        // A file judged by its age, or a companion judged by its content,
-        // is deleted only if it has not changed since (Backend::unlink_aged).
-        let bound =
-            !frame.junk && (junk_by_age(bytes, judge, age) || self.walk.read_companion(bytes));
         let backend = self.walk.backend;
         let unlinked = if bound {
             backend.unlink_aged(&frame.dir, name, meta.identity(), meta.newest)
@@ -889,7 +893,10 @@ fn clean_from<B: Backend>(
     let mut cleaning = Cleaning {
         walk,
         remove,
-        outcome: CleanOutcome::default(),
+        outcome: CleanOutcome {
+            unsafe_suspended: walk.judge.unsafe_suspended(),
+            ..CleanOutcome::default()
+        },
         failures: Vec::new(),
     };
     // The target is judged entry by entry, whatever its own name.

@@ -43,6 +43,12 @@ use crate::options::Options;
 pub struct CleanOutcome {
     /// The files removed (or that would be).
     pub removed: Vec<PathBuf>,
+    /// Whether the unsafe option was given and suspended: on Windows, the
+    /// list of the files to rename or delete at the next restart could not
+    /// be read, and while it cannot, only safe junk goes (the decisions on
+    /// the review of 2nd December 2026); files that the option would have
+    /// removed were kept.
+    pub unsafe_suspended: bool,
 }
 
 impl CleanOutcome {

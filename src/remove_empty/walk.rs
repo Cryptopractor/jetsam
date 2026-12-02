@@ -749,7 +749,7 @@ impl<B: Backend> Walk<'_, B> {
                 NameVerdict::Companion(rule) if phase == Phase::Remove => {
                     self.accompanied(frame, name, rule, meta, relative)?
                 }
-                verdict => verdict.refusal(),
+                verdict => verdict.refusal_for(name.as_encoded_bytes(), self.judge, age),
             };
             if let Some(reason) = reason {
                 return Err(JetsamError::ContainsNonJunk {
@@ -758,16 +758,24 @@ impl<B: Backend> Walk<'_, B> {
                 });
             }
         }
+        // The deletion is bound to the file as it was judged where the
+        // verdict rested on its age or on its content (a companion read off
+        // macOS); see below.
+        let bound = !frame.junk
+            && (junk_by_age(name.as_encoded_bytes(), self.judge, age)
+                || self.read_companion(name.as_encoded_bytes()));
         if phase == Phase::Check {
             // Predict the refusals that flags, sticky directories and access
-            // control lists cause.
+            // control lists cause, and those of a bound deletion.
             if let Some(reason) = removal_blocker(&frame.meta, meta, self.euid) {
                 return Err(blocked(self.shown(relative), reason));
             }
-            deletion_denied(
-                &self.shown(relative),
-                self.backend.check_deletable(&frame.dir, name),
-            )?;
+            let checked = if bound {
+                self.backend.check_deletable_bound(&frame.dir, name)
+            } else {
+                self.backend.check_deletable(&frame.dir, name)
+            };
+            deletion_denied(&self.shown(relative), checked)?;
             outcome.files_removed += 1;
             return Ok(());
         }
@@ -782,11 +790,8 @@ impl<B: Backend> Walk<'_, B> {
         // The file must still be the one just examined: a backend that can
         // bind its deletion to an object (Windows) refuses any other, and,
         // where the verdict rested on the file's age or on its content (a
-        // companion read off macOS), one that has changed since (its newest
-        // time is another: it stays).
-        let bound = !frame.junk
-            && (junk_by_age(name.as_encoded_bytes(), self.judge, age)
-                || self.read_companion(name.as_encoded_bytes()));
+        // companion read off macOS: `bound`), one that has changed since (its
+        // newest time is another: it stays).
         let unlinked = if bound {
             self.backend
                 .unlink_aged(&frame.dir, name, meta.identity(), meta.newest)

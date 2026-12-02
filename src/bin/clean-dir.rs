@@ -241,6 +241,7 @@ fn main() -> ExitCode {
             // The cleaning has happened: if the result cannot be printed, it
             // is reported on standard error instead, and the status stays 0.
             cli::print_answer(PROGRAM, &cli::cleaning(&cleaned, verb, grouping));
+            cli::report_suspension(PROGRAM, cleaned.unsafe_suspended);
             ExitCode::from(exit::POSITIVE)
         }
         Err(JetsamError::IncompleteClean {
@@ -249,6 +250,7 @@ fn main() -> ExitCode {
             // What was removed is printed as for a cleaning without failure,
             // and then every failure, after the count of them.
             cli::print_answer(PROGRAM, &cli::cleaning(&cleaned, verb, grouping));
+            cli::report_suspension(PROGRAM, cleaned.unsafe_suspended);
             cli::print_message(
                 PROGRAM,
                 &format!(

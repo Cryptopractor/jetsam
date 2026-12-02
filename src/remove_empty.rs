@@ -225,11 +225,28 @@ pub(crate) fn identity_at(path: &Path) -> Option<backend::Identity> {
         .map(|meta| meta.identity())
 }
 
-/// The value `PendingFileRenameOperations` of Windows' registry, `None` if
-/// it is absent (see `crate::pending`).
+/// The list of reboot operations of Windows' registry, its two values
+/// merged, `None` if both are absent (see `crate::pending`).
 #[cfg(windows)]
 pub(crate) fn pending_value() -> io::Result<Option<Vec<u16>>> {
     windows::pending_value()
+}
+
+/// The map of the devices of this Windows system to its drives and volume
+/// names (see `crate::pending`).
+#[cfg(windows)]
+pub(crate) fn dos_devices() -> io::Result<crate::pending::Devices> {
+    windows::dos_devices()
+}
+
+/// The status of what `path` names, through the backend of this platform;
+/// `None` if it cannot be examined: on Windows the times of the engine
+/// (`FileBasicInfo`, the change time with them), by which the
+/// classification judges a file's age as a removal does (review finding
+/// F5).
+#[cfg(windows)]
+pub(crate) fn status_at(path: &Path) -> Option<backend::Meta> {
+    backend::Backend::stat_path(&DefaultBackend::default(), path).ok()
 }
 
 /// Removes the directory at `path` (or, unless `remove`, checks whether it

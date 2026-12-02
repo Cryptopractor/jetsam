@@ -79,7 +79,8 @@
 //! | [`query_volume`]     | `NtQueryVolumeInformationFile`     | the characteristics of the volume's device, which tell a network share, and the attributes of its file system, which tell whether it knows POSIX deletion |
 //! | [`final_path`]       | `GetFinalPathNameByHandleW`        | the path of the open parent of the target, read back from its handle |
 //! | [`windows_directory`] | `GetSystemWindowsDirectoryW`      | the folder of Windows, whose drive's root a cleaning refuses as the root of the system |
-//! | [`pending_renames`]  | `RegGetValueW`                     | the list of the files that Windows renames or deletes at its next start (`PendingFileRenameOperations`), which are never junk (`crate::pending`) |
+//! | [`pending_renames`]  | `RegGetValueW`                     | the list of the files that Windows renames or deletes at its next start (`PendingFileRenameOperations` and `PendingFileRenameOperations2`), which are never junk (`crate::pending`) |
+//! | [`query_dos_device`] | `QueryDosDeviceW`                  | the names of the system's devices, and the device that each drive or volume name stands for, by which an entry of that list in the form `\Device\…` is resolved (`crate::pending`) |
 //!
 //! The tests add two calls of their own (`oplocks`, compiled for the tests
 //! alone): `DeviceIoControl`, which takes an opportunistic lock as another
@@ -104,14 +105,15 @@ use windows_sys::Wdk::Storage::FileSystem::{
 use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS, RtlNtStatusToDosError, UNICODE_STRING};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_NAME_NORMALIZED, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetFileType, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+    GetFileInformationByHandleEx, GetFileType, GetFinalPathNameByHandleW, QueryDosDeviceW,
+    VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::IO::{CancelSynchronousIo, IO_STATUS_BLOCK};
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW};
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::core::BOOL;
 
-use super::super::windows_info::{self as info, Failure, SingleName};
+use super::super::windows_info::{self as info, Failure, Reading, SingleName};
 
 /// The size of an `OBJECT_ATTRIBUTES`, as its `Length` field states it.
 #[allow(
@@ -441,10 +443,13 @@ pub(super) fn final_path(
     journal::note(journal::Call::Query);
     let mut buffer = vec![0_u16; capacity];
     let length = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
-    // SAFETY: `buffer` is a live, writable buffer of at least `length`
-    // UTF-16 units, owned by this frame; the call writes at most `length`
-    // units into it (the path and its NUL when they fit, nothing when they
-    // do not), before it returns. `handle` is borrowed, so it stays open.
+    // SAFETY: `buffer` is a live, writable buffer of `length` UTF-16 units,
+    // owned by this frame; the call is told its capacity, `length`, and
+    // writes nothing beyond it, before it returns. What it writes within it
+    // when the path does not fit is not documented, and is never read:
+    // `windows_info::final_path` reads the buffer only where the length
+    // returned shows that the path fitted. `handle` is borrowed, so it stays
+    // open (review finding F13).
     let returned = unsafe {
         GetFinalPathNameByHandleW(
             handle.as_raw_handle(),
@@ -468,10 +473,13 @@ pub(super) fn windows_directory(capacity: usize) -> Result<(usize, Vec<u16>), Fa
     journal::note(journal::Call::Query);
     let mut buffer = vec![0_u16; capacity];
     let length = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
-    // SAFETY: `buffer` is a live, writable buffer of at least `length`
-    // UTF-16 units, owned by this frame; the call writes at most `length`
-    // units into it (the path and its NUL when they fit, nothing when they
-    // do not), before it returns. It takes no handle.
+    // SAFETY: `buffer` is a live, writable buffer of `length` UTF-16 units,
+    // owned by this frame; the call is told its capacity, `length`, and
+    // writes nothing beyond it, before it returns. What it writes within it
+    // when the path does not fit is not documented, and is never read:
+    // `windows_info::final_path` reads the buffer only where the length
+    // returned shows that the path fitted (review finding F13). It takes no
+    // handle.
     let returned = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), length) };
     // The call returns 0 on failure, and sets the last error.
     returned_true(BOOL::from(returned != 0))?;
@@ -484,6 +492,10 @@ const SESSION_MANAGER: [u16; 49] = utf16z(r"SYSTEM\CurrentControlSet\Control\Ses
 
 /// The value of the list of reboot operations, in UTF-16 with its NUL.
 const PENDING_FILE_RENAME_OPERATIONS: [u16; 28] = utf16z("PendingFileRenameOperations");
+
+/// The second value of the list, which the session manager reads after the
+/// first, as one list (review finding R2), in UTF-16 with its NUL.
+const PENDING_FILE_RENAME_OPERATIONS_2: [u16; 29] = utf16z("PendingFileRenameOperations2");
 
 /// The UTF-16 units of the ASCII text `text`, and a NUL, at compile time;
 /// `N` must be its length and one (the build fails otherwise).
@@ -501,14 +513,19 @@ const fn utf16z<const N: usize>(text: &str) -> [u16; N] {
 }
 
 /// Asks `RegGetValueW` for the value `PendingFileRenameOperations` of
-/// `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager`, a
-/// multi-string, into a buffer of at least `capacity` bytes. Returns the
-/// size in bytes that the call wrote, and the buffer; or the call's failure
-/// (`ERROR_FILE_NOT_FOUND` where the key or the value is absent,
-/// `ERROR_MORE_DATA` where the buffer is too small);
+/// `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager` (or, where
+/// `second`, `PendingFileRenameOperations2`), a multi-string, into a buffer
+/// of at least `capacity` bytes: the size in bytes that the call wrote, and
+/// the buffer; where the buffer is too small (`ERROR_MORE_DATA`), the size
+/// in bytes that the value needs, as the call reports it; or the call's
+/// failure (`ERROR_FILE_NOT_FOUND` where the key or the value is absent).
 /// `windows_info::pending_value` decides on them.
-pub(super) fn pending_renames(capacity: usize) -> Result<(usize, Vec<u16>), Failure> {
-    session_value(&PENDING_FILE_RENAME_OPERATIONS, capacity)
+pub(super) fn pending_renames(second: bool, capacity: usize) -> Result<Reading, Failure> {
+    if second {
+        session_value(&PENDING_FILE_RENAME_OPERATIONS_2, capacity)
+    } else {
+        session_value(&PENDING_FILE_RENAME_OPERATIONS, capacity)
+    }
 }
 
 /// Asks `RegGetValueW` for the value named `name` (UTF-16, with its NUL)
@@ -516,7 +533,7 @@ pub(super) fn pending_renames(capacity: usize) -> Result<(usize, Vec<u16>), Fail
 /// least `capacity` bytes, as [`pending_renames`] describes. The name is a
 /// parameter so that the tests can ask for a value that cannot be read;
 /// nothing else asks for any value but that list.
-fn session_value(name: &[u16], capacity: usize) -> Result<(usize, Vec<u16>), Failure> {
+fn session_value(name: &[u16], capacity: usize) -> Result<Reading, Failure> {
     #[cfg(test)]
     journal::note(journal::Call::Query);
     // The call reads the name up to its NUL, and no further.
@@ -529,10 +546,12 @@ fn session_value(name: &[u16], capacity: usize) -> Result<(usize, Vec<u16>), Fai
     // the call reads nothing beyond either; `buffer` is a live, writable
     // buffer of at least `size` bytes, owned by this frame, and `size` is a
     // live u32 of this frame, through which the call reads the buffer's
-    // size and writes the size it wrote (or needs); the call writes at most
-    // `size` bytes into `buffer`, and nothing after it returns. The type is
-    // not asked for (a null pointer, which the call allows):
-    // RRF_RT_REG_MULTI_SZ restricts the value to a multi-string.
+    // size and writes the size it wrote (or, the buffer being too small,
+    // the size it needs); the call writes nothing beyond `size` bytes into
+    // `buffer`, and nothing after it returns (what it leaves in a buffer too
+    // small is never read). The type is not asked for (a null pointer,
+    // which the call allows): RRF_RT_REG_MULTI_SZ restricts the value to a
+    // multi-string.
     let status = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
@@ -544,10 +563,51 @@ fn session_value(name: &[u16], capacity: usize) -> Result<(usize, Vec<u16>), Fai
             &raw mut size,
         )
     };
-    if status != 0 {
-        return Err(Failure::win32(status));
+    let size = usize::try_from(size).unwrap_or(usize::MAX);
+    match status {
+        0 => Ok(Reading::Read(size, buffer)),
+        info::ERROR_MORE_DATA => Ok(Reading::Needs(size)),
+        _ => Err(Failure::win32(status)),
     }
-    Ok((usize::try_from(size).unwrap_or(usize::MAX), buffer))
+}
+
+/// Asks `QueryDosDeviceW` for the device that the DOS device name `name`
+/// (UTF-16, with its NUL: `C:`, `Volume{…}`) stands for, or, where `name`
+/// is `None`, for every DOS device name, into a buffer of `capacity`
+/// UTF-16 units: the units the call stored (its strings, each with its NUL,
+/// and the NUL that ends them), and the buffer; or the call's failure
+/// (`ERROR_INSUFFICIENT_BUFFER` where the buffer is too small).
+/// `windows_info::device_map` decides on them.
+pub(super) fn query_dos_device(
+    name: Option<&[u16]>,
+    capacity: usize,
+) -> Result<(usize, Vec<u16>), Failure> {
+    #[cfg(test)]
+    journal::note(journal::Call::Query);
+    // The call reads the name up to its NUL, and no further.
+    assert!(
+        name.is_none_or(|name| name.last() == Some(&0)),
+        "a name with its NUL"
+    );
+    let mut buffer = vec![0_u16; capacity];
+    let length = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
+    // SAFETY: the name is either a null pointer, which the call allows (it
+    // then lists every DOS device name), or `name`, borrowed for the whole
+    // call and ending with a NUL (asserted above), so the call reads
+    // nothing beyond it; `buffer` is a live, writable buffer of `length`
+    // UTF-16 units, owned by this frame, of which the call is told the
+    // capacity, and it writes nothing beyond it, before it returns (what it
+    // leaves in a buffer too small is never read). It takes no handle.
+    let stored = unsafe {
+        QueryDosDeviceW(
+            name.map_or(ptr::null(), <[u16]>::as_ptr),
+            buffer.as_mut_ptr(),
+            length,
+        )
+    };
+    // The call returns 0 on failure, and sets the last error.
+    returned_true(BOOL::from(stored != 0))?;
+    Ok((usize::try_from(stored).unwrap_or(usize::MAX), buffer))
 }
 
 #[cfg(test)]
@@ -573,6 +633,48 @@ mod tests {
         );
         let value: [u16; 28] = utf16z("PendingFileRenameOperations");
         assert_eq!(value, PENDING_FILE_RENAME_OPERATIONS);
+        let second: [u16; 29] = utf16z("PendingFileRenameOperations2");
+        assert_eq!(second, PENDING_FILE_RENAME_OPERATIONS_2);
+    }
+
+    /// Both values of the list are asked for through the same call: absent
+    /// on most machines (the pipeline's runners have no restart pending),
+    /// or read; never refused to a user who may read the key.
+    #[test]
+    fn both_values_of_the_list_are_asked_for() {
+        for second in [false, true] {
+            let answer = pending_renames(second, 4096);
+            assert!(
+                answer.is_ok()
+                    || matches!(&answer, Err(failure) if failure.code == info::ERROR_FILE_NOT_FOUND),
+                "{second}: {answer:?}"
+            );
+        }
+    }
+
+    /// `QueryDosDeviceW` lists every DOS device name, the system's drive
+    /// among them, and names the device that the drive stands for; a buffer
+    /// too small is the call's failure, `ERROR_INSUFFICIENT_BUFFER`, and a
+    /// name that stands for nothing is refused.
+    #[test]
+    fn dos_devices_are_queried() {
+        let drive = std::env::var("SystemDrive").expect("Windows sets SystemDrive");
+        let (stored, buffer) = query_dos_device(None, 1 << 20).expect("every name");
+        let names = String::from_utf16_lossy(&buffer[..stored]);
+        assert!(
+            names
+                .split('\0')
+                .any(|name| name.eq_ignore_ascii_case(&drive)),
+            "{drive} among the names"
+        );
+        let asked: Vec<u16> = drive.encode_utf16().chain([0]).collect();
+        let (stored, buffer) = query_dos_device(Some(&asked), 4096).expect("its device");
+        let device = String::from_utf16_lossy(&buffer[..stored]);
+        assert!(device.starts_with(r"\Device\"), "{device}");
+        let small = query_dos_device(None, 2).expect_err("too small");
+        assert_eq!(small.code, info::ERROR_INSUFFICIENT_BUFFER);
+        let nothing: [u16; 21] = utf16z("JetsamNoSuchDevice00");
+        assert!(query_dos_device(Some(&nothing), 4096).is_err());
     }
 
     /// A value of the session manager that cannot be read (here, one that
@@ -602,7 +704,15 @@ mod tests {
     #[test]
     fn values_that_exist_are_read_in_full() {
         let present: [u16; 12] = utf16z("BootExecute");
-        let (size, buffer) = session_value(&present, 4096).expect("BootExecute is read");
+        let (size, buffer) = session_value(&present, 4096)
+            .expect("BootExecute is read")
+            .read()
+            .expect("BootExecute fits in 4 KiB");
+        // Too small a buffer: the size that the value needs, reported.
+        assert_eq!(
+            session_value(&present, 2).expect("asked"),
+            Reading::Needs(size)
+        );
         // The call reports the bytes it wrote: whole UTF-16 units, within
         // the buffer, and at least the NUL that ends every multi-string.
         assert_eq!(size % 2, 0, "{size}");

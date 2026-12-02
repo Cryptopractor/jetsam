@@ -60,6 +60,7 @@
     )
 )]
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Mutex, PoisonError, mpsc};
@@ -127,6 +128,15 @@ pub(crate) const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHAR
 /// the target and every folder entered), which pins each where it is: no
 /// other program can rename, move or delete it while it is held.
 pub(crate) const SHARE_KEEP: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+/// The sharing of the handle that deletes a file judged by its age or by
+/// its contents (a `.tmp`, a `._NAME` read), and of the check's open that
+/// stands for it: reading alone (review finding T1). FAT, exFAT, `ReFS` and
+/// NTFS before Windows 10 1809 update a file's last write time only when
+/// the handle that writes it closes (MS-FSA 2.1.4.17, note 43), so a file
+/// being written can look old, and unchanged since; sharing no writing,
+/// the open fails while any other program holds the file open to write it,
+/// and the file is kept, refused as in use ([`IN_USE`]).
+pub(crate) const SHARE_READ: u32 = FILE_SHARE_READ;
 /// The sharing of the check's last open of a file on a volume where a
 /// deletion takes effect only once every handle has closed: none at all, so
 /// that the open fails if any other program holds the file with access to
@@ -352,9 +362,6 @@ pub(crate) const ERROR_LOCK_VIOLATION: u32 = 33;
 /// `ERROR_HANDLE_EOF`: what `FileStreamInfo` reports for an object with no
 /// stream at all (a directory without named streams).
 pub(crate) const ERROR_HANDLE_EOF: u32 = 38;
-/// `ERROR_MORE_DATA`: a buffer too small for what a call would write (a
-/// registry value; a listing).
-pub(crate) const ERROR_MORE_DATA_CODE: u32 = 234;
 /// `ERROR_OPERATION_ABORTED`: a synchronous call that `CancelSynchronousIo`
 /// ended (a reading that waited on another program's opportunistic lock).
 pub(crate) const ERROR_OPERATION_ABORTED: u32 = 995;
@@ -531,9 +538,10 @@ pub(crate) fn deletion_check(failed: io::Error) -> io::Result<()> {
     }
 }
 
-/// The result of an open of a folder that the walk will hold (`opened`): a
-/// sharing or lock violation is the refusal [`IN_USE`], anything else is as
-/// it came.
+/// The result of an open of a folder that the walk will hold, or of a file
+/// that a deletion judged by its age or contents opens ([`SHARE_READ`]):
+/// a sharing or lock violation is the refusal [`IN_USE`], anything else is
+/// as it came.
 ///
 /// Every folder the walk holds is opened sharing reading and writing but
 /// not deletion, which pins it where it is (see [`SHARE_KEEP`]), and asking
@@ -799,12 +807,14 @@ pub(crate) fn basic_modified(raw: &[u8]) -> io::Result<Option<SystemTime>> {
 }
 
 /// Checks that a file opened for its deletion, whose judgement rested on
-/// its age, has not changed since the walk examined it: its newest time,
-/// read through the deleting handle, must still be `newest` (where that is
-/// known). Another time means that the file was written to, or otherwise
-/// changed, in between: it is young again, and stays ([`CHANGED`]).
+/// its age or its contents, has not changed since the walk examined it: its
+/// newest time, read through the deleting handle, must still be `newest`.
+/// Another time means that the file was written to, or otherwise changed,
+/// in between: it is young again, and stays ([`CHANGED`]); and so does a
+/// file of which either reading knows no time, which nothing can show
+/// unchanged (review finding F7: it fails closed).
 pub(crate) fn unchanged(examined: &Examined, newest: Option<SystemTime>) -> io::Result<()> {
-    if newest.is_some() && examined.newest != newest {
+    if newest.is_none() || examined.newest != newest {
         return Err(io::Error::other(CHANGED));
     }
     Ok(())
@@ -1385,36 +1395,185 @@ impl<T: Send + 'static> Waiter<T> {
     }
 }
 
-/// The value `PendingFileRenameOperations` (see `crate::pending`), read
+/// What the system answered to one reading of a registry value (see
+/// [`pending_value`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Reading {
+    /// The value, its UTF-16 units in a buffer, and the size in bytes that
+    /// the call wrote into it.
+    Read(usize, Vec<u16>),
+    /// The buffer was too small (`ERROR_MORE_DATA`): the size in bytes that
+    /// the value needs, as the call reported it (`pcbData`).
+    Needs(usize),
+}
+
+#[cfg(test)]
+impl Reading {
+    /// The size written and the buffer, where the value was read.
+    pub(crate) fn read(self) -> Option<(usize, Vec<u16>)> {
+        match self {
+            Self::Read(written, units) => Some((written, units)),
+            Self::Needs(_) => None,
+        }
+    }
+}
+
+/// The largest value of the list of reboot operations that is read, in
+/// bytes (64 MiB): far beyond any list that Windows keeps (a few KiB), and
+/// a bound on what a damaged or hostile value can make a call allocate. A
+/// larger value cannot be read, which fails closed.
+pub(crate) const PENDING_VALUE_CAP: usize = 64 * 1024 * 1024;
+
+/// How many times a value is asked for before one that keeps growing as it
+/// is read is given up (an error: the list cannot be read).
+const PENDING_VALUE_ATTEMPTS: usize = 8;
+
+/// One value of the list of reboot operations (see `crate::pending`), read
 /// through `ask`, which asks the system once with a buffer of the size in
-/// bytes it is given, and answers the size in bytes it wrote with the
-/// buffer, or its failure: `None` if the key or the value is absent
+/// bytes it is given: `None` if the key or the value is absent
 /// (`ERROR_FILE_NOT_FOUND`), which is an empty list; the value, its UTF-16
-/// units, cut to the size written; a buffer too small (`ERROR_MORE_DATA`,
-/// the value having grown since the size was asked for) asked again, a few
-/// times, larger; any other failure, and a value still too large after
-/// those, an error, on which the caller's judgement of ages falls back (it
-/// fails closed).
+/// units, cut to the size written; a buffer too small asked again at the
+/// size that the system reported (review finding R3), and again if the
+/// value grew meanwhile, a few times; a size beyond [`PENDING_VALUE_CAP`],
+/// a value that kept growing, and any other failure, an error, on which
+/// the call's judgement fails closed (see `crate::pending`).
 pub(crate) fn pending_value(
-    mut ask: impl FnMut(usize) -> Result<(usize, Vec<u16>), Failure>,
+    mut ask: impl FnMut(usize) -> Result<Reading, Failure>,
 ) -> io::Result<Option<Vec<u16>>> {
     let mut capacity = 4096;
-    for _ in 0..4 {
+    for _ in 0..PENDING_VALUE_ATTEMPTS {
         match ask(capacity) {
-            Ok((written, mut units)) => {
+            Ok(Reading::Read(written, mut units)) => {
                 units.truncate(written / 2);
                 return Ok(Some(units));
             }
-            Err(failure) if failure.code == ERROR_FILE_NOT_FOUND => return Ok(None),
-            Err(failure) if failure.code == ERROR_MORE_DATA_CODE => {
-                capacity = capacity.saturating_mul(4);
+            Ok(Reading::Needs(size)) if size > PENDING_VALUE_CAP => {
+                return Err(io::Error::other(
+                    "the list of reboot operations is too large to be read",
+                ));
             }
+            // The size reported, or, were it no larger than the buffer just
+            // refused, twice that buffer: each attempt asks for more.
+            Ok(Reading::Needs(size)) => {
+                capacity = if size > capacity {
+                    size
+                } else {
+                    capacity.saturating_mul(2)
+                };
+            }
+            Err(failure) if failure.code == ERROR_FILE_NOT_FOUND => return Ok(None),
             Err(failure) => return Err(failure.into_error()),
         }
     }
     Err(io::Error::other(
         "the list of reboot operations kept growing as it was read",
     ))
+}
+
+/// The list of reboot operations of the two values that the session
+/// manager reads, in its order, `PendingFileRenameOperations` (`first`)
+/// then `PendingFileRenameOperations2` (`second`), each as
+/// [`pending_value`] read it (review finding R2): `None` if both are
+/// absent; their multi-strings one after the other (a NUL between them)
+/// otherwise; an error, which fails closed, if either could not be read.
+pub(crate) fn merged(
+    first: io::Result<Option<Vec<u16>>>,
+    second: io::Result<Option<Vec<u16>>>,
+) -> io::Result<Option<Vec<u16>>> {
+    Ok(match (first?, second?) {
+        (None, None) => None,
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (Some(mut value), Some(more)) => {
+            value.push(0);
+            value.extend(more);
+            Some(value)
+        }
+    })
+}
+
+/// `ERROR_INSUFFICIENT_BUFFER`: a buffer too small for what `QueryDosDeviceW`
+/// would write.
+pub(crate) const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+/// The largest answer of `QueryDosDeviceW` that is read, in UTF-16 units (4
+/// Mi units, 8 MiB): far beyond the names of any system's devices.
+const DEVICE_ANSWER_CAP: usize = 4 * 1024 * 1024;
+
+/// One answer of `QueryDosDeviceW` for the name `name` (every DOS device
+/// name where `None`), through `ask`, which asks the system once with a
+/// buffer of the capacity in UTF-16 units it is given and answers the units
+/// it stored: asked again, twice as large, while the buffer is too small
+/// (`ERROR_INSUFFICIENT_BUFFER`), up to [`DEVICE_ANSWER_CAP`]; the strings
+/// of the answer, those that are not empty.
+fn device_answer(
+    ask: &mut impl FnMut(Option<&[u16]>, usize) -> Result<(usize, Vec<u16>), Failure>,
+    name: Option<&[u16]>,
+) -> io::Result<Vec<Vec<u16>>> {
+    let mut capacity = 16 * 1024;
+    loop {
+        match ask(name, capacity) {
+            Ok((stored, mut units)) => {
+                units.truncate(stored);
+                return Ok(units
+                    .split(|&unit| unit == 0)
+                    .filter(|part| !part.is_empty())
+                    .map(<[u16]>::to_vec)
+                    .collect());
+            }
+            Err(failure)
+                if failure.code == ERROR_INSUFFICIENT_BUFFER && capacity < DEVICE_ANSWER_CAP =>
+            {
+                capacity = capacity.saturating_mul(2);
+            }
+            Err(failure) => return Err(failure.into_error()),
+        }
+    }
+}
+
+/// Whether the DOS device name `name` is a drive (`C:`).
+fn is_drive(name: &[u16]) -> bool {
+    matches!(name, [letter, colon] if u8::try_from(*letter).is_ok_and(|letter| letter.is_ascii_alphabetic()) && *colon == u16::from(b':'))
+}
+
+/// Whether the DOS device name `name` is a volume's (`Volume{…}`).
+fn is_volume(name: &[u16]) -> bool {
+    let text = String::from_utf16_lossy(name);
+    text.starts_with("Volume{") && text.ends_with('}')
+}
+
+/// The map of the devices of the system to the drives and volume names by
+/// which Win32 opens them (see `crate::pending::Devices`), through `ask`
+/// (`QueryDosDeviceW`, see [`device_answer`]): every DOS device name is
+/// listed, and each drive (`C:`), then each volume name (`Volume{…}`), is
+/// asked for the device it names (the first string of its answer, the one
+/// in force); a drive comes before a volume name for one device, so that a
+/// path is given its drive where it has one. A name that cannot be asked
+/// for (it went meanwhile) is left out: an entry that needs it then cannot
+/// be resolved, which fails closed. A listing that cannot be had is an
+/// error.
+pub(crate) fn device_map(
+    mut ask: impl FnMut(Option<&[u16]>, usize) -> Result<(usize, Vec<u16>), Failure>,
+) -> io::Result<crate::pending::Devices> {
+    let names = device_answer(&mut ask, None)?;
+    let mut map = crate::pending::Devices::new();
+    for name in names
+        .iter()
+        .filter(|name| is_drive(name))
+        .chain(names.iter().filter(|name| is_volume(name)))
+    {
+        let mut asked: Vec<u16> = name.clone();
+        asked.push(0);
+        let Ok(targets) = device_answer(&mut ask, Some(&asked)) else {
+            continue;
+        };
+        if let Some(device) = targets.first() {
+            let key = crate::pending::path_key(device);
+            if !map.iter().any(|(known, _)| *known == key) {
+                map.push((key, name.clone()));
+            }
+        }
+    }
+    Ok(map)
 }
 
 /// Settles what a reading made through a [`Waiter`] answered (see
@@ -1434,6 +1593,31 @@ pub(crate) fn read_settled<T>(waited: Waited<io::Result<T>>) -> io::Result<T> {
         Waited::Answered(outcome) => outcome,
         Waited::Abandoned => Err(refused(io::ErrorKind::TimedOut, UNREAD)),
     }
+}
+
+/// How many calls of one walk may be abandoned on its volume (see
+/// [`budgeted`]): a few, each of which may leave a thread waiting on
+/// another program for as long as the system pleases (review finding F16).
+pub(crate) const ABANDONED_LIMIT: u32 = 3;
+
+/// Makes the call `call` through a waiter, within the budget of the walk
+/// that `abandoned` counts (the calls of that walk that were abandoned, on
+/// its one volume): once [`ABANDONED_LIMIT`] of them were, every further
+/// reading or deletion of the walk is refused at once, as having waited on
+/// another program ([`WAITED`]), and no further thread is started; each
+/// call answered as abandoned counts one more (review finding F16).
+pub(crate) fn budgeted<T>(
+    abandoned: &Cell<u32>,
+    call: impl FnOnce() -> io::Result<Waited<T>>,
+) -> io::Result<Waited<T>> {
+    if abandoned.get() >= ABANDONED_LIMIT {
+        return Err(refused(io::ErrorKind::ResourceBusy, WAITED));
+    }
+    let outcome = call()?;
+    if matches!(outcome, Waited::Abandoned) {
+        abandoned.set(abandoned.get().saturating_add(1));
+    }
+    Ok(outcome)
 }
 
 /// Makes the call `job` through the waiter kept in `slot`, starting one if
@@ -2189,36 +2373,201 @@ mod tests {
         }
     }
 
-    /// The list of reboot operations: absent, an empty list; read, cut to
-    /// what was written; grown while it was read, asked again larger; still
-    /// growing, or refused, an error (the caller falls back).
+    /// A value of the list of reboot operations: absent, an empty list;
+    /// read, cut to what was written; too large for the buffer, asked again
+    /// at the size the system reported, and again while it grows (or, a
+    /// size no larger than the buffer reported, at twice the buffer); a
+    /// size beyond the cap, a value still growing after every attempt, or a
+    /// refusal, an error (the call fails closed).
     #[test]
     fn the_list_of_reboot_operations_is_read() {
         assert_eq!(
             pending_value(|_| Err(Failure::win32(ERROR_FILE_NOT_FOUND))).expect("read"),
             None
         );
-        let value = pending_value(|capacity| Ok((4, vec![0x41; capacity / 2]))).expect("read");
+        let value =
+            pending_value(|capacity| Ok(Reading::Read(4, vec![0x41; capacity / 2]))).expect("read");
         assert_eq!(value, Some(vec![0x41, 0x41]));
         let mut asked = Vec::new();
         let value = pending_value(|capacity| {
             asked.push(capacity);
-            if asked.len() < 3 {
-                Err(Failure::win32(ERROR_MORE_DATA_CODE))
-            } else {
-                Ok((2, vec![0x42; capacity / 2]))
-            }
+            Ok(match asked.len() {
+                1 => Reading::Needs(300_000),
+                2 => Reading::Needs(1_000_000),
+                3 => Reading::Needs(10),
+                _ => Reading::Read(2, vec![0x42; capacity / 2]),
+            })
         })
         .expect("read");
         assert_eq!(value, Some(vec![0x42]));
-        assert_eq!(asked, [4096, 16_384, 65_536]);
-        assert!(pending_value(|_| Err(Failure::win32(ERROR_MORE_DATA_CODE))).is_err());
+        assert_eq!(asked, [4096, 300_000, 1_000_000, 2_000_000]);
+        let exact = pending_value(|capacity| {
+            Ok(if capacity == PENDING_VALUE_CAP {
+                Reading::Read(2, vec![0x43; 1])
+            } else {
+                Reading::Needs(PENDING_VALUE_CAP)
+            })
+        })
+        .expect("read at the cap");
+        assert_eq!(exact, Some(vec![0x43]));
+        assert_eq!(Reading::Read(2, vec![7]).read(), Some((2, vec![7])));
+        assert_eq!(Reading::Needs(9).read(), None);
+        let huge = pending_value(|_| Ok(Reading::Needs(PENDING_VALUE_CAP + 1)))
+            .expect_err("beyond the cap");
+        assert!(huge.to_string().contains("too large"), "{huge}");
+        let mut size = 4096;
+        let growing = pending_value(|_| {
+            size += 2;
+            Ok(Reading::Needs(size))
+        })
+        .expect_err("still growing");
+        assert!(growing.to_string().contains("kept growing"), "{growing}");
         let denied =
             pending_value(|_| Err(Failure::win32(ERROR_ACCESS_DENIED))).expect_err("denied");
         assert_eq!(
             denied.raw_os_error(),
             i32::try_from(ERROR_ACCESS_DENIED).ok()
         );
+    }
+
+    /// The two values of the list are read as one, in the session manager's
+    /// order: absent where both are; either alone; both, one after the
+    /// other with a NUL between them; an error where either could not be
+    /// read (review finding R2).
+    #[test]
+    fn both_values_of_the_list_are_merged() {
+        let some = |units: &[u16]| Ok(Some(units.to_vec()));
+        let failing = || Err(io::Error::other("refused"));
+        assert_eq!(merged(Ok(None), Ok(None)).expect("merged"), None);
+        assert_eq!(
+            merged(some(&[1, 0]), Ok(None)).expect("merged"),
+            Some(vec![1, 0])
+        );
+        assert_eq!(
+            merged(Ok(None), some(&[2, 0])).expect("merged"),
+            Some(vec![2, 0])
+        );
+        assert_eq!(
+            merged(some(&[1, 0]), some(&[2, 0])).expect("merged"),
+            Some(vec![1, 0, 0, 2, 0])
+        );
+        assert!(merged(failing(), Ok(None)).is_err());
+        assert!(merged(Ok(None), failing()).is_err());
+        assert!(merged(some(&[1]), failing()).is_err());
+    }
+
+    /// The map of devices: every DOS device name listed (asked again,
+    /// larger, while the answer does not fit); each drive, then each volume
+    /// name, asked for the device it names, the drive first for a device
+    /// that both name; other names, names that cannot be asked for, and
+    /// names that name nothing left out; a listing that cannot be had, or
+    /// that never fits, an error.
+    #[test]
+    fn devices_are_mapped_to_drives_and_volumes() {
+        let text = |units: &[u16]| String::from_utf16_lossy(units);
+        let answer = |strings: &[&str], capacity: usize| -> Result<(usize, Vec<u16>), Failure> {
+            let mut units: Vec<u16> = Vec::new();
+            for string in strings {
+                units.extend(string.encode_utf16());
+                units.push(0);
+            }
+            units.push(0);
+            if units.len() > capacity {
+                return Err(Failure::win32(ERROR_INSUFFICIENT_BUFFER));
+            }
+            let stored = units.len();
+            units.resize(capacity, 0);
+            Ok((stored, units))
+        };
+        let volume = "Volume{01234567-89ab-cdef-0123-456789abcdef}";
+        let other = "Volume{fedcba98-7654-3210-fedc-ba9876543210}";
+        let padding = "x".repeat(20_000);
+        let mut listings = 0;
+        let map = device_map(|name, capacity| match name.map(&text) {
+            None => {
+                listings += 1;
+                answer(
+                    &[
+                        "PhysicalDrive0",
+                        other,
+                        volume,
+                        "C:",
+                        "D:",
+                        "E:",
+                        "GLOBALROOT",
+                        "Volume{",
+                        &padding,
+                    ],
+                    capacity,
+                )
+            }
+            Some(name) if name == "C:\u{0}" => answer(&[r"\Device\HarddiskVolume3"], capacity),
+            Some(name) if name == format!("{volume}\u{0}") => {
+                answer(&[r"\Device\HarddiskVolume3", r"\Device\Ignored"], capacity)
+            }
+            Some(name) if name == format!("{other}\u{0}") => {
+                answer(&[r"\Device\HarddiskVolume7"], capacity)
+            }
+            Some(name) if name == "D:\u{0}" => answer(&[], capacity),
+            // E:, gone since the listing.
+            Some(_) => Err(Failure::win32(ERROR_FILE_NOT_FOUND)),
+        })
+        .expect("mapped");
+        assert_eq!(listings, 2, "asked again, larger");
+        let named: Vec<(String, String)> = map
+            .iter()
+            .map(|(device, name)| (text(device), text(name)))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                (r"\DEVICE\HARDDISKVOLUME3".to_owned(), "C:".to_owned()),
+                (r"\DEVICE\HARDDISKVOLUME7".to_owned(), other.to_owned()),
+            ]
+        );
+        assert!(device_map(|_, _| Err(Failure::win32(ERROR_ACCESS_DENIED))).is_err());
+        assert!(device_map(|_, _| Err(Failure::win32(ERROR_INSUFFICIENT_BUFFER))).is_err());
+        assert!(is_drive(&[u16::from(b'z'), u16::from(b':')]));
+        assert!(!is_drive(&[u16::from(b'1'), u16::from(b':')]));
+        assert!(!is_drive(&[0x100, u16::from(b':')]));
+        assert!(!is_drive(&[u16::from(b'C'), u16::from(b';')]));
+    }
+
+    /// The calls of one walk that need a waiter are made until a few of them
+    /// were abandoned: each abandoned answer counts one, nothing else does,
+    /// and once the limit is reached every further call is refused at once
+    /// as having waited, without being made (review finding F16).
+    #[test]
+    fn abandoned_calls_are_bounded() {
+        let abandoned = Cell::new(0);
+        let made = Cell::new(0_u32);
+        let answering = || {
+            made.set(made.get() + 1);
+            Ok(Waited::Answered(7_u8))
+        };
+        for _ in 0..5 {
+            let answered = budgeted(&abandoned, answering);
+            assert!(matches!(answered, Ok(Waited::Answered(7))));
+        }
+        assert_eq!((abandoned.get(), made.get()), (0, 5));
+        for _ in 0..ABANDONED_LIMIT {
+            let given_up = budgeted::<u8>(&abandoned, || {
+                made.set(made.get() + 1);
+                Ok(Waited::Abandoned)
+            });
+            assert!(matches!(given_up, Ok(Waited::Abandoned)));
+        }
+        assert_eq!(
+            (abandoned.get(), made.get()),
+            (ABANDONED_LIMIT, 5 + ABANDONED_LIMIT)
+        );
+        let refused = budgeted(&abandoned, answering).expect_err("over the budget");
+        assert_eq!(refused.kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(refused.to_string(), WAITED);
+        assert_eq!(made.get(), 5 + ABANDONED_LIMIT, "the call was not made");
+        let failing = Cell::new(0);
+        assert!(budgeted::<u8>(&failing, || Err(io::Error::other("no thread"))).is_err());
+        assert_eq!(failing.get(), 0);
     }
 
     /// A reading made through a waiter answers its own outcome, but for one
@@ -2950,10 +3299,19 @@ mod tests {
             newest: Some(UNIX_EPOCH + Duration::from_secs(3)),
             modified: Some(UNIX_EPOCH + Duration::from_secs(3)),
         };
-        assert!(unchanged(&examined, None).is_ok());
         assert!(unchanged(&examined, examined.newest).is_ok());
         let changed = unchanged(&examined, Some(UNIX_EPOCH)).expect_err("changed");
         assert_eq!(changed.to_string(), CHANGED);
+        // No time known, by the walk or through the deleting handle: nothing
+        // shows the file unchanged, and it stays (finding F7).
+        let unknown = unchanged(&examined, None).expect_err("no time judged");
+        assert_eq!(unknown.to_string(), CHANGED);
+        let timeless = Examined {
+            newest: None,
+            ..examined
+        };
+        assert!(unchanged(&timeless, None).is_err());
+        assert!(unchanged(&timeless, examined.newest).is_err());
         assert_eq!(entry_meta(&examined).newest, examined.newest);
     }
 

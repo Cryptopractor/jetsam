@@ -259,6 +259,11 @@ impl<B: Backend> Backend for Faulty<B> {
         self.inner.check_deletable(dir, name)
     }
 
+    fn check_deletable_bound(&self, dir: &B::Dir, name: &OsStr) -> io::Result<()> {
+        self.before(Op::Deletable, name)?;
+        self.inner.check_deletable_bound(dir, name)
+    }
+
     fn effective_uid(&self) -> Option<u32> {
         self.inner.effective_uid()
     }
@@ -347,6 +352,10 @@ impl<B: Backend, const PINS: bool> Backend for Claiming<B, PINS> {
 
     fn check_deletable(&self, dir: &B::Dir, name: &OsStr) -> io::Result<()> {
         self.0.check_deletable(dir, name)
+    }
+
+    fn check_deletable_bound(&self, dir: &B::Dir, name: &OsStr) -> io::Result<()> {
+        self.0.check_deletable_bound(dir, name)
     }
 
     fn effective_uid(&self) -> Option<u32> {
@@ -804,6 +813,111 @@ fn modified_and_listed<B: Backend + Copy>(backend: B) {
         assert!(root.join(name).exists());
     }
 }
+/// Where the list of reboot operations cannot be read, the unsafe option is
+/// suspended (the decisions on the review of 2nd December 2026): a removal
+/// with the option refuses an overridable file for that reason, in both
+/// phases, and removes the tree once the option applies again; a cleaning
+/// with the option keeps the file and says that the option was suspended,
+/// and one without the option says nothing of it.
+fn unsafe_suspended<B: Backend + Copy>(backend: B) {
+    let allowing = mac(Options::new().allow_unsafe(true));
+    let suspended = allowing.reckoning(AgeBy::Newest);
+    let (_guard, root) = tree(&["notes.bak", "a.temp"]);
+    for remove in [false, true] {
+        let refused = walk::run_listed(&backend, &root, suspended, remove, Pending::none());
+        assert!(
+            matches!(&refused, Err(JetsamError::ContainsNonJunk { reason: NonJunkReason::UnsafeSuspended(rule), .. }) if rule.key == "bak"),
+            "{refused:?}"
+        );
+    }
+    assert!(root.join("notes.bak").exists() && root.join("a.temp").exists());
+    for remove in [false, true] {
+        let cleaned = crate::remove_empty::clean::run_below(
+            &backend,
+            &root,
+            &walk::resolve(&root).expect("resolved"),
+            suspended,
+            remove,
+            Pending::none(),
+        )
+        .expect("cleaned");
+        assert_eq!(cleaned.removed, [root.join("a.temp")]);
+        assert!(cleaned.unsafe_suspended);
+    }
+    assert!(root.join("notes.bak").exists());
+    let plain = crate::remove_empty::clean::run_below(
+        &backend,
+        &root,
+        &walk::resolve(&root).expect("resolved"),
+        mac(Options::new()).reckoning(AgeBy::Newest),
+        false,
+        Pending::none(),
+    )
+    .expect("checked");
+    assert!(!plain.unsafe_suspended, "the option was not given");
+    assert_eq!(
+        counts(
+            walk::run_listed(&backend, &root, allowing, true, Pending::none()).expect("removed")
+        ),
+        (1, 1)
+    );
+}
+both_backends!(
+    /// The unsafe option is suspended while the list cannot be read.
+    unsafe_options_are_suspended_while_the_list_cannot_be_read => unsafe_suspended
+);
+
+/// A folder on the list of reboot operations holds every file inside it,
+/// at any depth (review finding F11): a removal refuses the first such
+/// file, in both phases, and a cleaning keeps them all and removes the
+/// rest, on every backend.
+fn listed_folders<B: Backend + Copy>(backend: B) {
+    let (_guard, root) = tree(&[
+        "a.temp",
+        "staged/",
+        "staged/b.temp",
+        "staged/deep/",
+        "staged/deep/c.temp",
+    ]);
+    let folder = fs::canonicalize(root.join("staged")).expect("its final path");
+    let units: Vec<u16> = folder.to_string_lossy().encode_utf16().collect();
+    let pending = Pending::examined(&[units], |_| None, |_| None);
+    for remove in [false, true] {
+        let refused = walk::run_listed(
+            &backend,
+            &root,
+            mac(Options::new().recursive(true)),
+            remove,
+            pending.clone(),
+        );
+        assert!(
+            matches!(
+                &refused,
+                Err(JetsamError::ContainsNonJunk {
+                    reason: NonJunkReason::PendingReboot,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+    }
+    let cleaned = crate::remove_empty::clean::run_below(
+        &backend,
+        &root,
+        &walk::resolve(&root).expect("resolved"),
+        mac(Options::new().recursive(true)),
+        true,
+        pending,
+    )
+    .expect("cleaned");
+    assert_eq!(cleaned.removed, [root.join("a.temp")]);
+    assert!(root.join("staged/b.temp").exists() && root.join("staged/deep/c.temp").exists());
+}
+both_backends!(
+    /// Listed folders hold their contents.
+    listed_folders_hold_their_contents => listed_folders
+);
+
 /// The list of reboot operations naming `file` as the system would: on
 /// Windows by its NT path (`\??\` before it), elsewhere (where no system
 /// has the list, and the tests stage one) by its path as written; each entry
