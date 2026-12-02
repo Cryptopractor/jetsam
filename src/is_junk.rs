@@ -932,6 +932,10 @@ pub(crate) struct Neighbour {
     pub(crate) newest: Option<SystemTime>,
     /// Its last modification time, where known.
     pub(crate) modified: Option<SystemTime>,
+    /// Whether it stays whatever its name: a file on the list of reboot
+    /// operations of Windows (see `crate::pending`), which a cleaning looks
+    /// for; a describer is then kept beside it.
+    pub(crate) kept: bool,
 }
 
 /// The entries of the folder `dir`, read without following symbolic links,
@@ -966,6 +970,7 @@ fn collect_listing(
             kind: FileKind::of(&metadata),
             newest: age::of_metadata(&metadata),
             modified: metadata.modified().ok(),
+            kept: false,
         });
     }
     Some(listed)
@@ -1005,7 +1010,7 @@ pub(crate) fn describer_released(
         .map(|entry| (entry.name.as_slice(), entry))
         .collect();
     let disposable = |entry: &Neighbour| {
-        if folders_stay && entry.kind == FileKind::Directory {
+        if entry.kept || (folders_stay && entry.kind == FileKind::Directory) {
             return false;
         }
         disposable_by_name(
@@ -1974,7 +1979,8 @@ mod tests {
                 name: b"here".to_vec(),
                 kind: FileKind::Directory,
                 newest,
-                modified
+                modified,
+                kept: false
             }])
         );
     }

@@ -782,6 +782,41 @@ both_backends!(
     listed_files_are_found_by_their_final_paths => listed_by_path
 );
 
+/// In a cleaning a file on the reboot list stays, and so do what describes
+/// it: its companion, and the describer of its folder (on macOS, where both
+/// are protected), though the file's name is junk.
+fn listed_keep_their_metadata<B: Backend + Copy>(backend: B) {
+    let (_guard, root) = tree(&["x.temp", "._x.temp", ".DS_Store", "a.temp"]);
+    let listed = {
+        let dir = backend.open_dir(&root).expect("open");
+        backend
+            .stat_at(&dir, OsStr::new("x.temp"))
+            .expect("stat")
+            .identity()
+    };
+    if listed.inode.is_none() {
+        return;
+    }
+    let pending = Pending::of(&[vec![u16::from(b'x')]], move |_| Some(listed));
+    let cleaned = crate::remove_empty::clean::run_below(
+        &backend,
+        &root,
+        &walk::resolve(&root).expect("resolved"),
+        mac(Options::new()),
+        true,
+        pending,
+    )
+    .expect("cleaned");
+    assert_eq!(cleaned.removed, [root.join("a.temp")]);
+    for kept in ["x.temp", "._x.temp", ".DS_Store"] {
+        assert!(root.join(kept).exists(), "{kept}");
+    }
+}
+both_backends!(
+    /// A listed file keeps its companion and its folder's describer.
+    listed_files_keep_their_companions_and_describers => listed_keep_their_metadata
+);
+
 both_backends!(
     /// Ages by the modification time, the fallback, and the reboot list.
     ages_are_modifications_and_listed_files_stay => modified_and_listed

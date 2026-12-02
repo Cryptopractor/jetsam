@@ -506,6 +506,11 @@ impl<B: Backend> Cleaning<'_, '_, B> {
         meta: &Meta,
     ) -> io::Result<bool> {
         let judge = self.judge();
+        // A file on the list of reboot operations of Windows stays, so it
+        // keeps its companion (see crate::pending).
+        if self.walk.held_for_restart(frame, name, meta) {
+            return Ok(false);
+        }
         Ok(
             match classify_aged(
                 name.as_encoded_bytes(),
@@ -558,6 +563,8 @@ impl<B: Backend> Cleaning<'_, '_, B> {
         for name in backend.list(&frame.dir)? {
             match backend.stat_at(&frame.dir, &name) {
                 Ok(meta) => entries.push(Neighbour {
+                    kept: meta.kind == FileKind::RegularFile
+                        && self.walk.held_for_restart(frame, &name, &meta),
                     name: name.as_encoded_bytes().to_vec(),
                     kind: meta.kind,
                     newest: meta.newest,
