@@ -96,8 +96,13 @@ impl fmt::Display for CleanOutcome {
 ///   [`Options::allow_unsafe`] option, the file a companion accompanies,
 ///   and the platform (on macOS `.DS_Store` and `._NAME` keep their
 ///   protection; on every other platform `.DS_Store` is plain junk, and a
-///   `._NAME` beside a file that stays goes only if it holds no resource
-///   fork with content).
+///   `._NAME` beside a file that stays goes only once it has been left
+///   alone for more than ten minutes and holds no resource fork with
+///   content). A `._NAME` beside a folder stays, as every folder does; so
+///   does the companion of a file on Windows' list of reboot operations.
+/// - The target is refused if it is a root of the system under another path,
+///   by its identity: a Linux bind mount of `/`, or on macOS the root of the
+///   data volume, `/System/Volumes/Data`.
 ///
 /// # On failure
 ///

@@ -1719,13 +1719,24 @@ fn classify_stored(
 /// that does not exist, cannot be examined, or names anything but a regular
 /// file is not junk; [`classify`] tells these cases apart.
 ///
+/// A name that the companion pattern `._*` matches is a companion whatever
+/// its own unsafe rules allow (an old `._report.tmp`; a `._Makefile~` with
+/// the unsafe option): it is junk only if those rules let it go and the
+/// companion is released as well. Off macOS a `._NAME` beside a file that
+/// stays is junk only if it has been left alone for more than ten minutes
+/// (the newest of its times) and reading it shows, with certainty, that it
+/// holds no resource fork with content (see the module docs); the
+/// companion of a file on Windows' list of reboot operations is kept,
+/// whatever it holds.
+///
 /// With [`Options::allow_unsafe`], a file whose name only overridable
 /// unsafe rules match is junk too (see [`is_junk_name`]), and counts as
 /// junk beside a companion or a describer. The option `recursive` means
 /// nothing to a file and is ignored. A file that a rule judges by its age
 /// (`.tmp`: see [`Rule::junk_after_hours`]) is junk once it is old enough,
-/// its age being the time since the newest of its modification, change and
-/// creation times.
+/// its age being the time since its last modification (the newest of its
+/// modification, change and creation times where Windows' list of reboot
+/// operations cannot be read).
 ///
 /// The name is judged as given; on a case-insensitive volume, give it as
 /// the volume stores it (from a directory listing, for example).

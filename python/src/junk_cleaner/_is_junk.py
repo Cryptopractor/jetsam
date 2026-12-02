@@ -1765,10 +1765,16 @@ def is_junk_file(path: PathArg, *, unsafe: bool = False) -> bool:
     is junk too (see :func:`is_junk_name`), and counts as junk beside a
     companion or a describer. The file is judged for the platform the
     package runs on: off macOS a ``.DS_Store`` is junk whatever lies beside
-    it, and a ``._NAME`` beside a file that stays is junk only if reading it
-    shows, with certainty, that it holds no resource fork with content (the
-    owner's decision 14 of 2nd December 2026: Samba keeps the resource forks
-    of a Linux server's files in such files).
+    it, and a ``._NAME`` beside a file that stays is junk only if it has been
+    left alone for more than ten minutes (the newest of its times) and
+    reading it shows, with certainty, that it holds no resource fork with
+    content (the owner's decision 14 of 2nd December 2026: Samba keeps the
+    resource forks of a Linux server's files in such files). A name that the
+    companion pattern ``._*`` matches is a companion whatever its own unsafe
+    rules allow (an old ``._report.tmp``; a ``._Makefile~`` with
+    ``unsafe``): it is junk only if those rules let it go and the companion
+    is released as well. A ``str`` path that the file system cannot encode
+    (a lone surrogate on POSIX) is no file there, and is not junk.
 
     The file's age is the time since its last modification. On Windows a
     file that the system's list of operations pending at the next restart
