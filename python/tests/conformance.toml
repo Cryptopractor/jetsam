@@ -61,10 +61,15 @@
 #   unsafe     true to give the unsafe option (false when absent): a name
 #              that only overridable unsafe rules match is then junk.
 #   age-hours  the age of every file of the case, in whole hours: the
-#              runner judges with a clock set that far ahead of the times of
-#              the files it has just made. On a [[name]] case it is the age
-#              of the name's file; absent there, the name has no age, and a
-#              rule of age (.tmp) cannot let it go.
+#              runner sets the modification time of every file it makes
+#              that far back, and judges with the clock of now; the change
+#              and creation times of the files stay those of now, since a
+#              file's age is the time since its last modification alone
+#              (the owner's decision 15 of 2nd December 2026: a copy keeps
+#              its modification time, and gets new change and creation
+#              times). On a [[name]] case it is the age of the name's file;
+#              absent there, the name has no age, and a rule of age (.tmp)
+#              cannot let it go.
 #
 # and a case of files on disk ([[file]], [[tree]], [[clean]]) may give the
 # bytes of some of its files:
@@ -1337,8 +1342,8 @@ unsafe = true
 #
 # junk-after-hours = 720 (30 days), overridable-after-hours = 48 (2 days,
 # with the unsafe option); a file must be older than the threshold, not as
-# old; the age is that of the newest of its modification, change and birth
-# times.
+# old; the age is that of its last modification (decision 15; formerly the
+# newest of its modification, change and birth times).
 
 [[name]]
 name = "report.tmp"
@@ -1867,3 +1872,32 @@ entries = ["._photo.jpg", "photo.jpg"]
 recursive = false
 expect = "cleaned"
 removed = []
+
+# --- Added with decision 15: the age is that of the last modification -------
+#
+# Every file of these cases was created and changed just now (as a copy is),
+# and last modified long ago: its age is that of its modification alone.
+
+[[file]]
+description = "A .tmp file last modified more than 30 days ago is junk, though it was created and changed just now (a copy keeps its modification time)."
+entries = ["copied.tmp"]
+file = "copied.tmp"
+verdict = "junk"
+age-hours = 2000
+
+[[tree]]
+description = "A tree of .tmp files last modified long ago, though created and changed just now, is removed."
+entries = ["a.tmp", "sub/", "sub/b.tmp"]
+recursive = true
+expect = "removed"
+directories = 2
+files = 2
+age-hours = 2000
+
+[[clean]]
+description = "A cleaning removes a .tmp file last modified long ago, though created and changed just now, and nothing else."
+entries = ["a.tmp", "keep.txt", "sub/", "sub/b.tmp"]
+recursive = true
+expect = "cleaned"
+removed = ["a.tmp", "sub/b.tmp"]
+age-hours = 2000

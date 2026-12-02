@@ -40,6 +40,7 @@ without ``platform`` once as macOS and once as any other platform.
 from __future__ import annotations
 
 import hashlib
+import os
 import time
 import tomllib
 from pathlib import Path
@@ -84,19 +85,17 @@ def cases(kind: str) -> list[Any]:
 
 
 def judge(case: dict[str, Any], host: Platform | None) -> _Judge:
-    """The judgement of ``case`` on ``host``, its clock set ahead by the age it gives."""
-    return _Judge(
-        unsafe=case.get("unsafe", False),
-        host=host,
-        now=time.time_ns() + case.get("age-hours", 0) * HOUR,
-    )
+    """The judgement of ``case`` on ``host``, with the clock of now."""
+    return _Judge(unsafe=case.get("unsafe", False), host=host, now=time.time_ns())
 
 
-def build(root: Path, entries: list[str], contents: dict[str, str]) -> None:
+def build(root: Path, entries: list[str], contents: dict[str, str], age_hours: int = 0) -> None:
     """Create ``entries`` inside ``root``: names ending in "/" are folders.
 
     The files named in ``contents`` hold its bytes, given in hexadecimal; the
-    others are empty.
+    others are empty. Every file is last modified ``age_hours`` ago, its
+    change and creation times staying those of now (the owner's decision 15:
+    a file's age is that of its last modification alone).
     """
     assert set(contents) <= set(entries), "contents given for a name that is no entry"
     for entry in entries:
@@ -105,13 +104,15 @@ def build(root: Path, entries: list[str], contents: dict[str, str]) -> None:
             path.mkdir(parents=True, exist_ok=True)
         else:
             path.write_bytes(bytes.fromhex(contents.get(entry, "")))
+            modified = time.time_ns() - age_hours * HOUR
+            os.utime(path, ns=(modified, modified))
 
 
 def fresh(tmp_path: Path, case: dict[str, Any]) -> Path:
     """Build the tree of ``case`` below its target ("t" when absent) in ``tmp_path``."""
     root = tmp_path.joinpath(*case.get("target", "t").split("/"))
     root.mkdir(parents=True)
-    build(root, case["entries"], case.get("contents", {}))
+    build(root, case["entries"], case.get("contents", {}), case.get("age-hours", 0))
     return root
 
 
@@ -171,7 +172,8 @@ def test_the_vocabulary_of_the_judgement_is_shared() -> None:
 
 #: The words of the shared vocabulary of reasons, as the Rust crate's
 #: conformance harness writes them (src/tests.rs): every one must be a
-#: reason the package knows, ``named-streams`` (Windows only) included.
+#: reason the package knows, ``named-streams`` and ``pending-reboot``
+#: (Windows only) included.
 REASONS = [
     "unlisted",
     "unsafe",
@@ -181,6 +183,7 @@ REASONS = [
     "accompanies",
     "inside-unsafe",
     "named-streams",
+    "pending-reboot",
 ]
 
 
@@ -213,7 +216,7 @@ def test_files_classify_as_specified(
     case: dict[str, Any], host: Platform | None, tmp_path: Path
 ) -> None:
     """Every file on disk classifies as the file says, its neighbours and contents included."""
-    build(tmp_path, case["entries"], case.get("contents", {}))
+    build(tmp_path, case["entries"], case.get("contents", {}), case.get("age-hours", 0))
     assert _classify(tmp_path / case["file"], judge(case, host)).verdict.value == case["verdict"]
 
 
