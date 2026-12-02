@@ -33,9 +33,9 @@
 //! The Python package enforces the same rules in `junk_cleaner._data`, and
 //! the two implementations are kept in step by the shared conformance tests.
 //!
-//! # Schema, version 4
+//! # Schema, version 5
 //!
-//! Both data files start with a `[meta]` table holding `schema = 4` and a
+//! Both data files start with a `[meta]` table holding `schema = 5` and a
 //! `kind` naming the file (`"extensions"` or `"filenames"`), so that a file
 //! of one kind can never be read as the other, and a file written for
 //! another version of the schema is refused rather than misread.
@@ -47,6 +47,7 @@
 //! | `ext`      | string  | 1 to 32 characters from `a-z`, `0-9`, `-` and `_`, starting with a letter or digit |
 //! | `category` | string  | one of [`CATEGORIES`]                                     |
 //! | `safe`     | boolean | required                                                  |
+//! | `overridable` | boolean | required when `safe = false`, refused when `safe = true` |
 //! | `note`     | string  | optional when `safe = true`, required when `safe = false` |
 //!
 //! `data/filenames.toml` holds four kinds of table:
@@ -81,6 +82,19 @@
 //! Netatalk), so it is junk only once every other entry of its folder is
 //! gone or junk. The other keys of every table are as for extensions.
 //!
+//! Every unsafe **file** rule (an `[[entry]]` of either file, or a
+//! `[[pattern]]`) carries the required boolean `overridable`, added in
+//! schema 5: `true` when deleting a file the rule matches risks only the
+//! loss of a temporary or backup copy (unsaved edits kept for recovery, an
+//! earlier version, a staged copy), which a person may decide not to need,
+//! so that the `unsafe` option of the libraries and the programs may delete
+//! it; `false` when deleting such a file could destroy content that merely
+//! shares the name, live state, a lock, a log or a crash record, or anything
+//! a system needs. It is required there, so that no rule is left undecided
+//! by default, and refused on a safe rule (which is junk without it) and on
+//! every folder rule (`[[directory]]`, `[[directory-pattern]]`): the
+//! `unsafe` option never removes a folder.
+//!
 //! Beyond each table, these rules bind the data as a whole:
 //!
 //! - a companion pattern and a describer must be safe (an unsafe one is
@@ -107,6 +121,9 @@
 //!   match without regard to ASCII case, and the checks across tables
 //!   refuse a safe directory name that an unsafe directory rule so
 //!   matches.
+//! - **5** (jetsam 0.4.0): adds the key `overridable`, required on every
+//!   unsafe file rule and refused on every other rule, which says whether
+//!   the `unsafe` option may delete what the rule matches.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -115,9 +132,10 @@ use serde::Deserialize;
 
 use crate::matching::{extension, glob_matches, glob_matches_ignoring_ascii_case};
 
-/// The only schema version this code understands (jetsam 0.1.0, 0.2.0 and
-/// 0.3.0 wrote 1, 2 and 3; all are refused).
-pub(crate) const SCHEMA_VERSION: i64 = 4;
+/// The only schema version this code understands (jetsam 0.1.0, 0.2.0,
+/// 0.3.0 and 0.3.1 wrote 1, 2, 3 and 4; all are refused, as is any later
+/// version, whose keys this code cannot know).
+pub(crate) const SCHEMA_VERSION: i64 = 5;
 
 /// The categories an entry may name, in the order of the documentation.
 pub(crate) const CATEGORIES: [&str; 8] = [
@@ -144,6 +162,31 @@ pub(crate) const MAX_NOTE_LEN: usize = 300;
 /// The fewest literal (non-`*`) characters a pattern must hold, so that no
 /// pattern can be broad enough to match almost every name.
 pub(crate) const MIN_PATTERN_LITERALS: usize = 2;
+
+/// The refusal of an unsafe file rule that does not say whether it is
+/// overridable (the same words as the Python package's).
+pub(crate) const OVERRIDABLE_MISSING: &str = "an unsafe file rule must say whether the unsafe option may delete what it matches: overridable = true or false, with no default";
+
+/// The refusal of a safe rule that says whether it is overridable (the same
+/// words as the Python package's).
+pub(crate) const OVERRIDABLE_ON_SAFE: &str = "overridable belongs to unsafe file rules only: a safe rule is junk without it, so drop the key";
+
+/// The refusal of a folder rule that says whether it is overridable (the
+/// same words as the Python package's).
+pub(crate) const OVERRIDABLE_ON_FOLDER: &str =
+    "a folder rule is never overridable: the unsafe option never removes a folder, so drop the key";
+
+/// The two forms of thing that a rule can match, which decide whether the
+/// rule may carry the key `overridable` (see [`check_overridable`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Form {
+    /// A rule for regular files: an extension, an exact file name or a
+    /// pattern for names of files.
+    File,
+    /// A rule for folders: an exact directory name or a pattern for names
+    /// of directories.
+    Folder,
+}
 
 /// An error found in a data file: which file, and what is wrong.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +224,11 @@ pub(crate) struct Record {
     /// other entries of its folder (always `false` for extensions, patterns
     /// and directory patterns).
     pub(crate) describer: bool,
+    /// Whether the `unsafe` option may delete what the rule matches, as
+    /// written: `Some` on an unsafe file rule (where it is required) and
+    /// `None` on every other rule (where it is refused), once the rule is
+    /// validated (see [`check_overridable`]).
+    pub(crate) overridable: Option<bool>,
     /// Why the rule exists, and, for an unsafe rule, why it is unsafe.
     pub(crate) note: Option<String>,
 }
@@ -226,6 +274,9 @@ struct RawExtension {
     category: String,
     /// Whether deletion is safe.
     safe: bool,
+    /// Whether the `unsafe` option may delete a match: required when `safe`
+    /// is `false`, refused otherwise (see [`check_overridable`]).
+    overridable: Option<bool>,
     /// The optional note.
     note: Option<String>,
 }
@@ -244,6 +295,10 @@ struct RawName {
     /// Whether the file or directory describes the other entries of its
     /// folder. Required, like `safe`, because it changes what a match means.
     describer: bool,
+    /// Whether the `unsafe` option may delete a match: required on an
+    /// unsafe `[[entry]]`, refused on a safe one and on every `[[directory]]`
+    /// (see [`check_overridable`]).
+    overridable: Option<bool>,
     /// The optional note.
     note: Option<String>,
 }
@@ -261,6 +316,9 @@ struct RawPattern {
     /// Whether the pattern names companion files. Required, like `safe`,
     /// because it changes what a match means.
     companion: bool,
+    /// Whether the `unsafe` option may delete a match: required when `safe`
+    /// is `false`, refused otherwise (see [`check_overridable`]).
+    overridable: Option<bool>,
     /// The optional note.
     note: Option<String>,
 }
@@ -280,6 +338,11 @@ struct RawDirectoryPattern {
     /// Whether deletion is safe: required, like every `safe`, and refused
     /// unless `false` (see [`check_unsafe_only`]).
     safe: bool,
+    /// Never allowed: a folder rule is never overridable. Read only so that
+    /// a folder pattern that carries the key is refused in the words that
+    /// refuse it on a `[[directory]]`, rather than as an unknown key (see
+    /// [`check_overridable`]).
+    overridable: Option<bool>,
     /// The note, which an unsafe rule must have.
     note: Option<String>,
 }
@@ -484,7 +547,7 @@ fn check_glob(what: &str, glob: &str, exact_table: &str) -> Result<(), String> {
 /// matches, and a junk folder is removed whole, whatever it holds: a
 /// pattern would then remove folders that nobody has listed, by their
 /// shape alone. Whether the data may ever do that is a separate decision
-/// for the project owner, which schema 4 does not take, so it admits
+/// for the project owner, which neither schema 4 nor schema 5 takes, so it admits
 /// directory patterns only as guards that stop a removal.
 pub(crate) fn check_unsafe_only(safe: bool) -> Result<(), String> {
     if safe {
@@ -549,6 +612,7 @@ impl From<RawExtension> for Record {
             safe: raw.safe,
             companion: false,
             describer: false,
+            overridable: raw.overridable,
             note: raw.note,
         }
     }
@@ -562,6 +626,7 @@ impl From<RawName> for Record {
             safe: raw.safe,
             companion: false,
             describer: raw.describer,
+            overridable: raw.overridable,
             note: raw.note,
         }
     }
@@ -575,6 +640,7 @@ impl From<RawPattern> for Record {
             safe: raw.safe,
             companion: raw.companion,
             describer: false,
+            overridable: raw.overridable,
             note: raw.note,
         }
     }
@@ -589,6 +655,7 @@ impl From<RawDirectoryPattern> for Record {
             // Neither flag exists for a directory pattern (see the raw type).
             companion: false,
             describer: false,
+            overridable: raw.overridable,
             note: raw.note,
         }
     }
@@ -610,6 +677,29 @@ pub(crate) fn check_flags(safe: bool, companion: bool, describer: bool) -> Resul
         );
     }
     Ok(())
+}
+
+/// Checks the key `overridable` of a rule of the form `form`, safe or not:
+/// written exactly where it belongs (schema 5).
+///
+/// It is required on an unsafe file rule, so that whether the `unsafe`
+/// option may delete what the rule matches is never left to a default
+/// (the owner's decision of 2nd December 2026: each rule is reviewed and
+/// marked); it is refused on a safe rule, which is junk without it, and on
+/// every folder rule, because the option never removes a folder (trash,
+/// snapshots, version stores). A folder rule is refused first, whatever its
+/// `safe`, so that the refusal says the one thing that is wrong with it.
+pub(crate) fn check_overridable(
+    form: Form,
+    safe: bool,
+    overridable: Option<bool>,
+) -> Result<(), String> {
+    match (form, safe, overridable) {
+        (Form::Folder, _, Some(_)) => Err(OVERRIDABLE_ON_FOLDER.to_owned()),
+        (Form::File, true, Some(_)) => Err(OVERRIDABLE_ON_SAFE.to_owned()),
+        (Form::File, false, None) => Err(OVERRIDABLE_MISSING.to_owned()),
+        _ => Ok(()),
+    }
 }
 
 /// The check that the key of one kind of rule must pass.
@@ -649,14 +739,19 @@ fn directory_pattern_rule(record: &Record) -> Result<(), String> {
 }
 
 /// Validates one rule as written (`raw`, the `index`-th of `table` in
-/// `file`), prefixing any error with the position and key of the entry so
-/// that it can be found.
+/// `file`, of the form and with the check of its key that `rules` gives),
+/// prefixing any error with the position and key of the entry so that it
+/// can be found.
+///
+/// The checks run in this order, which the Python package follows, so that
+/// both name the same defect of an entry that has several: the key, the
+/// shared fields, the flags, and then `overridable`.
 fn validate_record(
     file: &str,
     table: &str,
     index: usize,
     raw: Record,
-    check_key: KeyCheck,
+    (form, check_key): (Form, KeyCheck),
 ) -> Result<Record, SchemaError> {
     // Positions are counted from one, as a person counts the tables.
     let place = |message: String| {
@@ -672,20 +767,22 @@ fn validate_record(
     check_key(&raw).map_err(place)?;
     check_common(&raw.category, raw.safe, raw.note.as_deref()).map_err(place)?;
     check_flags(raw.safe, raw.companion, raw.describer).map_err(place)?;
+    check_overridable(form, raw.safe, raw.overridable).map_err(place)?;
     Ok(raw)
 }
 
-/// Validates every rule of one table, in order, and rejects duplicates.
+/// Validates every rule of one table, in order, and rejects duplicates;
+/// `rules` gives the form of the table's rules and the check of their keys.
 fn validate_table<T: Into<Record>>(
     file: &str,
     table: &str,
     raws: Vec<T>,
-    check_key: KeyCheck,
+    rules: (Form, KeyCheck),
 ) -> Result<Vec<Record>, SchemaError> {
     let records = raws
         .into_iter()
         .enumerate()
-        .map(|(index, raw)| validate_record(file, table, index, raw.into(), check_key))
+        .map(|(index, raw)| validate_record(file, table, index, raw.into(), rules))
         .collect::<Result<Vec<_>, _>>()?;
     check_unique(file, table, &records)?;
     Ok(records)
@@ -717,7 +814,7 @@ fn sort_by_key(records: &mut [Record]) {
 pub(crate) fn parse_extensions(file: &str, text: &str) -> Result<Vec<Record>, SchemaError> {
     let parsed: ExtensionsFile = toml::from_str(text).map_err(|cause| error(file, cause))?;
     check_meta(file, &parsed.meta, "extensions")?;
-    let mut records = validate_table(file, "entry", parsed.entry, extension_rule)?;
+    let mut records = validate_table(file, "entry", parsed.entry, (Form::File, extension_rule))?;
     sort_by_key(&mut records);
     Ok(records)
 }
@@ -747,9 +844,14 @@ pub(crate) struct FilenameTables {
 pub(crate) fn parse_filenames(file: &str, text: &str) -> Result<FilenameTables, SchemaError> {
     let parsed: FilenamesFile = toml::from_str(text).map_err(|cause| error(file, cause))?;
     check_meta(file, &parsed.meta, "filenames")?;
-    let mut names = validate_table(file, "entry", parsed.entry, filename_rule)?;
+    let mut names = validate_table(file, "entry", parsed.entry, (Form::File, filename_rule))?;
     sort_by_key(&mut names);
-    let mut directories = validate_table(file, "directory", parsed.directory, directory_rule)?;
+    let mut directories = validate_table(
+        file,
+        "directory",
+        parsed.directory,
+        (Form::Folder, directory_rule),
+    )?;
     // The order of the file decides which of two unsafe names that differ
     // only in ASCII case a folder name in a third spelling finds, so the
     // index is taken before the table is sorted.
@@ -757,13 +859,13 @@ pub(crate) fn parse_filenames(file: &str, text: &str) -> Result<FilenameTables, 
     sort_by_key(&mut directories);
     // Patterns keep the order of the file: among several matching safe
     // patterns, the first in the file decides.
-    let patterns = validate_table(file, "pattern", parsed.pattern, pattern_rule)?;
+    let patterns = validate_table(file, "pattern", parsed.pattern, (Form::File, pattern_rule))?;
     // So do directory patterns: of two that match, the first is reported.
     let directory_patterns = validate_table(
         file,
         "directory-pattern",
         parsed.directory_pattern,
-        directory_pattern_rule,
+        (Form::Folder, directory_pattern_rule),
     )?;
     check_directory_shadowing(file, &directories, &directory_patterns)?;
     Ok(FilenameTables {
@@ -938,12 +1040,14 @@ fn render_table(output: &mut String, name: &str, kind: &str, doc: &str, records:
             .map_or_else(|| "None".to_owned(), |text| format!("Some({text:?})"));
         let _ = writeln!(
             output,
-            "    Rule {{ kind: RuleKind::{kind}, key: {:?}, category: Category::{}, safe: {}, companion: {}, describer: {}, note: {note} }},",
+            "    Rule {{ kind: RuleKind::{kind}, key: {:?}, category: Category::{}, safe: {}, companion: {}, describer: {}, overridable: {}, note: {note} }},",
             record.key,
             category_variant(&record.category),
             record.safe,
             record.companion,
             record.describer,
+            // Validated: true only on an unsafe file rule so marked.
+            record.overridable == Some(true),
         );
     }
     let _ = writeln!(output, "];");
@@ -1060,12 +1164,12 @@ mod tests {
 
     /// A minimal, valid extensions file with the given entries appended.
     fn extensions_file(entries: &str) -> String {
-        format!("[meta]\nschema = 4\nkind = \"extensions\"\n{entries}")
+        format!("[meta]\nschema = 5\nkind = \"extensions\"\n{entries}")
     }
 
     /// A minimal, valid filenames file with the given tables appended.
     fn filenames_file(tables: &str) -> String {
-        format!("[meta]\nschema = 4\nkind = \"filenames\"\n{tables}")
+        format!("[meta]\nschema = 5\nkind = \"filenames\"\n{tables}")
     }
 
     /// A directory-pattern table with the given glob and `safe`, and a note.
@@ -1085,7 +1189,8 @@ mod tests {
     }
 
     /// A rule built by hand (a record says nothing of its kind, which its
-    /// table gives), with a note when it is unsafe, as the schema demands.
+    /// table gives), with a note when it is unsafe, as the schema demands
+    /// (and no `overridable`, which no check across tables reads).
     fn record(key: &str, safe: bool) -> Record {
         Record {
             key: key.to_owned(),
@@ -1093,6 +1198,7 @@ mod tests {
             safe,
             companion: false,
             describer: false,
+            overridable: None,
             note: (!safe).then(|| "Why.".to_owned()),
         }
     }
@@ -1127,7 +1233,7 @@ mod tests {
             "x.toml",
             &extensions_file(
                 "[[entry]]\next = \"tmp\"\ncategory = \"temp\"\nsafe = true\n\
-                 [[entry]]\next = \"bak\"\ncategory = \"backup\"\nsafe = false\nnote = \"A backup.\"\n",
+                 [[entry]]\next = \"bak\"\ncategory = \"backup\"\nsafe = false\noverridable = true\nnote = \"A backup.\"\n",
             ),
         )
         .expect("valid data");
@@ -1136,6 +1242,8 @@ mod tests {
         assert_eq!(records[0].note.as_deref(), Some("A backup."));
         assert!(!records[0].safe);
         assert!(!records[0].companion);
+        assert_eq!(records[0].overridable, Some(true));
+        assert_eq!(records[1].overridable, None);
     }
 
     /// A file with no entries at all is valid and empty.
@@ -1166,19 +1274,19 @@ mod tests {
     }
 
     /// The schema version and the kind of the file are both enforced; the
-    /// files of jetsam 0.1.0, 0.2.0 and 0.3.0 (versions 1, 2 and 3) are
+    /// files of jetsam 0.1.0, 0.2.0, 0.3.0 and 0.3.1 (versions 1 to 4) are
     /// refused, and so is a version yet to come, as a data file of either
     /// kind.
     #[test]
     fn meta_is_enforced() {
-        for schema in [1, 2, 3, 5] {
+        for schema in [1, 2, 3, 4, 6] {
             let text = format!("[meta]\nschema = {schema}\nkind = \"extensions\"\n");
             let message = parse_extensions("x.toml", &text)
                 .expect_err("rejected")
                 .to_string();
             assert!(
                 message.contains(&format!(
-                    "schema = {schema} is not supported; this build understands schema 4 only"
+                    "schema = {schema} is not supported; this build understands schema 5 only"
                 )),
                 "{message}"
             );
@@ -1191,7 +1299,7 @@ mod tests {
                 "{message}"
             );
         }
-        let wrong_kind = parse_extensions("x.toml", "[meta]\nschema = 4\nkind = \"filenames\"\n")
+        let wrong_kind = parse_extensions("x.toml", "[meta]\nschema = 5\nkind = \"filenames\"\n")
             .expect_err("rejected")
             .to_string();
         assert!(
@@ -1293,8 +1401,8 @@ mod tests {
             Ok(())
         );
         // parse runs the check over both files.
-        let filenames = "[meta]\nschema = 4\nkind = \"filenames\"\n[[entry]]\nname = \"Cargo.lock\"\ncategory = \"lock\"\nsafe = true\ndescriber = false\n";
-        let extensions = "[meta]\nschema = 4\nkind = \"extensions\"\n[[entry]]\next = \"lock\"\ncategory = \"lock\"\nsafe = false\nnote = \"Why.\"\n";
+        let filenames = "[meta]\nschema = 5\nkind = \"filenames\"\n[[entry]]\nname = \"Cargo.lock\"\ncategory = \"lock\"\nsafe = true\ndescriber = false\n";
+        let extensions = "[meta]\nschema = 5\nkind = \"extensions\"\n[[entry]]\next = \"lock\"\ncategory = \"lock\"\nsafe = false\noverridable = false\nnote = \"Why.\"\n";
         let message = parse(extensions, filenames)
             .expect_err("rejected")
             .to_string();
@@ -1478,6 +1586,121 @@ mod tests {
             filenames_error(&twice).contains("[[directory-pattern]] \"ab*\" occurs more than once")
         );
         assert_eq!(check_directory_pattern(".Trash-*"), Ok(()));
+    }
+
+    /// `overridable` is required on every unsafe file rule (an extension, an
+    /// exact file name, a pattern), refused on a safe rule and on every
+    /// folder rule, safe or not, in the words of the Python package; the
+    /// flags are checked before it, and its value is kept as written.
+    #[test]
+    fn overridable_is_checked() {
+        let place = |table: &str, key: &str| format!("[[{table}]] number 1 ({key:?}): ");
+        // Required on an unsafe file rule, of every table of file rules.
+        assert_eq!(
+            extensions_error(
+                "[[entry]]\next = \"bak\"\ncategory = \"backup\"\nsafe = false\nnote = \"Why.\"\n"
+            ),
+            format!("x.toml: {}{OVERRIDABLE_MISSING}", place("entry", "bak"))
+        );
+        for (table, key, text) in [
+            (
+                "entry",
+                ".swp",
+                "[[entry]]\nname = \".swp\"\ncategory = \"temp\"\nsafe = false\ndescriber = false\nnote = \"Why.\"\n",
+            ),
+            (
+                "pattern",
+                "*.*~",
+                "[[pattern]]\nglob = \"*.*~\"\ncategory = \"backup\"\nsafe = false\ncompanion = false\nnote = \"Why.\"\n",
+            ),
+        ] {
+            assert_eq!(
+                filenames_error(text),
+                format!("f.toml: {}{OVERRIDABLE_MISSING}", place(table, key))
+            );
+        }
+        // Refused on a safe rule, whatever its value.
+        for value in ["true", "false"] {
+            assert_eq!(
+                extensions_error(&format!(
+                    "[[entry]]\next = \"temp\"\ncategory = \"temp\"\nsafe = true\noverridable = {value}\n"
+                )),
+                format!("x.toml: {}{OVERRIDABLE_ON_SAFE}", place("entry", "temp"))
+            );
+            assert_eq!(
+                filenames_error(&format!(
+                    "[[pattern]]\nglob = \"ab*\"\ncategory = \"temp\"\nsafe = true\ncompanion = false\noverridable = {value}\n"
+                )),
+                format!("f.toml: {}{OVERRIDABLE_ON_SAFE}", place("pattern", "ab*"))
+            );
+            assert_eq!(
+                filenames_error(&format!(
+                    "[[entry]]\nname = \"a\"\ncategory = \"temp\"\nsafe = true\ndescriber = false\noverridable = {value}\n"
+                )),
+                format!("f.toml: {}{OVERRIDABLE_ON_SAFE}", place("entry", "a"))
+            );
+        }
+        // Refused on every folder rule, safe or not: folders are never
+        // overridable.
+        for value in ["true", "false"] {
+            for safe in [true, false] {
+                let text = directory(".x", safe) + &format!("overridable = {value}\n");
+                assert_eq!(
+                    filenames_error(&text),
+                    format!(
+                        "f.toml: {}{OVERRIDABLE_ON_FOLDER}",
+                        place("directory", ".x")
+                    )
+                );
+            }
+            let text = directory_pattern(".x-*", false) + &format!("overridable = {value}\n");
+            assert_eq!(
+                filenames_error(&text),
+                format!(
+                    "f.toml: {}{OVERRIDABLE_ON_FOLDER}",
+                    place("directory-pattern", ".x-*")
+                )
+            );
+        }
+        // The flags come first: an unsafe describer is refused as such.
+        let message = filenames_error(
+            "[[directory]]\nname = \"x\"\ncategory = \"cache\"\nsafe = false\ndescriber = true\noverridable = true\nnote = \"Why.\"\n",
+        );
+        assert!(message.contains("a describer must be safe"), "{message}");
+        // A value that is not a boolean is refused by the parser.
+        let message = extensions_error(
+            "[[entry]]\next = \"bak\"\ncategory = \"backup\"\nsafe = false\noverridable = \"yes\"\nnote = \"Why.\"\n",
+        );
+        assert!(message.contains("overridable"), "{message}");
+        // Kept as written on the unsafe file rules of both tables.
+        let tables = parse_filenames(
+            "f.toml",
+            &filenames_file(
+                "[[entry]]\nname = \".swp\"\ncategory = \"temp\"\nsafe = false\ndescriber = false\noverridable = false\nnote = \"Why.\"\n\
+                 [[pattern]]\nglob = \"*.*~\"\ncategory = \"backup\"\nsafe = false\ncompanion = false\noverridable = true\nnote = \"Why.\"\n",
+            ),
+        )
+        .expect("valid");
+        assert_eq!(tables.names[0].overridable, Some(false));
+        assert_eq!(tables.patterns[0].overridable, Some(true));
+        // The check alone, every case.
+        for (form, safe, overridable, expected) in [
+            (Form::File, false, Some(true), Ok(())),
+            (Form::File, false, Some(false), Ok(())),
+            (Form::File, false, None, Err(OVERRIDABLE_MISSING)),
+            (Form::File, true, None, Ok(())),
+            (Form::File, true, Some(false), Err(OVERRIDABLE_ON_SAFE)),
+            (Form::Folder, false, None, Ok(())),
+            (Form::Folder, true, None, Ok(())),
+            (Form::Folder, false, Some(false), Err(OVERRIDABLE_ON_FOLDER)),
+            (Form::Folder, true, Some(true), Err(OVERRIDABLE_ON_FOLDER)),
+        ] {
+            assert_eq!(
+                check_overridable(form, safe, overridable),
+                expected.map_err(str::to_owned),
+                "{form:?} {safe} {overridable:?}"
+            );
+        }
     }
 
     /// Unknown keys, such as a misspelt `safe`, are errors.
@@ -1801,6 +2024,23 @@ mod tests {
         assert!(
             output.contains("Rule { kind: RuleKind::DirectoryPattern, key: \".Trash-*\""),
             "{output}"
+        );
+        // Every rule says whether it is overridable, and only an unsafe file
+        // rule marked so is.
+        assert!(!output.contains("overridable: true"), "{output}");
+        let tables = parse(
+            &extensions_file(
+                "[[entry]]\next = \"bak\"\ncategory = \"backup\"\nsafe = false\noverridable = true\nnote = \"Why.\"\n",
+            ),
+            &filenames_file(""),
+        )
+        .expect("valid");
+        assert!(
+            render(&tables).contains(
+                "Rule { kind: RuleKind::Extension, key: \"bak\", category: Category::Backup, safe: false, companion: false, describer: false, overridable: true, note: Some(\"Why.\") },"
+            ),
+            "{}",
+            render(&tables)
         );
     }
 

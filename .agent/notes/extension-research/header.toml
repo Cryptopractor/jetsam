@@ -23,13 +23,14 @@
 # along with this program.  If not, see https://www.gnu.org/licenses/.
 # ***************************************************************************
 #
-# SCHEMA (version 4)
+# SCHEMA (version 5)
 #
 #   Both data files share one schema version. Version 4 (jetsam 0.3.1)
 #   added patterns for folder names to data/filenames.toml and changed
-#   nothing in this file.
+#   nothing in this file; version 5 (jetsam 0.4.0) added the key
+#   overridable to every unsafe entry of both files.
 #
-#   [meta]     schema = 4, kind = "extensions"
+#   [meta]     schema = 5, kind = "extensions"
 #   [[entry]]  ext       the extension without its dot: 1 to 32 characters
 #                        from a-z, 0-9, "-" and "_", starting with a letter
 #                        or digit; matched case-insensitively (ASCII) with
@@ -38,6 +39,9 @@
 #                        download | build-artifact (the meaning that put the
 #                        extension on the list)
 #              safe      true or false; required, there is no default
+#              overridable
+#                        true or false; required when safe = false, refused
+#                        when safe = true (see WHAT "overridable" MEANS)
 #              note      one line; required when safe = false
 #
 # WHAT "safe" MEANS
@@ -49,6 +53,23 @@
 #   test. Detection is by name alone, so the worst common meaning of an
 #   extension decides. Unsafe extensions stay listed, with the reason in the
 #   note, so that a classification can explain itself.
+#
+# WHAT "overridable" MEANS
+#
+#   Every unsafe extension says whether the unsafe option of the libraries
+#   and the programs may delete its files. overridable = true means that
+#   deleting such a file risks only the loss of a temporary or backup copy
+#   (unsaved edits kept for recovery, an earlier version, a staged copy),
+#   which a person may decide not to need. It is false when deleting one
+#   could destroy content that merely shares the extension, live state that
+#   a running program, a database or a system relies on, a lock, a log or a
+#   crash record, a licence, or anything a system needs to start or to work.
+#   A name that several unsafe rules match (an extension and a pattern of
+#   data/filenames.toml) is junk with the option only if every one of them
+#   is overridable. The reason is the comment "# overridable:" of an entry.
+#   The marking is PROVISIONAL (2nd December 2026) until the owner approves
+#   the review of every unsafe file rule (.agent/notes/0.4.0-overridable-
+#   review.md): bak is true, every other unsafe extension false.
 #
 # PROVENANCE
 #
@@ -65,12 +86,13 @@
 # CONTRIBUTING
 #
 #   Record the change in .agent/notes/extension-research (a [[decision]] in
-#   decisions.toml, or an entry in a research file for a new extension), run
+#   decisions.toml, an entry in a research file for a new extension, or a
+#   [[rule]] in overridable.toml for whether an unsafe one is overridable), run
 #   .agent/scripts/assemble-extensions.py, which rebuilds this file from the
 #   notes, then scripts/sync-data to copy the data into the Python package
 #   and validate it with both implementations. The build of the Rust crate
 #   fails on any schema error, naming the entry.
 
 [meta]
-schema = 4
+schema = 5
 kind = "extensions"

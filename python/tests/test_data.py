@@ -48,12 +48,12 @@ REPOSITORY_DATA = Path(__file__).resolve().parents[2] / "data"
 
 def extensions_file(entries: str = "") -> str:
     """Return a minimal, valid extensions file with the given entries appended."""
-    return f'[meta]\nschema = 4\nkind = "extensions"\n{entries}'
+    return f'[meta]\nschema = 5\nkind = "extensions"\n{entries}'
 
 
 def filenames_file(tables: str = "") -> str:
     """Return a minimal, valid filenames file with the given tables appended."""
-    return f'[meta]\nschema = 4\nkind = "filenames"\n{tables}'
+    return f'[meta]\nschema = 5\nkind = "filenames"\n{tables}'
 
 
 def directory_pattern(glob: str, *, safe: str = "false", extra: str = "") -> str:
@@ -153,6 +153,29 @@ def test_tables_are_sorted_and_consistent() -> None:
     for rule in every:
         assert rule.safe or rule.note, f"{rule} is unsafe without a note"
         assert rule.safe or not (rule.companion or rule.describer), f"{rule} is unsafe"
+        # Only an unsafe rule for files can be overridable: never a safe
+        # rule, never a rule for folders.
+        file_rule = rule.kind in (RuleKind.EXTENSION, RuleKind.FILENAME, RuleKind.PATTERN)
+        assert not rule.overridable or (file_rule and not rule.safe), f"{rule} is overridable"
+
+
+def test_the_provisional_overridable_rules_hold() -> None:
+    """Until the owner approves the review, bak and *.*~ alone are overridable."""
+    every = (
+        *_data.extensions(),
+        *_data.filenames(),
+        *_data.directories(),
+        *_data.patterns(),
+        *_data.directory_patterns(),
+    )
+    assert [str(rule) for rule in every if rule.overridable] == [
+        'extension "bak"',
+        'pattern "*.*~"',
+    ]
+    for ext in ("tmp", "log"):
+        rule = _data.find_extension(ext)
+        assert rule is not None
+        assert not rule.overridable
 
 
 def test_extension_lookup_ignores_ascii_case() -> None:
@@ -347,13 +370,18 @@ def test_valid_extensions_are_sorted() -> None:
     """A valid file parses, sorted bytewise, with its notes."""
     rules = _data.parse_extensions(
         "x.toml",
-        extensions_file(entry("temp") + entry("bak", "backup", "false", 'note = "A backup."\n')),
+        extensions_file(
+            entry("temp")
+            + entry("bak", "backup", "false", 'overridable = true\nnote = "A backup."\n')
+        ),
     )
     assert [rule.key for rule in rules] == ["bak", "temp"]
     assert rules[0].note == "A backup."
     assert rules[0].safe is False
     assert rules[0].companion is False
     assert rules[0].describer is False
+    assert rules[0].overridable is True
+    assert rules[1].overridable is False
 
 
 def test_empty_tables_are_valid() -> None:
@@ -373,26 +401,27 @@ def test_malformed_toml_is_rejected() -> None:
         ('[meta]\nschema = 1\nkind = "extensions"\n', "schema = 1 is not supported"),
         ('[meta]\nschema = 2\nkind = "extensions"\n', "schema = 2 is not supported"),
         ('[meta]\nschema = 3\nkind = "extensions"\n', "schema = 3 is not supported"),
-        ('[meta]\nschema = 5\nkind = "extensions"\n', "schema = 5 is not supported"),
+        ('[meta]\nschema = 4\nkind = "extensions"\n', "schema = 4 is not supported"),
+        ('[meta]\nschema = 6\nkind = "extensions"\n', "schema = 6 is not supported"),
         ('[meta]\nschema = true\nkind = "extensions"\n', "schema = True is not supported"),
-        ('[meta]\nschema = 4\nkind = "filenames"\n', "must hold kind = 'extensions'"),
-        ("[meta]\nschema = 4\n", "must hold exactly schema and kind"),
+        ('[meta]\nschema = 5\nkind = "filenames"\n', "must hold kind = 'extensions'"),
+        ("[meta]\nschema = 5\n", "must hold exactly schema and kind"),
         (entry(), "missing field `meta`"),
         ("meta = 1\n", "missing field `meta`"),
     ],
 )
 def test_meta_is_enforced(text: str, expected: str) -> None:
-    """The schema version (4 only; the files of 0.1.0, 0.2.0 and 0.3.0 are refused) and the kind."""
+    """The schema version (5 only; the files of 0.1.0 to 0.3.1 are refused) and the kind."""
     message = rejected(text)
     assert expected in message
-    assert "understands schema 4 only" in message or "schema = " not in expected
+    assert "understands schema 5 only" in message or "schema = " not in expected
 
 
-@pytest.mark.parametrize("schema", [1, 2, 3, 5])
+@pytest.mark.parametrize("schema", [1, 2, 3, 4, 6])
 def test_filenames_of_other_schemas_are_refused(schema: int) -> None:
-    """A filenames file of any schema but 4 is refused too, as the Rust crate refuses it."""
+    """A filenames file of any schema but 5 is refused too, as the Rust crate refuses it."""
     message = rejected(f'[meta]\nschema = {schema}\nkind = "filenames"\n', filenames=True)
-    assert f"schema = {schema} is not supported; this build understands schema 4 only" in message
+    assert f"schema = {schema} is not supported; this build understands schema 5 only" in message
 
 
 def test_safe_and_flags_are_required_and_boolean() -> None:
@@ -466,6 +495,98 @@ def test_conditional_rules_must_be_safe() -> None:
     assert "must explain why in its note" in message
 
 
+#: The refusals of the key overridable, in the words of the Rust crate.
+OVERRIDABLE_MISSING = (
+    "an unsafe file rule must say whether the unsafe option may delete what it matches: "
+    "overridable = true or false, with no default"
+)
+OVERRIDABLE_ON_SAFE = (
+    "overridable belongs to unsafe file rules only: a safe rule is junk without it, so drop the key"
+)
+OVERRIDABLE_ON_FOLDER = (
+    "a folder rule is never overridable: the unsafe option never removes a folder, so drop the key"
+)
+
+
+def test_overridable_is_required_on_unsafe_file_rules() -> None:
+    """An unsafe extension, exact file name or pattern must say whether it is overridable."""
+    assert rejected(extensions_file(entry("bak", "backup", "false", 'note = "Why."\n'))) == (
+        f'x.toml: [[entry]] number 1 ("bak"): {OVERRIDABLE_MISSING}'
+    )
+    unsafe_name = name_table("entry", ".swp", 'note = "Why."\n', safe="false")
+    assert rejected(filenames_file(unsafe_name), filenames=True) == (
+        f'f.toml: [[entry]] number 1 (".swp"): {OVERRIDABLE_MISSING}'
+    )
+    unsafe_pattern = pattern("*.*~", extra='note = "Why."\n', safe="false")
+    assert rejected(filenames_file(unsafe_pattern), filenames=True) == (
+        f'f.toml: [[pattern]] number 1 ("*.*~"): {OVERRIDABLE_MISSING}'
+    )
+    # Kept as written where it belongs.
+    tables = _data.parse_filenames(
+        "f.toml",
+        filenames_file(
+            name_table("entry", ".swp", 'overridable = false\nnote = "Why."\n', safe="false")
+            + pattern("*.*~", extra='overridable = true\nnote = "Why."\n', safe="false")
+        ),
+    )
+    assert tables.names[0].overridable is False
+    assert tables.patterns[0].overridable is True
+
+
+@pytest.mark.parametrize("value", ["true", "false"])
+def test_overridable_is_refused_on_safe_rules(value: str) -> None:
+    """A safe rule is junk without the key, which is refused there, whatever its value."""
+    extra = f"overridable = {value}\n"
+    assert rejected(extensions_file(entry(extra=extra))) == (
+        f'x.toml: [[entry]] number 1 ("temp"): {OVERRIDABLE_ON_SAFE}'
+    )
+    assert rejected(filenames_file(pattern("ab*", extra=extra)), filenames=True) == (
+        f'f.toml: [[pattern]] number 1 ("ab*"): {OVERRIDABLE_ON_SAFE}'
+    )
+    assert rejected(filenames_file(name_table("entry", "a", extra)), filenames=True) == (
+        f'f.toml: [[entry]] number 1 ("a"): {OVERRIDABLE_ON_SAFE}'
+    )
+
+
+@pytest.mark.parametrize("value", ["true", "false"])
+def test_overridable_is_refused_on_folder_rules(value: str) -> None:
+    """A folder rule is never overridable, safe or not, exact or a pattern."""
+    extra = f"overridable = {value}\n"
+    for safe in (True, False):
+        text = filenames_file(directory(".x", safe=safe) + extra)
+        assert rejected(text, filenames=True) == (
+            f'f.toml: [[directory]] number 1 (".x"): {OVERRIDABLE_ON_FOLDER}'
+        )
+    text = filenames_file(directory_pattern(".x-*", extra=extra))
+    assert rejected(text, filenames=True) == (
+        f'f.toml: [[directory-pattern]] number 1 (".x-*"): {OVERRIDABLE_ON_FOLDER}'
+    )
+
+
+def test_overridable_is_checked_last_and_boolean() -> None:
+    """The flags come before it, as in the Rust crate; a value must be a boolean."""
+    describer = name_table(
+        "directory", "x", 'overridable = true\nnote = "Why."\n', safe="false", describer="true"
+    )
+    assert "a describer must be safe" in rejected(filenames_file(describer), filenames=True)
+    bad = entry("bak", "backup", "false", 'overridable = "yes"\nnote = "Why."\n')
+    assert "overridable must be true or false, not 'yes'" in rejected(extensions_file(bad))
+    # The check alone, every case.
+    cases = [
+        (RuleKind.EXTENSION, False, True, None),
+        (RuleKind.FILENAME, False, False, None),
+        (RuleKind.PATTERN, False, None, OVERRIDABLE_MISSING),
+        (RuleKind.EXTENSION, True, None, None),
+        (RuleKind.PATTERN, True, False, OVERRIDABLE_ON_SAFE),
+        (RuleKind.DIRECTORY, False, None, None),
+        (RuleKind.DIRECTORY_PATTERN, False, None, None),
+        (RuleKind.DIRECTORY, True, True, OVERRIDABLE_ON_FOLDER),
+        (RuleKind.DIRECTORY_PATTERN, False, False, OVERRIDABLE_ON_FOLDER),
+    ]
+    for kind, safe, overridable, expected in cases:
+        assert _data._check_overridable(kind, safe=safe, overridable=overridable) == expected
+
+
 def test_shadowing_is_rejected() -> None:
     """A safe exact name matched by an unsafe pattern or extension is refused.
 
@@ -505,7 +626,9 @@ def test_shadowing_is_rejected() -> None:
 def test_parse_checks_both_files_together() -> None:
     """parse() runs the check across tables, naming the files as the Rust crate does."""
     filenames = filenames_file(name_table("entry", "Cargo.lock"))
-    extensions = extensions_file(entry("lock", "lock", "false", 'note = "Why."\n'))
+    extensions = extensions_file(
+        entry("lock", "lock", "false", 'overridable = false\nnote = "Why."\n')
+    )
     with pytest.raises(DataError) as caught:
         _data.parse(extensions, filenames)
     assert str(caught.value).startswith('data/filenames.toml: [[entry]] "Cargo.lock" is safe')

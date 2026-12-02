@@ -29,12 +29,19 @@ The data files ``extensions.toml`` and ``filenames.toml`` are shipped inside
 the package, in ``junk_cleaner/data``; ``scripts/sync-data`` copies them
 there from the ``data`` folder of the repository, which the Rust crate
 ``jetsam`` compiles in. They are parsed and validated once, at import, by
-the same rules as the Rust build script applies (schema version 4, in
+the same rules as the Rust build script applies (schema version 5, in
 ``src/schema.rs``): every key is required unless stated otherwise, unknown
 keys are errors, ``safe``, ``companion`` and ``describer`` have no default,
 and an entry marked ``safe = false`` must say why in its ``note``. Invalid
 data, and data that cannot be read at all, raises
 :class:`~junk_cleaner.exceptions.DataError`.
+
+Every unsafe rule for **files** (an exact file name, a pattern for names of
+files, or an extension) carries the required boolean ``overridable``, added
+in schema 5: whether the only risk of deleting a file it matches is the loss
+of a temporary or backup copy, so that the ``unsafe`` option of the package
+(``unsafe=True``) may delete it. It is refused on a safe rule, which is junk
+without it, and on every rule for folders, which the option never removes.
 
 There are five kinds of rule (see :class:`RuleKind`): extensions and exact
 names of regular files, exact names of directories, patterns for the names
@@ -81,9 +88,10 @@ from typing import Any, Final, NamedTuple
 from ._matching import extension, glob_matches, glob_matches_ignoring_ascii_case
 from .exceptions import DataError
 
-#: The only schema version this code understands (jetsam 0.1.0, 0.2.0 and
-#: 0.3.0 used 1, 2 and 3; all are refused).
-SCHEMA_VERSION: Final = 4
+#: The only schema version this code understands (jetsam 0.1.0, 0.2.0,
+#: 0.3.0 and 0.3.1 used 1, 2, 3 and 4; all are refused, as is any later
+#: version, whose keys this code cannot know).
+SCHEMA_VERSION: Final = 5
 #: The longest extension accepted, in bytes.
 MAX_EXTENSION_LEN: Final = 32
 #: The longest file name, directory name or pattern accepted, in bytes.
@@ -92,6 +100,20 @@ MAX_NAME_LEN: Final = 255
 MAX_NOTE_LEN: Final = 300
 #: The fewest literal (non-``*``) characters a pattern must hold.
 MIN_PATTERN_LITERALS: Final = 2
+#: The refusal of an unsafe file rule that does not say whether it is
+#: overridable (the words of ``OVERRIDABLE_MISSING`` in ``src/schema.rs``).
+OVERRIDABLE_MISSING: Final = (
+    "an unsafe file rule must say whether the unsafe option may delete what it matches: "
+    "overridable = true or false, with no default"
+)
+#: The refusal of a safe rule that says whether it is overridable.
+OVERRIDABLE_ON_SAFE: Final = (
+    "overridable belongs to unsafe file rules only: a safe rule is junk without it, so drop the key"
+)
+#: The refusal of a folder rule that says whether it is overridable.
+OVERRIDABLE_ON_FOLDER: Final = (
+    "a folder rule is never overridable: the unsafe option never removes a folder, so drop the key"
+)
 
 
 class Category(enum.StrEnum):
@@ -175,6 +197,17 @@ class Rule:
     about the other entries of its folder (the ``.DS_Store`` of the Finder), and so
     is junk only once every other entry of its folder is gone or junk (always
     False for extensions and patterns)."""
+    overridable: bool = False
+    """Whether the ``unsafe`` option (``unsafe=True``) may treat a file this rule matches as junk.
+
+    True only when the only risk of deleting such a file is the loss of a
+    temporary or backup copy (unsaved edits kept for recovery, an earlier
+    version, a staged copy), which a person may decide not to need. Only an
+    unsafe rule for files can be overridable, each reviewed and marked in
+    the data; a safe rule and every rule for folders never are. A name that
+    several unsafe rules match counts as junk with the option only if every
+    one of them is overridable.
+    """
 
     def __str__(self) -> str:
         """Describe the rule briefly, such as ``extension "temp"`` or ``pattern "~$*"``."""
@@ -297,7 +330,7 @@ def _check_unsafe_only(safe: object) -> str | None:
     matches, and a junk folder is removed whole, whatever it holds: a pattern
     would then remove folders that nobody has listed, by their shape alone.
     Whether the data may ever do that is a separate decision for the project
-    owner, which schema 4 does not take. Only ``True`` is refused here: a
+    owner, which neither schema 4 nor schema 5 takes. Only ``True`` is refused here: a
     value that is not a boolean is left to :func:`_check_common`, which
     refuses it, as the Rust crate's parser does before any check. The words
     are those of ``check_unsafe_only`` in ``src/schema.rs``.
@@ -370,6 +403,29 @@ def _check_flags(*, safe: bool, companion: bool, describer: bool) -> str | None:
     return None
 
 
+#: The kinds of rule for regular files, the only ones that may say whether
+#: they are overridable.
+_FILE_KINDS: Final = frozenset({RuleKind.EXTENSION, RuleKind.FILENAME, RuleKind.PATTERN})
+
+
+def _check_overridable(kind: RuleKind, *, safe: bool, overridable: bool | None) -> str | None:
+    """Return why the key ``overridable`` of a rule is wrong, or None (schema 5).
+
+    It is required on an unsafe file rule, so that whether the ``unsafe``
+    option may delete what the rule matches is never left to a default (the
+    owner's decision of 2nd December 2026: each rule is reviewed and
+    marked); it is refused on a safe rule, which is junk without it, and on
+    every folder rule, because the option never removes a folder. A folder
+    rule is refused first, whatever its ``safe``. As ``check_overridable`` in
+    ``src/schema.rs``, in its words.
+    """
+    if kind not in _FILE_KINDS:
+        return None if overridable is None else OVERRIDABLE_ON_FOLDER
+    if safe:
+        return None if overridable is None else OVERRIDABLE_ON_SAFE
+    return OVERRIDABLE_MISSING if overridable is None else None
+
+
 #: The key field of each kind of table.
 _KEYS: Final = {
     RuleKind.EXTENSION: "ext",
@@ -428,8 +484,12 @@ def _parse_rule(place: str, kind: RuleKind, raw: dict[str, Any]) -> Rule:
     key_name = _KEYS[kind]
     # Every rule needs its key, a category and safe; a pattern must also say
     # whether it is a companion, and an exact name whether it is a describer.
+    # Two keys are optional to the parser: note, and overridable, which the
+    # checks below require or refuse by the kind of the rule and its safe
+    # (read on a folder rule too, so that it is refused in the words of the
+    # Rust crate, which reads it there for the same reason).
     required = {key_name, "category", "safe"} | _FLAGS[kind]
-    unknown = sorted(set(raw) - required - {"note"})
+    unknown = sorted(set(raw) - required - {"note", "overridable"})
     if unknown:
         raise DataError(f"{place}: unknown field(s) {unknown}")
     missing = sorted(required - set(raw))
@@ -444,16 +504,20 @@ def _parse_rule(place: str, kind: RuleKind, raw: dict[str, Any]) -> Rule:
     for flag, value in flags.items():
         if not isinstance(value, bool):
             raise DataError(f"{place}: {flag} must be true or false, not {value!r}")
+    overridable = raw.get("overridable")
+    if overridable is not None and not isinstance(overridable, bool):
+        raise DataError(f"{place}: overridable must be true or false, not {overridable!r}")
     safe = raw["safe"]
     # The checks run in the order of validate_record in src/schema.rs: the
     # key (with the form of a companion, and for a directory pattern that it
-    # is unsafe), the shared fields, then the flags.
+    # is unsafe), the shared fields, the flags, then overridable.
     problem = (
         _CHECKS[kind](key)
         or (_check_companion(key) if flags["companion"] else None)
         or (_check_unsafe_only(safe) if kind is RuleKind.DIRECTORY_PATTERN else None)
         or _check_common(raw["category"], safe, raw.get("note"))
         or _check_flags(safe=safe, companion=flags["companion"], describer=flags["describer"])
+        or _check_overridable(kind, safe=safe, overridable=overridable)
     )
     if problem is not None:
         raise DataError(f"{place}: {problem}")
@@ -465,6 +529,7 @@ def _parse_rule(place: str, kind: RuleKind, raw: dict[str, Any]) -> Rule:
         raw.get("note"),
         companion=flags["companion"],
         describer=flags["describer"],
+        overridable=bool(overridable),
     )
 
 

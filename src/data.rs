@@ -68,6 +68,14 @@
 //! program gives the same name to things that would fail that test. Rules
 //! that are not safe are kept in the data, with the reason in their
 //! [`note`](Rule::note), so that every classification can explain itself.
+//!
+//! Every unsafe rule for **files** also says whether it is
+//! [`overridable`](Rule::overridable): whether the only risk of deleting a
+//! file it matches is the loss of a temporary or backup copy, which a person
+//! may decide not to need. The `unsafe` option of the libraries and the
+//! programs (`Options::allow_unsafe` in this crate) deletes
+//! such a file, and nothing else that is unsafe: no rule for folders is ever
+//! overridable.
 
 use std::fmt;
 use std::str::FromStr;
@@ -210,6 +218,10 @@ impl fmt::Display for RuleKind {
 /// One rule of the canonical data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each flag is a key of the data files, read and documented on its own; an enum of states would only hide which keys a rule carries"
+)]
 pub struct Rule {
     /// Which part of a name the rule matches.
     pub kind: RuleKind,
@@ -229,6 +241,17 @@ pub struct Rule {
     /// the Finder), and so is junk only once every other entry of its folder
     /// is gone or junk (always `false` for extensions and patterns).
     pub describer: bool,
+    /// Whether the `unsafe` option
+    /// (`Options::allow_unsafe` in this crate) may treat a
+    /// file this rule matches as junk: whether the only risk of deleting it
+    /// is the loss of a temporary or backup copy (unsaved edits kept for
+    /// recovery, an earlier version, a staged copy), which a person may
+    /// decide not to need. Only an unsafe rule for files can be overridable
+    /// (an extension, an exact file name or a pattern, each reviewed and
+    /// marked in the data); a safe rule and every rule for folders never are.
+    /// A name matched by several unsafe rules counts as junk with the option
+    /// only if every one of them is overridable.
+    pub overridable: bool,
     /// Why the rule exists and, for a rule that is not safe, why not.
     pub note: Option<&'static str>,
 }
@@ -525,6 +548,24 @@ mod tests {
                 && !rule.companion
                 && !rule.describer
         }));
+        // Only an unsafe rule for files can be overridable: never a safe
+        // rule, and never a rule for folders.
+        for rule in extensions()
+            .iter()
+            .chain(filenames())
+            .chain(directories())
+            .chain(patterns())
+            .chain(directory_patterns())
+        {
+            let file_rule = matches!(
+                rule.kind,
+                RuleKind::Extension | RuleKind::Filename | RuleKind::Pattern
+            );
+            assert!(
+                !rule.overridable || (file_rule && !rule.safe),
+                "{rule} is overridable"
+            );
+        }
         // Every rule that is not safe says why.
         for rule in extensions()
             .iter()
@@ -667,5 +708,24 @@ mod tests {
             .find(|rule| rule.key == "._*")
             .expect("the AppleDouble pattern is listed");
         assert!(companion.safe && companion.companion);
+    }
+
+    /// Until the owner approves the review of every unsafe file rule, the
+    /// overridable rules are the provisional set of 2nd December 2026: the
+    /// extension `bak` and the editor backups `*.*~`, and nothing else.
+    #[test]
+    fn the_provisional_overridable_rules_hold() {
+        let overridable: Vec<String> = extensions()
+            .iter()
+            .chain(filenames())
+            .chain(directories())
+            .chain(patterns())
+            .chain(directory_patterns())
+            .filter(|rule| rule.overridable)
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(overridable, ["extension \"bak\"", "pattern \"*.*~\""]);
+        assert!(!find_extension("tmp").expect("listed").overridable);
+        assert!(!find_extension("log").expect("listed").overridable);
     }
 }

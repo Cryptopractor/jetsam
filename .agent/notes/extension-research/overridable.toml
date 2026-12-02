@@ -1,0 +1,793 @@
+# ***************************************************************************
+# jetsam — detect junk and temporary files by name, and remove directory trees
+# that contain nothing else
+#
+# Research notes: whether the unsafe option may delete the files of each
+# unsafe extension (the key overridable of data schema 5), which
+# .agent/scripts/assemble-extensions.py writes into data/extensions.toml.
+#
+# Authors: Chris Morrison
+#
+# Copyright (C) 2026 Xanagobe Development Operations
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see https://www.gnu.org/licenses/.
+# ***************************************************************************
+#
+# FORMAT
+#
+#   [meta]     kind = "extension-overridable", schema = 1
+#   [[rule]]   ext          an extension that is unsafe once the decisions
+#                           are applied (required); every such extension
+#                           has exactly one rule, and no safe one has any,
+#                           so that no extension is left undecided by
+#                           default
+#              overridable  true or false (required): true only when
+#                           deleting a file of the extension risks nothing
+#                           but the loss of a temporary or backup copy
+#              review       why, on one line (required when overridable is
+#                           true, optional otherwise); printed in
+#                           data/extensions.toml as the comment
+#                           "# overridable:" of the entry
+#
+# STATUS
+#
+#   PROVISIONAL (2nd December 2026). The owner decided on 2nd December 2026
+#   that the unsafe option deletes only the files of rules reviewed and
+#   marked overridable, with evidence. That review of the 219 unsafe file
+#   rules is a separate piece of research, delivered as a table for the
+#   owner's approval (.agent/notes/0.4.0-overridable-review.md) before it is
+#   written here. Until then the implementation marks a provisional set:
+#   the extension bak (here) and the pattern *.*~ (in data/filenames.toml)
+#   are overridable, and every other unsafe file rule is not.
+
+[meta]
+kind = "extension-overridable"
+schema = 1
+
+[[rule]]
+ext = "tmp"
+overridable = false
+
+[[rule]]
+ext = "bak"
+overridable = true
+review = "PROVISIONAL (2nd December 2026): marked true in the provisional set that the owner named, until the review of every unsafe file rule (.agent/notes/0.4.0-overridable-review.md) is approved. A .bak file is a backup copy of another file: deleting it loses that copy (as the note says, perhaps the only one of an earlier version), which a person who asks for the unsafe option accepts."
+
+[[rule]]
+ext = "log"
+overridable = false
+
+[[rule]]
+ext = "old"
+overridable = false
+
+[[rule]]
+ext = "sav"
+overridable = false
+
+[[rule]]
+ext = "chk"
+overridable = false
+
+[[rule]]
+ext = "fts"
+overridable = false
+
+[[rule]]
+ext = "wbk"
+overridable = false
+
+[[rule]]
+ext = "lic"
+overridable = false
+
+[[rule]]
+ext = "cnt"
+overridable = false
+
+[[rule]]
+ext = "diz"
+overridable = false
+
+[[rule]]
+ext = "new"
+overridable = false
+
+[[rule]]
+ext = "out"
+overridable = false
+
+[[rule]]
+ext = "query"
+overridable = false
+
+[[rule]]
+ext = "syd"
+overridable = false
+
+[[rule]]
+ext = "umb"
+overridable = false
+
+[[rule]]
+ext = "lhx"
+overridable = false
+
+[[rule]]
+ext = "nav"
+overridable = false
+
+[[rule]]
+ext = "prv"
+overridable = false
+
+[[rule]]
+ext = "sdi"
+overridable = false
+
+[[rule]]
+ext = "sik"
+overridable = false
+
+[[rule]]
+ext = "spc"
+overridable = false
+
+[[rule]]
+ext = "bk"
+overridable = false
+
+[[rule]]
+ext = "bmk"
+overridable = false
+
+[[rule]]
+ext = "cam"
+overridable = false
+
+[[rule]]
+ext = "cb"
+overridable = false
+
+[[rule]]
+ext = "cln"
+overridable = false
+
+[[rule]]
+ext = "da1"
+overridable = false
+
+[[rule]]
+ext = "da2"
+overridable = false
+
+[[rule]]
+ext = "edb"
+overridable = false
+
+[[rule]]
+ext = "err"
+overridable = false
+
+[[rule]]
+ext = "fix"
+overridable = false
+
+[[rule]]
+ext = "fic"
+overridable = false
+
+[[rule]]
+ext = "fnd"
+overridable = false
+
+[[rule]]
+ext = "ftg"
+overridable = false
+
+[[rule]]
+ext = "ms"
+overridable = false
+
+[[rule]]
+ext = "part"
+overridable = false
+
+[[rule]]
+ext = "cvr"
+overridable = false
+
+[[rule]]
+ext = "download"
+overridable = false
+
+[[rule]]
+ext = "egt"
+overridable = false
+
+[[rule]]
+ext = "csi"
+overridable = false
+
+[[rule]]
+ext = "etl"
+overridable = false
+
+[[rule]]
+ext = "csd"
+overridable = false
+
+[[rule]]
+ext = "tt2"
+overridable = false
+
+[[rule]]
+ext = "laccdb"
+overridable = false
+
+[[rule]]
+ext = "regtrans-ms"
+overridable = false
+
+[[rule]]
+ext = "lck"
+overridable = false
+
+[[rule]]
+ext = "blf"
+overridable = false
+
+[[rule]]
+ext = "h64"
+overridable = false
+
+[[rule]]
+ext = "lock"
+overridable = false
+
+[[rule]]
+ext = "rra"
+overridable = false
+
+[[rule]]
+ext = "tec"
+overridable = false
+
+[[rule]]
+ext = "bc"
+overridable = false
+
+[[rule]]
+ext = "mmsyscache"
+overridable = false
+
+[[rule]]
+ext = "chkn"
+overridable = false
+
+[[rule]]
+ext = "hex"
+overridable = false
+
+[[rule]]
+ext = "pnf"
+overridable = false
+
+[[rule]]
+ext = "waf"
+overridable = false
+
+[[rule]]
+ext = "tmt"
+overridable = false
+
+[[rule]]
+ext = "rec"
+overridable = false
+
+[[rule]]
+ext = "idlk"
+overridable = false
+
+[[rule]]
+ext = "swo"
+overridable = false
+
+[[rule]]
+ext = "dap"
+overridable = false
+
+[[rule]]
+ext = "pft"
+overridable = false
+
+[[rule]]
+ext = "glh"
+overridable = false
+
+[[rule]]
+ext = "bu"
+overridable = false
+
+[[rule]]
+ext = "installstate"
+overridable = false
+
+[[rule]]
+ext = "fsf"
+overridable = false
+
+[[rule]]
+ext = "dmp"
+overridable = false
+
+[[rule]]
+ext = "db-wal"
+overridable = false
+
+[[rule]]
+ext = "msj"
+overridable = false
+
+[[rule]]
+ext = "db-shm"
+overridable = false
+
+[[rule]]
+ext = "tv5"
+overridable = false
+
+[[rule]]
+ext = "box"
+overridable = false
+
+[[rule]]
+ext = "rsc_tmp"
+overridable = false
+
+[[rule]]
+ext = "onecache"
+overridable = false
+
+[[rule]]
+ext = "swn"
+overridable = false
+
+[[rule]]
+ext = "cfa"
+overridable = false
+
+[[rule]]
+ext = "temporaryitems"
+overridable = false
+
+[[rule]]
+ext = "bdm"
+overridable = false
+
+[[rule]]
+ext = "dca"
+overridable = false
+
+[[rule]]
+ext = "rld"
+overridable = false
+
+[[rule]]
+ext = "wfm"
+overridable = false
+
+[[rule]]
+ext = "cah"
+overridable = false
+
+[[rule]]
+ext = "aso"
+overridable = false
+
+[[rule]]
+ext = "dia"
+overridable = false
+
+[[rule]]
+ext = "tof"
+overridable = false
+
+[[rule]]
+ext = "meb"
+overridable = false
+
+[[rule]]
+ext = "rsx"
+overridable = false
+
+[[rule]]
+ext = "snapdoc"
+overridable = false
+
+[[rule]]
+ext = "hrd"
+overridable = false
+
+[[rule]]
+ext = "rdn"
+overridable = false
+
+[[rule]]
+ext = "phc"
+overridable = false
+
+[[rule]]
+ext = "clp"
+overridable = false
+
+[[rule]]
+ext = "fuse_hidden"
+overridable = false
+
+[[rule]]
+ext = "hax"
+overridable = false
+
+[[rule]]
+ext = "bsd"
+overridable = false
+
+[[rule]]
+ext = "tic"
+overridable = false
+
+[[rule]]
+ext = "cdc"
+overridable = false
+
+[[rule]]
+ext = "init"
+overridable = false
+
+[[rule]]
+ext = "peb"
+overridable = false
+
+[[rule]]
+ext = "lai"
+overridable = false
+
+[[rule]]
+ext = "bmc"
+overridable = false
+
+[[rule]]
+ext = "adm"
+overridable = false
+
+[[rule]]
+ext = "dtf"
+overridable = false
+
+[[rule]]
+ext = "bdi"
+overridable = false
+
+[[rule]]
+ext = "buf"
+overridable = false
+
+[[rule]]
+ext = "inprogress"
+overridable = false
+
+[[rule]]
+ext = "bmb"
+overridable = false
+
+[[rule]]
+ext = "xp"
+overridable = false
+
+[[rule]]
+ext = "m_p"
+overridable = false
+
+[[rule]]
+ext = "mbc"
+overridable = false
+
+[[rule]]
+ext = "crc"
+overridable = false
+
+[[rule]]
+ext = "csstore"
+overridable = false
+
+[[rule]]
+ext = "md0"
+overridable = false
+
+[[rule]]
+ext = "wcc"
+overridable = false
+
+[[rule]]
+ext = "bridgecache"
+overridable = false
+
+[[rule]]
+ext = "mex"
+overridable = false
+
+[[rule]]
+ext = "ci"
+overridable = false
+
+[[rule]]
+ext = "qbt"
+overridable = false
+
+[[rule]]
+ext = "swm"
+overridable = false
+
+[[rule]]
+ext = "swl"
+overridable = false
+
+[[rule]]
+ext = "swk"
+overridable = false
+
+[[rule]]
+ext = "swj"
+overridable = false
+
+[[rule]]
+ext = "swi"
+overridable = false
+
+[[rule]]
+ext = "swh"
+overridable = false
+
+[[rule]]
+ext = "swg"
+overridable = false
+
+[[rule]]
+ext = "swf"
+overridable = false
+
+[[rule]]
+ext = "swe"
+overridable = false
+
+[[rule]]
+ext = "swd"
+overridable = false
+
+[[rule]]
+ext = "swc"
+overridable = false
+
+[[rule]]
+ext = "swb"
+overridable = false
+
+[[rule]]
+ext = "swa"
+overridable = false
+
+[[rule]]
+ext = "kate-swp"
+overridable = false
+
+[[rule]]
+ext = "icloud"
+overridable = false
+
+[[rule]]
+ext = "aria2"
+overridable = false
+
+[[rule]]
+ext = "xdv"
+overridable = false
+
+[[rule]]
+ext = "asd"
+overridable = false
+
+[[rule]]
+ext = "cache"
+overridable = false
+
+[[rule]]
+ext = "o"
+overridable = false
+
+[[rule]]
+ext = "obj"
+overridable = false
+
+[[rule]]
+ext = "pch"
+overridable = false
+
+[[rule]]
+ext = "idb"
+overridable = false
+
+[[rule]]
+ext = "sdf"
+overridable = false
+
+[[rule]]
+ext = "ncb"
+overridable = false
+
+[[rule]]
+ext = "pyc"
+overridable = false
+
+[[rule]]
+ext = "ldb"
+overridable = false
+
+[[rule]]
+ext = "db-journal"
+overridable = false
+
+[[rule]]
+ext = "sqlite-journal"
+overridable = false
+
+[[rule]]
+ext = "sqlite-wal"
+overridable = false
+
+[[rule]]
+ext = "sqlite-shm"
+overridable = false
+
+[[rule]]
+ext = "save"
+overridable = false
+
+[[rule]]
+ext = "autosave"
+overridable = false
+
+[[rule]]
+ext = "asv"
+overridable = false
+
+[[rule]]
+ext = "orig"
+overridable = false
+
+[[rule]]
+ext = "rej"
+overridable = false
+
+[[rule]]
+ext = "rpmsave"
+overridable = false
+
+[[rule]]
+ext = "pacsave"
+overridable = false
+
+[[rule]]
+ext = "dpkg-old"
+overridable = false
+
+[[rule]]
+ext = "rpmnew"
+overridable = false
+
+[[rule]]
+ext = "pacnew"
+overridable = false
+
+[[rule]]
+ext = "dpkg-dist"
+overridable = false
+
+[[rule]]
+ext = "dpkg-new"
+overridable = false
+
+[[rule]]
+ext = "blend1"
+overridable = false
+
+[[rule]]
+ext = "aae"
+overridable = false
+
+[[rule]]
+ext = "mdmp"
+overridable = false
+
+[[rule]]
+ext = "ips"
+overridable = false
+
+[[rule]]
+ext = "td"
+overridable = false
+
+[[rule]]
+ext = "tlog"
+overridable = false
+
+[[rule]]
+ext = "bbl"
+overridable = false
+
+[[rule]]
+ext = "sublime-workspace"
+overridable = false
+
+[[rule]]
+ext = "meta"
+overridable = false
+
+[[rule]]
+ext = "peak"
+overridable = false
+
+[[rule]]
+ext = "kicad_prl"
+overridable = false
+
+[[rule]]
+ext = "lrprev"
+overridable = false
+
+[[rule]]
+ext = "vmem"
+overridable = false
+
+[[rule]]
+ext = "vbox-prev"
+overridable = false
+
+[[rule]]
+ext = "gpk"
+overridable = false
+
+[[rule]]
+ext = "gdoc"
+overridable = false
+
+[[rule]]
+ext = "gsheet"
+overridable = false
+
+[[rule]]
+ext = "gslides"
+overridable = false
+
+[[rule]]
+ext = "dwl"
+overridable = false
+
+[[rule]]
+ext = "dwl2"
+overridable = false
+
+[[rule]]
+ext = "foz"
+overridable = false

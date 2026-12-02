@@ -23,9 +23,9 @@
 # along with this program.  If not, see https://www.gnu.org/licenses/.
 # ***************************************************************************
 #
-# SCHEMA (version 4)
+# SCHEMA (version 5)
 #
-#   [meta]         schema = 4, kind = "filenames"
+#   [meta]         schema = 5, kind = "filenames"
 #   [[entry]]      the exact name of a REGULAR FILE, compared case-sensitively:
 #                    name       the whole file name
 #                    category   temp | backup | cache | lock | crash |
@@ -37,9 +37,14 @@
 #                               so it is junk only once every other entry
 #                               of its folder is gone or junk; it must be
 #                               safe.
+#                    overridable
+#                               true or false; required when safe = false,
+#                               refused when safe = true (see WHAT
+#                               "overridable" MEANS)
 #                    note       one line; required when safe = false
 #   [[directory]]  the exact name of a DIRECTORY, with the same keys as
-#                  [[entry]]. A safe directory is compared case-sensitively,
+#                  [[entry]] but overridable, which a folder rule never
+#                  carries. A safe directory is compared case-sensitively,
 #                  and is junk as a whole: a removal deletes it with
 #                  everything in it, because the system writes all of it (a
 #                  describer only once nothing it describes is left beside
@@ -50,8 +55,8 @@
 #   [[pattern]]    a pattern for the names of regular files, compared
 #                  case-sensitively with the whole name; "*" stands for any
 #                  run of characters, including none. "?", "[" and "]" are
-#                  reserved. The keys are those of [[entry]], with glob in
-#                  place of name, and:
+#                  reserved. The keys are those of [[entry]], overridable
+#                  included, with glob in place of name, and:
 #                    companion  true or false; required. A companion pattern
 #                               has the form PREFIX*: what "*" matches is the
 #                               name of the file that the companion
@@ -62,7 +67,8 @@
 #                  a pattern for the names of DIRECTORIES, of the form of a
 #                  [[pattern]], compared without regard to ASCII case with
 #                  the whole name. Its keys are glob, category, safe and
-#                  note (no companion, no describer). It must be unsafe
+#                  note (no companion, no describer, no overridable). It
+#                  must be unsafe
 #                  (safe = false, with a note): a safe one would remove the
 #                  folders it matches whole, by pattern, which is a separate
 #                  decision for the project owner. It stops any removal
@@ -103,6 +109,24 @@
 #   not; they stay listed, with the reason in the note, so that a
 #   classification can explain itself.
 #
+# WHAT "overridable" MEANS (schema 5, jetsam 0.4.0)
+#
+#   Every unsafe rule for files says whether the unsafe option of the
+#   libraries and the programs may delete what it matches. overridable =
+#   true means that deleting a match risks only the loss of a temporary or
+#   backup copy (unsaved edits kept for recovery, an earlier version, a
+#   staged copy), which a person may decide not to need. It is false when
+#   deleting a match could destroy content that merely shares the name,
+#   live state that a running program, a database or a system relies on, a
+#   lock, a log or a crash record, a licence, or anything a system needs to
+#   start or to work. A name that several unsafe rules match is junk with
+#   the option only if every one of them is overridable; an exact name
+#   decides alone. Folders are never overridable: the option never removes
+#   one. Each rule says why in a comment "# overridable:"; the marking below
+#   is PROVISIONAL (2nd December 2026) until the owner approves the review
+#   of every unsafe file rule (.agent/notes/0.4.0-overridable-review.md):
+#   the pattern *.*~ and the extension bak are true, every other false.
+#
 # SOURCES
 #
 #   The names of the original brief, and the table of what the system writes
@@ -118,7 +142,7 @@
 #   the Rust crate fails on any schema error, naming the entry.
 
 [meta]
-schema = 4
+schema = 5
 kind = "filenames"
 
 # --- macOS: files ---------------------------------------------------------
@@ -141,6 +165,7 @@ note = "Empty macOS marker that makes Finder show a folder's name in the user's 
 name = ".VolumeIcon.icns"
 category = "os-metadata"
 safe = false
+overridable = false
 describer = false
 note = "Custom icon of a volume, an image that a person chose and may hold nowhere else."
 
@@ -259,6 +284,7 @@ note = "Adobe Bridge exported thumbnail cache of a folder; Bridge regenerates th
 name = ".BridgeCache"
 category = "cache"
 safe = false
+overridable = false
 describer = false
 note = "Adobe Bridge exported folder cache; it can hold labels and ratings that are stored nowhere else."
 
@@ -293,6 +319,7 @@ note = "Android Gallery (BlobCache) image cache file; the Gallery regenerates it
 name = ".swp"
 category = "temp"
 safe = false
+overridable = false
 describer = false
 note = "Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
 
@@ -300,6 +327,7 @@ note = "Vim swap file of an unnamed buffer; it holds unsaved edits for crash rec
 name = ".swo"
 category = "temp"
 safe = false
+overridable = false
 describer = false
 note = "Second Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
 
@@ -307,6 +335,7 @@ note = "Second Vim swap file of an unnamed buffer; it holds unsaved edits for cr
 name = ".swn"
 category = "temp"
 safe = false
+overridable = false
 describer = false
 note = "Third Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
 
@@ -314,6 +343,7 @@ note = "Third Vim swap file of an unnamed buffer; it holds unsaved edits for cra
 name = ".swm"
 category = "temp"
 safe = false
+overridable = false
 describer = false
 note = "Fourth Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
 
@@ -321,6 +351,7 @@ note = "Fourth Vim swap file of an unnamed buffer; it holds unsaved edits for cr
 name = ".swl"
 category = "temp"
 safe = false
+overridable = false
 describer = false
 note = "Fifth Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
 
@@ -328,6 +359,7 @@ note = "Fifth Vim swap file of an unnamed buffer; it holds unsaved edits for cra
 name = ".swk"
 category = "temp"
 safe = false
+overridable = false
 describer = false
 note = "Sixth Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
 
@@ -335,6 +367,7 @@ note = "Sixth Vim swap file of an unnamed buffer; it holds unsaved edits for cra
 name = ".swh"
 category = "temp"
 safe = false
+overridable = false
 describer = false
 note = "Ninth Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
 
@@ -365,6 +398,7 @@ note = "Android Gallery and media-provider thumbnail cache in DCIM/.thumbnails (
 glob = "._sync_*.db*"
 category = "lock"
 safe = false
+overridable = false
 companion = false
 note = "Sync journal of the ownCloud desktop client before 2.6 and of Nextcloud desktop (._sync_<hash>.db with -wal and -shm); deleting it loses sync state and committed transactions."
 
@@ -372,6 +406,7 @@ note = "Sync journal of the ownCloud desktop client before 2.6 and of Nextcloud 
 glob = ".__afs*"
 category = "temp"
 safe = false
+overridable = false
 companion = false
 note = "AFS stand-in for a file deleted while still open (.__afsXXXX, the AFS counterpart of .nfs*); deleting it can break the program that has it open."
 
@@ -379,6 +414,7 @@ note = "AFS stand-in for a file deleted while still open (.__afsXXXX, the AFS co
 glob = ".nfs*"
 category = "temp"
 safe = false
+overridable = false
 companion = false
 note = "NFS client stand-in for a file deleted while still open; deleting it can break the program that has it open."
 
@@ -386,6 +422,7 @@ note = "NFS client stand-in for a file deleted while still open; deleting it can
 glob = ".fuse_hidden*"
 category = "temp"
 safe = false
+overridable = false
 companion = false
 note = "FUSE stand-in for a file deleted while still open (for example on NTFS-3G); deleting it can break the program that has it open."
 
@@ -393,6 +430,7 @@ note = "FUSE stand-in for a file deleted while still open (for example on NTFS-3
 glob = "~$*"
 category = "lock"
 safe = false
+overridable = false
 companion = false
 note = "Microsoft Office owner file marking a document as open; deleting it while the document is open lets another person overwrite it."
 
@@ -400,6 +438,7 @@ note = "Microsoft Office owner file marking a document as open; deleting it whil
 glob = ".~lock.*"
 category = "lock"
 safe = false
+overridable = false
 companion = false
 note = "LibreOffice lock file (.~lock.NAME#) marking a document as open; deleting it while the document is open lets another person overwrite it."
 
@@ -407,6 +446,7 @@ note = "LibreOffice lock file (.~lock.NAME#) marking a document as open; deletin
 glob = ".#*"
 category = "lock"
 safe = false
+overridable = false
 companion = false
 note = "Emacs lock (usually a symbolic link) marking a file as being edited; removing it lets two sessions overwrite each other's changes."
 
@@ -414,6 +454,7 @@ note = "Emacs lock (usually a symbolic link) marking a file as being edited; rem
 glob = ".*.swp"
 category = "temp"
 safe = false
+overridable = false
 companion = false
 note = "Vim swap file of a named buffer (.NAME.swp); it holds unsaved edits for crash recovery, so deleting it can lose work."
 
@@ -421,6 +462,7 @@ note = "Vim swap file of a named buffer (.NAME.swp); it holds unsaved edits for 
 glob = "*.swp"
 category = "temp"
 safe = false
+overridable = false
 companion = false
 note = "Vim swap file; it holds unsaved edits for crash recovery, so deleting it can lose work."
 
@@ -428,6 +470,7 @@ note = "Vim swap file; it holds unsaved edits for crash recovery, so deleting it
 glob = "*.swo"
 category = "temp"
 safe = false
+overridable = false
 companion = false
 note = "Second Vim swap file of a buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
 
@@ -506,6 +549,7 @@ note = "Windows Media Player small cover-art thumbnail in a music folder; regene
 name = ".BridgeSort"
 category = "os-metadata"
 safe = false
+overridable = false
 describer = false
 note = "Adobe Bridge manual sort order of a folder; deleting it only resets the order Bridge shows, as with .DS_Store."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
@@ -515,6 +559,7 @@ note = "Adobe Bridge manual sort order of a folder; deleting it only resets the 
 name = ".dropbox"
 category = "os-metadata"
 safe = false
+overridable = false
 describer = false
 note = "Dropbox marker of the Dropbox folder and its shared folders; deleting it can make you leave or duplicate a shared folder."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
@@ -524,6 +569,7 @@ note = "Dropbox marker of the Dropbox folder and its shared folders; deleting it
 name = ".picasa.ini"
 category = "os-metadata"
 safe = false
+overridable = false
 describer = false
 note = "Picasa record of a folder's unsaved edits, stars, albums and face tags; not stored in the photos themselves."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
@@ -533,6 +579,7 @@ note = "Picasa record of a folder's unsaved edits, stars, albums and face tags; 
 name = "Picasa.ini"
 category = "os-metadata"
 safe = false
+overridable = false
 describer = false
 note = "Earlier name of Picasa's record of unsaved edits and stars in a folder."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
@@ -542,6 +589,7 @@ note = "Earlier name of Picasa's record of unsaved edits and stars in a folder."
 name = "WMPInfo.xml"
 category = "os-metadata"
 safe = false
+overridable = false
 describer = false
 note = "Windows Media Player device partnership file on a USB stick or player; deleting it restarts automatic syncing."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
@@ -551,6 +599,7 @@ note = "Windows Media Player device partnership file on a USB stick or player; d
 name = ".nomedia"
 category = "os-metadata"
 safe = false
+overridable = false
 describer = false
 note = "Android marker that hides a folder's media from galleries and players; deleting it exposes them."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
@@ -560,6 +609,7 @@ note = "Android marker that hides a folder's media from galleries and players; d
 name = ".swj"
 category = "temp"
 safe = false
+overridable = false
 describer = false
 note = "Seventh Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
@@ -569,6 +619,7 @@ note = "Seventh Vim swap file of an unnamed buffer; it holds unsaved edits for c
 name = ".swi"
 category = "temp"
 safe = false
+overridable = false
 describer = false
 note = "Eighth Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
@@ -1159,6 +1210,7 @@ note = "uTorrent incomplete download (NAME.!ut, with Append .!ut to incomplete f
 glob = "*.!qB"
 category = "download"
 safe = false
+overridable = false
 companion = false
 note = "qBittorrent incomplete download (NAME.!qB, with Append .!qB extension to incomplete files); the suffix is removed on completion, and the data can be fetched again."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
@@ -1204,6 +1256,7 @@ note = "Windows Explorer icon cache databases (iconcache_<size>.db); Windows reb
 glob = ".goutputstream-*"
 category = "temp"
 safe = false
+overridable = false
 companion = false
 note = "GLib temporary file of an atomic save (.goutputstream-XXXXXX), renamed into place on success; a leftover holds the contents of an interrupted save, which may exist nowhere else."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
@@ -1240,6 +1293,7 @@ note = "Windows Media Player small cover-art cache (AlbumArt_{GUID}_Small.jpg) i
 glob = ".trashed-*"
 category = "os-metadata"
 safe = false
+overridable = false
 companion = false
 note = "Android MediaStore trash item (.trashed-<expiry>-NAME), a photo or video the user may still restore."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
@@ -1249,6 +1303,7 @@ note = "Android MediaStore trash item (.trashed-<expiry>-NAME), a photo or video
 glob = ".pending-*"
 category = "temp"
 safe = false
+overridable = false
 companion = false
 note = "Android MediaStore item still being written (.pending-<expiry>-NAME); it may be the only copy of a recording."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
@@ -1258,15 +1313,18 @@ note = "Android MediaStore item still being written (.pending-<expiry>-NAME); it
 glob = "*.*~"
 category = "backup"
 safe = false
+overridable = true
 companion = false
 note = "Editor backup of a file's previous version (NAME~, written by Vim, Emacs, gedit and Kate); it may be the only copy of that version."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # evidence: https://gitlab.gnome.org/GNOME/glib/-/raw/main/gio/glocalfileoutputstream.c ; https://docs.kde.org/stable_kf6/en/kate/katepart/config-dialog.html ; https://raw.githubusercontent.com/github/gitignore/main/Global/Linux.gitignore ; https://raw.githubusercontent.com/github/gitignore/main/Global/Vim.gitignore
+# overridable: PROVISIONAL (2nd December 2026): marked true in the provisional set that the owner named, until the review of every unsafe file rule (.agent/notes/0.4.0-overridable-review.md) is approved. An editor's backup NAME~ is a copy of an earlier version of a file: deleting it loses that version (as the note says, perhaps its only copy), which a person who asks for the unsafe option accepts.
 
 [[pattern]]
 glob = "#*#"
 category = "temp"
 safe = false
+overridable = false
 companion = false
 note = "Emacs auto-save file (#NAME#) holding unsaved edits for recovery; deleting it can lose work."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
@@ -1276,6 +1334,7 @@ note = "Emacs auto-save file (#NAME#) holding unsaved edits for recovery; deleti
 glob = "*___jb_tmp___"
 category = "temp"
 safe = false
+overridable = false
 companion = false
 note = "JetBrains safe-write file holding new content; after a failed save it is the only copy of the changes."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
@@ -1285,6 +1344,7 @@ note = "JetBrains safe-write file holding new content; after a failed save it is
 glob = "*___jb_old___"
 category = "backup"
 safe = false
+overridable = false
 companion = false
 note = "JetBrains safe-write copy of the original file; after a failed save it may be the only copy."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
