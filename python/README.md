@@ -192,7 +192,9 @@ if deleting a match can neither destroy data that exists nowhere else nor
 stop a program from working, under **every** common meaning of the name:
 `Cargo.lock`, SQLite `-wal` files, logs, backups, game saves and `.tmp`
 files (which Word, KeePass and others can leave as the only copy of a
-document) are therefore never junk.
+document) are therefore not safe: lock files, `-wal` files, logs and game
+saves are never junk, backups are junk only with `unsafe=True`, and a
+`.tmp` file only once it is old.
 
 ## What it promises
 
