@@ -56,6 +56,16 @@
 #                         each replaces fields of one researched entry, and
 #                         the last one for an extension gives its "# review:"
 #                         line;
+#        overridable.toml (since version 2.1.0, for data schema 5) whether
+#                         the unsafe option may delete the files of each
+#                         extension that is unsafe once the decisions are
+#                         applied: exactly one [[rule]] for each such
+#                         extension and none for a safe one, so that none is
+#                         left undecided by default; its review, when it has
+#                         one, is the entry's "# overridable:" line; it may
+#                         also give an extension that is not overridable
+#                         the ages after which its files are junk
+#                         (junk-after-hours, overridable-after-hours);
 #        assembled.sha512 the SHA-512 of every block of the data file as this
 #                         script last wrote or confirmed it (maintained by the
 #                         script; never edited by hand).
@@ -83,7 +93,8 @@
 #
 #   To change an entry, change the data file by hand as the README says, and
 #   carry the change into the notes: a new [[decision]] in decisions.toml, a
-#   new entry in a research file, or a change to header.toml. Then
+#   new entry in a research file, a [[rule]] in overridable.toml, or a change
+#   to header.toml. Then
 #   "assemble-extensions.py --check" must report that the data is exactly
 #   what the notes produce.
 #
@@ -134,7 +145,7 @@ from typing import IO, NoReturn
 
 # The name under which the script reports, and its version.
 SCRIPT = "assemble-extensions.py"
-VERSION = "2.0.0"
+VERSION = "2.2.0"
 
 # The text of --version: the version, the licence and the disclaimer.
 LICENCE = """\
@@ -198,6 +209,11 @@ EXTENSION = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 RESEARCH_KEYS = frozenset(("ext", "category", "safe", "note"))
 DECISION_FIELDS = ("category", "safe", "note", "evidence", "confidence")
 DECISION_KEYS = frozenset(("ext", "review", *DECISION_FIELDS))
+# The keys of a [[rule]] of overridable.toml: ext and overridable required,
+# review optional (but required when overridable is true), and the ages of
+# data schema 5 optional (only when overridable is false).
+AGE_KEYS = ("junk-after-hours", "overridable-after-hours")
+OVERRIDABLE_KEYS = frozenset(("ext", "overridable", "review", *AGE_KEYS))
 
 # A heading line is "# --- <text> " padded with "-" to this many columns.
 HEADING_WIDTH = 80
@@ -346,6 +362,15 @@ class Entry:
     confidence: str
     # The review line of the last decision about this entry, if any.
     review: str = ""
+    # Whether the unsafe option may delete its files (overridable.toml):
+    # None until a rule decides it, which every unsafe entry must have.
+    overridable: bool | None = None
+    # Why it is or is not overridable, if the rule says.
+    overridable_review: str = ""
+    # The ages in hours after which its files are junk without, and with,
+    # the unsafe option (data schema 5), if the rule gives them.
+    junk_after_hours: int | None = None
+    overridable_after_hours: int | None = None
     # Where the entry was researched, for messages.
     source: str = ""
 
@@ -541,6 +566,83 @@ def apply_decision(where: str, decision: object, entries: dict[str, Entry]) -> N
     entry.review = str(decision["review"])
 
 
+def apply_overridable(notes: Path, groups: list[Group]) -> int:
+    """Apply overridable.toml: whether each unsafe extension is overridable.
+
+    Every extension that is unsafe once the decisions are applied must have
+    exactly one [[rule]], and no safe one may have any: whether the unsafe
+    option may delete a file is never left to a default (data schema 5).
+    A rule that marks an extension overridable must say why. Returns the
+    number of extensions marked overridable.
+    """
+    path = notes / "overridable.toml"
+    data = parse_toml(path, read_text(path))
+    unknown = sorted(set(data) - {"meta", "rule"})
+    if unknown:
+        raise AssemblyError(f"{path}: unknown top-level keys {unknown}")
+    if data.get("meta") != {"kind": "extension-overridable", "schema": 1}:
+        raise AssemblyError(f'{path}: [meta] must be kind = "extension-overridable", schema = 1')
+    rules = data.get("rule", [])
+    if not isinstance(rules, list):
+        raise AssemblyError(f"{path}: rule must be an array of tables")
+
+    entries = {entry.ext: entry for group in groups for entry in group.entries}
+    decided: set[str] = set()
+    for number, rule in enumerate(rules, start=1):
+        where = f"overridable.toml, rule {number}"
+        if not isinstance(rule, dict):
+            raise AssemblyError(f"{where}: must be a table")
+        unknown_keys = sorted(set(rule) - OVERRIDABLE_KEYS)
+        if unknown_keys:
+            raise AssemblyError(f"{where}: unknown keys {unknown_keys}")
+        ext = rule.get("ext")
+        if not isinstance(ext, str) or ext not in entries:
+            raise AssemblyError(f"{where}: ext {ext!r} names no researched extension")
+        if ext in decided:
+            raise AssemblyError(f"{where} ({ext}): the extension has a rule already")
+        decided.add(ext)
+        entry = entries[ext]
+        if entry.safe:
+            raise AssemblyError(
+                f"{where} ({ext}): the extension is safe, and only an unsafe one is overridable"
+            )
+        overridable = rule.get("overridable")
+        if not isinstance(overridable, bool):
+            raise AssemblyError(f"{where} ({ext}): overridable must be true or false")
+        review = rule.get("review", "")
+        if "review" in rule and not single_line(review):
+            raise AssemblyError(f"{where} ({ext}): review must be one line")
+        if overridable and not review:
+            raise AssemblyError(f"{where} ({ext}): an overridable extension must say why (review)")
+        ages = [rule.get(key) for key in AGE_KEYS]
+        for key, hours in zip(AGE_KEYS, ages, strict=True):
+            if hours is None:
+                continue
+            if overridable:
+                raise AssemblyError(f"{where} ({ext}): {key} is for an extension not overridable")
+            if not isinstance(hours, int) or isinstance(hours, bool) or hours <= 0:
+                raise AssemblyError(f"{where} ({ext}): {key} must be a positive whole number")
+        if ages[0] is not None and ages[1] is not None and ages[1] >= ages[0]:
+            raise AssemblyError(
+                f"{where} ({ext}): overridable-after-hours must be smaller than junk-after-hours"
+            )
+        entry.junk_after_hours, entry.overridable_after_hours = ages
+        entry.overridable = overridable
+        entry.overridable_review = str(review)
+    undecided = [
+        entry.ext
+        for group in groups
+        for entry in group.entries
+        if not entry.safe and entry.overridable is None
+    ]
+    if undecided:
+        raise AssemblyError(
+            f"{path}: these unsafe extensions have no [[rule]], and whether the unsafe "
+            f"option may delete their files is never left to a default: {undecided}"
+        )
+    return sum(1 for entry in entries.values() if entry.overridable)
+
+
 # --- Rendering -------------------------------------------------------------------
 
 
@@ -565,13 +667,24 @@ def render_entry(entry: Entry) -> str:
         f"ext = {toml_string(entry.ext)}",
         f"category = {toml_string(entry.category)}",
         f"safe = {'true' if entry.safe else 'false'}",
-        f"note = {toml_string(entry.note)}",
     ]
+    # Schema 5: every unsafe entry says whether it is overridable (decided
+    # for each by apply_overridable), and no safe entry does.
+    if not entry.safe:
+        lines.append(f"overridable = {'true' if entry.overridable else 'false'}")
+    # The ages of data schema 5, where the rule gives them.
+    if entry.junk_after_hours is not None:
+        lines.append(f"junk-after-hours = {entry.junk_after_hours}")
+    if entry.overridable_after_hours is not None:
+        lines.append(f"overridable-after-hours = {entry.overridable_after_hours}")
+    lines.append(f"note = {toml_string(entry.note)}")
     if entry.review:
         lines.append(f"# review: {entry.review}")
     lines.append(f"# confidence: {entry.confidence or 'unrecorded'}")
     if entry.evidence:
         lines.append(f"# evidence: {entry.evidence}")
+    if entry.overridable_review:
+        lines.append(f"# overridable: {entry.overridable_review}")
     return "\n".join(lines) + "\n"
 
 
@@ -886,10 +999,14 @@ def parse_options(arguments: list[str]) -> Options:
 
 
 def summary(groups: list[Group]) -> str:
-    """Count the entries of the rendering, and the safe ones among them."""
+    """Count the entries of the rendering, the safe ones and the overridable ones."""
     entries = [entry for group in groups for entry in group.entries]
     safe = sum(1 for entry in entries if entry.safe)
-    return f"{len(entries)} extensions, {safe} safe, {len(entries) - safe} not safe"
+    overridable = sum(1 for entry in entries if entry.overridable)
+    return (
+        f"{len(entries)} extensions, {safe} safe, {len(entries) - safe} not safe, "
+        f"{overridable} of them overridable"
+    )
 
 
 @dataclass
@@ -933,7 +1050,11 @@ def assemble(run: Run) -> tuple[list[Group], str]:
     header = read_header(run.notes)
     groups = read_groups(run.notes)
     applied = apply_decisions(run.notes, groups)
-    run.log.info(f"read {len(groups)} research files and {applied} decisions: {summary(groups)}")
+    overridable = apply_overridable(run.notes, groups)
+    run.log.info(
+        f"read {len(groups)} research files, {applied} decisions and the overridable "
+        f"marking ({overridable} overridable): {summary(groups)}"
+    )
     text = render(header, groups)
     run.log.info(f"assembled {len(split_blocks(text))} blocks, SHA-512 {digest(text)[:32]}…")
     return groups, text
@@ -979,7 +1100,8 @@ def refuse(run: Run, differences: list[str]) -> int:
         f"refused: data/extensions.toml holds {count} change{'' if count == 1 else 's'} "
         "made by hand that the notes do not hold (listed above); nothing was changed. "
         "Carry each into .agent/notes/extension-research (a [[decision]] in "
-        "decisions.toml, an entry in a research file, or header.toml) and run again."
+        "decisions.toml, an entry in a research file, a [[rule]] in overridable.toml, or "
+        "header.toml) and run again."
     )
     return EXIT_DISAGREE
 

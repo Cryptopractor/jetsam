@@ -40,6 +40,8 @@ step for step, and is written once for both backends. It has two phases:
      whatever it holds;
    - with ``recursive``, any other directory, entered and judged entry by
      entry; without it, such a directory is refused;
+   - with ``unsafe``, a regular file whose name only overridable unsafe
+     rules match (``report.bak``); a folder is never affected by it;
 
    and anything else is refused: a file that is not junk, a directory listed
    as unsafe (``.Trashes``), a symbolic link, a special file, a mount point,
@@ -134,7 +136,14 @@ group as it goes:
   ``._Thumbs.db`` finds a ``THUMBS.DB``, which is not junk; finding WALK-6
   of the final review); if it is there and is not junk (it arrived after
   the check), the companion stays and the removal stops
-  (:attr:`NonJunkReason.ACCOMPANIES`);
+  (:attr:`NonJunkReason.ACCOMPANIES`), unless the removal judges for a
+  platform other than macOS and reading the ``._NAME`` shows, with
+  certainty, that it holds no resource fork with content (the owner's
+  decision 14 of 2nd December 2026): it is read through a descriptor or
+  handle opened relative to its folder (``Backend.read_at``), what is read
+  must be the file examined, unchanged since, and its deletion is bound to
+  it (``unlink_aged``), so that a companion changed after its reading is
+  not deleted unseen;
 - before each describer is removed, the directory is listed again, and
   anything that arrived meanwhile is dealt with first, so a describer goes
   only when nothing it could describe is left (finding WALK-2 of the final
@@ -241,7 +250,7 @@ import re
 import stat
 import sys
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Final, Generic
 
 from ._backend import (
@@ -251,21 +260,30 @@ from ._backend import (
     Backend,
     BeingDeletedError,
     D,
+    Excerpt,
     Meta,
     NamedStreamsError,
     RefusalError,
 )
-from ._data import Rule, directories
+from ._data import Platform, Rule, directories
 from ._is_junk import (
     FileKind,
     PathArg,
     Verdict,
+    _classify_aged,
     _classify_bytes,
     _classify_directory_bytes,
     _companion_target,
     _disposable_by_name,
+    _fork_checked,
+    _fork_is_empty,
+    _Judge,
+    _junk_by_age,
     _kind_of,
+    _newest_of_status,
     _os_path,
+    _read_span,
+    _regular,
     _unsafe_directory_rule,
 )
 from .exceptions import (
@@ -314,6 +332,8 @@ _UNLOCATED: Final = (
 )
 #: The message of a target, or a subdirectory, on another file system.
 _MOUNTED: Final = "it is the mount point of another file system"
+#: The refusal of the root of a file system as the directory to remove.
+_ROOT_REMOVED: Final = "the root of a file system cannot be removed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -370,6 +390,10 @@ def _meta_of(
         owner=None if windows else status.st_uid,
         sticky=not windows and bool(status.st_mode & stat.S_ISVTX),
         immutable=immutable,
+        # The times of the status, from which a file's age is reckoned: the
+        # newest of the modification, change and birth times (see
+        # junk_cleaner._is_junk), as the Rust backends read them.
+        newest=_newest_of_status(status),
     )
 
 
@@ -638,6 +662,45 @@ class FdBackend:  # pragma: not windows
         # unlink never removes a directory, and removes a link rather than its target.
         os.unlink(name, dir_fd=directory)
 
+    def unlink_aged(
+        self, directory: int, name: str, expected: Meta | None, newest: int | None
+    ) -> None:
+        """Remove a file judged junk by its age: the walk examined it just before, by name.
+
+        A descriptor cannot be bound to the object a name holds, so the
+        walk's own look, just before this, at the file and its age is the
+        check (the last instant of the README), as the Rust crate's default
+        ``unlink_aged``.
+        """
+        del newest
+        self.unlink_at(directory, name, expected)
+
+    def read_at(self, directory: int, name: str, offset: int, length: int) -> Excerpt:
+        """Read part of a regular file relative to its folder's descriptor, never followed.
+
+        ``O_NOFOLLOW`` refuses a link, ``O_NONBLOCK`` never waits on a pipe
+        put in the file's place, and what opens must then be a regular file,
+        which ``fstat`` tells. The identity and the times come from that
+        status, and the size from the descriptor once the bytes are read,
+        as the Rust crate's ``read_at`` reads them.
+        """
+        # The test of sys.platform is one that mypy follows (see open_dir).
+        if sys.platform != "win32":
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            descriptor = os.open(name, flags, dir_fd=directory)
+            try:
+                status = os.fstat(descriptor)
+                _regular(status, name)
+                meta = _meta_of(status)
+                data = _read_span(descriptor, offset, length)
+                size = os.fstat(descriptor).st_size
+            finally:
+                os.close(descriptor)
+            return Excerpt(data, size, meta.device, meta.inode, meta.newest)
+        # Never run anywhere: the class is never built on Windows, and this
+        # is the only line that mypy, checking as Windows, sees.
+        raise OSError(errno.ENOSYS, _NO_DESCRIPTORS, name)  # pragma: no cover
+
     def rmdir_at(self, directory: int, name: str, expected: Meta | None = None) -> None:
         """Remove an empty directory."""
         # The walk has compared what holds the name with the directory it
@@ -770,6 +833,15 @@ def _verify_identity(identity: _Identity, *, follow: bool) -> None:
         raise _replaced(identity)
 
 
+#: How the path backend opens a file to read it: following a link, as the
+#: Rust crate's ``File::open`` does (the caller compares identities), never
+#: waiting on a pipe where the system can be told so (``O_NONBLOCK``, POSIX),
+#: and in binary mode (``O_BINARY``, Windows).
+_READ_FOLLOWING: Final[int] = (
+    os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+)
+
+
 class PathBackend:
     """The portable backend: paths and the os functions that take them.
 
@@ -844,6 +916,38 @@ class PathBackend:
         del expected  # An unlink by path cannot be told which object to remove.
         self._verify(directory)
         os.unlink(_os_path(os.path.join(directory.path, name)))
+
+    def unlink_aged(
+        self, directory: _PathDir, name: str, expected: Meta | None, newest: int | None
+    ) -> None:
+        """Remove a file judged junk by its age, as :meth:`unlink_at` does.
+
+        A path cannot be bound to an object, nor to its times: the walk
+        examined the name just before, as the Rust crate's default
+        ``unlink_aged``.
+        """
+        del newest
+        self.unlink_at(directory, name, expected)
+
+    def read_at(self, directory: _PathDir, name: str, offset: int, length: int) -> Excerpt:
+        """Read part of a regular file by its path: the stop-gap of this backend.
+
+        The path is opened as it lies (a link followed, as the Rust crate's
+        ``File::open`` follows it, never waiting on a pipe where the system
+        can be told so); the status is read from the open file, anything but
+        a regular file is refused, and the caller compares the identity
+        returned with the status it examined, so that a link put in the
+        file's place is not read as the file.
+        """
+        descriptor = os.open(_os_path(os.path.join(directory.path, name)), _READ_FOLLOWING)
+        try:
+            status = os.fstat(descriptor)
+            _regular(status, name)
+            meta = _meta_of(status)
+            data = _read_span(descriptor, offset, length)
+        finally:
+            os.close(descriptor)
+        return Excerpt(data, status.st_size, meta.device, meta.inode, meta.newest)
 
     def rmdir_at(self, directory: _PathDir, name: str, expected: Meta | None = None) -> None:
         """Remove an empty directory, once its directory is verified to be the one opened."""
@@ -952,8 +1056,12 @@ def _as_win32_names(path: str, full_path: Callable[[str], str]) -> str:
     return full_path(path)
 
 
-def _resolve(path: str) -> tuple[str, str]:
-    """Resolve the path given into the parent and name of the directory to remove.
+def _resolve(path: str, root_refusal: str = _ROOT_REMOVED) -> tuple[str, str]:
+    """Resolve the path given into the parent and name of the directory to work on.
+
+    The directory to remove, or to clean: the root of a file system is
+    refused, in the words ``root_refusal``, since the target is always
+    opened through its parent, which a root does not have.
 
     On Windows the path is first named as Win32 names it (see
     :func:`_as_win32_names`). A path that ends in ``.``, ``..`` or a root
@@ -987,7 +1095,7 @@ def _resolve(path: str) -> tuple[str, str]:
         raise _not_found_or_io(path, error) from error
     target = _split(canonical)
     if target is None:
-        raise JunkCleanerIOError(errno.EINVAL, "the root of a file system cannot be removed", path)
+        raise JunkCleanerIOError(errno.EINVAL, root_refusal, path)
     return target
 
 
@@ -1207,12 +1315,19 @@ class _Group(enum.IntEnum):
     """A describer such as ``.DS_Store`` or ``.AppleDouble``."""
 
 
-def _group(name: str) -> _Group:
-    """The group of the entry ``name``, by its name alone (as a file or as a directory)."""
+def _group(name: str, host: Platform | None) -> _Group:
+    """The group of the entry ``name``, by its name alone (as a file or as a directory).
+
+    Judged for ``host``, the platform the removal is made for: off macOS a
+    ``.DS_Store`` is plain junk, and so an ordinary entry; a ``._NAME`` is a
+    companion by its name everywhere (off macOS it is read before it is
+    kept: the owner's decision 14).
+    As the Rust crate's ``group``.
+    """
     encoded = os.fsencode(name)
-    if _classify_directory_bytes(encoded).verdict is Verdict.DESCRIBER:
+    if _classify_directory_bytes(encoded, host).verdict is Verdict.DESCRIBER:
         return _Group.DESCRIBER
-    verdict = _classify_bytes(encoded).verdict
+    verdict = _classify_bytes(encoded, host).verdict
     if verdict is Verdict.COMPANION:
         return _Group.COMPANION
     if verdict is Verdict.DESCRIBER:
@@ -1331,6 +1446,11 @@ class _Walk(Generic[D]):
     by a backend that does not pin its folders (see :class:`_Place`)."""
     euid: int | None = field(default=None)
     """The effective user of the process, for the sticky rule."""
+    judge: _Judge = field(default_factory=_Judge.here)
+    """How the removal judges names: its unsafe option, and the platform it judges for.
+
+    By default, nothing unsafe allowed, on the platform the package runs on.
+    """
 
     def _shown(self, relative: str) -> str:
         """The path to show for an entry of the tree."""
@@ -1345,7 +1465,7 @@ class _Walk(Generic[D]):
         names = sorted(self.backend.list(directory), key=os.fsencode)
         if phase is _Phase.REMOVE and not junk:
             # A stable sort keeps the bytewise order within each group.
-            names.sort(key=_group)
+            names.sort(key=lambda name: _group(name, self.judge.host))
         return names
 
     def _in_place(self, container: D, frame: _Frame[D]) -> bool:
@@ -1473,18 +1593,23 @@ class _Walk(Generic[D]):
         counts: _Counts,
     ) -> None:
         """Count or remove a regular file that is junk; refuse one that is not."""
+        # The file's age, from the status just read through its folder: a
+        # rule that judges by age (.tmp) is judged by it here, in each phase,
+        # as the name is.
+        age = self.judge.age_of(meta.newest)
         # Inside a junk directory every file is junk; elsewhere the name
-        # decides, and companions and describers count as junk (see the module
-        # docstring), a companion being looked at once more just before it is
-        # unlinked.
+        # decides (an overridable one too, with the unsafe option; one old
+        # enough, where a rule judges by age), and companions and describers
+        # count as junk (see the module docstring), a companion being looked
+        # at once more just before it is unlinked.
         if not frame.junk:
-            verdict = _classify_bytes(os.fsencode(name))
+            verdict = _classify_aged(os.fsencode(name), self.judge, age)
             if (
                 verdict.verdict is Verdict.COMPANION
                 and phase is _Phase.REMOVE
                 and verdict.rule is not None
             ):
-                self._accompanied(frame, name, verdict.rule, shown)
+                self._accompanied(frame, name, verdict.rule, meta, shown)
             elif verdict.verdict is Verdict.UNSAFE:
                 raise ContainsNonJunkError(shown, NonJunkReason.UNSAFE, rule=verdict.rule)
             elif verdict.verdict is Verdict.UNLISTED:
@@ -1505,9 +1630,18 @@ class _Walk(Generic[D]):
         if not self.backend.pins_folders():
             confirm()
         # The file must be the one just judged (the backend compares it with
-        # ``meta`` where it can).
+        # ``meta`` where it can), and, where the verdict rested on its age or
+        # on its content (a companion read off macOS), one that has not
+        # changed since (its newest time is another: it stays).
+        encoded = os.fsencode(name)
+        bound = not frame.junk and (
+            _junk_by_age(encoded, self.judge, age) or self._read_companion(encoded)
+        )
         try:
-            self.backend.unlink_at(frame.directory, name, meta)
+            if bound:
+                self.backend.unlink_aged(frame.directory, name, meta, meta.newest)
+            else:
+                self.backend.unlink_at(frame.directory, name, meta)
         except FileNotFoundError:
             # Removed by someone else meanwhile, or (Windows, where the
             # deletion takes effect only once every handle has closed) marked
@@ -1518,7 +1652,7 @@ class _Walk(Generic[D]):
             raise _io_error(shown, error) from error
         counts.files += 1
 
-    def _accompanied(self, frame: _Frame[D], name: str, rule: Rule, shown: str) -> None:
+    def _accompanied(self, frame: _Frame[D], name: str, rule: Rule, own: Meta, shown: str) -> None:
         """Refuse the companion ``name`` if the file it accompanies is there and is not junk.
 
         Called just before the companion is unlinked: such a file arrived after
@@ -1528,8 +1662,11 @@ class _Walk(Generic[D]):
         (``THUMBS.DB`` for ``._Thumbs.db``), which the rules judge on its own,
         so a file found that the folder does not store under exactly that
         name keeps the companion (finding WALK-6 of the final review), as
-        :func:`~junk_cleaner.is_junk_file` keeps it. As the Rust crate's
-        ``accompanied``.
+        :func:`~junk_cleaner.is_junk_file` keeps it. Off macOS a ``._NAME``
+        beside a file that stays goes all the same if it holds no resource
+        fork with content (the owner's decision 14), read now through the
+        backend (see :meth:`_fork_is_empty_at`); ``own`` is the companion's
+        status, examined just before. As the Rust crate's ``accompanied``.
         """
         # A Companion verdict always has a target, so the empty default never
         # decides anything.
@@ -1548,14 +1685,62 @@ class _Walk(Generic[D]):
         # A companion of a companion counts with the files that will go;
         # anything else must be disposable by its own name.
         disposable = stored and (
-            _disposable_by_name(target, meta.kind)
+            _disposable_by_name(target, meta.kind, self.judge.age_of(meta.newest), self.judge)
             or (
                 meta.kind is FileKind.REGULAR_FILE
-                and _classify_bytes(target).verdict is Verdict.COMPANION
+                and _classify_bytes(target, self.judge.host).verdict is Verdict.COMPANION
             )
         )
-        if not disposable:
+        # Off macOS a ._NAME beside a file that stays goes only if it holds
+        # no resource fork with content (decision 14), read now, through a
+        # descriptor or handle opened relative to its folder; the file read
+        # must be the one examined, unchanged, or it is kept.
+        released = disposable or (
+            _fork_checked(rule, self.judge.host) and self._fork_is_empty_at(frame, name, own)
+        )
+        if not released:
             raise ContainsNonJunkError(shown, NonJunkReason.ACCOMPANIES, rule=rule)
+
+    def _fork_is_empty_at(self, frame: _Frame[D], name: str, own: Meta) -> bool:
+        """Whether the companion ``name`` of the directory of ``frame`` holds no resource fork.
+
+        Read through the backend (see
+        :func:`~junk_cleaner._is_junk._fork_is_empty`): what is read must be
+        the file examined, whose status is ``own`` (its identity), unchanged
+        since (its newest time), or nothing is certain and the companion is
+        kept, as it is when the reading fails. As the Rust crate's
+        ``Walk::fork_is_empty``.
+        """
+
+        def read(offset: int, length: int) -> tuple[bytes, int]:
+            """Read through the folder, holding what is read to the file examined."""
+            excerpt = self.backend.read_at(frame.directory, name, offset, length)
+            if (
+                _differ(excerpt.device, own.device)
+                or _differ(excerpt.inode, own.inode)
+                or excerpt.newest != own.newest
+            ):
+                raise OSError(None, _MOVED, name)
+            return excerpt.data, excerpt.size
+
+        try:
+            return _fork_is_empty(read)
+        except OSError:
+            return False
+
+    def _read_companion(self, name: bytes) -> bool:
+        """Whether the regular file ``name`` is a companion that the judgement reads.
+
+        See :func:`~junk_cleaner._is_junk._fork_checked`: its deletion is
+        then bound to the file as it was read (``unlink_aged``). As the Rust
+        crate's ``read_companion``.
+        """
+        verdict = _classify_bytes(name, self.judge.host)
+        return (
+            verdict.verdict is Verdict.COMPANION
+            and verdict.rule is not None
+            and _fork_checked(verdict.rule, self.judge.host)
+        )
 
     def _gate(self, parent: D, stack: list[_Frame[D]]) -> None:
         """List the deepest directory again before its next describer is removed.
@@ -1579,7 +1764,7 @@ class _Walk(Generic[D]):
             entries = self._list_ordered(frame.directory, _Phase.REMOVE, junk=False)
         except OSError as error:
             raise _io_error(shown, error) from error
-        if all(_group(name) is _Group.DESCRIBER for name in entries):
+        if all(_group(name, self.judge.host) is _Group.DESCRIBER for name in entries):
             frame.gated = True
             return
         if frame.relists >= MAX_RELISTS:
@@ -1604,7 +1789,7 @@ class _Walk(Generic[D]):
         # entered only by a recursive removal.
         junk = frame.junk
         if not junk:
-            verdict = _classify_directory_bytes(os.fsencode(name))
+            verdict = _classify_directory_bytes(os.fsencode(name), self.judge.host)
             if verdict.verdict is Verdict.UNSAFE:
                 raise ContainsNonJunkError(shown, NonJunkReason.UNSAFE, rule=verdict.rule)
             junk = verdict.verdict in (Verdict.JUNK, Verdict.DESCRIBER)
@@ -1799,7 +1984,11 @@ class _Walk(Generic[D]):
         """
         frame = stack[-1]
         name = frame.entries[frame.next]
-        describer = phase is _Phase.REMOVE and not frame.junk and _group(name) is _Group.DESCRIBER
+        describer = (
+            phase is _Phase.REMOVE
+            and not frame.junk
+            and _group(name, self.judge.host) is _Group.DESCRIBER
+        )
         if describer and not frame.gated:
             self._gate(parent, stack)
             return
@@ -1889,8 +2078,14 @@ class _Walk(Generic[D]):
 # --- The entry points --------------------------------------------------------------
 
 
-def _open_target(
-    backend: Backend[D], shown: str, parent_path: str, parent: D, name: str
+def _open_target(  # noqa: PLR0913 - the target, where it lies, and what it may be
+    backend: Backend[D],
+    shown: str,
+    parent_path: str,
+    parent: D,
+    name: str,
+    *,
+    mounted: bool = False,
 ) -> tuple[Meta, Meta, str]:
     """Read the status of the parent and of the target, refusing a target that must not go.
 
@@ -1899,9 +2094,11 @@ def _open_target(
     rule in any ASCII case of its name, or an unsafe directory pattern) or
     that is by its identity the directory an unsafe rule names, one inside
     such a directory (decided on where the parent that was opened lies: see
-    :func:`_parent_location`), and one on another device than its parent.
-    Returns the status of the parent and of the target, and where the
-    parent lies.
+    :func:`_parent_location`), and, unless ``mounted`` allows it, one on
+    another device than its parent (a removal refuses one, whose ``rmdir``
+    would fail after its contents were gone; a cleaning, which never removes
+    its target, cleans the root of a mounted volume). Returns the status of
+    the parent and of the target, and where the parent lies.
     """
     try:
         parent_meta = backend.stat_dir(parent)
@@ -1935,8 +2132,9 @@ def _open_target(
             shown, NonJunkReason.INSIDE_UNSAFE, rule=enclosing, entry_name=name
         )
     # A target on another device than its parent is a mount point: rmdir would
-    # fail (EBUSY) after its contents were gone, so it is refused up front.
-    if _differ(parent_meta.device, root_meta.device):
+    # fail (EBUSY) after its contents were gone, so a removal refuses it up
+    # front.
+    if not mounted and _differ(parent_meta.device, root_meta.device):
         raise JunkCleanerIOError(errno.EBUSY, _MOUNTED, shown)
     return parent_meta, root_meta, location
 
@@ -2011,8 +2209,40 @@ def _walk_root(  # noqa: PLR0913, PLR0917 - a phase, and everything it is run on
             walk.backend.close(frame.directory)
 
 
-def _run(backend: Backend[D], path: PathArg, recursive: bool, remove: bool) -> RemoveOutcome:  # noqa: FBT001
-    """Check the tree at ``path`` and, if ``remove`` is set, remove it."""
+class _Running(enum.Enum):
+    """The platform the package runs on, as a default read when a removal starts."""
+
+    PLATFORM = enum.auto()
+    """Judge for the platform that :func:`~junk_cleaner._is_junk._host` reads."""
+
+
+def _run(  # noqa: PLR0913 - a tree, a phase, and how it is judged
+    backend: Backend[D],
+    path: PathArg,
+    recursive: bool,  # noqa: FBT001
+    remove: bool,  # noqa: FBT001
+    *,
+    unsafe: bool = False,
+    host: Platform | _Running | None = _Running.PLATFORM,
+    now: int | None = None,
+) -> RemoveOutcome:
+    """Check the tree at ``path`` and, if ``remove`` is set, remove it.
+
+    ``unsafe`` makes a regular file whose name only overridable unsafe rules
+    match count as junk. ``host`` is the platform the removal judges for
+    (off macOS a ``.DS_Store`` is plain junk, and a ``._NAME`` is read): by default
+    the platform the package runs on, which only the public functions use;
+    the tests give it, so that every platform's judgement is tested on
+    every platform. ``now`` (nanoseconds since the Unix epoch) is the time
+    against which the ages of files are reckoned: by default the clock's,
+    read once when the removal starts; the tests give a later one, since a
+    file's change time cannot be set back.
+    """
+    judge = _Judge.here(unsafe=unsafe)
+    if host is not _Running.PLATFORM:
+        judge = replace(judge, host=host)
+    if now is not None:
+        judge = replace(judge, now=now)
     shown = os.fsdecode(os.fspath(path))
     # Find and open the target; every refusal here happens before anything in
     # the tree has been looked at, let alone changed.
@@ -2030,7 +2260,7 @@ def _run(backend: Backend[D], path: PathArg, recursive: bool, remove: bool) -> R
     try:
         parent_meta, root_meta, location = _open_target(backend, shown, parent_path, parent, name)
         place = _Place(location, parent_meta.device, parent_meta.inode, parent_path)
-        walk = _Walk(backend, shown, recursive, place, backend.effective_uid())
+        walk = _Walk(backend, shown, recursive, place, backend.effective_uid(), judge=judge)
         # Phase 1: the target itself must be removable from its parent, and
         # then the whole tree is checked. The flags come first: a parent marked
         # immutable is reported as such, in the words of the Rust crate,
@@ -2055,7 +2285,12 @@ def _run(backend: Backend[D], path: PathArg, recursive: bool, remove: bool) -> R
         backend.close(parent)
 
 
-def remove_empty_dir(path: PathArg, recursive: bool = False) -> RemoveOutcome:  # noqa: FBT001, FBT002
+def remove_empty_dir(
+    path: PathArg,
+    recursive: bool = False,  # noqa: FBT001, FBT002
+    *,
+    unsafe: bool = False,
+) -> RemoveOutcome:
     """Remove the directory at ``path`` if it holds nothing but junk files.
 
     Without ``recursive``, the directory may hold only junk files and junk
@@ -2070,12 +2305,23 @@ def remove_empty_dir(path: PathArg, recursive: bool = False) -> RemoveOutcome:  
     junk; ``path`` itself must be a directory, not a link, and may be
     neither an unsafe directory nor inside one.
 
+    With ``unsafe``, a regular file whose name only overridable unsafe rules
+    match counts as junk (see :func:`~junk_cleaner.is_junk_name`); a folder
+    never does, so an unsafe folder (``.Trashes``) still refuses the
+    removal.
+
     Nothing that is not junk is ever removed. A tree that does not change is
     removed all or nothing; see the module documentation for the guarantees.
+    The removal stops at the first failure that its check could not foresee:
+    a tree that cannot be removed whole need not be emptied further, and one
+    that changes under a removal is best left alone at once (the owner's
+    decision 5 of 2nd December 2026; ``clean_dir`` carries on instead).
 
     Args:
         path: The directory to remove.
         recursive: Whether to descend into subdirectories.
+        unsafe: Whether overridable unsafe files count as junk (keyword
+            only).
 
     Returns:
         The counts of the directories and files removed.
@@ -2090,11 +2336,22 @@ def remove_empty_dir(path: PathArg, recursive: bool = False) -> RemoveOutcome:  
         IncompleteRemovalError: Removal began and stopped; only junk was
             removed, and ``__cause__`` says why it stopped.
     """
-    return _run(_default_backend(), path, recursive, remove=True)
+    return _run(_default_backend(), path, recursive, remove=True, unsafe=unsafe)
 
 
-def check_removable(path: PathArg, recursive: bool = False) -> RemoveOutcome:  # noqa: FBT001, FBT002
+def check_removable(
+    path: PathArg,
+    recursive: bool = False,  # noqa: FBT001, FBT002
+    *,
+    unsafe: bool = False,
+) -> RemoveOutcome:
     """Check whether :func:`remove_empty_dir` would remove ``path``, changing nothing.
+
+    Args:
+        path: The directory to check.
+        recursive: Whether to descend into subdirectories.
+        unsafe: Whether overridable unsafe files count as junk (keyword
+            only).
 
     Returns:
         What would be removed.
@@ -2102,4 +2359,4 @@ def check_removable(path: PathArg, recursive: bool = False) -> RemoveOutcome:  #
     Raises:
         As :func:`remove_empty_dir`, except never IncompleteRemovalError.
     """
-    return _run(_default_backend(), path, recursive, remove=False)
+    return _run(_default_backend(), path, recursive, remove=False, unsafe=unsafe)

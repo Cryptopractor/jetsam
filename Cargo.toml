@@ -25,7 +25,7 @@
 
 [package]
 name = "jetsam"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.89"
 authors = ["Chris Morrison"]
@@ -67,6 +67,11 @@ required-features = ["cli"]
 [[bin]]
 name = "remove-empty-dir"
 path = "src/bin/remove-empty-dir.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "clean-dir"
+path = "src/bin/clean-dir.rs"
 required-features = ["cli"]
 
 [features]

@@ -38,10 +38,12 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use rustix::fs::{Access, AtFlags, FileType, Mode, OFlags, Stat};
 
-use super::backend::{Backend, Identity, Meta};
+use super::backend::{Backend, Excerpt, Identity, Meta};
+use crate::age;
 use crate::is_junk::FileKind;
 
 /// The backend that works through open directory handles.
@@ -112,7 +114,53 @@ fn meta_of(stat: &Stat) -> Meta {
         owner: Some(stat.st_uid),
         sticky: Mode::from_raw_mode(stat.st_mode).contains(Mode::SVTX),
         immutable: immutable(stat),
+        newest: newest(stat),
     }
+}
+
+/// The size in bytes of the open file `file`.
+fn size_of(file: &OwnedFd) -> io::Result<u64> {
+    // A size is never negative; a conversion that fails would be a broken
+    // kernel, and is reported as an error rather than read as a size.
+    u64::try_from(rustix::fs::fstat(file)?.st_size).map_err(io::Error::other)
+}
+
+/// The newest of the modification, status-change and (on Apple systems,
+/// which record it in `stat`) birth times of `stat`, from which a file's
+/// age is reckoned (see [`crate::age`]). Linux keeps the birth time out of
+/// `stat`; there the change time, which is never older, decides.
+fn newest(stat: &Stat) -> Option<SystemTime> {
+    // The widths of time_t and of the nanoseconds differ between systems;
+    // both are widened to i64, without loss.
+    // The nanoseconds are below 10^9, so no conversion can wrap.
+    #[allow(
+        clippy::unnecessary_cast,
+        clippy::useless_conversion,
+        clippy::cast_possible_wrap
+    )]
+    let times = [
+        age::unix_time(stat.st_mtime as i64, stat.st_mtime_nsec as i64),
+        age::unix_time(stat.st_ctime as i64, stat.st_ctime_nsec as i64),
+        birth(stat),
+    ];
+    age::newest(times)
+}
+
+/// The birth time of `stat`, which Apple systems record.
+#[cfg(target_vendor = "apple")]
+fn birth(stat: &Stat) -> Option<SystemTime> {
+    #[allow(
+        clippy::unnecessary_cast,
+        clippy::useless_conversion,
+        clippy::cast_possible_wrap
+    )]
+    age::unix_time(stat.st_birthtime as i64, stat.st_birthtime_nsec as i64)
+}
+
+/// Other Unix systems keep no birth time in `stat`.
+#[cfg(not(target_vendor = "apple"))]
+fn birth(_stat: &Stat) -> Option<SystemTime> {
+    None
 }
 
 /// The mount ID of the open directory `dir`, which tells a bind mount from
@@ -348,6 +396,40 @@ impl Backend for FdBackend {
 
     fn check_deletable(&self, dir: &OwnedFd, name: &OsStr) -> io::Result<()> {
         deletable(dir, name)
+    }
+
+    fn read_at(&self, dir: &OwnedFd, name: &OsStr, offset: u64, len: usize) -> io::Result<Excerpt> {
+        // Relative to the folder's descriptor, never following a link, and
+        // never waiting on a pipe put in the file's place (O_NONBLOCK): what
+        // opens must then be a regular file, which fstat tells.
+        let file = rustix::fs::openat(
+            dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let meta = meta_of(&rustix::fs::fstat(&file)?);
+        if meta.kind != FileKind::RegularFile {
+            return Err(io::Error::other("it is not a regular file"));
+        }
+        let mut bytes = vec![0; len];
+        let mut filled = 0;
+        // pread until the bytes asked for are read or the file ends.
+        while filled < len {
+            let at = offset.saturating_add(filled as u64);
+            let count = rustix::io::pread(&file, &mut bytes[filled..], at)?;
+            if count == 0 {
+                break;
+            }
+            filled += count;
+        }
+        bytes.truncate(filled);
+        Ok(Excerpt {
+            bytes,
+            size: size_of(&file)?,
+            identity: meta.identity(),
+            newest: meta.newest,
+        })
     }
 
     fn effective_uid(&self) -> Option<u32> {

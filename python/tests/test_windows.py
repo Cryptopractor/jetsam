@@ -74,19 +74,21 @@ import pytest
 from junk_cleaner import (
     ContainsNonJunkError,
     FileKind,
+    IncompleteCleanError,
     IncompleteRemovalError,
     JunkCleanerError,
     JunkCleanerIOError,
     NonJunkReason,
+    Platform,
     RemoveOutcome,
     _is_junk,
     _windows,
     check_removable,
-    classify,
     remove_empty_dir,
 )
 from junk_cleaner._backend import (
     BEING_DELETED,
+    CHANGED,
     DENIED,
     IN_USE,
     LINGERING,
@@ -97,11 +99,13 @@ from junk_cleaner._backend import (
     WAITED,
     WRITE_PROTECTED,
     BeingDeletedError,
+    Excerpt,
     HeldOpenError,
     Meta,
     NamedStreamsError,
     RefusalError,
 )
+from junk_cleaner._clean_dir import _clean
 from junk_cleaner._remove_empty import MAX_RELISTS, PathBackend, _resolve, _run
 from junk_cleaner._windows import (
     Handle,
@@ -118,7 +122,7 @@ from junk_cleaner._windows import (
     _single_name,
     _SystemError,
 )
-from test_is_junk import fake_status
+from test_is_junk import appledouble_file, fake_status
 from test_remove_empty import Faulty, counts, inject, mounted_at, tree
 
 if sys.platform == "win32":
@@ -555,6 +559,11 @@ class Node:
     """The directory that holds it."""
     name: str = ""
     """Its name there."""
+    times: tuple[int, int, int, int] = (0, 0, 0, 0)
+    """Its creation, last access, last write and change times (``FILETIME``; 0 is none),
+    which ``FileBasicInfo`` reports."""
+    content: bytes = b""
+    """A file's data, which ``ReadFile`` reads and ``GetFileInformationByHandle`` sizes."""
 
 
 #: What a model's hook is called with: the method and its arguments.
@@ -715,17 +724,24 @@ class Model:
     def _check_flags(access: int, share: int, options: int) -> None:
         """Check an open against the backend's design (see "The flags" in its module docs).
 
-        SYNCHRONIZE and synchronous I/O on the handles that are listed, and
-        on no other (finding PC3); the deletion's own sharing, without
-        deletion (findings RA4), or none at all (the check's last look at a
-        file on a classic volume); the same sharing on every folder held to
-        be listed, which pins it; FILE_COMPLETE_IF_OPLOCKED on every open
-        that shares no deletion (findings RS3 and PW2); every other open
-        shares everything.
+        SYNCHRONIZE and synchronous I/O on the handles that are listed or
+        read, and on no other (finding PC3); a file read for its data only as
+        a file (``read_at``, decision 14), sharing everything; the deletion's
+        own sharing, without deletion (findings RA4), or none at all (the
+        check's last look at a file on a classic volume); the same sharing on
+        every folder held to be listed, which pins it;
+        FILE_COMPLETE_IF_OPLOCKED on every open that shares no deletion
+        (findings RS3 and PW2); every other open shares everything.
         """
-        listed = bool(access & _windows._FILE_LIST_DIRECTORY)
+        # FILE_LIST_DIRECTORY of a folder is FILE_READ_DATA of a file: the
+        # same bit, which only a listing or a reading asks for.
+        data = bool(access & _windows._FILE_LIST_DIRECTORY)
         synchronous = bool(access & _windows._SYNCHRONIZE)
-        assert listed == synchronous == bool(options & _windows._FILE_SYNCHRONOUS_IO_NONALERT)
+        assert data == synchronous == bool(options & _windows._FILE_SYNCHRONOUS_IO_NONALERT)
+        read = data and bool(options & _windows._FILE_NON_DIRECTORY_FILE)
+        listed = data and not read
+        if read:
+            assert access == _windows._READING_ACCESS
         if listed:
             assert options & _windows._FILE_DIRECTORY_FILE
         if not share & _windows._FILE_SHARE_DELETE:
@@ -807,6 +823,8 @@ class Model:
         node = self._node(handle)
         if info_class == _windows._FILE_ATTRIBUTE_TAG_INFO:
             data = struct.pack("<II", node.attributes, node.tag)
+        elif info_class == _windows._FILE_BASIC_INFO:
+            data = struct.pack("<qqqqI4x", *node.times, node.attributes)
         elif info_class == _windows._FILE_ID_INFO and self.id_info:
             data = struct.pack("<Q16s", SERIAL, node.identity.to_bytes(16, "little"))
         elif info_class == _windows._FILE_STANDARD_INFO:
@@ -857,13 +875,34 @@ class Model:
         return entries(names, 104, ids) if id_both else entries(names, 68)
 
     def query_classic(self, handle: int) -> bytes:
-        """GetFileInformationByHandle: the 32-bit serial number and the 64-bit index."""
+        """GetFileInformationByHandle: the 32-bit serial number, the size and the 64-bit index."""
         self.hook("query_classic", (handle,))
         node = self._node(handle)
         index = node.identity & LOW_64
+        size = len(node.content)
         return struct.pack(
-            "<I24xIIIIII", node.attributes, SERIAL & 0xFFFF_FFFF, 0, 0, 1, index >> 32, index
+            "<I24xIIIIII",
+            node.attributes,
+            SERIAL & 0xFFFF_FFFF,
+            size >> 32,
+            size & 0xFFFF_FFFF,
+            1,
+            index >> 32,
+            index & 0xFFFF_FFFF,
         )
+
+    def read(self, handle: int, offset: int, size: int) -> bytes:
+        """ReadFile from an offset, on a synchronous handle opened for the file's data.
+
+        As a positioned read answers on Windows: fewer bytes where the file
+        ends first, and ``ERROR_HANDLE_EOF`` from its end on.
+        """
+        self.hook("read", (handle, offset, size))
+        node = self._node(handle)
+        assert self.modes[handle][0] & _windows._FILE_READ_DATA, "read through a handle that may"
+        if offset >= len(node.content):
+            raise _SystemError(ERROR_HANDLE_EOF, "Reached the end of the file.", 0xC000_0011)
+        return node.content[offset : offset + size]
 
     def query_volume(self, handle: int, info_class: int, size: int) -> bytes:
         """NtQueryVolumeInformationFile: FileFsDeviceInformation, or FileFsAttributeInformation.
@@ -3243,6 +3282,11 @@ class Proxy:
         """GetFileInformationByHandle."""
         self.hook("query_classic", (handle,))
         return self.inner.query_classic(handle)  # type: ignore[no-any-return]
+
+    def read(self, handle: int, offset: int, size: int) -> bytes:
+        """ReadFile."""
+        self.hook("read", (handle, offset, size))
+        return self.inner.read(handle, offset, size)  # type: ignore[no-any-return]
 
     def query_volume(self, handle: int, info_class: int, size: int) -> bytes:
         """NtQueryVolumeInformationFile."""
@@ -5770,21 +5814,31 @@ def test_companions_of_names_that_are_not_valid_utf16(tmp_path: Path) -> None:
     the empty name, and so took the companion for junk alone even beside its
     file. NTFS allows such names. Alone, the companion is junk, and a tree
     holding it goes whole; beside its junk file, both go. As the Rust
-    crate's test of the same name.
+    crate's test of the same name, judged as on macOS (through the internal
+    input of the platform), where companions keep their protection: on
+    Windows itself a ``._NAME`` is plain junk (the owner's decision 7 of 2nd
+    December 2026), and the look for its file would not be made.
     """
+    on_macos = _is_junk._Judge(unsafe=False, host=Platform.MACOS, now=time.time_ns())
+    backend = WindowsBackend(real_system())
     companion = "._\ud800x.jpg"
     root = tree(tmp_path / "1", ["a.temp"])
     (root / companion).write_bytes(b"metadata")
     # Alone, it is junk, as classify finds it beside nothing it accompanies.
-    assert classify(root / companion).is_junk
-    assert counts(check_removable(root)) == (1, 2)
-    assert counts(remove_empty_dir(root)) == (1, 2)
+    assert _is_junk._classify(root / companion, on_macos).is_junk
+    assert counts(_run(backend, root, False, remove=False, host=Platform.MACOS)) == (1, 2)
+    assert counts(_run(backend, root, False, remove=True, host=Platform.MACOS)) == (1, 2)
     assert not root.exists()
 
     root = tree(tmp_path / "2", ["a.temp"])
     (root / "._\ud800x.temp").write_bytes(b"metadata")
     (root / "\ud800x.temp").write_bytes(b"junk")
-    assert counts(remove_empty_dir(root)) == (1, 3)
+    assert counts(_run(backend, root, False, remove=True, host=Platform.MACOS)) == (1, 3)
+    # Beside a file that stays, the companion is kept, as on macOS.
+    root = tree(tmp_path / "3", [])
+    (root / companion).write_bytes(b"metadata")
+    (root / "\ud800x.jpg").write_bytes(b"photo")
+    assert _is_junk._classify(root / companion, on_macos).verdict.value == "companion"
 
 
 @windows_only
@@ -5903,3 +5957,316 @@ def test_removals_over_smb(tmp_path: Path) -> None:
         _run(WindowsBackend(Proxy(real_system(), unidentified)), smb_path(root), False, remove=True)
     assert "does not identify its entries" in str(caught.value)
     assert (root / "a.temp").exists()
+
+
+# --- Files judged by their age (decision 9) ------------------------------------------
+
+#: An hour, in nanoseconds.
+HOUR = 3_600 * 1_000_000_000
+
+
+def filetime(nanoseconds: int) -> int:
+    """The ``FILETIME`` (100 ns since 1601) of a moment given in nanoseconds since 1970."""
+    return nanoseconds // 100 + _windows._FILETIME_UNIX_EPOCH
+
+
+def test_file_times_name_their_moments() -> None:
+    """FILETIME values: 0 and negative values name no time; the epochs convert exactly.
+
+    As the Rust crate's ``basic_information_gives_the_newest_time``: the
+    newest of creation, last write and change decides, never the last
+    access; a file system without a change time (FAT) reports 0 for it.
+    """
+    epoch = _windows._FILETIME_UNIX_EPOCH
+    assert _windows._file_time(0) is None
+    assert _windows._file_time(-1) is None
+    assert _windows._file_time(epoch) == 0
+    assert _windows._file_time(epoch + 10_000_000) == 1_000_000_000
+    assert _windows._file_time(epoch - 10_000_000) == -1_000_000_000
+    assert _windows._BASIC.size == 40
+    second = 1_000_000_000
+
+    def basic(created: int, accessed: int, written: int, changed: int) -> bytes:
+        """A FILE_BASIC_INFO of the times given, in seconds since 1970 (0: no time)."""
+        times = [
+            filetime(value * second) if value else 0
+            for value in (created, accessed, written, changed)
+        ]
+        return _windows._BASIC.pack(*times, 0)
+
+    assert _windows._basic_newest(basic(1, 99, 3, 2)) == 3 * second
+    assert _windows._basic_newest(basic(5, 99, 3, 0)) == 5 * second
+    assert _windows._basic_newest(basic(0, 0, 0, 0)) is None
+    examined = _Examined(FileKind.REGULAR_FILE, 0, 1, 2, 3 * second)
+    assert _entry_meta(examined).newest == 3 * second
+    assert _directory_meta(examined).newest == 3 * second
+    assert _Examined(FileKind.REGULAR_FILE, 0, 1, 2).newest is None
+
+
+def test_times_are_read_through_handles(model: Model) -> None:
+    """The status of an entry and of an open folder carry the newest of their times."""
+    backend = WindowsBackend(model)
+    moment = 1_700_000_000 * 1_000_000_000
+    file = model.file(model.root, "a.tmp")
+    file.times = (filetime(moment - HOUR), filetime(moment + HOUR), filetime(moment), 0)
+    model.root.times = (filetime(moment), 0, 0, filetime(moment + 2 * HOUR))
+    with no_leaks(model):
+        parent = opened(backend)
+        assert backend.stat_at(parent, "a.tmp").newest == moment
+        assert backend.stat_dir(parent).newest == moment + 2 * HOUR
+        backend.close(parent)
+
+
+def test_deletions_by_age_refuse_files_changed_since(model: Model) -> None:
+    """unlink_aged reads the times through the deleting handle: a file changed since stays.
+
+    A file unchanged goes; a file whose times changed after the walk judged
+    it is refused with the words of the Rust crate (errno None), and stays;
+    with no time given, nothing is compared. As the Rust crate's
+    ``WindowsBackend::unlink_aged`` with ``unchanged``.
+    """
+    backend = WindowsBackend(model)
+    moment = 1_700_000_000 * 1_000_000_000
+    old = (filetime(moment), 0, filetime(moment), filetime(moment))
+    for name in ("a.tmp", "b.tmp", "c.tmp"):
+        model.file(model.root, name).times = old
+    with no_leaks(model):
+        parent = opened(backend)
+        judged = backend.stat_at(parent, "a.tmp")
+        backend.unlink_aged(parent, "a.tmp", judged, judged.newest)
+        assert "a.tmp" not in (model.root.children or {})
+        judged = backend.stat_at(parent, "b.tmp")
+        children = model.root.children or {}
+        children["b.tmp"].times = (old[0], 0, old[2], filetime(moment + HOUR))
+        with pytest.raises(OSError, match=CHANGED) as changed:
+            backend.unlink_aged(parent, "b.tmp", judged, judged.newest)
+        assert changed.value.errno is None
+        assert "b.tmp" in children
+        judged = backend.stat_at(parent, "c.tmp")
+        children["c.tmp"].times = (old[0], 0, filetime(moment + HOUR), old[3])
+        backend.unlink_aged(parent, "c.tmp", judged, None)
+        assert "c.tmp" not in children
+        backend.close(parent)
+
+
+def test_files_are_read_through_their_folders_against_the_model(model: Model) -> None:
+    """read_at opens a plain file relative to its folder, for its data, and reads part of it.
+
+    As the Rust crate's ``read_at`` of its Windows backend (decision 14):
+    opened for its data and attributes, synchronous, sharing everything,
+    never following a reparse point; the bytes asked for, fewer at the end,
+    none past it (``ERROR_HANDLE_EOF``), with the size, identity and times
+    that the same handle reports. A folder, a link, a name not there, a file
+    whose list grants nothing, and every failure of the reading are refused,
+    and no handle is left open.
+    """
+    backend = WindowsBackend(model)
+    moment = 1_700_000_000 * 1_000_000_000
+    file = model.file(model.root, "f")
+    file.content = b"0123456789"
+    file.times = (filetime(moment), 0, filetime(moment), 0)
+    model.folder(model.root, "sub")
+    model.add(model.root, "flink", Node(REPARSE, IO_REPARSE_TAG_SYMLINK))
+    model.file(model.root, "bare").bare = True
+    opens: list[tuple[Any, ...]] = []
+
+    def recorded(method: str, arguments: tuple[Any, ...]) -> None:
+        """Record the opens."""
+        if method == "open_at":
+            opens.append(arguments)
+
+    with no_leaks(model):
+        parent = opened(backend)
+        status = backend.stat_at(parent, "f")
+        model.hook = recorded
+        excerpt = backend.read_at(parent, "f", 2, 4)
+        assert excerpt == Excerpt(b"2345", 10, SERIAL, file.identity, moment)
+        assert (excerpt.device, excerpt.inode, excerpt.newest) == (
+            status.device,
+            status.inode,
+            status.newest,
+        )
+        _root, name, access, share, options = opens[0]
+        assert name == "f"
+        assert access == _windows._READING_ACCESS
+        assert share == _windows._SHARE_ALL
+        assert options == _windows._READ | _windows._FILE_OPEN_REPARSE_POINT
+        assert backend.read_at(parent, "f", 8, 100).data == b"89"
+        assert backend.read_at(parent, "f", 50, 4).data == b""
+        assert backend.read_at(parent, "f", 0, 0).data == b""
+        with pytest.raises(OSError):  # noqa: PT011 - the open's own refusal of a folder
+            backend.read_at(parent, "sub", 0, 4)
+        with pytest.raises(OSError, match="not a plain file"):
+            backend.read_at(parent, "flink", 0, 4)
+        with pytest.raises(FileNotFoundError):
+            backend.read_at(parent, "missing", 0, 4)
+        with pytest.raises(PermissionError):
+            backend.read_at(parent, "bare", 0, 4)
+        for method in ("read", "query_classic"):
+            model.hook = failing(method, ERROR_ACCESS_DENIED)
+            with pytest.raises(PermissionError):
+                backend.read_at(parent, "f", 0, 4)
+        model.hook = lambda _method, _arguments: None
+        backend.close(parent)
+
+
+def test_companions_are_read_through_the_model(model: Model) -> None:
+    """Off macOS a cleaning and a removal read a ._NAME through the Windows backend.
+
+    A ._NAME that holds no resource fork goes beside a file that stays,
+    deleted through unlink_aged with the times it was read with; one that
+    holds a fork stays; on macOS neither is read. A removal re-checks a
+    companion whose file arrived after its check, as the Rust crate's
+    ``rechecks``.
+    """
+    root = build(model, ["photo.jpg", "b.jpg"])
+    children = root.children or {}
+    model.file(root, "._photo.jpg").content = appledouble_file(None)
+    model.file(root, "._b.jpg").content = appledouble_file(b"a real resource fork")
+    backend = WindowsBackend(model)
+    with no_leaks(model):
+        for host in (Platform.MACOS, None):
+            checked = _clean(
+                backend, target(model), recursive=True, unsafe=False, remove=False, host=host
+            )
+            assert [os.path.basename(path) for path in checked.removed] == (
+                [] if host else ["._photo.jpg"]
+            )
+        cleaned = _clean(
+            backend, target(model), recursive=True, unsafe=False, remove=True, host=None
+        )
+    assert [os.path.basename(path) for path in cleaned.removed] == ["._photo.jpg"]
+    assert sorted(children) == ["._b.jpg", "b.jpg", "photo.jpg"]
+    # A removal: the file arrives after the check, the companion is read.
+    model.root.children = {}
+    root = build(model, [])
+    model.file(root, "._photo.jpg").content = appledouble_file(None)
+    arrived: list[int] = []
+
+    def arrival(method: str, arguments: tuple[Any, ...]) -> None:
+        """Let photo.jpg arrive as the removal looks for it, once."""
+        if method == "open_at" and arguments[1] == "photo.jpg" and not arrived:
+            arrived.append(1)
+            model.file(root, "photo.jpg")
+
+    model.hook = arrival
+    with no_leaks(model), pytest.raises(IncompleteRemovalError) as stopped:
+        _run(backend, target(model), False, remove=True, host=None)
+    assert counts(stopped.value.removed) == (0, 1)
+    assert sorted(root.children or {}) == ["photo.jpg"]
+
+
+def test_cleanings_against_the_model(model: Model) -> None:
+    """A cleaning through the Windows backend: junk files go, folders stay, failures are listed.
+
+    The folders it walks are pinned, so the chain is never looked at; a file
+    that the system refuses to delete is recorded, and the cleaning goes on.
+    """
+    build(model, ["a.temp", "b.temp", "keep.txt", "sub/", "sub/c.temp", "__pycache__/"])
+    root = (model.root.children or {})["t"]
+    (root.children or {})["b.temp"].attributes |= READONLY
+    backend = WindowsBackend(model)
+    with no_leaks(model), pytest.raises(IncompleteCleanError) as incomplete:
+        _clean(backend, target(model), recursive=True, unsafe=False, remove=True)
+    names = [os.path.basename(path) for path in incomplete.value.cleaned.removed]
+    assert names == ["a.temp", "c.temp"]
+    assert len(incomplete.value.failures) == 1
+    failure = incomplete.value.failures[0]
+    assert isinstance(failure, JunkCleanerIOError)
+    assert os.path.basename(str(failure.filename)) == "b.temp"
+    assert sorted(root.children or {}) == ["__pycache__", "b.temp", "keep.txt", "sub"]
+
+
+@windows_only
+def test_files_are_read_through_the_real_system(tmp_path: Path) -> None:
+    """read_at reads part of a real file through ReadFile, and the end of the file as nothing."""
+    (tmp_path / "f").write_bytes(b"0123456789")
+    (tmp_path / "sub").mkdir()
+    backend = real_backend()
+    parent = backend.open_dir(str(tmp_path))
+    try:
+        assert backend.read_at(parent, "f", 2, 4).data == b"2345"
+        tail = backend.read_at(parent, "f", 8, 100)
+        assert (tail.data, tail.size) == (b"89", 10)
+        assert backend.read_at(parent, "f", 50, 4).data == b""
+        with pytest.raises(OSError):  # noqa: PT011 - the system's own refusal of a folder
+            backend.read_at(parent, "sub", 0, 4)
+    finally:
+        backend.close(parent)
+
+
+def test_removals_by_age_against_the_model(model: Model) -> None:
+    """The walk removes an old .tmp through unlink_aged, and stops at one changed meanwhile.
+
+    The .tmp files of the model were last touched 800 hours before the
+    judgement's now: junk without the option. One whose change time moves
+    after the walk examined it (as a program writing to it would move it) is
+    refused through the deleting handle, and the removal stops part-way.
+    """
+    now = 1_700_000_000 * 1_000_000_000
+    long_ago = now - 800 * HOUR
+    old = (filetime(long_ago), 0, filetime(long_ago), filetime(long_ago))
+    root = build(model, ["a.temp", "b.tmp"])
+    for node in (root.children or {}).values():
+        node.times = old
+    backend = WindowsBackend(model)
+    with no_leaks(model):
+        assert counts(_run(backend, target(model), False, remove=False, now=now)) == (1, 2)
+        assert counts(_run(backend, target(model), False, remove=True, now=now)) == (1, 2)
+    assert model.root.children == {}
+    root = build(model, ["a.temp", "b.tmp"])
+    for node in (root.children or {}).values():
+        node.times = old
+    tmp = (root.children or {})["b.tmp"]
+    opens: list[int] = []
+
+    disposed: list[int] = []
+
+    def written(method: str, arguments: tuple[Any, ...]) -> None:
+        """Move b.tmp's change time once its deletion has opened it (a write by another).
+
+        Only in the removal: once a.temp has been disposed of, the next open
+        of b.tmp that asks for DELETE is its deletion's (the check's own open
+        comes before any disposition).
+        """
+        if method == "set_information":
+            disposed.append(1)
+        deleting = method == "open_at" and arguments[1] == "b.tmp"
+        if deleting and disposed and arguments[2] & _windows._DELETE:
+            opens.append(1)
+            tmp.times = (old[0], 0, old[2], filetime(now - HOUR))
+
+    model.hook = written
+    with no_leaks(model), pytest.raises(IncompleteRemovalError) as stopped:
+        _run(backend, target(model), False, remove=True, now=now)
+    assert opens
+    assert counts(stopped.value.removed) == (0, 1)
+    assert CHANGED in str(stopped.value.__cause__)
+    assert "b.tmp" in (root.children or {})
+
+
+def test_classic_deletions_by_age_look_at_the_name_afterwards() -> None:
+    """Without POSIX semantics a file deleted by its age is looked at once its handle closes.
+
+    As for :meth:`WindowsBackend.unlink_at`: a file that another program
+    still holds stays, marked, and is not counted; one that nothing else
+    holds has gone.
+    """
+    model = Model(posix=False)
+    backend = WindowsBackend(model)
+    moment = 1_700_000_000 * 1_000_000_000
+    old = (filetime(moment), 0, filetime(moment), filetime(moment))
+    held = model.file(model.root, "a.tmp")
+    held.times = old
+    model.file(model.root, "b.tmp").times = old
+    parent = opened(backend)
+    keeper = model.hold(held)
+    judged = backend.stat_at(parent, "a.tmp")
+    with pytest.raises(BeingDeletedError):
+        backend.unlink_aged(parent, "a.tmp", judged, judged.newest)
+    assert held.pending
+    model.close(keeper)
+    judged = backend.stat_at(parent, "b.tmp")
+    backend.unlink_aged(parent, "b.tmp", judged, judged.newest)
+    assert backend.list(parent) == []
+    backend.close(parent)

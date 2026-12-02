@@ -29,12 +29,47 @@ The data files ``extensions.toml`` and ``filenames.toml`` are shipped inside
 the package, in ``junk_cleaner/data``; ``scripts/sync-data`` copies them
 there from the ``data`` folder of the repository, which the Rust crate
 ``jetsam`` compiles in. They are parsed and validated once, at import, by
-the same rules as the Rust build script applies (schema version 4, in
+the same rules as the Rust build script applies (schema version 5, in
 ``src/schema.rs``): every key is required unless stated otherwise, unknown
 keys are errors, ``safe``, ``companion`` and ``describer`` have no default,
 and an entry marked ``safe = false`` must say why in its ``note``. Invalid
 data, and data that cannot be read at all, raises
 :class:`~junk_cleaner.exceptions.DataError`.
+
+Every unsafe rule for **files** (an exact file name, a pattern for names of
+files, or an extension) carries the required boolean ``overridable``, added
+in schema 5: whether the only risk of deleting a file it matches is the loss
+of a temporary or backup copy, so that the ``unsafe`` option of the package
+(``unsafe=True``) may delete it. It is refused on a safe rule, which is junk
+without it, and on every rule for folders, which the option never removes.
+
+An unsafe file rule that is not overridable may also carry
+``junk-after-hours`` and ``overridable-after-hours``, added in schema 5 too
+(the owner's decision 9 of 2nd December 2026): positive whole numbers of
+hours, after which a file the rule matches is junk without the ``unsafe``
+option, or with it; when both are given, ``overridable-after-hours`` must be
+the smaller. A file's age is the time since the newest of its modification,
+change and creation times. They are refused on a safe rule, on an
+overridable rule and on every folder rule. They are set on the extension
+``tmp`` alone (720 and 48).
+
+A companion or a describer rule may also carry ``protected-on``, added in
+schema 5 too, whose one value is ``"macos"`` (:class:`Platform`): the
+rule's protection (a companion kept while its file stays, a describer kept
+while anything it may describe stays) applies only when the package runs on
+that platform, and on every other platform a name the rule matches is plain
+junk (the owner's decision 7 of 2nd December 2026, for ``.DS_Store`` and
+``._*``, which only macOS reads). It is refused on every other rule, and so
+is any other value.
+
+A companion rule that names ``protected-on`` may also carry ``fork-check``,
+added in schema 5 too (the owner's decision 14 of 2nd December 2026), whose
+one value is ``"appledouble"`` (:class:`ForkCheck`): where the platform's
+protection does not apply, a companion beside a file that stays is still
+kept if reading it as an AppleDouble file finds a resource fork with content
+(Samba's ``vfs_fruit`` keeps the resource forks of a Linux server's files in
+such ``._NAME`` files). It is refused on every other rule, and so is any
+other value.
 
 There are five kinds of rule (see :class:`RuleKind`): extensions and exact
 names of regular files, exact names of directories, patterns for the names
@@ -81,9 +116,10 @@ from typing import Any, Final, NamedTuple
 from ._matching import extension, glob_matches, glob_matches_ignoring_ascii_case
 from .exceptions import DataError
 
-#: The only schema version this code understands (jetsam 0.1.0, 0.2.0 and
-#: 0.3.0 used 1, 2 and 3; all are refused).
-SCHEMA_VERSION: Final = 4
+#: The only schema version this code understands (jetsam 0.1.0, 0.2.0,
+#: 0.3.0 and 0.3.1 used 1, 2, 3 and 4; all are refused, as is any later
+#: version, whose keys this code cannot know).
+SCHEMA_VERSION: Final = 5
 #: The longest extension accepted, in bytes.
 MAX_EXTENSION_LEN: Final = 32
 #: The longest file name, directory name or pattern accepted, in bytes.
@@ -92,6 +128,32 @@ MAX_NAME_LEN: Final = 255
 MAX_NOTE_LEN: Final = 300
 #: The fewest literal (non-``*``) characters a pattern must hold.
 MIN_PATTERN_LITERALS: Final = 2
+#: The refusal of an unsafe file rule that does not say whether it is
+#: overridable (the words of ``OVERRIDABLE_MISSING`` in ``src/schema.rs``).
+OVERRIDABLE_MISSING: Final = (
+    "an unsafe file rule must say whether the unsafe option may delete what it matches: "
+    "overridable = true or false, with no default"
+)
+#: The refusal of a safe rule that says whether it is overridable.
+OVERRIDABLE_ON_SAFE: Final = (
+    "overridable belongs to unsafe file rules only: a safe rule is junk without it, so drop the key"
+)
+#: The refusal of a folder rule that says whether it is overridable.
+OVERRIDABLE_ON_FOLDER: Final = (
+    "a folder rule is never overridable: the unsafe option never removes a folder, so drop the key"
+)
+#: The refusal of ``protected-on`` on a rule that is neither a companion nor
+#: a describer (the words of ``PROTECTED_ON_MISPLACED`` in ``src/schema.rs``).
+PROTECTED_ON_MISPLACED: Final = (
+    "protected-on belongs to companion and describer rules only: it limits their "
+    "protection to one platform, and this rule has none"
+)
+#: The refusal of ``fork-check`` on a rule that is not a companion naming
+#: ``protected-on`` (the words of ``FORK_CHECK_MISPLACED`` in ``src/schema.rs``).
+FORK_CHECK_MISPLACED: Final = (
+    "fork-check belongs to a companion rule that names protected-on: it reads the "
+    "companion where the platform's protection does not apply, so drop the key"
+)
 
 
 class Category(enum.StrEnum):
@@ -113,6 +175,40 @@ class Category(enum.StrEnum):
     """Incomplete downloads."""
     BUILD_ARTIFACT = "build-artifact"
     """Intermediate files of compilers and development tools."""
+
+
+class Platform(enum.StrEnum):
+    """A platform that a rule can name in ``protected-on`` (data schema 5).
+
+    The one on which the protection of a companion or a describer applies.
+    ``.DS_Store`` and ``._NAME`` are written and read by macOS alone, so they
+    keep their protection when the package runs on macOS, and are plain junk
+    on every other platform, where nothing reads them (the owner's decision
+    7 of 2nd December 2026). ``.AppleDouble`` and ``@eaDir`` name no
+    platform: Linux servers that serve Macs (Netatalk, Synology DSM) write
+    and read them, so they are protected everywhere. As the Rust crate's
+    ``data::Platform``; the value is the name the data files write.
+    """
+
+    MACOS = "macos"
+    """macOS, the only platform that reads ``.DS_Store`` and ``._NAME``."""
+
+
+class ForkCheck(enum.StrEnum):
+    """A format in which a companion is read where the protection of its rule does not apply.
+
+    The key ``fork-check`` of data schema 5 (the owner's decision 14 of 2nd
+    December 2026). As the Rust crate's ``data::ForkCheck``; the value is
+    the name the data files write.
+    """
+
+    APPLEDOUBLE = "appledouble"
+    """AppleDouble (Apple's AppleSingle and AppleDouble formats, RFC 1740 for version 1).
+
+    A ``._NAME`` is kept if it holds a resource fork with content, which
+    Samba's ``vfs_fruit`` keeps there for the files of a Linux server that
+    serves Macs.
+    """
 
 
 class RuleKind(enum.StrEnum):
@@ -175,6 +271,54 @@ class Rule:
     about the other entries of its folder (the ``.DS_Store`` of the Finder), and so
     is junk only once every other entry of its folder is gone or junk (always
     False for extensions and patterns)."""
+    overridable: bool = False
+    """Whether the ``unsafe`` option (``unsafe=True``) may treat a file this rule matches as junk.
+
+    True only when the only risk of deleting such a file is the loss of a
+    temporary or backup copy (unsaved edits kept for recovery, an earlier
+    version, a staged copy), which a person may decide not to need. Only an
+    unsafe rule for files can be overridable, each reviewed and marked in
+    the data; a safe rule and every rule for folders never are. A name that
+    several unsafe rules match counts as junk with the option only if every
+    one of them is overridable.
+    """
+    protected_on: Platform | None = None
+    """The one platform on which the protection of a companion or a describer applies.
+
+    The key ``protected-on`` of the data: on every other platform a name the
+    rule matches is plain junk, whatever lies beside it. ``Platform.MACOS``
+    for ``.DS_Store`` and ``._*`` alone; None for every other rule,
+    ``.AppleDouble`` and ``@eaDir`` included, whose protection applies
+    everywhere.
+    """
+    junk_after_hours: int | None = None
+    """The age in hours after which a file this rule matches is junk without the option.
+
+    The key ``junk-after-hours`` of the data, for an unsafe rule that is not
+    overridable: the extension ``tmp`` alone, 720 hours (30 days), by the
+    owner's decision 9 of 2nd December 2026. A file's age is the time since
+    the newest of its modification, change and creation times (never its
+    access time); a timestamp in the future makes it young. Only the
+    functions that look at a file on disk can judge an age: to the
+    judgement of a name alone, such a file is unsafe.
+    """
+    overridable_after_hours: int | None = None
+    """The age in hours after which a file this rule matches is junk with the unsafe option.
+
+    The key ``overridable-after-hours`` of the data: 48 hours (2 days) for
+    ``tmp``, and smaller than :attr:`junk_after_hours` where both are given.
+    """
+    fork_check: ForkCheck | None = None
+    """How a companion that this rule names is read where :attr:`protected_on` does not apply.
+
+    The key ``fork-check`` of the data: ``ForkCheck.APPLEDOUBLE`` for ``._*``
+    alone. Off macOS a ``._NAME`` beside a file that stays is then kept
+    unless reading it shows, with certainty, that it holds no resource fork
+    with content (the owner's decision 14 of 2nd December 2026: Samba's
+    ``vfs_fruit`` keeps the resource forks of a Linux server's files in
+    ``._NAME`` files). A name alone cannot be read: to the judgement of a
+    name, such a file is a companion on every platform.
+    """
 
     def __str__(self) -> str:
         """Describe the rule briefly, such as ``extension "temp"`` or ``pattern "~$*"``."""
@@ -297,7 +441,7 @@ def _check_unsafe_only(safe: object) -> str | None:
     matches, and a junk folder is removed whole, whatever it holds: a pattern
     would then remove folders that nobody has listed, by their shape alone.
     Whether the data may ever do that is a separate decision for the project
-    owner, which schema 4 does not take. Only ``True`` is refused here: a
+    owner, which neither schema 4 nor schema 5 takes. Only ``True`` is refused here: a
     value that is not a boolean is left to :func:`_check_common`, which
     refuses it, as the Rust crate's parser does before any check. The words
     are those of ``check_unsafe_only`` in ``src/schema.rs``.
@@ -370,6 +514,138 @@ def _check_flags(*, safe: bool, companion: bool, describer: bool) -> str | None:
     return None
 
 
+#: The kinds of rule for regular files, the only ones that may say whether
+#: they are overridable.
+_FILE_KINDS: Final = frozenset({RuleKind.EXTENSION, RuleKind.FILENAME, RuleKind.PATTERN})
+
+
+def _check_overridable(kind: RuleKind, *, safe: bool, overridable: bool | None) -> str | None:
+    """Return why the key ``overridable`` of a rule is wrong, or None (schema 5).
+
+    It is required on an unsafe file rule, so that whether the ``unsafe``
+    option may delete what the rule matches is never left to a default (the
+    owner's decision of 2nd December 2026: each rule is reviewed and
+    marked); it is refused on a safe rule, which is junk without it, and on
+    every folder rule, because the option never removes a folder. A folder
+    rule is refused first, whatever its ``safe``. As ``check_overridable`` in
+    ``src/schema.rs``, in its words.
+    """
+    if kind not in _FILE_KINDS:
+        return None if overridable is None else OVERRIDABLE_ON_FOLDER
+    if safe:
+        return None if overridable is None else OVERRIDABLE_ON_SAFE
+    return OVERRIDABLE_MISSING if overridable is None else None
+
+
+#: The two keys that judge a file by its age (schema 5), in the order in
+#: which they are checked.
+_AGE_KEYS: Final = ("junk-after-hours", "overridable-after-hours")
+
+
+def _check_age(  # noqa: PLR0911 - one return per rule of the schema, as _check_common
+    kind: RuleKind, *, safe: bool, overridable: bool | None, ages: tuple[object, object]
+) -> str | None:
+    """Return why the keys that judge a file by its age are wrong, or None (schema 5).
+
+    ``ages`` holds the values of ``junk-after-hours`` and
+    ``overridable-after-hours``, in that order, None where absent (the owner's
+    decision 9 of 2nd December 2026). They belong to an unsafe file rule that
+    is not overridable (a folder is never judged by its age, a safe rule is
+    junk at any age, and an overridable rule at any age with the unsafe
+    option), and each must be a positive number of hours; when both are
+    given, the unsafe option may only shorten the wait. A misplaced key is
+    refused before its value. As ``check_age`` in ``src/schema.rs``, in its
+    words (a value that is no whole number, which the Rust crate's parser
+    refuses before any check, is refused here too).
+    """
+    for key, hours in zip(_AGE_KEYS, ages, strict=True):
+        if hours is None:
+            continue
+        if kind not in _FILE_KINDS:
+            return (
+                f"{key} is never on a folder rule: no folder is judged by its age, so drop the key"
+            )
+        if safe:
+            return (
+                f"{key} belongs to unsafe file rules only: a safe rule is junk at any age, "
+                "so drop the key"
+            )
+        if overridable:
+            return (
+                f"{key} belongs to rules that are not overridable: an overridable rule is junk "
+                "with the unsafe option at any age, so drop the key"
+            )
+        # type() rather than isinstance(): True is an int to isinstance().
+        if type(hours) is not int:
+            return f"{key} must be a whole number of hours, not {hours!r}"
+        if hours <= 0:
+            return f"{key} = {hours} must be a positive number of hours"
+    junk, allowed = ages
+    if type(junk) is int and type(allowed) is int and allowed >= junk:
+        return (
+            f"overridable-after-hours = {allowed} must be smaller than junk-after-hours = "
+            f"{junk}: the unsafe option may only shorten the wait"
+        )
+    return None
+
+
+#: The platforms that ``protected-on`` may name, as written in the data.
+_PLATFORM_VALUES: Final = frozenset(member.value for member in Platform)
+
+
+def _check_protected_on(*, companion: bool, describer: bool, protected_on: object) -> str | None:
+    """Return why the key ``protected-on`` of a rule is wrong, or None (schema 5).
+
+    It limits the protection of a companion or a describer to one platform
+    (the owner's decision 7 of 2nd December 2026), so it means nothing on any
+    other rule, and is refused there first; its value must then be a
+    platform that this schema knows. As ``check_protected_on`` in
+    ``src/schema.rs``, in its words (a value that is not a string, which the
+    Rust crate's parser refuses before any check, is refused here too).
+    """
+    if protected_on is None:
+        return None
+    if not (companion or describer):
+        return PROTECTED_ON_MISPLACED
+    if not isinstance(protected_on, str):
+        return f"protected-on must be a string, not {protected_on!r}"
+    if protected_on in _PLATFORM_VALUES:
+        return None
+    return (
+        f"protected-on = {_quote(protected_on)} names no platform that this schema knows: "
+        'the only value is "macos"'
+    )
+
+
+#: The formats that ``fork-check`` may name, as written in the data.
+_FORK_FORMATS: Final = frozenset(member.value for member in ForkCheck)
+
+
+def _check_fork_check(*, companion: bool, protected_on: object, fork_check: object) -> str | None:
+    """Return why the key ``fork-check`` of a rule is wrong, or None (schema 5).
+
+    It says how a companion is read off the one platform its rule names in
+    ``protected-on`` (the owner's decision 14 of 2nd December 2026), so it
+    belongs to a companion rule that names one, and is refused on every
+    other rule first; its value must then be a format that this schema
+    knows. As ``check_fork_check`` in ``src/schema.rs``, in its words (a
+    value that is not a string, which the Rust crate's parser refuses before
+    any check, is refused here too).
+    """
+    if fork_check is None:
+        return None
+    if not companion or protected_on is None:
+        return FORK_CHECK_MISPLACED
+    if not isinstance(fork_check, str):
+        return f"fork-check must be a string, not {fork_check!r}"
+    if fork_check in _FORK_FORMATS:
+        return None
+    return (
+        f"fork-check = {_quote(fork_check)} names no format that this schema knows: "
+        'the only value is "appledouble"'
+    )
+
+
 #: The key field of each kind of table.
 _KEYS: Final = {
     RuleKind.EXTENSION: "ext",
@@ -428,8 +704,17 @@ def _parse_rule(place: str, kind: RuleKind, raw: dict[str, Any]) -> Rule:
     key_name = _KEYS[kind]
     # Every rule needs its key, a category and safe; a pattern must also say
     # whether it is a companion, and an exact name whether it is a describer.
+    # Six keys are optional to the parser: note; overridable, which the
+    # checks below require or refuse by the kind of the rule and its safe;
+    # the two keys of age, which they refuse but on an unsafe file rule
+    # that is not overridable; protected-on, which they refuse on a rule
+    # that is neither a companion nor a describer; and fork-check, which
+    # they refuse but on a companion that names protected-on (all read on
+    # every table, so that they are refused in the words of the Rust crate,
+    # which reads them there for the same reason).
     required = {key_name, "category", "safe"} | _FLAGS[kind]
-    unknown = sorted(set(raw) - required - {"note"})
+    optional = {"note", "overridable", "protected-on", "fork-check", *_AGE_KEYS}
+    unknown = sorted(set(raw) - required - optional)
     if unknown:
         raise DataError(f"{place}: unknown field(s) {unknown}")
     missing = sorted(required - set(raw))
@@ -444,16 +729,31 @@ def _parse_rule(place: str, kind: RuleKind, raw: dict[str, Any]) -> Rule:
     for flag, value in flags.items():
         if not isinstance(value, bool):
             raise DataError(f"{place}: {flag} must be true or false, not {value!r}")
+    overridable = raw.get("overridable")
+    if overridable is not None and not isinstance(overridable, bool):
+        raise DataError(f"{place}: overridable must be true or false, not {overridable!r}")
     safe = raw["safe"]
+    protected_on = raw.get("protected-on")
+    fork_check = raw.get("fork-check")
+    ages = (raw.get(_AGE_KEYS[0]), raw.get(_AGE_KEYS[1]))
     # The checks run in the order of validate_record in src/schema.rs: the
     # key (with the form of a companion, and for a directory pattern that it
-    # is unsafe), the shared fields, then the flags.
+    # is unsafe), the shared fields, the flags, overridable, the ages,
+    # protected-on, then fork-check.
     problem = (
         _CHECKS[kind](key)
         or (_check_companion(key) if flags["companion"] else None)
         or (_check_unsafe_only(safe) if kind is RuleKind.DIRECTORY_PATTERN else None)
         or _check_common(raw["category"], safe, raw.get("note"))
         or _check_flags(safe=safe, companion=flags["companion"], describer=flags["describer"])
+        or _check_overridable(kind, safe=safe, overridable=overridable)
+        or _check_age(kind, safe=safe, overridable=overridable, ages=ages)
+        or _check_protected_on(
+            companion=flags["companion"], describer=flags["describer"], protected_on=protected_on
+        )
+        or _check_fork_check(
+            companion=flags["companion"], protected_on=protected_on, fork_check=fork_check
+        )
     )
     if problem is not None:
         raise DataError(f"{place}: {problem}")
@@ -465,6 +765,12 @@ def _parse_rule(place: str, kind: RuleKind, raw: dict[str, Any]) -> Rule:
         raw.get("note"),
         companion=flags["companion"],
         describer=flags["describer"],
+        overridable=bool(overridable),
+        protected_on=None if protected_on is None else Platform(protected_on),
+        # Checked above: whole numbers, or absent.
+        junk_after_hours=ages[0] if type(ages[0]) is int else None,
+        overridable_after_hours=ages[1] if type(ages[1]) is int else None,
+        fork_check=None if fork_check is None else ForkCheck(fork_check),
     )
 
 

@@ -43,17 +43,20 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use super::RemoveOutcome;
-use super::backend::{Backend, IN_USE, Identity, MOVED, Meta, refused as refused_as};
+use super::backend::{Backend, Excerpt, IN_USE, Identity, MOVED, Meta, refused as refused_as};
 #[cfg(unix)]
 use super::fd::FdBackend;
 use super::portable::PortableBackend;
-use super::walk::{MAX_RELISTS, run};
+use super::walk::{self, MAX_RELISTS};
 #[cfg(windows)]
 use super::windows::WindowsBackend;
+use crate::data::Platform;
 use crate::error::{JetsamError, NonJunkReason};
-use crate::is_junk::FileKind;
+use crate::is_junk::{FileKind, Judge};
+use crate::options::Options;
 
 /// The operations of a [`Backend`], as the hooks see them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +85,8 @@ enum Op {
     Writable,
     /// [`Backend::check_deletable`].
     Deletable,
+    /// [`Backend::read_at`].
+    Read,
 }
 
 /// Called before each operation with the operation and the name it
@@ -204,6 +209,22 @@ impl<B: Backend> Backend for Faulty<B> {
         self.inner.unlink_at(dir, name, expected)
     }
 
+    fn unlink_aged(
+        &self,
+        dir: &B::Dir,
+        name: &OsStr,
+        expected: Identity,
+        newest: Option<SystemTime>,
+    ) -> io::Result<()> {
+        self.before(Op::Unlink, name)?;
+        self.inner.unlink_aged(dir, name, expected, newest)
+    }
+
+    fn read_at(&self, dir: &B::Dir, name: &OsStr, offset: u64, len: usize) -> io::Result<Excerpt> {
+        self.before(Op::Read, name)?;
+        self.inner.read_at(dir, name, offset, len)
+    }
+
     fn rmdir_at(&self, dir: &B::Dir, name: &OsStr, expected: Identity) -> io::Result<()> {
         self.before(Op::Rmdir, name)?;
         self.inner.rmdir_at(dir, name, expected)
@@ -283,6 +304,20 @@ impl<B: Backend, const PINS: bool> Backend for Claiming<B, PINS> {
         self.0.unlink_at(dir, name, expected)
     }
 
+    fn unlink_aged(
+        &self,
+        dir: &B::Dir,
+        name: &OsStr,
+        expected: Identity,
+        newest: Option<SystemTime>,
+    ) -> io::Result<()> {
+        self.0.unlink_aged(dir, name, expected, newest)
+    }
+
+    fn read_at(&self, dir: &B::Dir, name: &OsStr, offset: u64, len: usize) -> io::Result<Excerpt> {
+        self.0.read_at(dir, name, offset, len)
+    }
+
     fn rmdir_at(&self, dir: &B::Dir, name: &OsStr, expected: Identity) -> io::Result<()> {
         self.0.rmdir_at(dir, name, expected)
     }
@@ -320,6 +355,55 @@ fn tree(spec: &[&str]) -> (tempfile::TempDir, PathBuf) {
         }
     }
     (guard, root)
+}
+
+/// The judgement on macOS, where `.DS_Store` and `._NAME` are protected
+/// (the judgement that the scenarios of 0.3.x were written for, run so on
+/// every platform), with `options`, now.
+fn mac(options: Options) -> Judge {
+    Judge {
+        options,
+        host: Some(Platform::MacOs),
+        now: SystemTime::now(),
+    }
+}
+
+/// The judgement on every other platform, where `.DS_Store` and `._NAME`
+/// are plain junk, with `options`, now.
+fn elsewhere(options: Options) -> Judge {
+    Judge {
+        options,
+        host: None,
+        now: SystemTime::now(),
+    }
+}
+
+/// The judgement on macOS with `options`, `hours` hours from now: every
+/// file made just before is that old (a file's change time cannot be set
+/// back, so the clock is set forward instead).
+fn later(options: Options, hours: u64) -> Judge {
+    Judge {
+        now: SystemTime::now() + std::time::Duration::from_secs(hours * 3_600),
+        ..mac(options)
+    }
+}
+
+/// Runs the removal of the tree at `path` through `backend`, recursive or
+/// not, removing (`remove`) or checking only, nothing unsafe allowed, as on
+/// macOS: the scenarios of 0.3.x, written before the options and the
+/// platform rule, which they keep on every platform.
+fn run<B: Backend>(
+    backend: &B,
+    path: &Path,
+    recursive: bool,
+    remove: bool,
+) -> crate::error::Result<RemoveOutcome> {
+    walk::run(
+        backend,
+        path,
+        mac(Options::new().recursive(recursive)),
+        remove,
+    )
 }
 
 /// The counts as a pair, for brief assertions.
@@ -382,6 +466,231 @@ fn junk_only<B: Backend>(backend: B) {
 both_backends!(
     /// A directory holding only junk files is removed.
     junk_only_directory_is_removed => junk_only
+);
+
+/// The unsafe option: a tree whose unsafe files are all overridable is
+/// refused without it and removed with it, in both phases; a name that a
+/// rule that is not overridable also matches refuses the tree with it,
+/// naming that rule; an unsafe folder refuses it whatever the option says,
+/// recursive or not; an overridable file counts as junk beside a describer
+/// and as what a companion accompanies.
+fn unsafe_option<B: Backend>(backend: B) {
+    let plain = Options::new();
+    let allowing = Options::new().allow_unsafe(true);
+    let spec = [
+        "report.bak",
+        "notes.txt~",
+        "deep/",
+        "deep/old.bak",
+        ".DS_Store",
+    ];
+    let (_guard, root) = tree(&spec);
+    // Depth first, in bytewise order: the backup in "deep" is met first.
+    assert!(matches!(
+        walk::run(&backend, &root, mac(plain.recursive(true)), true),
+        Err(JetsamError::ContainsNonJunk { path, reason: NonJunkReason::Unsafe(rule) })
+            if rule.key == "bak" && path == root.join("deep").join("old.bak")
+    ));
+    assert!(root.join("report.bak").exists(), "nothing removed");
+    assert_eq!(
+        counts(walk::run(&backend, &root, mac(allowing.recursive(true)), false).expect("checked")),
+        (2, 4)
+    );
+    assert!(root.join("report.bak").exists(), "a check removes nothing");
+    assert_eq!(
+        counts(walk::run(&backend, &root, mac(allowing.recursive(true)), true).expect("removed")),
+        (2, 4)
+    );
+    assert!(!root.exists());
+    // Fail closed: an Emacs lock is not overridable, whatever else matches.
+    let (_guard, root) = tree(&["report.bak", ".#report.bak"]);
+    match walk::run(&backend, &root, mac(allowing), true) {
+        Err(JetsamError::ContainsNonJunk {
+            path,
+            reason: NonJunkReason::Unsafe(rule),
+        }) => {
+            assert_eq!(path, root.join(".#report.bak"));
+            assert_eq!(rule.key, ".#*");
+            assert!(!rule.overridable);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(root.join("report.bak").exists(), "nothing removed");
+    // Folders never: an unsafe folder refuses the tree with the option, in
+    // any spelling, recursive or not.
+    for recursive in [false, true] {
+        for folder in [".Trashes/", ".trash/"] {
+            let (_guard, root) = tree(&["report.bak", folder]);
+            assert!(
+                matches!(
+                    walk::run(&backend, &root, mac(allowing.recursive(recursive)), true),
+                    Err(JetsamError::ContainsNonJunk { reason: NonJunkReason::Unsafe(rule), .. })
+                        if rule.kind == crate::data::RuleKind::Directory
+                ),
+                "{folder} {recursive}"
+            );
+            assert!(root.join("report.bak").exists(), "nothing removed");
+        }
+    }
+    // Without recursion an ordinary subfolder still refuses the tree.
+    let (_guard, root) = tree(&["report.bak", "sub/"]);
+    assert!(matches!(
+        walk::run(&backend, &root, mac(allowing), true),
+        Err(JetsamError::ContainsNonJunk {
+            reason: NonJunkReason::Subdirectory,
+            ..
+        })
+    ));
+}
+both_backends!(
+    /// The unsafe option removes overridable files, and nothing else that
+    /// is unsafe.
+    the_unsafe_option_removes_overridable_files_only => unsafe_option
+);
+
+/// The platform rule in a removal: a tree of a `.DS_Store`, companions and
+/// junk is removed alike on macOS and elsewhere (off macOS the two are
+/// ordinary junk, taken with the ordinary entries); a describer folder is
+/// protected everywhere; whatever is not junk refuses the tree on both. On
+/// macOS the describer waits for a fresh look at its folder (one listing
+/// more than elsewhere), and elsewhere it does not.
+fn platforms<B: Backend + Copy>(backend: B) {
+    for judge in [mac(Options::new()), elsewhere(Options::new())] {
+        let (_guard, root) = tree(&[".DS_Store", "._a.temp", "a.temp", "._gone"]);
+        assert_eq!(
+            counts(walk::run(&backend, &root, judge, true).expect("removed")),
+            (1, 4),
+            "{judge:?}"
+        );
+        let (_guard, root) = tree(&[".DS_Store", "keep.txt"]);
+        assert!(matches!(
+            walk::run(&backend, &root, judge, true),
+            Err(JetsamError::ContainsNonJunk {
+                reason: NonJunkReason::Unlisted,
+                ..
+            })
+        ));
+        assert!(root.join(".DS_Store").exists(), "nothing removed");
+    }
+    // The listings of a removal: the target's first listing in each phase,
+    // and on macOS one more, before the describer goes.
+    let listings = |judge: Judge| {
+        let (_guard, root) = tree(&[".DS_Store", "a.temp"]);
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = std::rc::Rc::clone(&seen);
+        let faulty = Faulty::new(backend).on(move |op, _| {
+            if op == Op::List {
+                count.set(count.get() + 1);
+            }
+            None
+        });
+        walk::run(&faulty, &root, judge, true).expect("removed");
+        seen.get()
+    };
+    assert_eq!(
+        listings(mac(Options::new())),
+        listings(elsewhere(Options::new())) + 1
+    );
+}
+both_backends!(
+    /// `.DS_Store` and `._NAME` are protected on macOS alone, in a removal
+    /// as everywhere, and the removal of a tree of junk is the same on both.
+    the_platform_rule_holds_in_a_removal => platforms
+);
+
+/// Files judged by their age in a removal: a tree of .tmp files is refused
+/// while they are young, removed once they are older than 720 hours, or 48
+/// with the unsafe option, in both phases; an Office owner file of the
+/// same extension refuses it at any age; a .tmp whose status, read just
+/// before its deletion, is young again (staged here through the metadata
+/// hook) stops the removal; the removal deletes an aged file through
+/// `unlink_aged` and any other through `unlink_at`.
+fn ages<B: Backend + Copy>(backend: B) {
+    let plain = Options::new();
+    let allowing = plain.allow_unsafe(true);
+    let spec = ["setup.tmp", "sub/", "sub/~WRD0001.TMP", "a.temp"];
+    for (judge, expected) in [
+        (later(plain, 1), false),
+        (later(plain, 721), true),
+        (later(allowing, 47), false),
+        (later(allowing, 49), true),
+    ] {
+        let (_guard, root) = tree(&spec);
+        let checked = walk::run(
+            &backend,
+            &root,
+            Judge {
+                options: judge.options.recursive(true),
+                ..judge
+            },
+            false,
+        );
+        assert_eq!(checked.is_ok(), expected, "{judge:?}: {checked:?}");
+        if !expected {
+            assert!(matches!(
+                checked,
+                Err(JetsamError::ContainsNonJunk { reason: NonJunkReason::Unsafe(rule), .. }) if rule.key == "tmp"
+            ));
+            continue;
+        }
+        let removed = walk::run(
+            &backend,
+            &root,
+            Judge {
+                options: judge.options.recursive(true),
+                ..judge
+            },
+            true,
+        );
+        assert_eq!(counts(removed.expect("removed")), (2, 3), "{judge:?}");
+        assert!(!root.exists());
+    }
+    // An Office owner file refuses the tree at any age.
+    let (_guard, root) = tree(&["~$report.tmp"]);
+    assert!(matches!(
+        walk::run(&backend, &root, later(allowing, 10_000), true),
+        Err(JetsamError::ContainsNonJunk { reason: NonJunkReason::Unsafe(rule), .. }) if rule.key == "~$*"
+    ));
+    // Young again at the moment of its deletion: the status that the walk
+    // reads in the removal says the file was just changed (a time later
+    // than the judgement's now), so it is refused, and the removal stops
+    // part-way with what it removed.
+    let (_guard, root) = tree(&["a.temp", "b.tmp"]);
+    let judge = later(plain, 721);
+    let renewed = judge.now + std::time::Duration::from_secs(1);
+    let removals = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = std::rc::Rc::clone(&removals);
+    let faulty = Faulty::new(backend)
+        .meta(move |op, name, mut meta| {
+            if op == Op::StatAt && name == OsStr::new("b.tmp") && seen.get() > 0 {
+                meta.newest = Some(renewed);
+            }
+            meta
+        })
+        .on({
+            let seen = std::rc::Rc::clone(&removals);
+            move |op, _| {
+                if op == Op::Unlink {
+                    seen.set(seen.get() + 1);
+                }
+                None
+            }
+        });
+    match walk::run(&faulty, &root, judge, true) {
+        Err(JetsamError::Incomplete { removed, source }) => {
+            assert_eq!(counts(removed), (0, 1));
+            assert!(matches!(
+                *source,
+                JetsamError::ContainsNonJunk { reason: NonJunkReason::Unsafe(rule), .. } if rule.key == "tmp"
+            ));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(root.join("b.tmp").exists(), "a young .tmp stays");
+}
+both_backends!(
+    /// .tmp files are judged by their age in a removal, in both phases.
+    tmp_files_are_removed_by_their_age => ages
 );
 
 /// Checking counts what would be removed and changes nothing.
@@ -1808,9 +2117,9 @@ fn another_spelling_of_the_trash_on_the_macs_own_volume() {
     );
     for remove in [false, true] {
         let result = if remove {
-            crate::remove_empty_dir(&base, true)
+            crate::remove_empty_dir(&base, &Options::new().recursive(true))
         } else {
-            crate::check_removable(&base, true)
+            crate::check_removable(&base, &Options::new().recursive(true))
         };
         assert!(
             matches!(
@@ -1871,7 +2180,7 @@ fn folded_spellings_of_unsafe_directories() {
     if !folded.exists() {
         return; // A volume that does not fold Unicode case.
     }
-    let result = crate::remove_empty_dir(&folded, false);
+    let result = crate::remove_empty_dir(&folded, &Options::new());
     assert!(
         matches!(
             &result,
@@ -5115,5 +5424,1124 @@ mod windows {
         assert!(calls.contains(&Call::Set), "{calls:?}");
         assert!(!calls.contains(&Call::Cancel), "cancelled: {calls:?}");
         assert!(!root.exists());
+    }
+}
+
+mod cleaning {
+    //! Tests of the cleaning (`clean_dir`, `check_clean`) against every
+    //! backend, in the style of the removal's: every rule of section 5 of
+    //! the design note of 0.4.0, the failures it carries on past, and the
+    //! folders it never enters, crosses or removes.
+
+    use super::reading::appledouble_file;
+    use super::*;
+    use crate::clean::CleanOutcome;
+    use crate::remove_empty::clean::run as clean_run;
+
+    /// The cleaning of the tree at `root` through `backend` as `judge`
+    /// judges, removing (`remove`) or checking only.
+    fn clean<B: Backend>(
+        backend: &B,
+        root: &Path,
+        judge: Judge,
+        remove: bool,
+    ) -> crate::error::Result<CleanOutcome> {
+        clean_run(backend, root, judge, remove)
+    }
+
+    /// The files of an outcome, relative to `root`, with "/" between the
+    /// components, sorted.
+    fn files(root: &Path, outcome: &CleanOutcome) -> Vec<String> {
+        let mut names: Vec<String> = outcome
+            .removed
+            .iter()
+            .map(|path| {
+                path.strip_prefix(root)
+                    .expect("inside the tree")
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Everything left in the tree at `root`, relative, folders ending in
+    /// "/", sorted.
+    fn left(root: &Path) -> Vec<String> {
+        fn walk(base: &Path, folder: &Path, into: &mut Vec<String>) {
+            for entry in fs::read_dir(folder).expect("list") {
+                let entry = entry.expect("an entry");
+                let path = entry.path();
+                let relative = path
+                    .strip_prefix(base)
+                    .expect("inside")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let kind = fs::symlink_metadata(&path).expect("stat").file_type();
+                if kind.is_dir() {
+                    into.push(format!("{relative}/"));
+                    walk(base, &path, into);
+                } else {
+                    into.push(relative);
+                }
+            }
+        }
+        let mut names = Vec::new();
+        walk(root, root, &mut names);
+        names.sort();
+        names
+    }
+
+    /// A tree of every kind of entry a cleaning meets, judged as on macOS.
+    const SPEC: [&str; 18] = [
+        "a.temp",
+        "keep.txt",
+        "report.bak",
+        "sub/",
+        "sub/b.temp",
+        "sub/notes.md",
+        "__pycache__/",
+        "__pycache__/x.cpython-312.pyc",
+        "__pycache__/deep/",
+        "__pycache__/deep/y.pyc",
+        "__pycache__/.Trashes/",
+        "__pycache__/.Trashes/z.txt",
+        ".Trashes/",
+        ".Trashes/c.temp",
+        ".trash/",
+        ".trash/d.temp",
+        ".Trash-1001/",
+        ".Trash-1001/e.temp",
+    ];
+
+    /// Without `recursive` only the target's own junk files go, no folder is
+    /// entered (junk folders included) and nothing else is touched; with it,
+    /// every file of a junk folder goes at any depth (an unsafe-named folder
+    /// inside it included), ordinary folders are cleaned, unsafe folders in
+    /// any spelling or by pattern are never entered, and no folder is ever
+    /// removed, empty ones included; the check reports exactly what the
+    /// cleaning then removes, and removes nothing.
+    fn scopes<B: Backend + Copy>(backend: B) {
+        let (_guard, root) = tree(&SPEC);
+        let before = left(&root);
+        let flat = mac(Options::new());
+        let checked = clean(&backend, &root, flat, false).expect("checked");
+        assert_eq!(files(&root, &checked), ["a.temp"]);
+        assert_eq!(left(&root), before, "a check removes nothing");
+        let cleaned = clean(&backend, &root, flat, true).expect("cleaned");
+        assert_eq!(cleaned.removed, checked.removed);
+        assert!(!root.join("a.temp").exists() && root.join("sub/b.temp").exists());
+        let recursive = mac(Options::new().recursive(true));
+        let checked = clean(&backend, &root, recursive, false).expect("checked");
+        let expected = [
+            "__pycache__/.Trashes/z.txt",
+            "__pycache__/deep/y.pyc",
+            "__pycache__/x.cpython-312.pyc",
+            "sub/b.temp",
+        ];
+        assert_eq!(files(&root, &checked), expected);
+        let cleaned = clean(&backend, &root, recursive, true).expect("cleaned");
+        assert_eq!(files(&root, &cleaned), expected);
+        assert_eq!(
+            left(&root),
+            [
+                ".Trash-1001/",
+                ".Trash-1001/e.temp",
+                ".Trashes/",
+                ".Trashes/c.temp",
+                ".trash/",
+                ".trash/d.temp",
+                "__pycache__/",
+                "__pycache__/.Trashes/",
+                "__pycache__/deep/",
+                "keep.txt",
+                "report.bak",
+                "sub/",
+                "sub/notes.md",
+            ]
+        );
+        // Cleaning a clean tree removes nothing and succeeds.
+        let again = clean(&backend, &root, recursive, true).expect("cleaned");
+        assert_eq!(again, CleanOutcome::default());
+        assert!(root.is_dir(), "the target is never removed");
+    }
+    both_backends!(
+        /// What a cleaning enters, removes and keeps.
+        cleanings_remove_junk_files_and_no_folder => scopes
+    );
+
+    /// The unsafe option: overridable files go with it alone; a name that a
+    /// rule that is not overridable also matches never; folders never; a
+    /// .tmp by its age, with and without the option.
+    fn options_and_ages<B: Backend + Copy>(backend: B) {
+        let spec = [
+            "report.bak",
+            ".#report.bak",
+            ".notes.swp",
+            "x.tmp",
+            ".Trashes/",
+            ".Trashes/y.bak",
+        ];
+        let allowing = Options::new().allow_unsafe(true).recursive(true);
+        for (judge, expected) in [
+            (mac(Options::new().recursive(true)), vec![]),
+            (mac(allowing), vec!["report.bak"]),
+            (later(Options::new().recursive(true), 721), vec!["x.tmp"]),
+            (later(allowing, 49), vec!["report.bak", "x.tmp"]),
+        ] {
+            let (_guard, root) = tree(&spec);
+            let cleaned = clean(&backend, &root, judge, true).expect("cleaned");
+            assert_eq!(files(&root, &cleaned), expected, "{judge:?}");
+            assert!(root.join(".#report.bak").exists() && root.join(".notes.swp").exists());
+            assert!(root.join(".Trashes/y.bak").exists(), "folders never");
+        }
+    }
+    both_backends!(
+        /// The unsafe option and the age of .tmp in a cleaning.
+        cleanings_follow_the_options_and_ages => options_and_ages
+    );
+
+    /// Companions as in 0.3.1, and describers judged whole: a companion
+    /// goes once its file is gone or junk; a describer only once everything
+    /// else in its folder is gone or junk and the folder holds no other
+    /// subfolder; a describer folder that goes so is emptied and kept, one
+    /// that does not is not entered; off macOS a `.DS_Store` is plain junk,
+    /// and a ._NAME beside a file that stays goes only if it holds no
+    /// resource fork with content.
+    fn companions_and_describers<B: Backend + Copy>(backend: B) {
+        let options = Options::new().recursive(true);
+        // A leaf folder of junk and describers: everything goes, the
+        // describer folder is emptied and kept.
+        let spec = [
+            ".DS_Store",
+            "a.temp",
+            "._a.temp",
+            "._gone",
+            "@eaDir/",
+            "@eaDir/thumb.jpg",
+        ];
+        let (_guard, root) = tree(&spec);
+        let cleaned = clean(&backend, &root, mac(options), true).expect("cleaned");
+        // The .DS_Store stays: its folder holds a subfolder (the describer
+        // folder itself), which stays and may be described.
+        assert_eq!(
+            files(&root, &cleaned),
+            ["._a.temp", "._gone", "@eaDir/thumb.jpg", "a.temp"]
+        );
+        assert_eq!(left(&root), [".DS_Store", "@eaDir/"]);
+        // Without any subfolder, the .DS_Store goes with the junk.
+        let (_guard, root) = tree(&[".DS_Store", "a.temp", "._a.temp"]);
+        let cleaned = clean(&backend, &root, mac(options), true).expect("cleaned");
+        assert_eq!(files(&root, &cleaned), [".DS_Store", "._a.temp", "a.temp"]);
+        // Beside a file that stays: the companion and the describers stay
+        // on macOS, and the describer folder is not entered.
+        let spec = [
+            ".DS_Store",
+            "photo.jpg",
+            "._photo.jpg",
+            "@eaDir/",
+            "@eaDir/thumb.jpg",
+        ];
+        let (_guard, root) = tree(&spec);
+        let cleaned = clean(&backend, &root, mac(options), true).expect("cleaned");
+        assert_eq!(cleaned, CleanOutcome::default());
+        // Beside a subfolder, which stays and may be described.
+        let (_guard, root) = tree(&[".DS_Store", "a.temp", "sub/"]);
+        let cleaned = clean(&backend, &root, mac(options), true).expect("cleaned");
+        assert_eq!(files(&root, &cleaned), ["a.temp"]);
+        assert!(root.join(".DS_Store").exists());
+        // Without recursion a describer folder is never entered.
+        let (_guard, root) = tree(&["@eaDir/", "@eaDir/thumb.jpg"]);
+        let cleaned = clean(&backend, &root, mac(Options::new()), true).expect("cleaned");
+        assert_eq!(cleaned, CleanOutcome::default());
+        // Off macOS: the .DS_Store goes beside anything; a ._NAME beside a
+        // file that stays goes only if it holds no resource fork.
+        let (_guard, root) = tree(&[".DS_Store", "photo.jpg", "sub/"]);
+        let cleaned = clean(&backend, &root, elsewhere(options), true).expect("cleaned");
+        assert_eq!(files(&root, &cleaned), [".DS_Store"]);
+        for (content, goes) in [
+            (appledouble_file(None), true),
+            (
+                appledouble_file(Some(&crate::appledouble::BLANK_FORK)),
+                true,
+            ),
+            (appledouble_file(Some(b"a real resource fork")), false),
+            (b"not AppleDouble at all".to_vec(), false),
+        ] {
+            let (_guard, root) = tree(&["photo.jpg"]);
+            fs::write(root.join("._photo.jpg"), &content).expect("write a companion");
+            let checked = clean(&backend, &root, elsewhere(options), false).expect("checked");
+            let cleaned = clean(&backend, &root, elsewhere(options), true).expect("cleaned");
+            assert_eq!(checked.removed, cleaned.removed);
+            assert_eq!(
+                files(&root, &cleaned).len(),
+                usize::from(goes),
+                "{content:?}"
+            );
+            assert_eq!(root.join("._photo.jpg").exists(), !goes);
+            // On macOS it is never read: it stays beside its file.
+            if !goes {
+                continue;
+            }
+            fs::write(root.join("._photo.jpg"), &content).expect("write it again");
+            let cleaned = clean(&backend, &root, mac(options), true).expect("cleaned");
+            assert_eq!(cleaned, CleanOutcome::default());
+        }
+    }
+    both_backends!(
+        /// Companions and describers in a cleaning, on macOS and elsewhere.
+        cleanings_judge_companions_and_describers => companions_and_describers
+    );
+
+    /// A cleaning carries on past every failure, removing everything else it
+    /// can, and ends with a failure that lists each with its path and
+    /// cause: a file that cannot be removed, a folder that cannot be
+    /// opened, a status that cannot be read, a folder replaced between its
+    /// examination and its opening; the check predicts what it can.
+    fn failures<B: Backend + Copy>(backend: B) {
+        let spec = [
+            "a.temp",
+            "b.temp",
+            "c.temp",
+            "sub/",
+            "sub/d.temp",
+            "odd/",
+            "odd/e.temp",
+        ];
+        let options = mac(Options::new().recursive(true));
+        let (_guard, root) = tree(&spec);
+        let faulty = Faulty::new(backend).on(|op, name| match (op, name.to_str()) {
+            (Op::Unlink, Some("b.temp"))
+            | (Op::OpenDirAt, Some("sub"))
+            | (Op::StatAt, Some("c.temp")) => Some(error(io::ErrorKind::PermissionDenied)),
+            _ => None,
+        });
+        match clean(&faulty, &root, options, true) {
+            Err(JetsamError::IncompleteClean { cleaned, failures }) => {
+                assert_eq!(files(&root, &cleaned), ["a.temp", "odd/e.temp"]);
+                let failed: Vec<_> = failures
+                    .iter()
+                    .map(|failure| match failure {
+                        JetsamError::Io { path, source } => (
+                            path.strip_prefix(&root).expect("inside").to_owned(),
+                            source.kind(),
+                        ),
+                        other => panic!("unexpected {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(
+                    failed,
+                    [
+                        (PathBuf::from("b.temp"), io::ErrorKind::PermissionDenied),
+                        (PathBuf::from("c.temp"), io::ErrorKind::PermissionDenied),
+                        (PathBuf::from("sub"), io::ErrorKind::PermissionDenied),
+                    ]
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(root.join("b.temp").exists() && root.join("sub/d.temp").exists());
+        // The check predicts the flags (staged through the metadata hook).
+        let (_guard, root) = tree(&["a.temp", "b.temp"]);
+        let flagged = Faulty::new(backend).meta(|op, name, mut meta| {
+            if op == Op::StatAt && name == OsStr::new("b.temp") {
+                meta.immutable = true;
+            }
+            meta
+        });
+        match clean(&flagged, &root, options, false) {
+            Err(JetsamError::IncompleteClean { cleaned, failures }) => {
+                assert_eq!(files(&root, &cleaned), ["a.temp"]);
+                assert_eq!(failures.len(), 1);
+                assert_eq!(
+                    failures[0].to_string(),
+                    format!("I/O error on '{}'", root.join("b.temp").display())
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(root.join("a.temp").exists(), "a check removes nothing");
+        // A folder replaced between its examination and its opening.
+        let (_guard, root) = tree(&["sub/", "sub/a.temp"]);
+        let replaced = Faulty::new(backend).meta(|op, name, mut meta| {
+            if op == Op::StatAt && name == OsStr::new("sub") {
+                meta.inode = meta.inode.map(|inode| inode + 1);
+            }
+            meta
+        });
+        let result = clean(&replaced, &root, options, true);
+        if reports_inodes(&backend) {
+            assert!(
+                matches!(&result, Err(JetsamError::IncompleteClean { failures, .. })
+                    if matches!(&failures[0], JetsamError::Io { source, .. }
+                        if source.to_string() == "it was replaced while it was being examined")),
+                "{result:?}"
+            );
+            assert!(root.join("sub/a.temp").exists());
+        }
+        // The listing of a describer's folder fails: the describer stays.
+        let (_guard, root) = tree(&[".DS_Store"]);
+        let mut listings = 0;
+        let unlistable = Faulty::new(backend).on(move |op, _| {
+            if op == Op::List {
+                listings += 1;
+                if listings > 1 {
+                    return Some(error(io::ErrorKind::PermissionDenied));
+                }
+            }
+            None
+        });
+        assert!(matches!(
+            clean(&unlistable, &root, options, true),
+            Err(JetsamError::IncompleteClean { cleaned, .. }) if cleaned.removed.is_empty()
+        ));
+        assert!(root.join(".DS_Store").exists());
+    }
+    both_backends!(
+        /// A cleaning carries on past its failures and lists them.
+        cleanings_carry_on_past_failures => failures
+    );
+
+    /// Mount points are never crossed: a subfolder on another device (or
+    /// another mount) is kept, not entered, without a failure; the target
+    /// itself may be the root of a mounted volume.
+    fn mounts<B: Backend + Copy>(backend: B) {
+        let options = mac(Options::new().recursive(true));
+        let (_guard, root) = tree(&["usb/", "usb/a.temp", "b.temp"]);
+        let cleaned =
+            clean(&on_another_device(backend, "usb"), &root, options, true).expect("cleaned");
+        assert_eq!(files(&root, &cleaned), ["b.temp"]);
+        // The target examined as the root of another device (only its
+        // first examination, as the target's own): it is cleaned all the
+        // same, where a removal refuses it.
+        let (_guard, root) = tree(&["a.temp"]);
+        let mut examined = false;
+        let mounted = Faulty::new(backend).meta(move |op, name, mut meta| {
+            if op == Op::StatAt && name == OsStr::new("t") && !examined {
+                examined = true;
+                meta.device = meta.device.map(|device| device + 1);
+            }
+            meta
+        });
+        if reports_inodes(&backend) {
+            let cleaned = clean(&mounted, &root, options, true).expect("cleaned");
+            assert_eq!(files(&root, &cleaned), ["a.temp"]);
+        }
+    }
+    both_backends!(
+        /// A cleaning never crosses a mount point, and may clean one.
+        cleanings_never_cross_mount_points => mounts
+    );
+
+    /// The target is refused as a removal refuses it: an unsafe folder by
+    /// its name in any ASCII spelling or by a pattern, a folder inside one,
+    /// a path that does not exist or is not a directory; the root of a file
+    /// system cannot be named.
+    fn targets<B: Backend + Copy>(backend: B) {
+        let options = mac(Options::new().recursive(true));
+        let (_guard, root) = tree(&[".Trashes/", ".Trashes/a.temp", "plain.temp", ".Trash-1001/"]);
+        for (target, key) in [(".Trashes", ".Trashes"), (".Trash-1001", ".Trash-*")] {
+            assert!(matches!(
+                clean(&backend, &root.join(target), options, true),
+                Err(JetsamError::ContainsNonJunk { reason: NonJunkReason::Unsafe(rule), .. }) if rule.key == key
+            ));
+        }
+        let inside = root.join(".Trashes");
+        fs::create_dir(inside.join("501")).expect("create a folder");
+        assert!(matches!(
+            clean(&backend, &inside.join("501"), options, true),
+            Err(JetsamError::ContainsNonJunk {
+                reason: NonJunkReason::InsideUnsafe(_),
+                ..
+            })
+        ));
+        assert!(inside.join("a.temp").exists());
+        assert!(matches!(
+            clean(&backend, &root.join("missing"), options, true),
+            Err(JetsamError::NotFound(_))
+        ));
+        assert!(matches!(
+            clean(&backend, &root.join("plain.temp"), options, true),
+            Err(JetsamError::NotADirectory { .. })
+        ));
+        let refused = clean(&backend, Path::new("/"), options, false).expect_err("refused");
+        assert!(
+            matches!(&refused, JetsamError::Io { source, .. }
+                if source.to_string() == "the root of a file system cannot be cleaned; clean a folder inside it instead"),
+            "{refused:?}"
+        );
+        // The target itself must open, and be listed.
+        let (_guard, root) = tree(&["a.temp"]);
+        let unopenable = Faulty::new(backend).on(|op, name| {
+            (op == Op::OpenDirAt && name == OsStr::new("t"))
+                .then(|| error(io::ErrorKind::PermissionDenied))
+        });
+        assert!(matches!(
+            clean(&unopenable, &root, options, true),
+            Err(JetsamError::Io { .. })
+        ));
+        let gone = Faulty::new(backend).on(|op, name| {
+            (op == Op::OpenDirAt && name == OsStr::new("t")).then(|| error(io::ErrorKind::NotFound))
+        });
+        assert!(matches!(
+            clean(&gone, &root, options, true),
+            Err(JetsamError::NotFound(_))
+        ));
+        let unlistable = Faulty::new(backend)
+            .on(|op, _| (op == Op::List).then(|| error(io::ErrorKind::PermissionDenied)));
+        assert!(matches!(
+            clean(&unlistable, &root, options, true),
+            Err(JetsamError::Io { .. })
+        ));
+        assert!(root.join("a.temp").exists(), "nothing removed");
+        // A junk folder named as the target is judged entry by entry.
+        let (_guard, root) = tree(&["__pycache__/", "__pycache__/x.pyc", "__pycache__/y.temp"]);
+        let cleaned = clean(&backend, &root.join("__pycache__"), options, true).expect("cleaned");
+        assert_eq!(files(&root, &cleaned), ["__pycache__/y.temp"]);
+    }
+    both_backends!(
+        /// A cleaning refuses its target as a removal does.
+        cleanings_refuse_their_targets_as_removals_do => targets
+    );
+
+    /// A folder moved out of the tree while the cleaning is inside it is
+    /// never cleaned again, and is reported; the cleaning goes on beside
+    /// it. Only a backend that does not pin its folders lets a folder move.
+    fn moved_folders<B: Backend + Copy>(backend: B) {
+        let options = mac(Options::new().recursive(true));
+        let (guard, root) = tree(&["a/", "a/x.temp", "a/y.temp", "b/", "b/z.temp"]);
+        let away = guard.path().join("away");
+        let moved_from = root.join("a");
+        let moved_to = away.clone();
+        let mut done = false;
+        // The folder leaves the tree as its second file is examined.
+        let relocating = Faulty::new(backend).on(move |op, name| {
+            if op == Op::StatAt && name == OsStr::new("y.temp") && !done {
+                done = true;
+                fs::rename(&moved_from, &moved_to).expect("move the folder away");
+            }
+            None
+        });
+        match clean(&relocating, &root, options, true) {
+            Err(JetsamError::IncompleteClean { cleaned, failures }) => {
+                assert_eq!(files(&root, &cleaned), ["a/x.temp", "b/z.temp"]);
+                assert_eq!(failures.len(), 1);
+                assert!(
+                    matches!(&failures[0], JetsamError::Io { path, source }
+                        if path == &root.join("a") && source.to_string() == MOVED),
+                    "{failures:?}"
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(away.join("y.temp").exists(), "never cleaned where it went");
+    }
+
+    /// Folders that move during a cleaning, on the backends that do not
+    /// pin them.
+    #[test]
+    fn moved_folders_are_never_cleaned_again() {
+        moved_folders(PortableBackend);
+        #[cfg(unix)]
+        moved_folders(FdBackend);
+    }
+
+    /// On Windows the backend pins every folder it is cleaning in: a folder
+    /// that another program tries to move away meanwhile cannot be moved
+    /// (a sharing violation, or access denied), and the cleaning finishes
+    /// where it was, removing everything.
+    #[cfg(windows)]
+    #[test]
+    fn folders_being_cleaned_are_pinned_on_windows() {
+        let options = mac(Options::new().recursive(true));
+        let (guard, root) = tree(&["a/", "a/x.temp", "a/y.temp", "b/", "b/z.temp"]);
+        let away = guard.path().join("away");
+        let moved_from = root.join("a");
+        let refused = std::rc::Rc::new(std::cell::Cell::new(None));
+        let told = std::rc::Rc::clone(&refused);
+        let mover = Faulty::new(WindowsBackend).on(move |op, name| {
+            if op == Op::StatAt && name == OsStr::new("y.temp") && told.get().is_none() {
+                let outcome = fs::rename(&moved_from, &away);
+                told.set(Some(outcome.map_err(|error| error.raw_os_error())));
+            }
+            None
+        });
+        let cleaned = clean(&mover, &root, options, true).expect("cleaned in place");
+        assert!(
+            matches!(refused.get(), Some(Err(Some(32 | 5)))),
+            "{:?}",
+            refused.get()
+        );
+        assert_eq!(files(&root, &cleaned), ["a/x.temp", "a/y.temp", "b/z.temp"]);
+        assert!(root.join("a").is_dir() && root.join("b").is_dir());
+    }
+
+    /// The io error of a failure, with the path relative to `root`.
+    fn failed(root: &Path, failure: &JetsamError) -> (PathBuf, String) {
+        match failure {
+            JetsamError::Io { path, source } => (
+                path.strip_prefix(root).unwrap_or(path).to_owned(),
+                source.to_string(),
+            ),
+            JetsamError::ContainsNonJunk { path, .. } => (
+                path.strip_prefix(root).unwrap_or(path).to_owned(),
+                failure.to_string(),
+            ),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// The parent of the target found replaced by its path, before a
+    /// deletion: the cleaning stops there (nothing below it is the
+    /// cleaning's any more), with that one failure, having removed nothing.
+    /// Staged through what the look reports, as for the removal.
+    fn relocated_parents<B: Backend + Copy>(backend: B) {
+        let (_guard, root) = tree(&["a.temp", "b.temp", "sub/", "sub/c.temp"]);
+        let lying = Faulty::new(Claiming::<_, false>(backend)).meta(|op, _, mut meta| {
+            if op == Op::StatPath {
+                meta.kind = FileKind::RegularFile;
+            }
+            meta
+        });
+        let options = mac(Options::new().recursive(true));
+        match clean(&lying, &root, options, true) {
+            Err(JetsamError::IncompleteClean { cleaned, failures }) => {
+                assert_eq!(cleaned, CleanOutcome::default());
+                assert_eq!(failures.len(), 1, "{failures:?}");
+                assert!(
+                    matches!(&failures[0], JetsamError::Io { path, source }
+                        if path == root.parent().expect("a parent") && source.to_string() == MOVED),
+                    "{failures:?}"
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(root.join("a.temp").exists() && root.join("sub/c.temp").exists());
+    }
+    both_backends!(
+        /// A parent found replaced by its path stops the cleaning.
+        parents_found_replaced_stop_the_cleaning => relocated_parents
+    );
+
+    /// An entry gone between its listing and its examination is passed
+    /// over; where the backend does not pin its folders the walk looks at
+    /// the chain first, which is in place, and goes on. A folder whose look
+    /// fails is given up, with the failure, and the cleaning goes on beside
+    /// it.
+    fn gone_entries_and_failed_looks<B: Backend + Copy>(backend: B) {
+        let options = mac(Options::new().recursive(true));
+        let (_guard, root) = tree(&["a.temp", "b.temp", "c.temp"]);
+        let vanishing = root.join("b.temp");
+        let mut gone = false;
+        let racing = Faulty::new(backend).on(move |op, name| {
+            if op == Op::StatAt && name == OsStr::new("b.temp") && !gone {
+                gone = true;
+                fs::remove_file(&vanishing).expect("another program removes it");
+            }
+            None
+        });
+        let cleaned = clean(&racing, &root, options, true).expect("cleaned");
+        assert_eq!(files(&root, &cleaned), ["a.temp", "c.temp"]);
+        // The look at the chain fails at the subfolder (its second status,
+        // the first being its examination): given up, unless the backend
+        // pins it and so never looks.
+        let (_guard, root) = tree(&["sub/", "sub/a.temp", "z.temp"]);
+        let mut looks = 0;
+        let unlookable = Faulty::new(backend).on(move |op, name| {
+            if op == Op::StatAt && name == OsStr::new("sub") {
+                looks += 1;
+                if looks == 2 {
+                    return Some(error(io::ErrorKind::PermissionDenied));
+                }
+            }
+            None
+        });
+        let result = clean(&unlookable, &root, options, true);
+        if backend.pins_folders() {
+            assert_eq!(
+                files(&root, &result.expect("cleaned")),
+                ["sub/a.temp", "z.temp"]
+            );
+        } else {
+            match result {
+                Err(JetsamError::IncompleteClean { cleaned, failures }) => {
+                    assert_eq!(files(&root, &cleaned), ["z.temp"]);
+                    assert_eq!(
+                        failures
+                            .iter()
+                            .map(|f| failed(&root, f))
+                            .collect::<Vec<_>>(),
+                        [(
+                            PathBuf::from("sub"),
+                            error(io::ErrorKind::PermissionDenied).to_string()
+                        )]
+                    );
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+            assert!(root.join("sub/a.temp").exists());
+        }
+    }
+    both_backends!(
+        /// Entries gone meanwhile, and looks at the chain that fail.
+        cleanings_pass_over_gone_entries_and_give_up_unlookable_folders => gone_entries_and_failed_looks
+    );
+
+    /// Links are never followed nor removed, whatever their names; a
+    /// folder link is not entered.
+    fn links<B: Backend + Copy>(backend: B) {
+        if cfg!(not(unix)) {
+            return;
+        }
+        let options = mac(Options::new().recursive(true));
+        let (guard, root) = tree(&[
+            "a.temp",
+            "b.temp -> a.temp",
+            "folder -> ../outside",
+            "__pycache__ -> ../outside",
+        ]);
+        fs::create_dir(guard.path().join("outside")).expect("create a folder");
+        fs::write(guard.path().join("outside/c.temp"), b"").expect("create a file");
+        let cleaned = clean(&backend, &root, options, true).expect("cleaned");
+        assert_eq!(files(&root, &cleaned), ["a.temp"]);
+        assert!(fs::symlink_metadata(root.join("b.temp")).is_ok());
+        assert!(guard.path().join("outside/c.temp").exists());
+    }
+    both_backends!(
+        /// A cleaning never follows nor removes a link.
+        cleanings_never_follow_links => links
+    );
+
+    /// The check predicts the refusals that a removal's check predicts: a
+    /// denial of the system, and a folder that cannot be written.
+    fn predictions<B: Backend + Copy>(backend: B) {
+        let options = mac(Options::new());
+        let (_guard, root) = tree(&["a.temp", "b.temp"]);
+        let denying = Faulty::new(backend).on(|op, name| {
+            (op == Op::Deletable && name == OsStr::new("b.temp"))
+                .then(|| error(io::ErrorKind::PermissionDenied))
+        });
+        match clean(&denying, &root, options, false) {
+            Err(JetsamError::IncompleteClean { cleaned, failures }) => {
+                assert_eq!(files(&root, &cleaned), ["a.temp"]);
+                assert_eq!(failures.len(), 1);
+                assert_eq!(failed(&root, &failures[0]).0, PathBuf::from("b.temp"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let unwritable = Faulty::new(backend)
+            .on(|op, _| (op == Op::Writable).then(|| error(io::ErrorKind::ReadOnlyFilesystem)));
+        match clean(&unwritable, &root, options, false) {
+            Err(JetsamError::IncompleteClean { cleaned, failures }) => {
+                assert_eq!(cleaned, CleanOutcome::default());
+                assert_eq!(
+                    failures
+                        .iter()
+                        .map(|f| failed(&root, f).0)
+                        .collect::<Vec<_>>(),
+                    [PathBuf::from("a.temp"), PathBuf::from("b.temp")]
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(root.join("a.temp").exists() && root.join("b.temp").exists());
+    }
+    both_backends!(
+        /// The check of a cleaning predicts denials and read-only folders.
+        checks_of_cleanings_predict_refusals => predictions
+    );
+
+    /// What a companion accompanies, of every kind: a junk folder lets it
+    /// go, an ordinary folder or a link keeps it; a companion of a
+    /// companion goes once that one would (the file it accompanies gone,
+    /// or, off macOS, holding no resource fork); a companion of a describer
+    /// goes with it; a failure to look keeps it, recorded.
+    fn accompanied<B: Backend + Copy>(backend: B) {
+        let options = Options::new();
+        let (_guard, root) = tree(&[
+            "__pycache__/",
+            ".___pycache__",
+            "sub/",
+            "._sub",
+            "._x",
+            "._._x",
+        ]);
+        let cleaned = clean(&backend, &root, mac(options), true).expect("cleaned");
+        assert_eq!(files(&root, &cleaned), ["._._x", ".___pycache__", "._x"]);
+        #[cfg(unix)]
+        {
+            let (_guard, root) = tree(&["link -> nowhere", "._link"]);
+            let cleaned = clean(&backend, &root, mac(options), true).expect("cleaned");
+            assert_eq!(cleaned, CleanOutcome::default());
+        }
+        // The check, which removes nothing, finds the junk file still there
+        // when it judges its companion, and lets the companion go with it.
+        let (_guard, root) = tree(&["a.temp", "._a.temp"]);
+        let checked = clean(&backend, &root, mac(options), false).expect("checked");
+        assert_eq!(files(&root, &checked), ["._a.temp", "a.temp"]);
+        // Off macOS: the companion of a companion that holds no fork.
+        let (_guard, root) = tree(&["x", "._._x"]);
+        fs::write(root.join("._x"), appledouble_file(None)).expect("write");
+        let cleaned = clean(&backend, &root, elsewhere(options), true).expect("cleaned");
+        assert_eq!(files(&root, &cleaned), ["._._x", "._x"]);
+        // A describer and its companion: both go, unless anything stays.
+        for (spec, goes) in [
+            (&[".DS_Store", "._.DS_Store"][..], true),
+            (&[".DS_Store", "._.DS_Store", "keep.txt"][..], false),
+        ] {
+            let (_guard, root) = tree(spec);
+            let cleaned = clean(&backend, &root, mac(options), true).expect("cleaned");
+            assert_eq!(files(&root, &cleaned).len(), if goes { 2 } else { 0 });
+        }
+        // The file it accompanies cannot be examined (its second status,
+        // the first being its own examination): kept, recorded.
+        let (_guard, root) = tree(&["photo.jpg", "._photo.jpg"]);
+        let mut looks = 0;
+        let failing = Faulty::new(backend).on(move |op, name| {
+            if op == Op::StatAt && name == OsStr::new("photo.jpg") {
+                looks += 1;
+                if looks == 2 {
+                    return Some(error(io::ErrorKind::PermissionDenied));
+                }
+            }
+            None
+        });
+        match clean(&failing, &root, mac(options), true) {
+            Err(JetsamError::IncompleteClean { cleaned, failures }) => {
+                assert_eq!(cleaned, CleanOutcome::default());
+                assert_eq!(
+                    failures
+                        .iter()
+                        .map(|f| failed(&root, f))
+                        .collect::<Vec<_>>(),
+                    [(
+                        PathBuf::from("._photo.jpg"),
+                        error(io::ErrorKind::PermissionDenied).to_string()
+                    )]
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    both_backends!(
+        /// Companions of folders, links, companions and describers.
+        cleanings_judge_what_companions_accompany => accompanied
+    );
+
+    /// A describer is judged on a fresh look at its folder: an entry gone
+    /// meanwhile no longer counts, and one that cannot be examined keeps
+    /// it, recorded.
+    fn neighbours<B: Backend + Copy>(backend: B) {
+        let options = mac(Options::new());
+        for (kind, expected) in [
+            (io::ErrorKind::NotFound, Some(vec![".DS_Store"])),
+            (io::ErrorKind::PermissionDenied, None),
+        ] {
+            let (_guard, root) = tree(&[".DS_Store", "keep.txt"]);
+            let mut looks = 0;
+            let failing = Faulty::new(backend).on(move |op, name| {
+                if op == Op::StatAt && name == OsStr::new("keep.txt") {
+                    looks += 1;
+                    if looks == 2 {
+                        return Some(error(kind));
+                    }
+                }
+                None
+            });
+            match (clean(&failing, &root, options, true), expected) {
+                (Ok(cleaned), Some(expected)) => assert_eq!(files(&root, &cleaned), expected),
+                (Err(JetsamError::IncompleteClean { cleaned, failures }), None) => {
+                    assert_eq!(cleaned, CleanOutcome::default());
+                    assert_eq!(failed(&root, &failures[0]).0, PathBuf::from(".DS_Store"));
+                }
+                (other, _) => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+    both_backends!(
+        /// Describers judged on a fresh listing that changes or fails.
+        describers_are_judged_on_a_fresh_look => neighbours
+    );
+
+    /// Entering a folder: its status read through its handle fails, or
+    /// shows another device (a file system mounted on it meanwhile, never
+    /// crossed), or its listing fails; each is recorded but the device,
+    /// and the cleaning goes on beside it. The target replaced between its
+    /// examination and its opening is refused before anything is done.
+    fn entering<B: Backend + Copy>(backend: B) {
+        let options = mac(Options::new().recursive(true));
+        for failing in [Op::StatDir, Op::List] {
+            let (_guard, root) = tree(&["sub/", "sub/a.temp", "z.temp"]);
+            let mut armed = false;
+            let faulty = Faulty::new(backend).on(move |op, name| {
+                if op == Op::OpenDirAt && name == OsStr::new("sub") {
+                    armed = true;
+                } else if armed && op == failing {
+                    armed = false;
+                    return Some(error(io::ErrorKind::PermissionDenied));
+                }
+                None
+            });
+            match clean(&faulty, &root, options, true) {
+                Err(JetsamError::IncompleteClean { cleaned, failures }) => {
+                    assert_eq!(files(&root, &cleaned), ["z.temp"]);
+                    assert_eq!(
+                        failures
+                            .iter()
+                            .map(|f| failed(&root, f))
+                            .collect::<Vec<_>>(),
+                        [(
+                            PathBuf::from("sub"),
+                            error(io::ErrorKind::PermissionDenied).to_string()
+                        )]
+                    );
+                }
+                other => panic!("{failing:?}: unexpected {other:?}"),
+            }
+        }
+        // Mounted on between its status and its opening.
+        let (_guard, root) = tree(&["sub/", "sub/a.temp", "z.temp"]);
+        let armed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let arming = std::rc::Rc::clone(&armed);
+        let mounted = Faulty::new(backend)
+            .on(move |op, name| {
+                if op == Op::OpenDirAt && name == OsStr::new("sub") {
+                    arming.set(true);
+                }
+                None
+            })
+            .meta(move |op, _, mut meta| {
+                meta.device = Some(meta.device.unwrap_or(1));
+                if op == Op::StatDir && armed.replace(false) {
+                    meta.device = Some(u64::MAX);
+                }
+                meta
+            });
+        let cleaned = clean(&mounted, &root, options, true).expect("cleaned");
+        assert_eq!(files(&root, &cleaned), ["z.temp"]);
+        // The target replaced: its status names another directory than the
+        // one opened.
+        if reports_inodes(&backend) {
+            let replaced = Faulty::new(backend).meta(|op, name, mut meta| {
+                if op == Op::StatAt && name == OsStr::new("t") {
+                    meta.inode = meta.inode.map(|inode| inode + 1);
+                }
+                meta
+            });
+            let refused = clean(&replaced, &root, options, true).expect_err("refused");
+            assert!(
+                matches!(&refused, JetsamError::Io { path, source }
+                    if path == &root && source.to_string() == "it was replaced while it was being examined"),
+                "{refused:?}"
+            );
+        }
+        assert!(root.join("sub/a.temp").exists());
+    }
+    both_backends!(
+        /// Failures on entering a folder, and a replaced target.
+        cleanings_record_folders_they_cannot_enter => entering
+    );
+
+    /// On the Mac's own volume, which ignores case, a folder named `.trash`
+    /// is the unsafe `.Trash`, and a cleaning neither enters it nor accepts
+    /// it, nor `.TRASHES`, as its target.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unsafe_folders_in_another_spelling_on_the_macs_own_volume() {
+        let options = mac(Options::new().recursive(true));
+        for backend_is_fd in [false, true] {
+            let (_guard, root) = tree(&[".trash/", ".trash/a.temp", "b.temp"]);
+            let cleaned = if backend_is_fd {
+                clean(&FdBackend, &root, options, true)
+            } else {
+                clean(&PortableBackend, &root, options, true)
+            }
+            .expect("cleaned");
+            assert_eq!(files(&root, &cleaned), ["b.temp"]);
+            assert!(
+                root.join(".Trash/a.temp").exists(),
+                "the volume ignores case"
+            );
+            // A companion that spells its file otherwise than the folder
+            // stores it: what the volume finds under that spelling is not
+            // judged as the file, and the companion is kept, as the
+            // classification keeps it.
+            fs::write(root.join("photo.jpg"), b"").expect("create a file");
+            fs::write(root.join("._Photo.jpg"), b"").expect("create a companion");
+            let cleaned = clean(&FdBackend, &root, mac(Options::new()), true).expect("cleaned");
+            assert_eq!(cleaned, CleanOutcome::default());
+            fs::remove_file(root.join("._Photo.jpg")).expect("remove the companion");
+            fs::create_dir(root.join(".TRASHES")).expect("create a folder");
+            assert!(matches!(
+                clean(&FdBackend, &root.join(".trashes"), options, true),
+                Err(JetsamError::ContainsNonJunk { reason: NonJunkReason::Unsafe(rule), .. }) if rule.key == ".Trashes"
+            ));
+        }
+    }
+}
+
+mod reading {
+    //! Tests of the reading of a companion `._NAME` off macOS (the owner's
+    //! decision 14 of 2nd December 2026) through every backend: what
+    //! `read_at` returns, and how the removal re-checks a companion.
+
+    use super::*;
+
+    /// An `AppleDouble` file of one entry: Finder information alone, or a
+    /// resource fork holding `fork`.
+    pub(super) fn appledouble_file(fork: Option<&[u8]>) -> Vec<u8> {
+        let (id, content): (u32, &[u8]) = match fork {
+            Some(fork) => (2, fork),
+            None => (9, &[0; 32]),
+        };
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x0005_1607_u32.to_be_bytes());
+        bytes.extend_from_slice(&0x0002_0000_u32.to_be_bytes());
+        bytes.extend_from_slice(b"Mac OS X        ");
+        bytes.extend_from_slice(&1_u16.to_be_bytes());
+        bytes.extend_from_slice(&id.to_be_bytes());
+        bytes.extend_from_slice(&38_u32.to_be_bytes());
+        bytes.extend_from_slice(&u32::try_from(content.len()).expect("small").to_be_bytes());
+        bytes.extend_from_slice(content);
+        bytes
+    }
+
+    /// `read_at` reads through the folder's handle: the bytes asked for
+    /// from an offset, fewer at the end of the file, none past it, with the
+    /// file's size, identity and newest time as its status gives them; a
+    /// folder, or a name that is not there, is refused.
+    fn reads<B: Backend>(backend: B) {
+        let (_guard, root) = tree(&["sub/"]);
+        fs::write(root.join("f"), b"0123456789").expect("write a file");
+        let dir = backend.open_dir(&root).expect("open the folder");
+        let status = backend.stat_at(&dir, OsStr::new("f")).expect("stat");
+        let excerpt = backend.read_at(&dir, OsStr::new("f"), 2, 4).expect("read");
+        assert_eq!(excerpt.bytes, b"2345");
+        assert_eq!(excerpt.size, 10);
+        assert!(!excerpt.identity.differs(status.identity()));
+        assert_eq!(excerpt.newest, status.newest);
+        let tail = backend
+            .read_at(&dir, OsStr::new("f"), 8, 100)
+            .expect("read");
+        assert_eq!(tail.bytes, b"89");
+        let past = backend.read_at(&dir, OsStr::new("f"), 50, 4).expect("read");
+        assert_eq!(past.bytes, b"");
+        assert!(backend.read_at(&dir, OsStr::new("sub"), 0, 4).is_err());
+        assert!(backend.read_at(&dir, OsStr::new("missing"), 0, 4).is_err());
+    }
+    both_backends!(
+        /// Every backend reads part of a file through its folder.
+        files_are_read_through_their_folders => reads
+    );
+
+    /// On Windows a companion is read through the engine while another
+    /// program holds it open, sharing reading and writing (as the Finder's
+    /// client or Samba may): the reading shares everything, so it neither
+    /// fails nor disturbs the holder.
+    #[cfg(windows)]
+    #[test]
+    fn files_held_open_are_read_on_windows() {
+        let (_guard, root) = tree(&[]);
+        fs::write(root.join("._photo.jpg"), appledouble_file(None)).expect("write a companion");
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.join("._photo.jpg"))
+            .expect("hold the companion open");
+        let dir = WindowsBackend.open_dir(&root).expect("open the folder");
+        let excerpt = WindowsBackend
+            .read_at(&dir, OsStr::new("._photo.jpg"), 0, 26)
+            .expect("read while held");
+        assert_eq!(excerpt.bytes.len(), 26);
+        assert_eq!(excerpt.size, 70);
+        drop(held);
+    }
+
+    /// The removal re-checks a companion just before it is unlinked: off
+    /// macOS, a `._NAME` whose file arrived meanwhile goes if it holds no
+    /// resource fork with content, and stops the removal if it holds one
+    /// (or cannot be read with certainty, or has changed since its status
+    /// was read); on macOS it stops the removal whatever it holds.
+    fn rechecks<B: Backend + Copy>(backend: B) {
+        for (content, host, goes) in [
+            (appledouble_file(None), None, true),
+            (
+                appledouble_file(Some(&crate::appledouble::BLANK_FORK)),
+                None,
+                true,
+            ),
+            (appledouble_file(Some(b"a real fork")), None, false),
+            (b"garbage".to_vec(), None, false),
+            (appledouble_file(None), Some(Platform::MacOs), false),
+        ] {
+            let (_guard, root) = tree(&[]);
+            fs::write(root.join("._photo.jpg"), &content).expect("write a companion");
+            let arrival = root.join("photo.jpg");
+            let mut arrived = false;
+            let faulty = Faulty::new(backend).on(move |op, name| {
+                if op == Op::StatAt && name == OsStr::new("photo.jpg") && !arrived {
+                    arrived = true;
+                    fs::write(&arrival, b"").expect("the file arrives");
+                }
+                None
+            });
+            let judge = Judge {
+                host,
+                ..mac(Options::new())
+            };
+            let result = walk::run(&faulty, &root, judge, true);
+            if goes {
+                assert!(
+                    matches!(&result, Err(JetsamError::Incomplete { removed, source })
+                        if removed.files_removed == 1
+                            && matches!(**source, JetsamError::ContainsNonJunk { reason: NonJunkReason::Unlisted, .. })),
+                    "{result:?}"
+                );
+                assert!(!root.join("._photo.jpg").exists());
+            } else {
+                assert!(
+                    matches!(
+                        &result,
+                        Err(JetsamError::ContainsNonJunk {
+                            reason: NonJunkReason::Accompanies(_),
+                            ..
+                        })
+                    ),
+                    "{result:?}"
+                );
+                assert!(root.join("._photo.jpg").exists());
+            }
+        }
+        // Changed between its status and its reading: kept.
+        let (_guard, root) = tree(&["photo.jpg"]);
+        fs::write(root.join("._photo.jpg"), appledouble_file(None)).expect("write a companion");
+        let changed = Faulty::new(backend).meta(|op, name, mut meta| {
+            if op == Op::StatAt && name == OsStr::new("._photo.jpg") {
+                meta.newest = Some(SystemTime::UNIX_EPOCH);
+            }
+            meta
+        });
+        let cleaned = cleaning_of(&changed, &root);
+        assert!(cleaned.removed.is_empty(), "{cleaned:?}");
+        assert!(root.join("._photo.jpg").exists());
+    }
+    both_backends!(
+        /// The removal and the cleaning read a companion off macOS, and
+        /// keep what is not certain.
+        companions_are_read_off_macos => rechecks
+    );
+
+    /// The cleaning of `root` off macOS, recursive.
+    fn cleaning_of<B: Backend>(backend: &B, root: &Path) -> crate::clean::CleanOutcome {
+        crate::remove_empty::clean::run(
+            backend,
+            root,
+            elsewhere(Options::new().recursive(true)),
+            true,
+        )
+        .expect("cleaned")
     }
 }

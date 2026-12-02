@@ -64,11 +64,11 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{Mutex, PoisonError, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::backend::{
-    DENIED, IN_USE, Identity, LINGERING, LOADED, MOVED, Meta, READ_ONLY, Refusal, SHARE_DENIED,
-    UNANSWERED, WAITED, WRITE_PROTECTED, being_deleted, refusal, refused,
+    CHANGED, DENIED, IN_USE, Identity, LINGERING, LOADED, MOVED, Meta, READ_ONLY, Refusal,
+    SHARE_DENIED, UNANSWERED, WAITED, WRITE_PROTECTED, being_deleted, refusal, refused,
 };
 use crate::is_junk::{FileKind, windows_kind};
 
@@ -80,6 +80,9 @@ pub(crate) const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
 /// `FILE_READ_ATTRIBUTES`: the right to read an object's attributes, which
 /// a folder's `FILE_LIST_DIRECTORY` grants for its entries.
 pub(crate) const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+/// `FILE_READ_DATA`: the right to read a file's content (with which a
+/// companion `._NAME` is read off macOS: the owner's decision 14).
+pub(crate) const FILE_READ_DATA: u32 = 0x0000_0001;
 /// `DELETE`: the right to delete (or rename) an object, which a folder's
 /// `FILE_DELETE_CHILD` grants for its entries.
 pub(crate) const DELETE: u32 = 0x0001_0000;
@@ -98,6 +101,9 @@ pub(crate) const EXAMINING_ACCESS: u32 = FILE_READ_ATTRIBUTES;
 /// The access with which an entry is deleted, and with which the check asks
 /// whether it could be: exactly what `DeleteFileW` asks.
 pub(crate) const DELETING_ACCESS: u32 = DELETE | FILE_READ_ATTRIBUTES;
+/// The access with which a file's content is read: its data and its
+/// attributes, and synchronisation, which a synchronous read needs.
+pub(crate) const READING_ACCESS: u32 = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 
 // --- Sharing (winnt.h) ----------------------------------------------------------
 
@@ -178,6 +184,9 @@ pub(crate) const FILE_TYPE_PIPE: u32 = 3;
 
 // --- Information classes --------------------------------------------------------
 
+/// `FileBasicInfo` of `GetFileInformationByHandleEx`: the creation, last
+/// access, last write and change times, and the attributes.
+pub(crate) const FILE_BASIC_INFO: i32 = 0;
 /// `FileStandardInfo` of `GetFileInformationByHandleEx`: sizes, links, and
 /// whether a deletion is pending.
 pub(crate) const FILE_STANDARD_INFO: i32 = 1;
@@ -234,6 +243,9 @@ pub(crate) const FILE_REMOTE_DEVICE: u32 = 0x0000_0010;
 pub(crate) const LISTING_SIZE: usize = 64 * 1024;
 /// The size of a `FILE_ATTRIBUTE_TAG_INFO`.
 pub(crate) const ATTRIBUTE_TAG_SIZE: usize = 8;
+/// The size of a `FILE_BASIC_INFO`: four 64-bit times and the 32-bit
+/// attributes, padded to eight bytes.
+pub(crate) const BASIC_INFO_SIZE: usize = 40;
 /// The size of a `FILE_ID_INFO`.
 pub(crate) const ID_INFO_SIZE: usize = 24;
 /// The size of a `FILE_STANDARD_INFO`.
@@ -721,6 +733,50 @@ fn u128_at(raw: &[u8], offset: usize) -> io::Result<u128> {
 /// The attributes and the reparse tag of a `FILE_ATTRIBUTE_TAG_INFO`.
 pub(crate) fn attribute_tag(raw: &[u8]) -> io::Result<(u32, u32)> {
     Ok((u32_at(raw, 0, INFORMATION)?, u32_at(raw, 4, INFORMATION)?))
+}
+
+/// The number of 100-nanosecond intervals of a `FILETIME` between 1st
+/// January 1601, its epoch, and 1st January 1970, the Unix epoch.
+const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
+
+/// The time that a `FILETIME` value names (100-nanosecond intervals since
+/// 1st January 1601), or `None` for 0, which a file system that does not
+/// keep a time reports (FAT keeps no change time), and for a negative value
+/// or one that cannot be represented.
+pub(crate) fn file_time(value: i64) -> Option<SystemTime> {
+    let intervals = u64::try_from(value)
+        .ok()
+        .filter(|&intervals| intervals != 0)?;
+    let since_1601 = Duration::from_nanos(intervals).checked_mul(100)?;
+    let epoch_gap = Duration::from_nanos(FILETIME_UNIX_EPOCH).checked_mul(100)?;
+    match since_1601.checked_sub(epoch_gap) {
+        Some(after) => UNIX_EPOCH.checked_add(after),
+        None => UNIX_EPOCH.checked_sub(epoch_gap.checked_sub(since_1601)?),
+    }
+}
+
+/// The newest of the creation, last write and change times of a
+/// `FILE_BASIC_INFO` (at offsets 0, 16 and 24; the last access time, at 8,
+/// is never looked at: see `crate::age`), the time from which a file's age
+/// is reckoned; `None` if the file system keeps none of them.
+pub(crate) fn basic_newest(raw: &[u8]) -> io::Result<Option<SystemTime>> {
+    let time = |offset| -> io::Result<Option<SystemTime>> {
+        let value = u64_at(raw, offset, INFORMATION)?;
+        Ok(file_time(i64::from_le_bytes(value.to_le_bytes())))
+    };
+    Ok(crate::age::newest([time(0)?, time(16)?, time(24)?]))
+}
+
+/// Checks that a file opened for its deletion, whose judgement rested on
+/// its age, has not changed since the walk examined it: its newest time,
+/// read through the deleting handle, must still be `newest` (where that is
+/// known). Another time means that the file was written to, or otherwise
+/// changed, in between: it is young again, and stays ([`CHANGED`]).
+pub(crate) fn unchanged(examined: &Examined, newest: Option<SystemTime>) -> io::Result<()> {
+    if newest.is_some() && examined.newest != newest {
+        return Err(io::Error::other(CHANGED));
+    }
+    Ok(())
 }
 
 /// The identity in a `FILE_ID_INFO`: the 64-bit volume serial number and
@@ -1585,6 +1641,9 @@ pub(crate) struct Examined {
     pub(crate) device: u64,
     /// Its file identifier on that volume.
     pub(crate) inode: u128,
+    /// The newest of its creation, last write and change times (see
+    /// [`basic_newest`]).
+    pub(crate) newest: Option<SystemTime>,
 }
 
 impl Examined {
@@ -1615,6 +1674,7 @@ pub(crate) const fn entry_meta(examined: &Examined) -> Meta {
         sticky: false,
         immutable: matches!(examined.kind, FileKind::RegularFile | FileKind::Directory)
             && examined.attributes & FILE_ATTRIBUTE_READONLY != 0,
+        newest: examined.newest,
     }
 }
 
@@ -2654,6 +2714,7 @@ mod tests {
             attributes: FILE_ATTRIBUTE_READONLY,
             device: 3,
             inode: 1 << 90,
+            newest: None,
         };
         let meta = entry_meta(&examined);
         assert!(meta.immutable);
@@ -2675,6 +2736,62 @@ mod tests {
         assert_eq!(meta.identity(), examined.identity());
     }
 
+    /// The times of a `FILE_BASIC_INFO`: 0 and negative values name no
+    /// time; the newest of creation, last write and change decides, and
+    /// never the last access; a structure too short cannot be read; a file
+    /// whose newest time changed since it was examined stays.
+    #[test]
+    fn basic_information_gives_the_newest_time() {
+        assert_eq!(file_time(0), None);
+        assert_eq!(file_time(-1), None);
+        let epoch = i64::try_from(FILETIME_UNIX_EPOCH).expect("fits");
+        assert_eq!(file_time(epoch), Some(UNIX_EPOCH));
+        assert_eq!(
+            file_time(epoch + 10_000_000),
+            Some(UNIX_EPOCH + Duration::from_secs(1))
+        );
+        assert_eq!(
+            file_time(epoch - 10_000_000),
+            Some(UNIX_EPOCH - Duration::from_secs(1))
+        );
+        let info = |times: [i64; 4]| {
+            let mut raw = Vec::new();
+            for time in times {
+                raw.extend_from_slice(&time.to_le_bytes());
+            }
+            raw.extend_from_slice(&[0; 8]);
+            raw
+        };
+        let second = |seconds: i64| epoch + seconds * 10_000_000;
+        // Creation, access, write, change: the access time never decides.
+        let raw = info([second(1), second(99), second(3), second(2)]);
+        assert_eq!(raw.len(), BASIC_INFO_SIZE);
+        assert_eq!(
+            basic_newest(&raw).expect("readable"),
+            Some(UNIX_EPOCH + Duration::from_secs(3))
+        );
+        // A file system without a change time (FAT): 0 is no time.
+        let raw = info([second(5), second(99), second(3), 0]);
+        assert_eq!(
+            basic_newest(&raw).expect("readable"),
+            Some(UNIX_EPOCH + Duration::from_secs(5))
+        );
+        assert_eq!(basic_newest(&info([0; 4])).expect("readable"), None);
+        assert!(basic_newest(&[0; 20]).is_err());
+        let examined = Examined {
+            kind: FileKind::RegularFile,
+            attributes: 0,
+            device: 1,
+            inode: 2,
+            newest: Some(UNIX_EPOCH + Duration::from_secs(3)),
+        };
+        assert!(unchanged(&examined, None).is_ok());
+        assert!(unchanged(&examined, examined.newest).is_ok());
+        let changed = unchanged(&examined, Some(UNIX_EPOCH)).expect_err("changed");
+        assert_eq!(changed.to_string(), CHANGED);
+        assert_eq!(entry_meta(&examined).newest, examined.newest);
+    }
+
     /// An object opened for deletion must be plain, of the kind wanted, and
     /// of the identity expected where that is known.
     #[test]
@@ -2684,6 +2801,7 @@ mod tests {
             attributes: 0,
             device: 1,
             inode: 2,
+            newest: None,
         };
         assert!(verified(&file, FileKind::RegularFile, file.identity()).is_ok());
         assert!(verified(&file, FileKind::RegularFile, Identity::UNKNOWN).is_ok());

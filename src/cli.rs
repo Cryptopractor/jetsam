@@ -25,10 +25,10 @@
  * along with this program.  If not, see https://www.gnu.org/licenses/.
  * ************************************************************************* */
 
-//! Support shared by the command-line programs `is-junk-file` and
-//! `remove-empty-dir`.
+//! Support shared by the command-line programs `is-junk-file`,
+//! `remove-empty-dir` and `clean-dir`.
 //!
-//! This module exists for the two programs of this crate and is **not part
+//! This module exists for the programs of this crate and is **not part
 //! of the public interface**: it may change in any release.
 //!
 //! # Output that never panics
@@ -56,8 +56,10 @@
 use std::error::Error as _;
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::path::Path;
 
-use crate::{JetsamError, NameVerdict, RemoveOutcome};
+use crate::data::Platform;
+use crate::{CleanOutcome, JetsamError, NameVerdict, Options, RemoveOutcome};
 
 /// The version line and licence, as `-v` and `--version` print them after
 /// the name of the program.
@@ -101,20 +103,22 @@ pub mod exit {
     /// path that does not exist or is of the wrong kind, an I/O error, or
     /// a usage error.
     pub const ERROR: u8 = 2;
-    /// A removal began and stopped part-way; only junk was removed.
+    /// A removal began and stopped part-way, or a cleaning met failures
+    /// and carried on; only junk was removed.
     pub const INCOMPLETE: u8 = 3;
 }
 
-/// The exit status for an error of `remove-empty-dir`.
+/// The exit status for an error of `remove-empty-dir` or `clean-dir`.
 #[must_use]
 pub fn exit_code(error: &JetsamError) -> u8 {
     match error {
         // A refusal is a definite "no": the tree holds something that is not
         // junk, and nothing was removed, so it mirrors is-junk-file's 1.
         JetsamError::ContainsNonJunk { .. } => exit::NEGATIVE,
-        // Something was removed before the removal stopped: a caller must be
-        // able to tell this apart from both success and refusal.
-        JetsamError::Incomplete { .. } => exit::INCOMPLETE,
+        // Something was removed before the removal stopped, or a cleaning
+        // went on past failures: a caller must be able to tell this apart
+        // from both success and refusal.
+        JetsamError::Incomplete { .. } | JetsamError::IncompleteClean { .. } => exit::INCOMPLETE,
         // Everything else (not found, not a directory, I/O and permission
         // errors, refusals the check predicted) means the question could not
         // be answered; nothing was removed. JetsamError is non-exhaustive, so
@@ -851,8 +855,26 @@ pub fn outcome(removed: RemoveOutcome, grouping: Grouping) -> String {
     )
 }
 
+/// The report of a cleaning: each file removed (or, from a check, that
+/// would be), after `verb`, one to a line, and then their count, such as
+/// `removed t/a.temp` and `removed 1 file`. A path that is not valid
+/// Unicode is shown with its invalid bytes replaced (U+FFFD).
+#[must_use]
+pub fn cleaning(cleaned: &CleanOutcome, verb: &str, grouping: Grouping) -> String {
+    let mut lines: Vec<String> = cleaned
+        .removed
+        .iter()
+        .map(|path| format!("{verb} {}", path.display()))
+        .collect();
+    lines.push(format!(
+        "{verb} {}",
+        count(cleaned.files_removed(), "file", "files", grouping)
+    ));
+    lines.join("\n")
+}
+
 /// An error with the whole chain of its causes, the counts of an
-/// incomplete removal formatted with `grouping`.
+/// incomplete removal or cleaning formatted with `grouping`.
 #[must_use]
 pub fn render_error(error: &JetsamError, grouping: Grouping) -> String {
     // An incomplete removal is rendered here rather than through Display,
@@ -863,6 +885,13 @@ pub fn render_error(error: &JetsamError, grouping: Grouping) -> String {
             "removal stopped after removing {}: {}",
             outcome(*removed, grouping),
             render_error(source, grouping)
+        );
+    }
+    // The failures themselves are the program's to print, each on a line.
+    if let JetsamError::IncompleteClean { failures, .. } = error {
+        return format!(
+            "cleaning met {}",
+            count(failures.len(), "failure", "failures", grouping)
         );
     }
     // The library's messages do not repeat their causes (the Rust API
@@ -878,29 +907,127 @@ pub fn render_error(error: &JetsamError, grouping: Grouping) -> String {
     text
 }
 
-/// Explains a verdict of [`classify`](crate::classify) in one line: the
-/// rule that decided it, its category, what the verdict means, and the
-/// rule's note.
+/// Classifies the file at `path` as [`classify`](crate::classify) does,
+/// under `options`: the verdict that [`is_junk_file`](crate::is_junk_file)
+/// answers with, which `is-junk-file` prints and explains (with
+/// `--unsafe`, a file that only overridable unsafe rules match is junk).
+///
+/// # Errors
+///
+/// As [`classify`](crate::classify).
+pub fn classify(path: &Path, options: &Options) -> crate::Result<NameVerdict> {
+    crate::is_junk::classify_with(path, crate::is_junk::Judge::here(*options))
+}
+
+/// A number of hours in words, in days and hours, each unit with the
+/// singular or plural it needs and a zero unit left out: `30 days`,
+/// `2 days`, `1 day, 12 hours`, `1 hour`.
+#[must_use]
+pub fn hours_in_words(hours: u64) -> String {
+    let (days, hours) = (hours / 24, hours % 24);
+    let mut parts = Vec::new();
+    if days > 0 {
+        parts.push(format!("{days} {}", if days == 1 { "day" } else { "days" }));
+    }
+    if hours > 0 || days == 0 {
+        parts.push(format!(
+            "{hours} {}",
+            if hours == 1 { "hour" } else { "hours" }
+        ));
+    }
+    parts.join(", ")
+}
+
+/// Explains a verdict of [`classify`] in one line: the rule that decided
+/// it, its category, what the verdict means, and the rule's note.
 ///
 /// A companion or a describer that is kept is explained by the condition
 /// that would make it junk, not by a claim about what lies beside it: the
 /// verdict is also given, failing closed, when what lies beside it could
-/// not be examined.
+/// not be examined. A file that the unsafe option makes junk is explained
+/// as such: its rule is not safe, but overridable.
+///
+/// The explanation is that of the platform the program runs on: off macOS,
+/// a `.DS_Store` or a `._NAME` is junk because only macOS reads it, and the
+/// explanation says so (see [`explain_for`]).
 #[must_use]
 pub fn explain(verdict: NameVerdict) -> String {
+    explain_for(verdict, Platform::current())
+}
+
+/// Explains a verdict as [`explain`] does, for `host`, the platform it was
+/// judged for (`None` for one that no rule can name): a junk verdict whose
+/// companion or describer rule is protected on another platform alone says
+/// that it is safe to delete here for that reason, since its note speaks of
+/// the condition that keeps it there.
+#[must_use]
+pub fn explain_for(verdict: NameVerdict, host: Option<Platform>) -> String {
     // The verdict, not the rule alone, decides the wording: a companion's
     // rule is safe, yet a companion whose file is still there is kept.
-    let (rule, meaning) = match verdict {
+    let aged =
+        |rule: &crate::data::Rule| match (rule.junk_after_hours, rule.overridable_after_hours) {
+            (Some(junk), Some(allowed)) => format!(
+                "{} ({} with --unsafe)",
+                hours_in_words(junk),
+                hours_in_words(allowed)
+            ),
+            (Some(junk), None) => hours_in_words(junk),
+            (None, Some(allowed)) => format!("{} with --unsafe", hours_in_words(allowed)),
+            (None, None) => String::new(),
+        };
+    let (rule, meaning): (_, String) = match verdict {
         NameVerdict::Unlisted => return "no rule matches this name".to_owned(),
-        NameVerdict::Junk(rule) => (rule, "safe to delete"),
-        NameVerdict::Unsafe(rule) => (rule, "not safe to delete"),
+        // A companion read off macOS (decision 14): junk because its file is
+        // gone or junk, or because it holds no resource fork with content.
+        NameVerdict::Junk(rule)
+            if rule.safe && rule.fork_check.is_some() && rule.protected_on != host =>
+        {
+            (
+                rule,
+                "safe to delete here: what it accompanies is gone or is junk, or it holds no resource fork with content, and only macOS reads the rest".to_owned(),
+            )
+        }
+        // Junk by a rule protected on another platform alone: the platform
+        // rule of decision 7 made it so.
+        NameVerdict::Junk(rule)
+            if rule.safe && rule.protected_on.is_some() && rule.protected_on != host =>
+        {
+            (
+                rule,
+                "safe to delete here, since only macOS reads it, and it is kept there while it may be needed".to_owned(),
+            )
+        }
+        // Junk by an unsafe rule: the unsafe option makes it so for a rule
+        // that is overridable, and the file's age for a rule that judges it
+        // (data schema 5).
+        NameVerdict::Junk(rule) if !rule.safe && rule.overridable => (
+            rule,
+            "not safe to delete, but overridable, so --unsafe counts it as junk".to_owned(),
+        ),
+        NameVerdict::Junk(rule) if !rule.safe => (
+            rule,
+            format!(
+                "not safe to delete while it is recent, but junk once older than {}, as it is",
+                aged(rule)
+            ),
+        ),
+        NameVerdict::Junk(rule) => (rule, "safe to delete".to_owned()),
+        NameVerdict::Unsafe(rule)
+            if rule.junk_after_hours.is_some() || rule.overridable_after_hours.is_some() =>
+        {
+            (
+                rule,
+                format!("not safe to delete until it is older than {}", aged(rule)),
+            )
+        }
+        NameVerdict::Unsafe(rule) => (rule, "not safe to delete".to_owned()),
         NameVerdict::Companion(rule) => (
             rule,
-            "kept until the file it accompanies is gone or is junk",
+            "kept until the file it accompanies is gone or is junk".to_owned(),
         ),
         NameVerdict::Describer(rule) => (
             rule,
-            "kept until everything else in its folder is gone or is junk",
+            "kept until everything else in its folder is gone or is junk".to_owned(),
         ),
     };
     match rule.note {
@@ -1448,6 +1575,48 @@ mod tests {
             exit_code(&JetsamError::NotFound(PathBuf::from("y"))),
             exit::ERROR
         );
+        // A cleaning that met failures: their count, grouped, and status 3.
+        let failures: Vec<_> = (0..1_234)
+            .map(|_| JetsamError::NotFound(PathBuf::from("z")))
+            .collect();
+        let incomplete = JetsamError::IncompleteClean {
+            cleaned: CleanOutcome::default(),
+            failures,
+        };
+        assert_eq!(
+            render_error(&incomplete, comma),
+            "cleaning met 1,234 failures"
+        );
+        assert_eq!(exit_code(&incomplete), exit::INCOMPLETE);
+        let one = JetsamError::IncompleteClean {
+            cleaned: CleanOutcome::default(),
+            failures: vec![JetsamError::NotFound(PathBuf::from("z"))],
+        };
+        assert_eq!(render_error(&one, comma), "cleaning met 1 failure");
+    }
+
+    /// A cleaning is reported file by file, and then by its count.
+    #[test]
+    fn cleanings_are_reported_file_by_file() {
+        let comma = Grouping::COMMA;
+        assert_eq!(
+            cleaning(&CleanOutcome::default(), "removed", comma),
+            "removed 0 files"
+        );
+        let mut cleaned = CleanOutcome {
+            removed: vec![PathBuf::from("t/a.temp")],
+        };
+        assert_eq!(
+            cleaning(&cleaned, "would remove", comma),
+            "would remove t/a.temp\nwould remove 1 file"
+        );
+        cleaned.removed = (0..1_000)
+            .map(|index| PathBuf::from(format!("t/{index}.temp")))
+            .collect();
+        let report = cleaning(&cleaned, "removed", comma);
+        assert_eq!(report.lines().count(), 1_001);
+        assert!(report.starts_with("removed t/0.temp\nremoved t/1.temp\n"));
+        assert!(report.ends_with("\nremoved t/999.temp\nremoved 1,000 files"));
     }
 
     /// The refusals added with describers and unsafe ancestors read as
@@ -1494,11 +1663,11 @@ mod tests {
             unsafe_rule.starts_with("extension \"lock\", lock, not safe to delete: "),
             "{unsafe_rule}"
         );
-        // .tmp is listed, but not as safe: after a crash it can hold the only
-        // copy of a document.
+        // .tmp is listed, but not as safe while it is recent: after a crash it
+        // can hold the only copy of a document.
         let tmp = explain(classify_name("~WRD0001.tmp"));
         assert!(
-            tmp.starts_with("extension \"tmp\", temp, not safe to delete: "),
+            tmp.starts_with("extension \"tmp\", temp, not safe to delete until it is older than 30 days (2 days with --unsafe): "),
             "{tmp}"
         );
         let mut rule = *classify_name("a.temp").rule().expect("a rule");
@@ -1522,10 +1691,81 @@ mod tests {
             ),
             "{kept}"
         );
-        let gone = explain(NameVerdict::Junk(describer));
+        let gone = explain_for(NameVerdict::Junk(describer), Some(Platform::MacOs));
         assert!(
             gone.starts_with("file name \".DS_Store\", os-metadata, safe to delete: "),
             "{gone}"
+        );
+        // Off macOS the platform rule made it junk, and says so.
+        let elsewhere = explain_for(NameVerdict::Junk(describer), None);
+        assert!(
+            elsewhere.starts_with(
+                "file name \".DS_Store\", os-metadata, safe to delete here, since only macOS reads it, and it is kept there while it may be needed: "
+            ),
+            "{elsewhere}"
+        );
+        assert_eq!(
+            explain(NameVerdict::Junk(describer)),
+            explain_for(NameVerdict::Junk(describer), Platform::current())
+        );
+        // A companion read off macOS says why it goes.
+        let companion = classify_name("._photo.jpg").rule().expect("a rule");
+        assert!(
+            explain_for(NameVerdict::Junk(companion), None).starts_with(
+                "pattern \"._*\", os-metadata, safe to delete here: what it accompanies is gone or is junk, or it holds no resource fork with content, and only macOS reads the rest: "
+            )
+        );
+        assert!(
+            explain_for(NameVerdict::Junk(companion), Some(Platform::MacOs))
+                .starts_with("pattern \"._*\", os-metadata, safe to delete: ")
+        );
+        // A .tmp file says by what age it is junk, young or old.
+        let tmp = classify_name("x.tmp").rule().expect("a rule");
+        let note = tmp.note.expect("a note");
+        assert_eq!(
+            explain(NameVerdict::Unsafe(tmp)),
+            format!(
+                "extension \"tmp\", temp, not safe to delete until it is older than 30 days (2 days with --unsafe): {note}"
+            )
+        );
+        assert_eq!(
+            explain(NameVerdict::Junk(tmp)),
+            format!(
+                "extension \"tmp\", temp, not safe to delete while it is recent, but junk once older than 30 days (2 days with --unsafe), as it is: {note}"
+            )
+        );
+        let mut one_sided = *tmp;
+        one_sided.overridable_after_hours = None;
+        let leaked: &'static crate::data::Rule = Box::leak(Box::new(one_sided));
+        assert!(explain(NameVerdict::Unsafe(leaked)).contains("older than 30 days:"));
+        let mut other_side = *tmp;
+        other_side.junk_after_hours = None;
+        let leaked: &'static crate::data::Rule = Box::leak(Box::new(other_side));
+        assert!(explain(NameVerdict::Unsafe(leaked)).contains("older than 2 days with --unsafe:"));
+        let mut neither = *tmp;
+        neither.junk_after_hours = None;
+        neither.overridable_after_hours = None;
+        let leaked: &'static crate::data::Rule = Box::leak(Box::new(neither));
+        assert!(explain(NameVerdict::Junk(leaked)).contains("older than , as it is"));
+        for (hours, words) in [
+            (720, "30 days"),
+            (48, "2 days"),
+            (36, "1 day, 12 hours"),
+            (25, "1 day, 1 hour"),
+            (24, "1 day"),
+            (1, "1 hour"),
+            (0, "0 hours"),
+        ] {
+            assert_eq!(hours_in_words(hours), words);
+        }
+        // A file that the unsafe option makes junk says so.
+        let backup = classify_name("x.bak").rule().expect("a rule");
+        assert_eq!(
+            explain(NameVerdict::Junk(backup)),
+            format!(
+                "extension \"bak\", backup, not safe to delete, but overridable, so --unsafe counts it as junk: {}",
+                backup.note.expect("a note")
+            )
         );
         let companion = classify_name("._photo.jpg").rule().expect("a rule");
         let kept = explain(NameVerdict::Companion(companion));

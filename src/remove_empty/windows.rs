@@ -405,8 +405,9 @@ use std::os::windows::io::{AsHandle as _, BorrowedHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::SystemTime;
 
-use super::backend::{Backend, Identity, Meta};
+use super::backend::{Backend, Excerpt, Identity, Meta};
 use super::windows_info::{
     self as info, Deleting, Examined, Failure, Limits, Semantics, Waited, Waiter,
 };
@@ -535,11 +536,17 @@ fn examine(handle: BorrowedHandle<'_>) -> io::Result<Examined> {
     let (kind, attributes) = kind_of(handle)?;
     let id_info = system::query(handle, info::FILE_ID_INFO, info::ID_INFO_SIZE);
     let (device, inode) = identity_of(handle, id_info)?;
+    // The times, from which a file's age is reckoned (data schema 5): the
+    // creation, last write and change times of FileBasicInfo, which every
+    // file system and redirector answers; never the last access time.
+    let basic = system::query(handle, info::FILE_BASIC_INFO, info::BASIC_INFO_SIZE)
+        .map_err(Failure::into_error)?;
     Ok(Examined {
         kind,
         attributes,
         device,
         inode,
+        newest: info::basic_newest(&basic)?,
     })
 }
 
@@ -814,6 +821,79 @@ impl Backend for WindowsBackend {
         );
         let examined = examine(held.handle())?;
         info::verified(&examined, FileKind::RegularFile, expected)?;
+        let semantics = info::dispose(&held, dir.classic)?;
+        drop(held);
+        if semantics == Semantics::Classic {
+            info::after_removal(identity_at(dir, name), examined.identity(), false)?;
+        }
+        Ok(())
+    }
+
+    fn read_at(
+        &self,
+        dir: &Directory,
+        name: &OsStr,
+        offset: u64,
+        len: usize,
+    ) -> io::Result<Excerpt> {
+        // Relative to the folder's handle, never following a reparse point
+        // (open_named), a plain file alone, synchronous, sharing everything:
+        // a look, not a hold. The content is read through the standard
+        // library's positioned read on that very handle, which needs no
+        // unsafe code of this crate; the identity and the times come from
+        // the same handle. Unlike the examinations, an open for reading data
+        // may wait for another program's opportunistic lock on the file to
+        // break (no FILE_COMPLETE_IF_OPLOCKED: with it, the read could then
+        // block where nothing cancels it); the README's known limitations
+        // say so.
+        let handle = open_entry(
+            dir,
+            name,
+            info::READING_ACCESS,
+            info::FILE_NON_DIRECTORY_FILE | info::FILE_SYNCHRONOUS_IO_NONALERT,
+            info::SHARE_ALL,
+        )?;
+        let examined = examine(handle.as_handle())?;
+        info::verified(&examined, FileKind::RegularFile, Identity::UNKNOWN_HERE)?;
+        let file = fs::File::from(handle);
+        let size = file.metadata()?.len();
+        let mut bytes = vec![0; len];
+        let mut filled = 0;
+        while filled < len {
+            let at = offset.saturating_add(filled as u64);
+            let count = std::os::windows::fs::FileExt::seek_read(&file, &mut bytes[filled..], at)?;
+            if count == 0 {
+                break;
+            }
+            filled += count;
+        }
+        bytes.truncate(filled);
+        Ok(Excerpt {
+            bytes,
+            size,
+            identity: examined.identity(),
+            newest: examined.newest,
+        })
+    }
+
+    fn unlink_aged(
+        &self,
+        dir: &Directory,
+        name: &OsStr,
+        expected: Identity,
+        newest: Option<SystemTime>,
+    ) -> io::Result<()> {
+        // As unlink_at, and, through the very handle that deletes it, the
+        // file's times are read again: one written to, or otherwise changed,
+        // since the walk judged it by its age is young again, and stays
+        // (data schema 5; the owner's decision 9 of 2nd December 2026).
+        let held = Held::new(
+            open_for_deletion(dir, name, info::FILE_NON_DIRECTORY_FILE)?,
+            dir.remote,
+        );
+        let examined = examine(held.handle())?;
+        info::verified(&examined, FileKind::RegularFile, expected)?;
+        info::unchanged(&examined, newest)?;
         let semantics = info::dispose(&held, dir.classic)?;
         drop(held);
         if semantics == Semantics::Classic {

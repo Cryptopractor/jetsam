@@ -40,7 +40,7 @@ from pathlib import Path
 import pytest
 
 import junk_cleaner
-from junk_cleaner import Category, DataError, Rule, RuleKind, _data
+from junk_cleaner import Category, DataError, ForkCheck, Platform, Rule, RuleKind, _data
 
 #: The data folder of the repository, when the tests run from a checkout.
 REPOSITORY_DATA = Path(__file__).resolve().parents[2] / "data"
@@ -48,12 +48,12 @@ REPOSITORY_DATA = Path(__file__).resolve().parents[2] / "data"
 
 def extensions_file(entries: str = "") -> str:
     """Return a minimal, valid extensions file with the given entries appended."""
-    return f'[meta]\nschema = 4\nkind = "extensions"\n{entries}'
+    return f'[meta]\nschema = 5\nkind = "extensions"\n{entries}'
 
 
 def filenames_file(tables: str = "") -> str:
     """Return a minimal, valid filenames file with the given tables appended."""
-    return f'[meta]\nschema = 4\nkind = "filenames"\n{tables}'
+    return f'[meta]\nschema = 5\nkind = "filenames"\n{tables}'
 
 
 def directory_pattern(glob: str, *, safe: str = "false", extra: str = "") -> str:
@@ -153,6 +153,71 @@ def test_tables_are_sorted_and_consistent() -> None:
     for rule in every:
         assert rule.safe or rule.note, f"{rule} is unsafe without a note"
         assert rule.safe or not (rule.companion or rule.describer), f"{rule} is unsafe"
+        # Only an unsafe rule for files can be overridable: never a safe
+        # rule, never a rule for folders.
+        file_rule = rule.kind in (RuleKind.EXTENSION, RuleKind.FILENAME, RuleKind.PATTERN)
+        assert not rule.overridable or (file_rule and not rule.safe), f"{rule} is overridable"
+
+
+#: The 34 rules of the review that the owner approved on 2nd December 2026
+#: (decision 8), as the Rust crate's test of the same name lists them.
+APPROVED_OVERRIDABLE = sorted(
+    [
+        *(
+            f'extension "{key}"'
+            for key in (
+                "bak", "old", "umb", "sik", "swo", "swn", "kate-swp", "autosave", "orig",
+                "rpmsave", "pacsave", "dpkg-old", "rpmnew", "pacnew", "dpkg-dist", "blend1",
+                "vbox-prev",
+            )
+        ),
+        *(
+            f'file name "{key}"'
+            for key in (".swp", ".swo", ".swn", ".swm", ".swl", ".swk", ".swh", ".swj", ".swi")
+        ),
+        *(
+            f'pattern "{key}"'
+            for key in (
+                ".*.swp", "*.swo", "*.!qB", ".goutputstream-*", "*.*~", "#*#",
+                "*___jb_tmp___", "*___jb_old___",
+            )
+        ),
+    ]
+)  # fmt: skip
+
+
+def test_the_approved_overridable_rules_hold() -> None:
+    """The 34 rules of the approved review are overridable, and nothing else; tmp alone ages.
+
+    *.swp is not overridable (SOLIDWORKS saves VBA macros as .swp), so a
+    Vim swap of a named file, which it matches too, stays refused even with
+    the option; tmp is judged by its age, 720 hours and 48 (decision 9).
+    """
+    every = (
+        *_data.extensions(),
+        *_data.filenames(),
+        *_data.directories(),
+        *_data.patterns(),
+        *_data.directory_patterns(),
+    )
+    assert len(APPROVED_OVERRIDABLE) == 34
+    assert sorted(str(rule) for rule in every if rule.overridable) == APPROVED_OVERRIDABLE
+    swp = next(rule for rule in _data.patterns() if rule.key == "*.swp")
+    assert not swp.overridable
+    log = _data.find_extension("log")
+    assert log is not None
+    assert not log.overridable
+    tmp = _data.find_extension("tmp")
+    assert tmp is not None
+    assert not tmp.overridable
+    assert not tmp.safe
+    assert (tmp.junk_after_hours, tmp.overridable_after_hours) == (720, 48)
+    aged = [
+        rule.key
+        for rule in every
+        if rule.junk_after_hours is not None or rule.overridable_after_hours is not None
+    ]
+    assert aged == ["tmp"]
 
 
 def test_extension_lookup_ignores_ascii_case() -> None:
@@ -327,7 +392,7 @@ def test_enumerations_use_the_data_vocabulary() -> None:
 
 def test_public_interface() -> None:
     """The package exports the data interface and its version, and hides no built-in."""
-    assert junk_cleaner.__version__ == "0.3.1"
+    assert junk_cleaner.__version__ == "0.4.0"
     assert junk_cleaner.find_directory is _data.find_directory
     assert junk_cleaner.directory_patterns is _data.directory_patterns
     assert set(junk_cleaner.__all__) <= set(dir(junk_cleaner))
@@ -347,13 +412,18 @@ def test_valid_extensions_are_sorted() -> None:
     """A valid file parses, sorted bytewise, with its notes."""
     rules = _data.parse_extensions(
         "x.toml",
-        extensions_file(entry("temp") + entry("bak", "backup", "false", 'note = "A backup."\n')),
+        extensions_file(
+            entry("temp")
+            + entry("bak", "backup", "false", 'overridable = true\nnote = "A backup."\n')
+        ),
     )
     assert [rule.key for rule in rules] == ["bak", "temp"]
     assert rules[0].note == "A backup."
     assert rules[0].safe is False
     assert rules[0].companion is False
     assert rules[0].describer is False
+    assert rules[0].overridable is True
+    assert rules[1].overridable is False
 
 
 def test_empty_tables_are_valid() -> None:
@@ -373,26 +443,27 @@ def test_malformed_toml_is_rejected() -> None:
         ('[meta]\nschema = 1\nkind = "extensions"\n', "schema = 1 is not supported"),
         ('[meta]\nschema = 2\nkind = "extensions"\n', "schema = 2 is not supported"),
         ('[meta]\nschema = 3\nkind = "extensions"\n', "schema = 3 is not supported"),
-        ('[meta]\nschema = 5\nkind = "extensions"\n', "schema = 5 is not supported"),
+        ('[meta]\nschema = 4\nkind = "extensions"\n', "schema = 4 is not supported"),
+        ('[meta]\nschema = 6\nkind = "extensions"\n', "schema = 6 is not supported"),
         ('[meta]\nschema = true\nkind = "extensions"\n', "schema = True is not supported"),
-        ('[meta]\nschema = 4\nkind = "filenames"\n', "must hold kind = 'extensions'"),
-        ("[meta]\nschema = 4\n", "must hold exactly schema and kind"),
+        ('[meta]\nschema = 5\nkind = "filenames"\n', "must hold kind = 'extensions'"),
+        ("[meta]\nschema = 5\n", "must hold exactly schema and kind"),
         (entry(), "missing field `meta`"),
         ("meta = 1\n", "missing field `meta`"),
     ],
 )
 def test_meta_is_enforced(text: str, expected: str) -> None:
-    """The schema version (4 only; the files of 0.1.0, 0.2.0 and 0.3.0 are refused) and the kind."""
+    """The schema version (5 only; the files of 0.1.0 to 0.3.1 are refused) and the kind."""
     message = rejected(text)
     assert expected in message
-    assert "understands schema 4 only" in message or "schema = " not in expected
+    assert "understands schema 5 only" in message or "schema = " not in expected
 
 
-@pytest.mark.parametrize("schema", [1, 2, 3, 5])
+@pytest.mark.parametrize("schema", [1, 2, 3, 4, 6])
 def test_filenames_of_other_schemas_are_refused(schema: int) -> None:
-    """A filenames file of any schema but 4 is refused too, as the Rust crate refuses it."""
+    """A filenames file of any schema but 5 is refused too, as the Rust crate refuses it."""
     message = rejected(f'[meta]\nschema = {schema}\nkind = "filenames"\n', filenames=True)
-    assert f"schema = {schema} is not supported; this build understands schema 4 only" in message
+    assert f"schema = {schema} is not supported; this build understands schema 5 only" in message
 
 
 def test_safe_and_flags_are_required_and_boolean() -> None:
@@ -466,6 +537,98 @@ def test_conditional_rules_must_be_safe() -> None:
     assert "must explain why in its note" in message
 
 
+#: The refusals of the key overridable, in the words of the Rust crate.
+OVERRIDABLE_MISSING = (
+    "an unsafe file rule must say whether the unsafe option may delete what it matches: "
+    "overridable = true or false, with no default"
+)
+OVERRIDABLE_ON_SAFE = (
+    "overridable belongs to unsafe file rules only: a safe rule is junk without it, so drop the key"
+)
+OVERRIDABLE_ON_FOLDER = (
+    "a folder rule is never overridable: the unsafe option never removes a folder, so drop the key"
+)
+
+
+def test_overridable_is_required_on_unsafe_file_rules() -> None:
+    """An unsafe extension, exact file name or pattern must say whether it is overridable."""
+    assert rejected(extensions_file(entry("bak", "backup", "false", 'note = "Why."\n'))) == (
+        f'x.toml: [[entry]] number 1 ("bak"): {OVERRIDABLE_MISSING}'
+    )
+    unsafe_name = name_table("entry", ".swp", 'note = "Why."\n', safe="false")
+    assert rejected(filenames_file(unsafe_name), filenames=True) == (
+        f'f.toml: [[entry]] number 1 (".swp"): {OVERRIDABLE_MISSING}'
+    )
+    unsafe_pattern = pattern("*.*~", extra='note = "Why."\n', safe="false")
+    assert rejected(filenames_file(unsafe_pattern), filenames=True) == (
+        f'f.toml: [[pattern]] number 1 ("*.*~"): {OVERRIDABLE_MISSING}'
+    )
+    # Kept as written where it belongs.
+    tables = _data.parse_filenames(
+        "f.toml",
+        filenames_file(
+            name_table("entry", ".swp", 'overridable = false\nnote = "Why."\n', safe="false")
+            + pattern("*.*~", extra='overridable = true\nnote = "Why."\n', safe="false")
+        ),
+    )
+    assert tables.names[0].overridable is False
+    assert tables.patterns[0].overridable is True
+
+
+@pytest.mark.parametrize("value", ["true", "false"])
+def test_overridable_is_refused_on_safe_rules(value: str) -> None:
+    """A safe rule is junk without the key, which is refused there, whatever its value."""
+    extra = f"overridable = {value}\n"
+    assert rejected(extensions_file(entry(extra=extra))) == (
+        f'x.toml: [[entry]] number 1 ("temp"): {OVERRIDABLE_ON_SAFE}'
+    )
+    assert rejected(filenames_file(pattern("ab*", extra=extra)), filenames=True) == (
+        f'f.toml: [[pattern]] number 1 ("ab*"): {OVERRIDABLE_ON_SAFE}'
+    )
+    assert rejected(filenames_file(name_table("entry", "a", extra)), filenames=True) == (
+        f'f.toml: [[entry]] number 1 ("a"): {OVERRIDABLE_ON_SAFE}'
+    )
+
+
+@pytest.mark.parametrize("value", ["true", "false"])
+def test_overridable_is_refused_on_folder_rules(value: str) -> None:
+    """A folder rule is never overridable, safe or not, exact or a pattern."""
+    extra = f"overridable = {value}\n"
+    for safe in (True, False):
+        text = filenames_file(directory(".x", safe=safe) + extra)
+        assert rejected(text, filenames=True) == (
+            f'f.toml: [[directory]] number 1 (".x"): {OVERRIDABLE_ON_FOLDER}'
+        )
+    text = filenames_file(directory_pattern(".x-*", extra=extra))
+    assert rejected(text, filenames=True) == (
+        f'f.toml: [[directory-pattern]] number 1 (".x-*"): {OVERRIDABLE_ON_FOLDER}'
+    )
+
+
+def test_overridable_is_checked_last_and_boolean() -> None:
+    """The flags come before it, as in the Rust crate; a value must be a boolean."""
+    describer = name_table(
+        "directory", "x", 'overridable = true\nnote = "Why."\n', safe="false", describer="true"
+    )
+    assert "a describer must be safe" in rejected(filenames_file(describer), filenames=True)
+    bad = entry("bak", "backup", "false", 'overridable = "yes"\nnote = "Why."\n')
+    assert "overridable must be true or false, not 'yes'" in rejected(extensions_file(bad))
+    # The check alone, every case.
+    cases = [
+        (RuleKind.EXTENSION, False, True, None),
+        (RuleKind.FILENAME, False, False, None),
+        (RuleKind.PATTERN, False, None, OVERRIDABLE_MISSING),
+        (RuleKind.EXTENSION, True, None, None),
+        (RuleKind.PATTERN, True, False, OVERRIDABLE_ON_SAFE),
+        (RuleKind.DIRECTORY, False, None, None),
+        (RuleKind.DIRECTORY_PATTERN, False, None, None),
+        (RuleKind.DIRECTORY, True, True, OVERRIDABLE_ON_FOLDER),
+        (RuleKind.DIRECTORY_PATTERN, False, False, OVERRIDABLE_ON_FOLDER),
+    ]
+    for kind, safe, overridable, expected in cases:
+        assert _data._check_overridable(kind, safe=safe, overridable=overridable) == expected
+
+
 def test_shadowing_is_rejected() -> None:
     """A safe exact name matched by an unsafe pattern or extension is refused.
 
@@ -505,7 +668,9 @@ def test_shadowing_is_rejected() -> None:
 def test_parse_checks_both_files_together() -> None:
     """parse() runs the check across tables, naming the files as the Rust crate does."""
     filenames = filenames_file(name_table("entry", "Cargo.lock"))
-    extensions = extensions_file(entry("lock", "lock", "false", 'note = "Why."\n'))
+    extensions = extensions_file(
+        entry("lock", "lock", "false", 'overridable = false\nnote = "Why."\n')
+    )
     with pytest.raises(DataError) as caught:
         _data.parse(extensions, filenames)
     assert str(caught.value).startswith('data/filenames.toml: [[entry]] "Cargo.lock" is safe')
@@ -919,3 +1084,340 @@ def test_data_is_read_from_the_package_itself(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.split() == ["myapp._vendor.junk_cleaner", str(len(_data.extensions()))]
+
+
+# --- protected-on (schema 5) ----------------------------------------------------------
+
+#: The refusal of protected-on on a rule that is neither a companion nor a
+#: describer, in the words of the Rust crate.
+PROTECTED_ON_MISPLACED = (
+    "protected-on belongs to companion and describer rules only: it limits their "
+    "protection to one platform, and this rule has none"
+)
+
+
+def test_protected_on_is_kept_on_companions_and_describers() -> None:
+    """Allowed on a describer, file or folder, and on a companion, with the one value macos."""
+    tables = _data.parse_filenames(
+        "f.toml",
+        filenames_file(
+            name_table("entry", ".DS_Store", 'protected-on = "macos"\n', describer="true")
+            + name_table("directory", "@eaDir", 'protected-on = "macos"\n', describer="true")
+            + pattern("._*", companion="true", extra='protected-on = "macos"\n')
+        ),
+    )
+    for rule in (tables.names[0], tables.directories[0], tables.patterns[0]):
+        assert rule.protected_on is Platform.MACOS, rule
+    plain = _data.parse_filenames("f.toml", filenames_file(name_table("entry", "a")))
+    assert plain.names[0].protected_on is None
+
+
+@pytest.mark.parametrize(
+    ("text", "filenames", "place"),
+    [
+        (
+            extensions_file(entry(extra='protected-on = "macos"\n')),
+            False,
+            '[[entry]] number 1 ("temp")',
+        ),
+        (
+            filenames_file(name_table("entry", "Thumbs.db", 'protected-on = "macos"\n')),
+            True,
+            '[[entry]] number 1 ("Thumbs.db")',
+        ),
+        (
+            filenames_file(name_table("directory", "__pycache__", 'protected-on = "macos"\n')),
+            True,
+            '[[directory]] number 1 ("__pycache__")',
+        ),
+        (
+            filenames_file(pattern("*.!ut", extra='protected-on = "macos"\n')),
+            True,
+            '[[pattern]] number 1 ("*.!ut")',
+        ),
+        (
+            filenames_file(directory_pattern(".x-*", extra='protected-on = "macos"\n')),
+            True,
+            '[[directory-pattern]] number 1 (".x-*")',
+        ),
+    ],
+    ids=["extension", "file-name", "directory", "pattern", "directory-pattern"],
+)
+def test_protected_on_is_refused_on_every_other_rule(
+    text: str, filenames: bool, place: str
+) -> None:
+    """A rule that is neither a companion nor a describer has no protection to limit."""
+    name = "f.toml" if filenames else "x.toml"
+    assert rejected(text, filenames=filenames) == f"{name}: {place}: {PROTECTED_ON_MISPLACED}"
+
+
+@pytest.mark.parametrize("value", ["linux", "darwin", "MacOS", ""])
+def test_protected_on_names_known_platforms_only(value: str) -> None:
+    """Any other value than "macos" is refused, in the words of the Rust crate."""
+    text = filenames_file(pattern("._*", companion="true", extra=f'protected-on = "{value}"\n'))
+    assert rejected(text, filenames=True) == (
+        f'f.toml: [[pattern]] number 1 ("._*"): protected-on = "{value}" names no platform '
+        'that this schema knows: the only value is "macos"'
+    )
+
+
+def test_protected_on_is_checked_last_and_must_be_text() -> None:
+    """Overridable comes first, as in the Rust crate; a value that is not a string is refused."""
+    unsafe = name_table("entry", "x", 'protected-on = "macos"\nnote = "Why."\n', safe="false")
+    assert rejected(filenames_file(unsafe), filenames=True).endswith(OVERRIDABLE_MISSING)
+    number = pattern("._*", companion="true", extra="protected-on = 1\n")
+    assert rejected(filenames_file(number), filenames=True) == (
+        'f.toml: [[pattern]] number 1 ("._*"): protected-on must be a string, not 1'
+    )
+    check = _data._check_protected_on
+    assert check(companion=False, describer=False, protected_on=None) is None
+    assert check(companion=True, describer=False, protected_on="macos") is None
+    assert check(companion=False, describer=True, protected_on="macos") is None
+    assert check(companion=False, describer=False, protected_on="macos") == PROTECTED_ON_MISPLACED
+
+
+def test_only_the_macos_metadata_is_protected_on_macos_alone() -> None:
+    """Only .DS_Store and ._* name a platform, macOS; the folder describers name none."""
+    every = (
+        *_data.extensions(),
+        *_data.filenames(),
+        *_data.directories(),
+        *_data.patterns(),
+        *_data.directory_patterns(),
+    )
+    named = [f"{rule} {rule.protected_on}" for rule in every if rule.protected_on is not None]
+    assert named == ['file name ".DS_Store" macos', 'pattern "._*" macos']
+    for name in (".AppleDouble", "@eaDir"):
+        rule = _data.find_directory(name)
+        assert rule is not None
+        assert rule.protected_on is None
+    assert Platform.MACOS.value == "macos"
+    assert str(Platform.MACOS) == "macos"
+    assert "Platform" in junk_cleaner.__all__
+
+
+# --- fork-check (schema 5, decision 14) -------------------------------------------------
+
+#: The refusal of fork-check on a rule that is not a companion naming
+#: protected-on, in the words of the Rust crate.
+FORK_CHECK_MISPLACED = (
+    "fork-check belongs to a companion rule that names protected-on: it reads the "
+    "companion where the platform's protection does not apply, so drop the key"
+)
+
+
+def read_companion(extra: str) -> str:
+    """A filenames file of the companion ``._*``, with ``extra`` keys."""
+    return filenames_file(pattern("._*", companion="true", extra=extra))
+
+
+def test_fork_check_is_kept_on_a_companion_that_names_a_platform() -> None:
+    """Allowed on a companion that names protected-on, with the one value appledouble."""
+    tables = _data.parse_filenames(
+        "f.toml", read_companion('protected-on = "macos"\nfork-check = "appledouble"\n')
+    )
+    assert tables.patterns[0].fork_check is ForkCheck.APPLEDOUBLE
+    plain = _data.parse_filenames("f.toml", read_companion('protected-on = "macos"\n'))
+    assert plain.patterns[0].fork_check is None
+
+
+@pytest.mark.parametrize(
+    ("text", "filenames", "place"),
+    [
+        (
+            read_companion('fork-check = "appledouble"\n'),
+            True,
+            '[[pattern]] number 1 ("._*")',
+        ),
+        (
+            filenames_file(
+                name_table(
+                    "entry",
+                    ".DS_Store",
+                    'protected-on = "macos"\nfork-check = "appledouble"\n',
+                    describer="true",
+                )
+            ),
+            True,
+            '[[entry]] number 1 (".DS_Store")',
+        ),
+        (
+            filenames_file(pattern("ab*", extra='fork-check = "appledouble"\n')),
+            True,
+            '[[pattern]] number 1 ("ab*")',
+        ),
+        (
+            filenames_file(name_table("directory", "x", 'fork-check = "appledouble"\n')),
+            True,
+            '[[directory]] number 1 ("x")',
+        ),
+        (
+            filenames_file(directory_pattern(".x-*", extra='fork-check = "appledouble"\n')),
+            True,
+            '[[directory-pattern]] number 1 (".x-*")',
+        ),
+        (
+            extensions_file(entry(extra='fork-check = "appledouble"\n')),
+            False,
+            '[[entry]] number 1 ("temp")',
+        ),
+    ],
+    ids=["companion", "describer", "pattern", "directory", "directory-pattern", "extension"],
+)
+def test_fork_check_is_refused_on_every_other_rule(text: str, filenames: bool, place: str) -> None:
+    """Only a companion that names protected-on has a companion to read where unprotected."""
+    name = "f.toml" if filenames else "x.toml"
+    assert rejected(text, filenames=filenames) == f"{name}: {place}: {FORK_CHECK_MISPLACED}"
+
+
+@pytest.mark.parametrize("value", ["applesingle", "AppleDouble", ""])
+def test_fork_check_names_known_formats_only(value: str) -> None:
+    """Any other value than "appledouble" is refused, in the words of the Rust crate."""
+    text = read_companion(f'protected-on = "macos"\nfork-check = "{value}"\n')
+    assert rejected(text, filenames=True) == (
+        f'f.toml: [[pattern]] number 1 ("._*"): fork-check = "{value}" names no format '
+        'that this schema knows: the only value is "appledouble"'
+    )
+
+
+def test_fork_check_is_checked_last_and_must_be_text() -> None:
+    """protected-on comes first, as in the Rust crate; a value that is not a string is refused."""
+    linux = read_companion('protected-on = "linux"\nfork-check = "x"\n')
+    assert 'protected-on = "linux"' in rejected(linux, filenames=True)
+    number = read_companion('protected-on = "macos"\nfork-check = 1\n')
+    assert rejected(number, filenames=True) == (
+        'f.toml: [[pattern]] number 1 ("._*"): fork-check must be a string, not 1'
+    )
+    check = _data._check_fork_check
+    assert check(companion=False, protected_on=None, fork_check=None) is None
+    assert check(companion=True, protected_on="macos", fork_check="appledouble") is None
+    assert check(companion=True, protected_on=None, fork_check="appledouble") == (
+        FORK_CHECK_MISPLACED
+    )
+    assert check(companion=False, protected_on="macos", fork_check="appledouble") == (
+        FORK_CHECK_MISPLACED
+    )
+
+
+def test_only_the_appledouble_companion_is_read() -> None:
+    """Only ._* carries fork-check, appledouble, as the Rust crate's data test says."""
+    every = (
+        *_data.extensions(),
+        *_data.filenames(),
+        *_data.directories(),
+        *_data.patterns(),
+        *_data.directory_patterns(),
+    )
+    read = [(rule.key, rule.fork_check) for rule in every if rule.fork_check is not None]
+    assert read == [("._*", ForkCheck.APPLEDOUBLE)]
+    assert ForkCheck.APPLEDOUBLE.value == "appledouble"
+    assert str(ForkCheck.APPLEDOUBLE) == "appledouble"
+    assert "ForkCheck" in junk_cleaner.__all__
+
+
+# --- The keys of age (schema 5, decision 9) -------------------------------------------
+
+#: The keys that judge a file by its age, in the order in which they are checked.
+AGE_KEYS = ("junk-after-hours", "overridable-after-hours")
+
+
+def unsafe_tmp(extra: str) -> str:
+    """An extensions file of one unsafe extension that is not overridable, with ``extra`` keys."""
+    return extensions_file(
+        entry("tmp", "temp", "false", f'overridable = false\n{extra}note = "Why."\n')
+    )
+
+
+def test_ages_are_kept_on_unsafe_file_rules_that_are_not_overridable() -> None:
+    """Both keys, or either alone, on an extension, an exact file name and a pattern."""
+    rules = _data.parse_extensions(
+        "x.toml", unsafe_tmp("junk-after-hours = 720\noverridable-after-hours = 48\n")
+    )
+    assert (rules[0].junk_after_hours, rules[0].overridable_after_hours) == (720, 48)
+    for key in AGE_KEYS:
+        assert _data.parse_extensions("x.toml", unsafe_tmp(f"{key} = 1\n"))
+        extra = f'overridable = false\n{key} = 1\nnote = "Why."\n'
+        tables = _data.parse_filenames(
+            "f.toml",
+            filenames_file(
+                name_table("entry", "x", extra, safe="false")
+                + pattern("xy*", extra=extra, safe="false")
+            ),
+        )
+        assert len(tables.names) + len(tables.patterns) == 2
+        named = tables.names[0]
+        hours = named.junk_after_hours or named.overridable_after_hours
+        assert hours == 1
+    plain = _data.parse_extensions("x.toml", unsafe_tmp(""))
+    assert (plain[0].junk_after_hours, plain[0].overridable_after_hours) == (None, None)
+
+
+@pytest.mark.parametrize("key", AGE_KEYS)
+def test_ages_are_refused_where_they_do_not_belong(key: str) -> None:
+    """On a folder rule, a safe rule and an overridable rule, in the words of the Rust crate."""
+    for safe in (True, False):
+        text = filenames_file(directory(".x", safe=safe) + f"{key} = 1\n")
+        assert rejected(text, filenames=True) == (
+            f'f.toml: [[directory]] number 1 (".x"): {key} is never on a folder rule: no folder '
+            "is judged by its age, so drop the key"
+        )
+    text = filenames_file(directory_pattern(".x-*", extra=f"{key} = 1\n"))
+    assert rejected(text, filenames=True).endswith(
+        f"{key} is never on a folder rule: no folder is judged by its age, so drop the key"
+    )
+    assert rejected(extensions_file(entry(extra=f"{key} = 1\n"))) == (
+        f'x.toml: [[entry]] number 1 ("temp"): {key} belongs to unsafe file rules only: a safe '
+        "rule is junk at any age, so drop the key"
+    )
+    overridable = entry("bak", "backup", "false", f'overridable = true\n{key} = 1\nnote = "Why."\n')
+    assert rejected(extensions_file(overridable)) == (
+        f'x.toml: [[entry]] number 1 ("bak"): {key} belongs to rules that are not overridable: '
+        "an overridable rule is junk with the unsafe option at any age, so drop the key"
+    )
+
+
+@pytest.mark.parametrize("key", AGE_KEYS)
+@pytest.mark.parametrize("hours", [0, -1])
+def test_ages_must_be_positive(key: str, hours: int) -> None:
+    """A number of hours that is not positive is refused, in the words of the Rust crate."""
+    assert rejected(unsafe_tmp(f"{key} = {hours}\n")) == (
+        f'x.toml: [[entry]] number 1 ("tmp"): {key} = {hours} must be a positive number of hours'
+    )
+
+
+@pytest.mark.parametrize(("junk", "allowed"), [(48, 48), (48, 720)])
+def test_the_unsafe_option_may_only_shorten_the_wait(junk: int, allowed: int) -> None:
+    """With both keys, overridable-after-hours must be the smaller."""
+    text = unsafe_tmp(f"junk-after-hours = {junk}\noverridable-after-hours = {allowed}\n")
+    assert rejected(text) == (
+        f'x.toml: [[entry]] number 1 ("tmp"): overridable-after-hours = {allowed} must be '
+        f"smaller than junk-after-hours = {junk}: the unsafe option may only shorten the wait"
+    )
+
+
+@pytest.mark.parametrize("value", ["1.5", "true", '"48"'])
+def test_ages_must_be_whole_numbers(value: str) -> None:
+    """A value that is no whole number is refused (the Rust crate's parser refuses it first)."""
+    message = rejected(unsafe_tmp(f"junk-after-hours = {value}\n"))
+    assert "junk-after-hours must be a whole number of hours, not " in message
+
+
+def test_ages_are_checked_after_overridable_and_before_protected_on() -> None:
+    """The order of validate_record in src/schema.rs: overridable, the ages, protected-on."""
+    no_overridable = extensions_file(
+        entry("tmp", "temp", "false", 'junk-after-hours = 1\nnote = "Why."\n')
+    )
+    assert rejected(no_overridable).endswith(OVERRIDABLE_MISSING)
+    both = name_table(
+        "entry",
+        "x",
+        'overridable = true\njunk-after-hours = 1\nprotected-on = "macos"\nnote = "Why."\n',
+        safe="false",
+    )
+    assert "junk-after-hours belongs to rules that are not overridable" in rejected(
+        filenames_file(both), filenames=True
+    )
+    check = _data._check_age
+    assert check(RuleKind.EXTENSION, safe=False, overridable=False, ages=(None, None)) is None
+    assert check(RuleKind.EXTENSION, safe=False, overridable=False, ages=(720, 48)) is None
+    assert check(RuleKind.PATTERN, safe=False, overridable=False, ages=(None, 1)) is None

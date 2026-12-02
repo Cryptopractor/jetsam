@@ -38,6 +38,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::is_junk::FileKind;
 
@@ -46,6 +47,14 @@ use crate::is_junk::FileKind;
 /// it was moved out of its place, or something else was put under its name.
 /// The Python package reports the same words.
 pub(crate) const MOVED: &str = "it was moved or replaced while it was being removed";
+
+/// The message of the error that stops the deletion of a file whose
+/// judgement rested on its age (data schema 5: `.tmp`) when the file has
+/// changed since it was examined: its newest time is another, so it is
+/// young again, and stays. The Python package reports the same words. Only
+/// the Windows backend, which deletes through a handle, can see it.
+#[cfg(any(windows, test))]
+pub(crate) const CHANGED: &str = "it was changed while it was being removed, and is young again";
 
 // --- The reasons of the refusals --------------------------------------------------
 //
@@ -237,12 +246,40 @@ impl Identity {
         inode: None,
     };
 
+    /// No identity to hold a file to: the Windows backend reads a file's
+    /// content with it, checking only that what opened is a plain file,
+    /// since the caller compares the identity that the read returns.
+    #[cfg(windows)]
+    pub(crate) const UNKNOWN_HERE: Self = Self {
+        device: None,
+        inode: None,
+    };
+
     /// Whether `self` and `other` are known to be different objects: their
     /// devices, or their identities on the device, are both known and
     /// differ.
     pub(crate) fn differs(self, other: Self) -> bool {
         differ(self.device, other.device) || differ(self.inode, other.inode)
     }
+}
+
+/// Bytes read from a regular file through a handle or descriptor opened
+/// relative to its folder (see [`Backend::read_at`]), with what that very
+/// handle says of the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Excerpt {
+    /// The bytes read, as many as were asked for unless the file ends
+    /// first.
+    pub(crate) bytes: Vec<u8>,
+    /// The size of the file, in bytes.
+    pub(crate) size: u64,
+    /// The identity of the file read, so that the caller can hold it to the
+    /// file it examined.
+    pub(crate) identity: Identity,
+    /// The newest of its modification, change and creation times, as the
+    /// handle read them, so that the caller can tell a file changed since
+    /// it was examined.
+    pub(crate) newest: Option<SystemTime>,
 }
 
 /// What the algorithm needs to know about a file system object, read
@@ -271,6 +308,11 @@ pub(crate) struct Meta {
     /// immutable or append-only flags of macOS, or the read-only attribute
     /// of a Windows file.
     pub(crate) immutable: bool,
+    /// The newest of its modification, change and creation times, where
+    /// the platform gives them (see [`crate::age`]): the time from which its
+    /// age is reckoned, never its access time. `None` where none is known:
+    /// the file is then young.
+    pub(crate) newest: Option<SystemTime>,
 }
 
 impl Meta {
@@ -360,6 +402,42 @@ pub(crate) trait Backend {
     /// another known identity; what is not known compares with nothing.
     fn unlink_at(&self, dir: &Self::Dir, name: &OsStr, expected: Identity) -> io::Result<()>;
 
+    /// Removes the non-directory `name` within `dir` as
+    /// [`unlink_at`](Self::unlink_at) does, when the walk judged it junk by
+    /// its age (data schema 5: `.tmp`), whose newest time it found to be
+    /// `newest`: the file must not have changed since. A backend that
+    /// deletes through a handle to the object (Windows) reads the file's
+    /// times through that very handle and refuses, with `CHANGED`, a file
+    /// whose newest time is another; every other backend examined the name
+    /// just before (the last instant of the README), which is this default.
+    fn unlink_aged(
+        &self,
+        dir: &Self::Dir,
+        name: &OsStr,
+        expected: Identity,
+        newest: Option<SystemTime>,
+    ) -> io::Result<()> {
+        let _ = newest;
+        self.unlink_at(dir, name, expected)
+    }
+
+    /// Reads up to `len` bytes of the regular file `name` within `dir`
+    /// from `offset`, through a handle or descriptor opened relative to
+    /// `dir` that never follows a link and fails on anything but a regular
+    /// file, and returns them with what that handle says of the file (see
+    /// [`Excerpt`]). Used to read the content of a companion `._NAME` off
+    /// macOS (the owner's decision 14 of 2nd December 2026: it is junk
+    /// there only if it holds no resource fork with content). Changes
+    /// nothing; the time it was last read may change, which no judgement
+    /// looks at.
+    fn read_at(
+        &self,
+        dir: &Self::Dir,
+        name: &OsStr,
+        offset: u64,
+        len: usize,
+    ) -> io::Result<Excerpt>;
+
     /// Removes the empty directory `name` within `dir`, which the walk
     /// opened as `expected` (compared as [`unlink_at`](Self::unlink_at)
     /// compares). The walk has given up its own handle on the directory
@@ -442,6 +520,7 @@ mod tests {
             owner: Some(owner),
             sticky: false,
             immutable: false,
+            newest: None,
         }
     }
 
@@ -547,6 +626,7 @@ mod tests {
             WRITE_PROTECTED,
             SHARE_DENIED,
             MOVED,
+            CHANGED,
         ];
         for (index, reason) in reasons.iter().enumerate() {
             assert!(!reason.is_empty() && !reason.ends_with('.'), "{reason}");

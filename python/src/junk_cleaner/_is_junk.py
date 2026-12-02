@@ -54,6 +54,64 @@ conditional, which the name alone cannot settle:
   junk, because it holds metadata, such as Finder comments, about those
   entries.
 
+The unsafe option (``unsafe=True`` of :func:`is_junk_name`,
+:func:`is_junk_file`, :func:`~junk_cleaner.remove_empty_dir` and
+:func:`~junk_cleaner.check_removable`): a file name whose verdict is unsafe
+counts as junk **only if every unsafe rule that matches it is overridable**
+(:attr:`~junk_cleaner.Rule.overridable`): the judgement fails closed, so a
+name that an overridable extension and an unsafe pattern that is not
+overridable both match stays refused, and is then reported with that
+pattern, the rule that refuses it. An exact file name still decides alone.
+Without the option nothing changes; folders are never affected; companions
+and describers are judged as before, the option deciding only which of the
+names beside them count as junk. The classifications
+(:func:`classify_name`, :func:`classify`, :func:`classify_directory_name`)
+take no option and report the verdict of the rules alone.
+
+The platform rule: a companion or a describer rule may name the one
+platform on which its protection applies (:attr:`~junk_cleaner.Rule.protected_on`):
+``.DS_Store`` and ``._*``, which macOS alone writes and reads, are protected
+when the package runs on macOS, and on every other platform a name they
+match is plain junk, whatever lies beside it (the owner's decision 7 of 2nd
+December 2026). ``.AppleDouble`` and ``@eaDir`` are protected everywhere:
+Netatalk and Synology DSM read them on Linux. The judgement takes the
+platform as an input of its own (a :class:`_Judge`); only the public
+functions supply the platform the package runs on (:func:`_host`), so that
+the judgement of every platform is tested on every platform.
+
+Reading a companion off macOS: a companion rule that names a platform may
+also say how its companion is read elsewhere
+(:attr:`~junk_cleaner.Rule.fork_check`): off macOS a ``._NAME`` beside a
+file that stays, which the platform rule alone would make plain junk, is
+kept unless reading it as an AppleDouble file shows, with certainty, that it
+holds no resource fork with content (the owner's decision 14 of 2nd
+December 2026: Samba's ``vfs_fruit`` keeps the resource forks of a Linux
+server's files in ``._NAME`` files; see :mod:`junk_cleaner._appledouble`).
+The name alone cannot be read, so to the judgement of a name such a file is
+a companion on every platform; an orphaned one is junk everywhere without
+being read.
+
+Files judged by their age: an unsafe rule that is not overridable may name
+the age after which a file it matches is junk
+(:attr:`~junk_cleaner.Rule.junk_after_hours`), and the age after which it
+is junk with the unsafe option
+(:attr:`~junk_cleaner.Rule.overridable_after_hours`): the extension ``tmp``
+alone, 720 hours (30 days) and 48 (2 days), by the owner's decision 9 of
+2nd December 2026. A file's age is the time since the **newest** of its
+modification time, its status-change time (POSIX ``ctime``; on Windows,
+where ``os.stat`` gives no change time, the creation time that
+``st_ctime`` holds up to Python 3.14) and its creation (birth) time where
+the system records it; never its access time, which reading a file (a
+backup, an indexer, a virus scanner) changes. A time in the future makes a
+file young, and so does a file of which no time is known: the judgement
+fails closed. A name that several unsafe rules match is junk only if every
+one of them lets it go, each by its own condition (overridable with the
+option, or old enough). Only the functions that look at a file on disk know
+an age; to the judgement of a name alone such a file is unsafe. The current
+time is an input of the judgement, as the platform is (a :class:`_Judge`);
+only the public functions read the clock. As the Rust crate's ``age``
+module.
+
 A directory name is decided by the folder rules alone, in this order,
 wherever a folder is judged (the target of a removal, every folder above
 it, every folder met inside the tree, and :func:`classify_directory_name`):
@@ -91,10 +149,14 @@ import ntpath
 import os
 import stat
 import sys
+import time
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import AnyStr, Final, TypeAlias
 
+from ._appledouble import BLANK_FORK, HEAD_LIMIT, ForkKind, examine, is_blank
 from ._data import (
+    Platform,
     Rule,
     _find_directory_bytes,
     _find_extension_bytes,
@@ -322,10 +384,270 @@ def _companion_target(rule: Rule, name: bytes) -> bytes | None:
     return None if target in (b"", b".", b"..") else target
 
 
-def _of_rule(rule: Rule) -> NameVerdict:
-    """The verdict that a rule gives on its own."""
+# --- The age of a file --------------------------------------------------------------
+
+#: The nanoseconds of an hour, by which the hours of the data are turned
+#: into the nanoseconds in which times are kept.
+_NANOSECONDS_PER_HOUR: Final = 3_600 * 1_000_000_000
+
+
+def _birth_ns(status: object) -> int | None:
+    """The birth (creation) time of a status, in nanoseconds since the Unix epoch, where it has one.
+
+    ``st_birthtime_ns`` where Python gives it (3.12 and later, on macOS, the
+    BSDs and Windows), else ``st_birthtime`` (a float of seconds, which
+    Python 3.11 gives on macOS and the BSDs) converted, else None (Linux,
+    whose ``stat`` keeps no birth time; there the change time, which is
+    never older, decides).
+    """
+    exact = getattr(status, "st_birthtime_ns", None)
+    if isinstance(exact, int):
+        return exact
+    seconds = getattr(status, "st_birthtime", None)
+    if isinstance(seconds, (int, float)):
+        return round(seconds * 1_000_000_000)
+    return None
+
+
+def _newest(times: Iterable[int | None]) -> int | None:
+    """The newest of ``times`` (nanoseconds since the Unix epoch), those known; None if none is."""
+    known = [stamp for stamp in times if stamp is not None]
+    return max(known) if known else None
+
+
+def _newest_of_status(status: os.stat_result) -> int | None:
+    """The time from which the age of the object of ``status`` is reckoned.
+
+    The newest of its modification time, its status-change time and its
+    birth time where the status has one (see :func:`_birth_ns`), in
+    nanoseconds since the Unix epoch; never its access time. On Windows
+    ``st_ctime`` is the creation time up to Python 3.14, as the Rust
+    crate's standard library gives it there. As the Rust crate's
+    ``age::of_metadata``.
+    """
+    return _newest([status.st_mtime_ns, status.st_ctime_ns, _birth_ns(status)])
+
+
+def _age(newest: int | None, now: int) -> int | None:
+    """The age, in nanoseconds, at ``now`` of a file whose newest time is ``newest``.
+
+    None if no time is known, or if the newest lies in the future (the file
+    is then taken to be young: the judgement fails closed). As the Rust
+    crate's ``age::age``.
+    """
+    if newest is None or newest > now:
+        return None
+    return now - newest
+
+
+def _older_than(age: int | None, hours: int | None) -> bool:
+    """Whether a file of age ``age`` (nanoseconds) is older than ``hours`` hours.
+
+    ``hours`` is a threshold of a rule; None, a rule that gives none, which
+    no file is old enough for. A file of unknown age is never old. Strictly
+    older: at the threshold itself, it is not. As the Rust crate's
+    ``age::older_than``.
+    """
+    return age is not None and hours is not None and age > hours * _NANOSECONDS_PER_HOUR
+
+
+def _host(platform: str = sys.platform) -> Platform | None:
+    """The platform the package runs on, as the data names platforms.
+
+    ``Platform.MACOS`` on macOS (``sys.platform`` is ``"darwin"``), and None
+    everywhere else, for a platform that no rule can name. The only place
+    where the running platform is read: every judgement takes the platform
+    as an input of its own (see :class:`_Judge`), so that the judgement of
+    each platform is tested on every platform. As the Rust crate's
+    ``Platform::current``.
+    """
+    return Platform.MACOS if platform == "darwin" else None
+
+
+def _protected_here(rule: Rule, host: Platform | None) -> bool:
+    """Whether the protection of ``rule`` (as a companion or a describer) applies on ``host``.
+
+    Everywhere for a rule that names no platform, and on the platform it
+    names alone for one that does (``protected-on``; the owner's decision 7
+    of 2nd December 2026). ``host`` is the platform the judgement is made
+    for, None for a platform that no rule can name. As the Rust crate's
+    ``protected_here``.
+    """
+    return rule.protected_on is None or rule.protected_on is host
+
+
+def _fork_checked(rule: Rule, host: Platform | None) -> bool:
+    """Whether a companion of ``rule`` is read before it is kept, judged for ``host``.
+
+    Where the rule's protection does not apply and the rule says how
+    (``fork-check``; the owner's decision 14 of 2nd December 2026), a
+    companion beside a file that stays is kept only if it holds a resource
+    fork with content (see :func:`_fork_is_empty`). As the Rust crate's
+    ``fork_checked``.
+    """
+    return rule.companion and rule.fork_check is not None and not _protected_here(rule, host)
+
+
+def _fork_is_empty(read: Callable[[int, int], tuple[bytes, int]]) -> bool:
+    """Whether a companion ``._NAME``, whose content ``read`` gives, holds no resource fork.
+
+    Read with certainty (the owner's decision 14): ``read(offset, length)``
+    returns up to ``length`` bytes from ``offset``, and the file's size. The
+    head of the file is read first, and, where its resource fork is exactly
+    as long as the placeholder that macOS writes, those bytes too, every one
+    compared (see :mod:`junk_cleaner._appledouble`). False for anything that
+    is not certain; an :class:`OSError` of the reading is raised, and the
+    caller keeps the companion. As the Rust crate's ``fork_is_empty``.
+    """
+    head, size = read(0, HEAD_LIMIT)
+    fork = examine(head, size)
+    if fork.kind is ForkKind.EMPTY:
+        return True
+    if fork.kind is ForkKind.KEPT:
+        return False
+    data, now = read(fork.offset, len(BLANK_FORK))
+    # The same file, of the same size, holding the placeholder.
+    return now == size and is_blank(data)
+
+
+#: The refusal of an object read as a companion that is not a regular file (the
+#: same words as the Rust crate's).
+NOT_REGULAR: Final = "it is not a regular file"
+#: The refusal of a path whose file, once opened, is not the object the path
+#: names: a link, followed where the system cannot be told not to (Windows),
+#: or another file put in its place.
+_NOT_NAMED: Final = "it is not the file that its path names"
+
+#: How a companion is opened to be read by path: never following a link where
+#: the system can be told so (``O_NOFOLLOW``, POSIX), never waiting on a pipe
+#: put in its place (``O_NONBLOCK``, POSIX), and in binary mode (``O_BINARY``,
+#: Windows); Python opens every descriptor non-inheritable (PEP 446).
+_READ_FLAGS: Final[int] = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_BINARY", 0)
+)
+
+
+def _regular(status: os.stat_result, name: str | bytes) -> None:
+    """Refuse an open object whose status ``status`` is not that of a regular file.
+
+    The one test of every reading of a companion (by path, and through each
+    backend), in the words of the Rust crate's.
+    """
+    if not stat.S_ISREG(status.st_mode):
+        raise OSError(None, NOT_REGULAR, os.fsdecode(name))
+
+
+def _read_span(descriptor: int, offset: int, length: int) -> bytes:
+    """Read up to ``length`` bytes of the open file ``descriptor`` from ``offset``.
+
+    Fewer only where the file ends first, and none past its end: each read
+    is repeated until the bytes asked for are read or a read returns
+    nothing, as the Rust crate's positioned reads are.
+    """
+    os.lseek(descriptor, offset, os.SEEK_SET)
+    chunks: list[bytes] = []
+    wanted = length
+    while wanted > 0:
+        chunk = os.read(descriptor, wanted)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        wanted -= len(chunk)
+    return b"".join(chunks)
+
+
+def _read_file(
+    path: bytes, offset: int, length: int, flags: int = _READ_FLAGS
+) -> tuple[bytes, int]:
+    """Read up to ``length`` bytes of the regular file at ``path`` from ``offset``, and its size.
+
+    The reading of a companion by :func:`classify`, which works through
+    paths, as the Rust crate's ``read_file``: never following a link (and on
+    POSIX never waiting on a pipe put in its place). What opens must be a
+    regular file, and the very object that ``path`` names, read again
+    without following it once the file is open: where the system follows a
+    link that it cannot be told not to follow (Windows, where ``os.open``
+    takes no ``FILE_FLAG_OPEN_REPARSE_POINT``), the link and the file it
+    leads to differ, and the reading is refused. ``flags`` are the tests'
+    to change. Raises :class:`OSError` on any failure.
+    """
+    descriptor = os.open(_os_path(path), flags)
+    try:
+        status = os.fstat(descriptor)
+        _regular(status, path)
+        named = os.lstat(_os_path(path))
+        if (named.st_dev, named.st_ino) != (status.st_dev, status.st_ino):
+            raise OSError(None, _NOT_NAMED, os.fsdecode(path))
+        return _read_span(descriptor, offset, length), status.st_size
+    finally:
+        os.close(descriptor)
+
+
+def _fork_read_is_empty(path: bytes) -> bool:
+    """Whether the companion at ``path``, read by path, holds no resource fork (see above).
+
+    Anything not certain, a failure to read included, is False: the
+    companion is kept.
+    """
+    try:
+        return _fork_is_empty(lambda offset, length: _read_file(path, offset, length))
+    except OSError:
+        return False
+
+
+@dataclass(frozen=True, slots=True)
+class _Judge:
+    """How names are judged: the caller's unsafe option, and the platform judged for.
+
+    The platform is an input of its own, so that the judgement of every
+    platform (macOS, where ``.DS_Store`` and ``._NAME`` are protected, and
+    every other, where a ``.DS_Store`` is plain junk and a ``._NAME`` is read
+    before it is kept) is tested on every platform;
+    only the public functions make a judge for the platform the package
+    runs on (:meth:`here`). As the Rust crate's ``Judge``.
+    """
+
+    unsafe: bool
+    """Whether a file whose name only overridable unsafe rules match is junk."""
+    host: Platform | None
+    """The platform the judgement is made for, as the data names platforms.
+
+    None for a platform that no rule can name.
+    """
+    now: int
+    """The current time, in nanoseconds since the Unix epoch, from which ages are reckoned."""
+
+    @classmethod
+    def here(cls, *, unsafe: bool = False) -> _Judge:
+        """The judgement of the public functions: the caller's option, here and now.
+
+        On the running platform, at the time of the clock now: read once, so
+        that one removal judges every file against one time. The only place
+        where the clock is read.
+        """
+        return cls(unsafe=unsafe, host=_host(), now=time.time_ns())
+
+    def age_of(self, newest: int | None) -> int | None:
+        """The age, now, of a file whose newest time is ``newest`` (see :func:`_age`)."""
+        return _age(newest, self.now)
+
+
+def _of_rule(rule: Rule, host: Platform | None) -> NameVerdict:
+    """The verdict that a rule gives on its own, judged for ``host``.
+
+    ``host`` is the platform the judgement is made for: a companion or a
+    describer whose protection applies on another platform alone is plain
+    junk (see :func:`_protected_here`), unless it is a companion that is read
+    there (``fork-check``, the owner's decision 14), which stays a companion
+    by name: only its content, which a name does not have, can make it junk.
+    """
     if not rule.safe:
         return NameVerdict(Verdict.UNSAFE, rule)
+    if not _protected_here(rule, host) and rule.fork_check is None:
+        return NameVerdict(Verdict.JUNK, rule)
     if rule.companion:
         return NameVerdict(Verdict.COMPANION, rule)
     if rule.describer:
@@ -341,13 +663,17 @@ _DIRECTORY_PATTERNS: Final = tuple(
 )
 
 
-def _classify_bytes(name: bytes) -> NameVerdict:
-    """Classify a file name given as the bytes the operating system stores."""
+def _classify_bytes(name: bytes, host: Platform | None) -> NameVerdict:
+    """Classify a file name given as the bytes the operating system stores, for ``host``.
+
+    ``host`` is the platform the judgement is made for (see
+    :func:`_protected_here`).
+    """
     # 1. An exact file name is the most specific rule there is, and the data
     #    guarantees that no unsafe rule contradicts a safe one.
     rule = _find_filename_bytes(name)
     if rule is not None:
-        return _of_rule(rule)
+        return _of_rule(rule, host)
     # 2. Patterns: any unsafe match decides at once (fail closed); the first
     #    safe match is kept until the extension has had its say.
     first_safe: Rule | None = None
@@ -371,11 +697,115 @@ def _classify_bytes(name: bytes) -> NameVerdict:
         return NameVerdict(Verdict.UNSAFE, ext_rule)
     # 4. A safe pattern, then a safe extension.
     decided = first_safe or ext_rule
-    return _UNLISTED if decided is None else _of_rule(decided)
+    return _UNLISTED if decided is None else _of_rule(decided, host)
 
 
-def _classify_directory_bytes(name: bytes) -> NameVerdict:
-    """Classify a directory name given as the bytes the operating system stores.
+def _lets_go(rule: Rule, judge: _Judge, age: int | None) -> bool:
+    """Whether the unsafe ``rule`` lets a file that it matches go, for a file of age ``age``.
+
+    ``age`` is in nanoseconds, None where it is unknown or for a name alone.
+    With the unsafe option, if the rule is overridable or the file is older
+    than the rule's ``overridable-after-hours``; without it too, if the file
+    is older than its ``junk-after-hours`` (see the module docstring). As
+    the Rust crate's ``lets_go``.
+    """
+    return (
+        (judge.unsafe and rule.overridable)
+        or _older_than(age, rule.junk_after_hours)
+        or (judge.unsafe and _older_than(age, rule.overridable_after_hours))
+    )
+
+
+def _refusing_among(
+    exact: Rule | None,
+    patterns: Iterable[Rule],
+    extension_rule: Rule | None,
+    lets_go: Callable[[Rule], bool],
+) -> Rule | None:
+    """Of the rules that match a file name, the unsafe one that refuses it.
+
+    ``exact`` is its exact file-name rule, ``patterns`` the patterns that
+    match it in the order of the data, ``extension_rule`` the rule of its
+    extension; a rule refuses the file unless ``lets_go`` lets it go. An
+    exact file name decides alone: its own rule refuses the name if it is
+    unsafe and does not let it go, and nothing else is looked at. Otherwise
+    every unsafe pattern and the unsafe extension must let the file go, each
+    by its own condition, for it to count as junk (fail closed); the first
+    that does not, the patterns before the extension as the classification
+    takes them, is the one that refuses. None when no rule refuses. A pure
+    function of the rules given, so that every case is tested, those that
+    the shipped data cannot stage included; as the Rust crate's
+    ``refusing_among``.
+    """
+    if exact is not None:
+        return exact if not exact.safe and not lets_go(exact) else None
+    candidates = [*patterns, *([] if extension_rule is None else [extension_rule])]
+    return next((rule for rule in candidates if not rule.safe and not lets_go(rule)), None)
+
+
+def _refusing_rule(name: bytes, judge: _Judge, age: int | None) -> Rule | None:
+    """The unsafe rule that refuses the file name ``name``, of age ``age``, if one does.
+
+    :func:`_refusing_among` over the rules of the data that match the name,
+    each judged by :func:`_lets_go` as ``judge`` judges. Asked only of a
+    name whose verdict is unsafe: at least one unsafe rule matches it, so
+    None means that every one lets the file go.
+    """
+    ext = extension(name)
+    return _refusing_among(
+        _find_filename_bytes(name),
+        (pattern for glob, pattern in _PATTERNS if glob_matches(glob, name)),
+        None if ext is None else _find_extension_bytes(ext),
+        lambda rule: _lets_go(rule, judge, age),
+    )
+
+
+def _classify_aged(name: bytes, judge: _Judge, age: int | None) -> NameVerdict:
+    """Classify a regular file by its name (the stored bytes) and its age, as ``judge`` judges.
+
+    ``age`` is in nanoseconds, None where it is unknown or for a name alone.
+    :func:`_classify_bytes` for the judge's platform, and a name whose
+    verdict is unsafe made junk (with the rule that decided it) when every
+    unsafe rule that matches it lets the file go (overridable with the
+    unsafe option, or old enough: see :func:`_lets_go`), or else reported
+    with the rule that refuses it (see :func:`_refusing_among`). Nothing
+    lets a file go without the option or an age, so the verdict is then the
+    classification's, rule for rule. As the Rust crate's ``classify_aged``.
+    """
+    verdict = _classify_bytes(name, judge.host)
+    if verdict.verdict is not Verdict.UNSAFE:
+        return verdict
+    refusing = _refusing_rule(name, judge, age)
+    if refusing is None:
+        return NameVerdict(Verdict.JUNK, verdict.rule)
+    return NameVerdict(Verdict.UNSAFE, refusing)
+
+
+def _classify_bytes_with(name: bytes, judge: _Judge) -> NameVerdict:
+    """Classify a file name alone, given as bytes, as ``judge`` judges.
+
+    :func:`_classify_aged` without an age, which a name alone cannot have,
+    so that a file judged by its age (``.tmp``) is unsafe here. As the Rust
+    crate's ``classify_bytes_with``.
+    """
+    return _classify_aged(name, judge, None)
+
+
+def _junk_by_age(name: bytes, judge: _Judge, age: int | None) -> bool:
+    """Whether the verdict of the regular file ``name``, of age ``age``, rests on its age.
+
+    Junk as ``judge`` judges it with its age, and not junk without. The
+    removal then deletes it only if it has not changed since it was
+    examined (see ``unlink_aged`` of the backends). As the Rust crate's
+    ``junk_by_age``.
+    """
+    return (
+        _classify_aged(name, judge, age).is_junk and not _classify_bytes_with(name, judge).is_junk
+    )
+
+
+def _classify_directory_bytes(name: bytes, host: Platform | None) -> NameVerdict:
+    """Classify a directory name given as the bytes the operating system stores, for ``host``.
 
     The one judgement of folder names, which every place where a folder is
     judged uses (see the module docstring for the order), as the Rust
@@ -386,7 +816,7 @@ def _classify_directory_bytes(name: bytes) -> NameVerdict:
     #    rule also matches in another case, so it never hides one.
     rule = _find_directory_bytes(name)
     if rule is not None:
-        return _of_rule(rule)
+        return _of_rule(rule, host)
     # 2. An unsafe name in another ASCII case: a case-insensitive volume
     #    opens the unsafe folder itself under this spelling, so it must be
     #    refused as that folder (fail closed). The first in the data of two
@@ -412,22 +842,28 @@ def _unsafe_directory_rule(name: bytes) -> Rule | None:
     unsafe name exactly as a folder met inside the tree is, because all
     three ask the one judgement (the Rust crate's ``unsafe_directory_rule``).
     """
-    verdict = _classify_directory_bytes(name)
+    # Whether a folder is unsafe does not depend on the platform (only the
+    # protection of a safe rule does), so it is asked for none.
+    verdict = _classify_directory_bytes(name, None)
     return verdict.rule if verdict.verdict is Verdict.UNSAFE else None
 
 
-def _disposable_by_name(name: bytes, kind: FileKind) -> bool:
+def _disposable_by_name(name: bytes, kind: FileKind, age: int | None, judge: _Judge) -> bool:
     """Whether an entry may be left to a removal as far as its neighbours are concerned.
 
-    Judged by its stored name and kind alone: a regular file whose name is
-    junk or a describer, or a directory whose name is a junk directory or a
-    describer. Used to settle companions and describers, which depend on
-    what lies beside them.
+    Judged by its stored name, its kind and its age ``age`` (nanoseconds,
+    None where it is unknown), as ``judge`` judges: a regular file whose
+    name is junk (an overridable one with the unsafe option; an old
+    ``.tmp``; a ``.DS_Store`` off macOS) or a describer, or a directory whose
+    name is a junk directory or a describer (folders are never overridable,
+    and never judged by age). Used to settle companions and describers,
+    which depend on what lies beside them. As the Rust crate's
+    ``disposable_by_name``.
     """
     if kind is FileKind.REGULAR_FILE:
-        verdict = _classify_bytes(name).verdict
+        verdict = _classify_aged(name, judge, age).verdict
     elif kind is FileKind.DIRECTORY:
-        verdict = _classify_directory_bytes(name).verdict
+        verdict = _classify_directory_bytes(name, judge.host).verdict
     else:
         return False
     return verdict in (Verdict.JUNK, Verdict.DESCRIBER)
@@ -436,20 +872,34 @@ def _disposable_by_name(name: bytes, kind: FileKind) -> bool:
 def classify_name(name: str | bytes) -> NameVerdict:
     """Classify a file name (the last component of a path) by the rules alone.
 
+    The name is judged for the platform the package runs on: off macOS a
+    ``.DS_Store`` is plain junk (see the platform rule in the documentation
+    of this module, and :attr:`~junk_cleaner.Rule.protected_on`), and a
+    ``._NAME`` is a companion everywhere: off macOS only its content, which
+    a name does not have, can make it junk beside a file that stays
+    (:attr:`~junk_cleaner.Rule.fork_check`).
+
     >>> classify_name("report.TEMP").is_junk
     True
     >>> classify_name("report.tmp").verdict
     <Verdict.UNSAFE: 'unsafe'>
     >>> classify_name("Cargo.lock").verdict
     <Verdict.UNSAFE: 'unsafe'>
-    >>> classify_name("._photo.jpg").verdict
-    <Verdict.COMPANION: 'companion'>
-    >>> classify_name(".DS_Store").verdict
-    <Verdict.DESCRIBER: 'describer'>
     >>> classify_name("main.rs").verdict
     <Verdict.UNLISTED: 'unlisted'>
+
+    A ``.DS_Store`` is protected on macOS alone, where only the Finder reads
+    it; a ``._NAME`` is a companion by its name everywhere:
+
+    >>> on_macos = sys.platform == "darwin"
+    >>> classify_name("._photo.jpg").verdict
+    <Verdict.COMPANION: 'companion'>
+    >>> (classify_name(".DS_Store").verdict is Verdict.DESCRIBER) == on_macos
+    True
+    >>> classify_name(".DS_Store").is_junk != on_macos
+    True
     """
-    return _classify_bytes(os.fsencode(name))
+    return _classify_bytes(os.fsencode(name), _host())
 
 
 def classify_directory_name(name: str | bytes) -> NameVerdict:
@@ -479,15 +929,26 @@ def classify_directory_name(name: str | bytes) -> NameVerdict:
     >>> classify_directory_name(".Trash-1001").rule.key
     '.Trash-*'
     """
-    return _classify_directory_bytes(os.fsencode(name))
+    return _classify_directory_bytes(os.fsencode(name), _host())
 
 
-def is_junk_name(name: str | bytes) -> bool:
+def is_junk_name(name: str | bytes, *, unsafe: bool = False) -> bool:
     """Whether a file with this name would be junk, by the rules alone.
 
-    A companion or a describer is not junk by name alone.
+    A companion or a describer is not junk by name alone. With ``unsafe``, a
+    name that only overridable unsafe rules match is junk too (see
+    :attr:`~junk_cleaner.Rule.overridable`); a name that any unsafe rule
+    that is not overridable also matches is not, and an exact file name
+    decides alone.
+
+    >>> is_junk_name("report.TEMP")
+    True
+    >>> is_junk_name("report.bak"), is_junk_name("report.bak", unsafe=True)
+    (False, True)
+    >>> is_junk_name(".#report.bak", unsafe=True)  # An Emacs lock: never overridable.
+    False
     """
-    return classify_name(name).is_junk
+    return _classify_bytes_with(os.fsencode(name), _Judge.here(unsafe=unsafe)).is_junk
 
 
 # --- Files on disk ------------------------------------------------------------------
@@ -503,8 +964,23 @@ def _folder_of(path: bytes) -> bytes:
     return os.path.dirname(path) or b"."
 
 
-def _listing(folder: bytes) -> list[tuple[bytes, FileKind]] | None:
-    """The entries of ``folder`` with their kinds, read without following links.
+@dataclass(frozen=True, slots=True)
+class _Neighbour:
+    """An entry of a folder, as the judgement of a companion or a describer beside it sees it.
+
+    As the Rust crate's ``Neighbour``.
+    """
+
+    name: bytes
+    """The name the folder stores for it."""
+    kind: FileKind
+    """Its kind, read without following links."""
+    newest: int | None
+    """The newest of its modification, change and creation times (nanoseconds), where known."""
+
+
+def _listing(folder: bytes) -> list[_Neighbour] | None:
+    """The entries of ``folder`` with their kinds and times, read without following links.
 
     The names are the stored names (bytes). None if the folder, or any
     entry still in it, cannot be read: callers then keep whatever they were
@@ -514,7 +990,7 @@ def _listing(folder: bytes) -> list[tuple[bytes, FileKind]] | None:
         names = os.listdir(_os_path(folder))
     except OSError:
         return None
-    entries: list[tuple[bytes, FileKind]] = []
+    entries: list[_Neighbour] = []
     for name in names:
         try:
             status = os.lstat(_os_path(os.path.join(folder, name)))
@@ -522,7 +998,7 @@ def _listing(folder: bytes) -> list[tuple[bytes, FileKind]] | None:
             continue  # Gone since the folder was read: it no longer counts.
         except OSError:
             return None
-        entries.append((name, _kind_of(status)))
+        entries.append(_Neighbour(name, _kind_of(status), _newest_of_status(status)))
     return entries
 
 
@@ -534,17 +1010,65 @@ def _stored_exactly(folder: bytes, name: bytes) -> bool:
     on the name the volume stores, never on the spelling that found it.
     """
     entries = _listing(folder)
-    return entries is not None and any(stored == name for stored, _kind in entries)
+    return entries is not None and any(entry.name == name for entry in entries)
 
 
-def _resolve_companion(path: bytes, rule: Rule) -> NameVerdict:
-    """Settle a companion by looking beside it for the file it accompanies.
+def _describer_released(
+    own: bytes, entries: list[_Neighbour], judge: _Judge, *, folders_stay: bool
+) -> bool:
+    """Whether the describer named ``own`` may go, judged whole against ``entries``.
+
+    ``entries`` is every entry of its folder (itself among them); the rule
+    is that of 0.3.1, and the owner's decision 6 of 2nd December 2026: a
+    describer goes only once nothing it may describe is left beside it.
+    Every other entry must be another describer, a junk regular file (an
+    overridable one with the unsafe option, an old enough one where an age
+    decides), a companion that accompanies this describer, nothing, or
+    something itself disposable, or, unless ``folders_stay``, a junk or
+    describer folder. With ``folders_stay`` (a cleaning, which removes no
+    folder), any other folder keeps the describer, whatever its name: it
+    stays, and may be described. A link, a special file or anything else
+    that is not junk keeps it. As the Rust crate's ``describer_released``.
+    """
+    neighbours = {entry.name: entry for entry in entries}
+
+    def disposable(entry: _Neighbour) -> bool:
+        """Whether one neighbour may go, as far as the describer is concerned."""
+        if folders_stay and entry.kind is FileKind.DIRECTORY:
+            return False
+        return _disposable_by_name(entry.name, entry.kind, judge.age_of(entry.newest), judge)
+
+    for entry in entries:
+        if entry.name == own:
+            continue
+        verdict = _classify_bytes(entry.name, judge.host)
+        if entry.kind is FileKind.REGULAR_FILE and verdict.verdict is Verdict.COMPANION:
+            # A companion counts if what it accompanies is this describer, is
+            # gone, or is itself disposable.
+            rule = verdict.rule
+            target = None if rule is None else _companion_target(rule, entry.name)
+            accompanied = None if target is None else neighbours.get(target)
+            released = target is not None and (
+                target == own or accompanied is None or disposable(accompanied)
+            )
+        else:
+            released = disposable(entry)
+        if not released:
+            return False
+    return True
+
+
+def _resolve_companion(path: bytes, rule: Rule, judge: _Judge) -> NameVerdict:
+    """Settle a companion by looking beside it for the file it accompanies, as ``judge`` judges.
 
     The companion is junk if that file is gone, or is a junk regular file
-    (its own companion or describer settled in turn), a junk directory or a
-    describer directory, stored under exactly the name the companion
-    implies. Anything else that is there keeps the companion, which would
-    otherwise lose that thing's metadata.
+    (its own companion or describer settled in turn; an overridable one with
+    the unsafe option), a junk directory or a describer directory, stored
+    under exactly the name the companion implies. Anything else that is
+    there keeps the companion, which would otherwise lose that thing's
+    metadata, unless the judgement reads the companion (off macOS, the
+    owner's decision 14) and finds, with certainty, no resource fork with
+    content in it. As the Rust crate's ``resolve_companion_with``.
     """
     kept = NameVerdict(Verdict.COMPANION, rule)
     head, name = os.path.split(path)
@@ -561,50 +1085,44 @@ def _resolve_companion(path: bytes, rule: Rule) -> NameVerdict:
         return kept  # Present but unreadable: nothing can be known; keep it.
     kind = _kind_of(status)
     if kind is FileKind.REGULAR_FILE:
-        disposable = is_junk_file(own)
+        # Judged as a file on disk, its own age included.
+        disposable = _is_junk(own, judge)
     else:
         # The metadata of a junk or describer folder is no more worth keeping
         # than the folder; anything else (a link, a pipe) keeps it.
-        disposable = _disposable_by_name(target, kind)
+        disposable = _disposable_by_name(target, kind, None, judge)
     # The file found must be stored under exactly the name the companion
     # implies: on a case-insensitive volume "._desktop.ini" finds
     # "Desktop.ini", which the rules do not call junk.
     if disposable and _stored_exactly(_folder_of(path), target):
         return NameVerdict(Verdict.JUNK, rule)
+    # Off macOS a ._NAME beside a file that stays goes only if it holds no
+    # resource fork with content (decision 14); anything not certain, a
+    # failure to read included, keeps it.
+    if _fork_checked(rule, judge.host) and _fork_read_is_empty(path):
+        return NameVerdict(Verdict.JUNK, rule)
     return kept
 
 
-def _resolve_describer(path: bytes, rule: Rule) -> NameVerdict:
-    """Settle a describer by listing its folder.
+def _resolve_describer(path: bytes, rule: Rule, judge: _Judge) -> NameVerdict:
+    """Settle a describer by listing its folder, as ``judge`` judges.
 
     The describer is junk if every other entry is another describer, a junk
-    regular file, a junk directory, or a companion that accompanies this
-    describer, nothing, or something itself disposable. Anything else keeps
-    the describer, whose metadata (Finder comments, resource forks,
-    extended attributes) may exist nowhere else.
+    regular file (an overridable one with the unsafe option), a junk
+    directory, or a companion that accompanies this describer, nothing, or
+    something itself disposable. Anything else keeps the describer, whose
+    metadata (Finder comments, resource forks, extended attributes) may
+    exist nowhere else.
     """
     kept = NameVerdict(Verdict.DESCRIBER, rule)
     entries = _listing(_folder_of(path))
     if entries is None:
         return kept
-    own = os.path.basename(path)
-    kinds = dict(entries)
-    for name, kind in entries:
-        if name == own:
-            continue
-        verdict = _classify_bytes(name)
-        if kind is FileKind.REGULAR_FILE and verdict.verdict is Verdict.COMPANION:
-            # A companion counts if what it accompanies is this describer, is
-            # gone, or is itself disposable.
-            target = None if verdict.rule is None else _companion_target(verdict.rule, name)
-            disposable = target is not None and (
-                target == own or target not in kinds or _disposable_by_name(target, kinds[target])
-            )
-        else:
-            disposable = _disposable_by_name(name, kind)
-        if not disposable:
-            return kept
-    return NameVerdict(Verdict.JUNK, rule)
+    # Junk and describer folders count as disposable here, as a removal,
+    # which takes them with the folder, counts them.
+    if _describer_released(os.path.basename(path), entries, judge, folders_stay=False):
+        return NameVerdict(Verdict.JUNK, rule)
+    return kept
 
 
 def _judged_name(path: bytes, platform: str = sys.platform) -> bytes | None:
@@ -632,13 +1150,36 @@ def classify(path: PathArg) -> NameVerdict:
     """Classify the file at ``path``, without following symbolic links.
 
     A companion is settled by looking beside it for the file it
-    accompanies, and a describer by listing its folder.
+    accompanies, and a describer by listing its folder. The classification
+    takes no option: it reports the verdict of the rules alone, and the rule
+    that decided it, which says whether it is overridable;
+    :func:`is_junk_file` applies the unsafe option. It judges for the
+    platform the package runs on: off macOS a ``.DS_Store`` is junk whatever
+    lies beside it, and a ``._NAME`` beside a file that stays is junk only if
+    reading it shows, with certainty, that it holds no resource fork with
+    content (an orphaned one is junk everywhere, without being read).
 
     Raises:
         PathNotFoundError: Nothing exists at ``path``.
         NotAFileError: ``path`` names something other than a regular file.
         JunkCleanerIOError: The file system cannot be asked, for example for
             lack of permission.
+    """
+    return _classify(path, _Judge.here())
+
+
+def _classify(path: PathArg, judge: _Judge) -> NameVerdict:
+    """Classify the file at ``path`` as :func:`classify` does, as ``judge`` judges.
+
+    A name that the unsafe option makes junk is junk (see
+    :func:`_classify_bytes_with`), a ``.DS_Store`` off macOS is junk, a
+    ``._NAME`` off macOS is read before it is kept, and companions and
+    describers are settled by the same judge,
+    so that an overridable file beside a describer counts as junk there too.
+    What :func:`is_junk_file` answers; as the Rust crate's ``classify_with``.
+
+    Raises:
+        As :func:`classify`.
     """
     raw = os.fsencode(os.fspath(path))
     try:
@@ -656,17 +1197,26 @@ def classify(path: PathArg) -> NameVerdict:
     name = _judged_name(raw)
     if name is None:
         return _UNLISTED
-    # Settling looks beside the file under the name it is judged by.
+    # Settling looks beside the file under the name it is judged by; the
+    # file itself is judged with its age, from the status just read.
     judged = os.path.join(os.path.dirname(raw), name)
-    verdict = _classify_bytes(name)
+    verdict = _classify_aged(name, judge, judge.age_of(_newest_of_status(status)))
     if verdict.verdict is Verdict.COMPANION and verdict.rule is not None:
-        return _resolve_companion(judged, verdict.rule)
+        return _resolve_companion(judged, verdict.rule, judge)
     if verdict.verdict is Verdict.DESCRIBER and verdict.rule is not None:
-        return _resolve_describer(judged, verdict.rule)
+        return _resolve_describer(judged, verdict.rule, judge)
     return verdict
 
 
-def is_junk_file(path: PathArg) -> bool:
+def _is_junk(path: PathArg, judge: _Judge) -> bool:
+    """Whether the file at ``path`` is junk as ``judge`` judges; any failure answers False."""
+    try:
+        return _classify(path, judge).is_junk
+    except (PathNotFoundError, NotAFileError, JunkCleanerIOError):
+        return False
+
+
+def is_junk_file(path: PathArg, *, unsafe: bool = False) -> bool:
     """Return True if the file at ``path`` is a junk file that can be safely deleted.
 
     A file is junk if it is a regular file (not a symbolic link, directory or
@@ -677,10 +1227,16 @@ def is_junk_file(path: PathArg) -> bool:
     or names anything but a regular file is not junk; :func:`classify` tells
     these cases apart.
 
+    With ``unsafe``, a file whose name only overridable unsafe rules match
+    is junk too (see :func:`is_junk_name`), and counts as junk beside a
+    companion or a describer. The file is judged for the platform the
+    package runs on: off macOS a ``.DS_Store`` is junk whatever lies beside
+    it, and a ``._NAME`` beside a file that stays is junk only if reading it
+    shows, with certainty, that it holds no resource fork with content (the
+    owner's decision 14 of 2nd December 2026: Samba keeps the resource forks
+    of a Linux server's files in such files).
+
     The name is judged as given; on a case-insensitive volume, give it as
     the volume stores it (from a directory listing, for example).
     """
-    try:
-        return classify(path).is_junk
-    except (PathNotFoundError, NotAFileError, JunkCleanerIOError):
-        return False
+    return _is_junk(path, _Judge.here(unsafe=unsafe))

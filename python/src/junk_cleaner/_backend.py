@@ -56,6 +56,12 @@ from ._is_junk import FileKind
 #: never was) the thing that was judged, so the removal stops. The same
 #: words as the Rust crate's.
 MOVED: Final = "it was moved or replaced while it was being removed"
+#: The message of a file whose judgement rested on its age (data schema 5:
+#: ``.tmp``) that has changed since the removal examined it: its newest time
+#: is another, so it is young again, and stays. Only a backend that deletes
+#: through a handle to the object (Windows) can see it. The same words as
+#: the Rust crate's ``CHANGED``.
+CHANGED: Final = "it was changed while it was being removed, and is young again"
 
 # --- The reasons of the refusals ----------------------------------------------------
 #
@@ -205,6 +211,34 @@ class Meta:
     immutable: bool
     """Whether it is marked so that it cannot be removed: the macOS immutable or
     append-only flags, or the read-only attribute of a Windows file or folder."""
+    newest: int | None = None
+    """The newest of its modification, change and creation times, in nanoseconds since
+    the Unix epoch, where the platform gives them: the time from which its age is
+    reckoned, never its access time. None where none is known: the file is then young
+    (see the age of files in :mod:`junk_cleaner._is_junk`)."""
+
+
+@dataclass(frozen=True, slots=True)
+class Excerpt:
+    """Bytes read from a regular file through a handle or descriptor relative to its folder.
+
+    With what that very handle or descriptor says of the file (see
+    :meth:`Backend.read_at`). As the Rust crate's ``Excerpt``.
+    """
+
+    data: bytes
+    """The bytes read, as many as were asked for unless the file ends first."""
+    size: int
+    """The size of the file, in bytes."""
+    device: int | None
+    """The device (volume) that holds the file read, where the backend says, so that
+    the caller can hold it to the file it examined."""
+    inode: int | None
+    """The identity of the file read on that device, where the backend says."""
+    newest: int | None
+    """The newest of its modification, change and creation times (nanoseconds since the
+    Unix epoch), as the handle read them, so that the caller can tell a file changed
+    since it was examined."""
 
 
 #: The type of an open directory, which each backend chooses: a descriptor, a
@@ -292,6 +326,34 @@ class Backend(Protocol[D]):
         ``expected`` is the status the algorithm judged: a backend that can
         compare it with what it is about to delete, through the very handle
         that deletes it, refuses another object (the Windows backend).
+        """
+
+    def unlink_aged(
+        self, directory: D, name: str, expected: Meta | None, newest: int | None
+    ) -> None:
+        """Remove the non-directory ``name`` within ``directory``, judged junk by its age.
+
+        As :meth:`unlink_at`, when the walk judged the file junk by its age
+        (data schema 5: ``.tmp``), whose newest time it found to be
+        ``newest``: the file must not have changed since. A backend that
+        deletes through a handle to the object (Windows) reads the file's
+        times through that very handle and refuses, with :data:`CHANGED`, a
+        file whose newest time is another; every other backend examined the
+        name just before, and deletes as :meth:`unlink_at` does. As the Rust
+        crate's ``unlink_aged``.
+        """
+
+    def read_at(self, directory: D, name: str, offset: int, length: int) -> Excerpt:
+        """Read up to ``length`` bytes of the file ``name`` in ``directory``, from ``offset``.
+
+        Through a handle or descriptor opened relative to ``directory`` that
+        never follows a link and fails on anything but a regular file, and
+        returns them with what that handle says of the file (see
+        :class:`Excerpt`). Used to read the content of a companion ``._NAME``
+        off macOS (the owner's decision 14 of 2nd December 2026: it is junk
+        there only if it holds no resource fork with content). Changes
+        nothing; the time it was last read may change, which no judgement
+        looks at. As the Rust crate's ``read_at``.
         """
 
     def rmdir_at(self, directory: D, name: str, expected: Meta | None = None) -> None:

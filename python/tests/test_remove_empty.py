@@ -38,6 +38,7 @@ import socket
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager, suppress
@@ -58,7 +59,9 @@ from junk_cleaner import (
     NotADirectoryError,
     NotAFileError,
     PathNotFoundError,
+    Platform,
     RemoveOutcome,
+    RuleKind,
     _is_junk,
     _remove_empty,
     check_removable,
@@ -66,7 +69,15 @@ from junk_cleaner import (
     find_directory,
     remove_empty_dir,
 )
-from junk_cleaner._backend import BEING_DELETED, IN_USE, BeingDeletedError, HeldOpenError, Meta
+from junk_cleaner._appledouble import BLANK_FORK
+from junk_cleaner._backend import (
+    BEING_DELETED,
+    IN_USE,
+    BeingDeletedError,
+    Excerpt,
+    HeldOpenError,
+    Meta,
+)
 from junk_cleaner._remove_empty import (
     MAX_RELISTS,
     FdBackend,
@@ -83,14 +94,39 @@ from junk_cleaner._remove_empty import (
     _Place,
     _removal_blocker,
     _resolve,
-    _run,
     _split,
     _verify_identity,
     _Walk,
     _without_verbatim,
 )
+from test_is_junk import appledouble_file
 
 POSIX = os.name == "posix"
+
+
+def _run(
+    backend: Any,
+    path: Any,
+    recursive: bool,
+    remove: bool,
+    *,
+    unsafe: bool = False,
+    host: Platform | None = Platform.MACOS,
+    now: int | None = None,
+) -> RemoveOutcome:
+    """Remove (or check) the tree at ``path`` through ``backend``, judged as on macOS by default.
+
+    The package's own ``_run``, with the platform given rather than read:
+    the scenarios of 0.3.x were written for the judgement of macOS, where
+    ``.DS_Store`` and ``._NAME`` keep their protection (a describer waits
+    for a fresh look at its folder, a companion for one at its file), and
+    they test it on every platform, as the Rust crate's helper ``run`` does
+    with ``mac(...)``. A test of another platform's judgement gives
+    ``host=None``. ``now`` sets the clock against which ages are reckoned
+    (the clock's own by default).
+    """
+    return _remove_empty._run(backend, path, recursive, remove, unsafe=unsafe, host=host, now=now)
+
 
 #: The words of the refusal of a folder that left its place, or was
 #: replaced, during a removal (the same as the Rust crate's).
@@ -335,6 +371,18 @@ class Faulty:
         """Remove a file, once the hook has run."""
         self._before("unlink", name)
         self.inner.unlink_at(directory, name, expected)
+
+    def unlink_aged(
+        self, directory: Any, name: str, expected: Meta | None, newest: int | None
+    ) -> None:
+        """Remove a file judged junk by its age, once the hook (of an unlink) has run."""
+        self._before("unlink", name)
+        self.inner.unlink_aged(directory, name, expected, newest)
+
+    def read_at(self, directory: Any, name: str, offset: int, length: int) -> Excerpt:
+        """Read part of a file, once the hook has run."""
+        self._before("read", name)
+        return self.inner.read_at(directory, name, offset, length)  # type: ignore[no-any-return]
 
     def rmdir_at(self, directory: Any, name: str, expected: Meta | None = None) -> None:
         """Remove an empty directory, once the hook has run."""
@@ -2820,8 +2868,13 @@ def test_meta_on_each_platform() -> None:
         st_uid = 501
         st_flags = stat.UF_IMMUTABLE
         st_file_attributes = stat.FILE_ATTRIBUTE_READONLY
+        st_mtime_ns = 10
+        st_ctime_ns = 20
 
     assert _meta_of(Flagged(), "darwin").immutable  # type: ignore[arg-type]
+    # The newest of the times (st_ctime is the creation time on Windows).
+    assert _meta_of(Flagged(), "darwin").newest == 20  # type: ignore[arg-type]
+    assert darwin.newest is None
     windows = _meta_of(Flagged(), "win32")  # type: ignore[arg-type]
     assert (windows.device, windows.inode, windows.owner, windows.sticky, windows.immutable) == (
         None,
@@ -2892,7 +2945,7 @@ def test_exceptions_carry_their_details(tmp_path: Path) -> None:
         assert str(ContainsNonJunkError("p", reason)).endswith(text)
     symlink = ContainsNonJunkError("p", NonJunkReason.NOT_REGULAR, kind=FileKind.SYMLINK)
     assert str(symlink).endswith("it is a symbolic link, and only regular files are junk")
-    rule = _is_junk._classify_bytes(b"x.temp").rule
+    rule = _is_junk._classify_bytes(b"x.temp", None).rule
     assert rule is not None
     noteless = dataclasses.replace(rule, safe=False, note=None)
     unsafe = ContainsNonJunkError("p", NonJunkReason.UNSAFE, rule=noteless)
@@ -3085,3 +3138,340 @@ def test_links_and_junk_directories(backend: Any, tmp_path: Path) -> None:
     with pytest.raises(ContainsNonJunkError) as link:
         _run(backend, named, True, remove=True)
     assert link.value.kind is FileKind.SYMLINK
+
+
+# --- The unsafe option ---------------------------------------------------------------
+
+
+def test_the_unsafe_option_removes_overridable_files_only(backend: Any, tmp_path: Path) -> None:
+    """Overridable files go with the option alone; anything else unsafe still refuses.
+
+    As the Rust crate's scenario ``unsafe_option``, against every backend: a
+    tree whose unsafe files are all overridable is refused without the
+    option and removed with it, in both phases; a name that a rule that is
+    not overridable also matches refuses the tree with it, naming that rule;
+    an unsafe folder refuses it whatever the option says, recursive or not.
+    """
+    spec = ["report.bak", "notes.txt~", "deep/", "deep/old.bak", ".DS_Store"]
+    root = tree(tmp_path / "a", spec)
+    with pytest.raises(ContainsNonJunkError) as refused:
+        _run(backend, root, True, remove=True)
+    assert refused.value.path == str(root / "deep" / "old.bak")
+    assert refused.value.rule is not None
+    assert refused.value.rule.key == "bak"
+    assert (root / "report.bak").exists()
+    assert counts(_run(backend, root, True, remove=False, unsafe=True)) == (2, 4)
+    assert (root / "report.bak").exists(), "a check removes nothing"
+    assert counts(_run(backend, root, True, remove=True, unsafe=True)) == (2, 4)
+    assert not root.exists()
+    # Fail closed: an Emacs lock is not overridable, whatever else matches.
+    root = tree(tmp_path / "b", ["report.bak", ".#report.bak"])
+    with pytest.raises(ContainsNonJunkError) as locked:
+        _run(backend, root, False, remove=True, unsafe=True)
+    assert locked.value.path == str(root / ".#report.bak")
+    assert locked.value.reason is NonJunkReason.UNSAFE
+    assert locked.value.rule is not None
+    assert locked.value.rule.key == ".#*"
+    assert (root / "report.bak").exists()
+    # Folders never: an unsafe folder refuses the tree with the option, in
+    # any spelling, recursive or not.
+    for index, (recursive, folder) in enumerate(
+        [(False, ".Trashes/"), (True, ".Trashes/"), (False, ".trash/"), (True, ".trash/")]
+    ):
+        root = tree(tmp_path / f"c{index}", ["report.bak", folder])
+        with pytest.raises(ContainsNonJunkError) as folders:
+            _run(backend, root, recursive, remove=True, unsafe=True)
+        assert folders.value.reason is NonJunkReason.UNSAFE
+        assert folders.value.rule is not None
+        assert folders.value.rule.kind is RuleKind.DIRECTORY
+        assert (root / "report.bak").exists()
+    # Without recursion an ordinary subfolder still refuses the tree.
+    root = tree(tmp_path / "d", ["report.bak", "sub/"])
+    with pytest.raises(ContainsNonJunkError) as flat:
+        _run(backend, root, False, remove=True, unsafe=True)
+    assert flat.value.reason is NonJunkReason.SUBDIRECTORY
+
+
+def test_the_public_functions_take_the_unsafe_option(tmp_path: Path) -> None:
+    """The public functions take unsafe by keyword alone, and recursive as before."""
+    root = tree(tmp_path, ["report.bak", "sub/", "sub/x.bak"])
+    with pytest.raises(ContainsNonJunkError):
+        check_removable(root, True)
+    assert counts(check_removable(root, True, unsafe=True)) == (2, 2)
+    assert counts(check_removable(root, recursive=True, unsafe=True)) == (2, 2)
+    with pytest.raises(TypeError):
+        check_removable(root, True, True)  # type: ignore[call-arg]
+    assert counts(remove_empty_dir(root, True, unsafe=True)) == (2, 2)
+    assert not root.exists()
+
+
+# --- The platform rule in a removal (decision 7) -------------------------------------
+
+
+def test_the_platform_rule_holds_in_a_removal(backend: Any, tmp_path: Path) -> None:
+    """.DS_Store and ._NAME are protected on macOS alone, in a removal as everywhere.
+
+    As the Rust crate's scenario ``platforms``, against every backend: a
+    tree of a ``.DS_Store``, companions and junk is removed alike on macOS
+    and elsewhere (off macOS the two are ordinary junk, taken with the
+    ordinary entries); whatever is not junk refuses the tree on both; on
+    macOS the describer waits for a fresh look at its folder, one listing
+    more than elsewhere.
+    """
+    for index, host in enumerate([Platform.MACOS, None]):
+        root = tree(tmp_path / f"a{index}", [".DS_Store", "._a.temp", "a.temp", "._gone"])
+        assert counts(_run(backend, root, False, remove=True, host=host)) == (1, 4)
+        root = tree(tmp_path / f"b{index}", [".DS_Store", "keep.txt"])
+        with pytest.raises(ContainsNonJunkError) as refused:
+            _run(backend, root, False, remove=True, host=host)
+        assert refused.value.reason is NonJunkReason.UNLISTED
+        assert (root / ".DS_Store").exists(), "nothing removed"
+
+    def listings(index: int, host: Platform | None) -> int:
+        """The listings that removing a describer and a junk file takes, judged for ``host``."""
+        root = tree(tmp_path / f"c{index}", [".DS_Store", "a.temp"])
+        seen: list[str] = []
+
+        def hook(op: str, _name: str) -> OSError | None:
+            """Count the listings; inject nothing."""
+            if op == "list":
+                seen.append(op)
+            return None
+
+        _run(Faulty(backend, hook), root, False, remove=True, host=host)
+        return len(seen)
+
+    assert listings(0, Platform.MACOS) == listings(1, None) + 1
+
+
+def test_the_groups_of_a_removal_follow_the_platform() -> None:
+    """Off macOS a .DS_Store is an ordinary entry; a ._NAME and the folder describers are not.
+
+    A ._NAME is a companion by its name everywhere: off macOS it is read
+    before it goes (decision 14), after what it accompanies.
+    """
+    group = _remove_empty._group
+    assert group(".DS_Store", Platform.MACOS) is _remove_empty._Group.DESCRIBER
+    assert group(".DS_Store", None) is _remove_empty._Group.ORDINARY
+    assert group("._x", Platform.MACOS) is _remove_empty._Group.COMPANION
+    assert group("._x", None) is _remove_empty._Group.COMPANION
+    for host in (Platform.MACOS, None):
+        assert group("@eaDir", host) is _remove_empty._Group.DESCRIBER
+        assert group(".AppleDouble", host) is _remove_empty._Group.DESCRIBER
+        assert group("a.temp", host) is _remove_empty._Group.ORDINARY
+
+
+def test_the_public_removal_judges_for_the_running_platform(tmp_path: Path) -> None:
+    """remove_empty_dir judges for the platform it runs on; the counts are the same on both."""
+    root = tree(tmp_path, [".DS_Store", "._a.temp", "a.temp"])
+    assert counts(check_removable(root)) == (1, 3)
+    assert counts(remove_empty_dir(root)) == (1, 3)
+    assert not root.exists()
+
+
+# --- Files judged by their age (decision 9) ------------------------------------------
+
+
+def later(hours: int) -> int:
+    """The clock, ``hours`` hours from now, in nanoseconds: every file made before is that old.
+
+    A file's change time cannot be set back, so the clock of the judgement
+    is set forward instead, as the Rust crate's tests do.
+    """
+    return time.time_ns() + hours * 3_600 * 1_000_000_000
+
+
+@pytest.mark.parametrize(
+    ("unsafe", "hours", "removed"),
+    [(False, 1, False), (False, 721, True), (True, 47, False), (True, 49, True)],
+)
+def test_tmp_files_are_removed_by_their_age(
+    backend: Any, tmp_path: Path, unsafe: bool, hours: int, removed: bool
+) -> None:
+    """A tree of .tmp files is refused while they are young, removed once old enough.
+
+    720 hours without the unsafe option, 48 with it, in both phases; as the
+    Rust crate's scenario ``ages``.
+    """
+    root = tree(tmp_path, ["setup.tmp", "sub/", "sub/~WRD0001.TMP", "a.temp"])
+    now = later(hours)
+    if not removed:
+        with pytest.raises(ContainsNonJunkError) as refused:
+            _run(backend, root, True, remove=False, unsafe=unsafe, now=now)
+        assert refused.value.reason is NonJunkReason.UNSAFE
+        assert refused.value.rule is not None
+        assert refused.value.rule.key == "tmp"
+        assert (root / "setup.tmp").exists()
+        return
+    assert counts(_run(backend, root, True, remove=False, unsafe=unsafe, now=now)) == (2, 3)
+    assert counts(_run(backend, root, True, remove=True, unsafe=unsafe, now=now)) == (2, 3)
+    assert not root.exists()
+
+
+def test_office_owner_files_are_refused_at_any_age(backend: Any, tmp_path: Path) -> None:
+    """~$report.tmp: the owner file ~$*, never overridable and of no age, refuses the tree."""
+    root = tree(tmp_path, ["~$report.tmp"])
+    with pytest.raises(ContainsNonJunkError) as refused:
+        _run(backend, root, False, remove=True, unsafe=True, now=later(10_000))
+    assert refused.value.rule is not None
+    assert refused.value.rule.key == "~$*"
+    assert (root / "~$report.tmp").exists()
+
+
+def test_tmp_files_young_again_stop_the_removal(backend: Any, tmp_path: Path) -> None:
+    """A .tmp whose status, read just before its deletion, is young again stays.
+
+    The status that the walk reads in the removal says that the file was
+    just changed (a time later than the judgement's now), so it is refused,
+    and the removal stops part-way, with the junk before it removed.
+    """
+    root = tree(tmp_path, ["a.temp", "b.tmp"])
+    now = later(721)
+    unlinked: list[str] = []
+
+    def count(op: str, name: str) -> None:
+        """Count the deletions, so that the renewal comes in the removal alone."""
+        if op == "unlink":
+            unlinked.append(name)
+
+    def renew(op: str, name: str, meta: Meta) -> Meta:
+        """Make b.tmp young again once the removal has deleted something."""
+        if op == "stat_at" and name == "b.tmp" and unlinked:
+            return dataclasses.replace(meta, newest=now + 1)
+        return meta
+
+    faulty = Faulty(backend, count, renew)
+    with pytest.raises(IncompleteRemovalError) as stopped:
+        _run(faulty, root, False, remove=True, now=now)
+    assert counts(stopped.value.removed) == (0, 1)
+    cause = stopped.value.__cause__
+    assert isinstance(cause, ContainsNonJunkError)
+    assert cause.rule is not None
+    assert cause.rule.key == "tmp"
+    assert (root / "b.tmp").exists()
+
+
+def test_aged_files_are_deleted_through_unlink_aged(tmp_path: Path) -> None:
+    """The walk deletes a file judged junk by its age through unlink_aged, with its newest time.
+
+    Any other file goes through unlink_at; the descriptor and path backends
+    delete through unlink_at in either case, having examined the name just
+    before.
+    """
+    calls: list[tuple[str, str, int | None]] = []
+
+    class Recording(PathBackend):
+        """The path backend, recording how each file is deleted."""
+
+        def unlink_at(self, directory: Any, name: str, expected: Meta | None = None) -> None:
+            """Record a plain deletion, and make it."""
+            calls.append(("unlink_at", name, None))
+            super().unlink_at(directory, name, expected)
+
+        def unlink_aged(
+            self, directory: Any, name: str, expected: Meta | None, newest: int | None
+        ) -> None:
+            """Record a deletion by age, and make it."""
+            calls.append(("unlink_aged", name, newest))
+            super().unlink_aged(directory, name, expected, newest)
+
+    root = tree(tmp_path, ["a.temp", "b.tmp"])
+    assert counts(_run(Recording(), root, False, remove=True, now=later(721))) == (1, 2)
+    assert [(how, name) for how, name, _newest in calls] == [
+        ("unlink_at", "a.temp"),
+        ("unlink_aged", "b.tmp"),
+        # The path backend deletes a file judged by its age as unlink_at does.
+        ("unlink_at", "b.tmp"),
+    ]
+    assert calls[1][2] is not None
+    if _remove_empty._USE_FD:
+        fd_root = tree(tmp_path / "fd", ["c.tmp"])
+        assert counts(_run(FdBackend(), fd_root, False, remove=True, now=later(721))) == (1, 1)
+
+
+def test_public_removals_judge_ages_by_the_clock(tmp_path: Path) -> None:
+    """The public functions read the clock: a .tmp just made is young, and refuses the tree."""
+    root = tree(tmp_path, ["setup.tmp"])
+    with pytest.raises(ContainsNonJunkError):
+        check_removable(root, unsafe=True)
+    assert (root / "setup.tmp").exists()
+
+
+# --- Reading a companion off macOS (decision 14) --------------------------------------
+
+
+def test_files_are_read_through_their_folders(backend: Any, tmp_path: Path) -> None:
+    """Every backend reads part of a regular file through its folder, and refuses anything else.
+
+    The bytes asked for from an offset, fewer at the end of the file, none
+    past it, with the file's size, identity and newest time as its status
+    gives them; a folder, or a name that is not there, is refused. As the
+    Rust crate's ``files_are_read_through_their_folders``.
+    """
+    root = tree(tmp_path, ["sub/"])
+    (root / "f").write_bytes(b"0123456789")
+    directory = backend.open_dir(str(root))
+    try:
+        status = backend.stat_at(directory, "f")
+        excerpt = backend.read_at(directory, "f", 2, 4)
+        assert (excerpt.data, excerpt.size) == (b"2345", 10)
+        assert (excerpt.device, excerpt.inode, excerpt.newest) == (
+            status.device,
+            status.inode,
+            status.newest,
+        )
+        assert backend.read_at(directory, "f", 8, 100).data == b"89"
+        assert backend.read_at(directory, "f", 50, 4).data == b""
+        for name in ("sub", "missing"):
+            with pytest.raises(OSError):  # noqa: PT011 - each platform's own refusal
+                backend.read_at(directory, name, 0, 4)
+    finally:
+        backend.close(directory)
+
+
+@pytest.mark.parametrize(
+    ("content", "host", "goes"),
+    [
+        (appledouble_file(None), None, True),
+        (appledouble_file(BLANK_FORK), None, True),
+        (appledouble_file(b"a real fork"), None, False),
+        (b"garbage", None, False),
+        (appledouble_file(None), Platform.MACOS, False),
+    ],
+    ids=["no-fork", "placeholder", "real-fork", "garbage", "macos"],
+)
+def test_companions_are_read_again_before_they_go(
+    backend: Any, tmp_path: Path, content: bytes, host: Platform | None, goes: bool
+) -> None:
+    """The removal re-checks a companion just before it is unlinked, reading it off macOS.
+
+    A ._NAME whose file arrived after the check goes, off macOS, if it holds
+    no resource fork with content, and the removal then stops at the file;
+    one that holds a fork, or cannot be read with certainty, stops the
+    removal, as it does on macOS whatever it holds. As the Rust crate's
+    ``rechecks``.
+    """
+    root = tree(tmp_path, [])
+    (root / "._photo.jpg").write_bytes(content)
+    arrived: list[int] = []
+
+    def arrival(op: str, name: str) -> OSError | None:
+        """Let photo.jpg arrive as the removal first looks for it."""
+        if op == "stat_at" and name == "photo.jpg" and not arrived:
+            arrived.append(1)
+            (root / "photo.jpg").write_bytes(b"")
+        return None
+
+    if goes:
+        with pytest.raises(IncompleteRemovalError) as stopped:
+            _run(Faulty(backend, arrival), root, False, remove=True, host=host)
+        assert counts(stopped.value.removed) == (0, 1)
+        cause = stopped.value.__cause__
+        assert isinstance(cause, ContainsNonJunkError)
+        assert cause.reason is NonJunkReason.UNLISTED
+        assert not (root / "._photo.jpg").exists()
+    else:
+        with pytest.raises(ContainsNonJunkError) as kept:
+            _run(Faulty(backend, arrival), root, False, remove=True, host=host)
+        assert kept.value.reason is NonJunkReason.ACCOMPANIES
+        assert (root / "._photo.jpg").exists()

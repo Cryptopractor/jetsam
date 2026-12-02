@@ -4,7 +4,8 @@
 #
 # Conformance tests: the cases of conformance.toml (a byte-identical copy of
 # data/conformance.toml, which the Rust crate jetsam also passes), run
-# against the Python package.
+# against the Python package with the platform, the options and the clock
+# of each case.
 #
 # Authors: Chris Morrison
 #
@@ -26,45 +27,92 @@
 
 """Conformance tests shared with the Rust crate.
 
-Every case of the shared file becomes one test, named after the case, so a
-failure says exactly which specification the package breaks.
+Every case of the shared file becomes one test for each platform it holds
+on, named after the case and the platform, so a failure says exactly which
+specification the package breaks, and where. A case names its platform
+(``platform``, schema 5), its options (``unsafe``) and its clock
+(``age-hours``), which the judgement takes as inputs of its own and the
+public functions read from the machine: so the runner calls the internal
+functions that take them, and every case runs on every platform, a case
+without ``platform`` once as macOS and once as any other platform.
 """
 
 from __future__ import annotations
 
 import hashlib
+import time
 import tomllib
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from junk_cleaner import (
+    CleanOutcome,
     ContainsNonJunkError,
     NameVerdict,
     NonJunkReason,
-    classify,
-    classify_directory_name,
-    classify_name,
-    remove_empty_dir,
+    Platform,
 )
+from junk_cleaner._clean_dir import _clean
+from junk_cleaner._is_junk import _classify, _classify_aged, _classify_directory_bytes, _Judge
+from junk_cleaner._remove_empty import _default_backend, _run
 
 HERE = Path(__file__).resolve().parent
 #: The canonical file, when the tests run from a repository checkout.
 CANONICAL = HERE.parents[1] / "data" / "conformance.toml"
 #: The cases, read once.
 CONFORMANCE: dict[str, Any] = tomllib.loads((HERE / "conformance.toml").read_text("utf-8"))
+#: The platforms of the file's vocabulary, as the judgement takes them.
+HOSTS: dict[str, Platform | None] = {"macos": Platform.MACOS, "other": None}
+#: Nanoseconds in an hour.
+HOUR = 3_600 * 1_000_000_000
 
 
-def build(root: Path, entries: list[str]) -> None:
-    """Create ``entries`` inside ``root``: names ending in "/" are folders."""
+def cases(kind: str) -> list[Any]:
+    """Every case of ``kind`` on each platform it holds on, as pytest parameters.
+
+    A case without ``platform`` holds on both, and is run under each.
+    """
+    return [
+        pytest.param(
+            case, HOSTS[host], id=f"{case.get('description', repr(case.get('name')))} ({host})"
+        )
+        for case in CONFORMANCE[kind]
+        for host in ([case["platform"]] if "platform" in case else ["macos", "other"])
+    ]
+
+
+def judge(case: dict[str, Any], host: Platform | None) -> _Judge:
+    """The judgement of ``case`` on ``host``, its clock set ahead by the age it gives."""
+    return _Judge(
+        unsafe=case.get("unsafe", False),
+        host=host,
+        now=time.time_ns() + case.get("age-hours", 0) * HOUR,
+    )
+
+
+def build(root: Path, entries: list[str], contents: dict[str, str]) -> None:
+    """Create ``entries`` inside ``root``: names ending in "/" are folders.
+
+    The files named in ``contents`` hold its bytes, given in hexadecimal; the
+    others are empty.
+    """
+    assert set(contents) <= set(entries), "contents given for a name that is no entry"
     for entry in entries:
         path = root / entry.rstrip("/")
         if entry.endswith("/"):
             path.mkdir(parents=True, exist_ok=True)
         else:
-            path.write_bytes(b"")
+            path.write_bytes(bytes.fromhex(contents.get(entry, "")))
+
+
+def fresh(tmp_path: Path, case: dict[str, Any]) -> Path:
+    """Build the tree of ``case`` below its target ("t" when absent) in ``tmp_path``."""
+    root = tmp_path.joinpath(*case.get("target", "t").split("/"))
+    root.mkdir(parents=True)
+    build(root, case["entries"], case.get("contents", {}))
+    return root
 
 
 def described(verdict: NameVerdict) -> tuple[str, str | None, str | None]:
@@ -77,6 +125,12 @@ def described(verdict: NameVerdict) -> tuple[str, str | None, str | None]:
     )
 
 
+def relative(root: Path, path: str | Path) -> str:
+    """A path inside ``root`` with "/" between its components ("" for ``root`` itself)."""
+    inside = Path(path).relative_to(root)
+    return "" if inside == Path() else inside.as_posix()
+
+
 @pytest.mark.skipif(not CANONICAL.is_file(), reason="not running from a repository checkout")
 def test_copy_is_identical_to_the_repository() -> None:
     """The copy used here is byte-identical to data/conformance.toml (SHA-512)."""
@@ -86,23 +140,38 @@ def test_copy_is_identical_to_the_repository() -> None:
 
 
 def test_meta() -> None:
-    """The file is a conformance file of schema 4, with enough cases of each kind."""
-    assert CONFORMANCE["meta"] == {"schema": 4, "kind": "conformance"}
+    """The file is a conformance file of schema 5, with enough cases of each kind."""
+    assert CONFORMANCE["meta"] == {"schema": 5, "kind": "conformance"}
     assert len(CONFORMANCE["name"]) >= 50
     assert len(CONFORMANCE["dirname"]) >= 10
     assert len(CONFORMANCE["file"]) >= 10
     assert len(CONFORMANCE["tree"]) >= 24
+    assert len(CONFORMANCE["clean"]) >= 20
 
 
-def check_name(case: dict[str, str], classify_with: Callable[[str], NameVerdict]) -> None:
-    """Assert that a name case classifies as specified."""
-    actual = described(classify_with(case["name"]))
-    assert actual == (case["verdict"], case.get("rule"), case.get("key"))
+def test_the_vocabulary_of_the_judgement_is_shared() -> None:
+    """Every case names only the keys, platforms and words both runners know."""
+    known = {"platform", "unsafe", "age-hours"}
+    shapes = {
+        "name": {"name", "verdict", "rule", "key"},
+        "dirname": {"name", "verdict", "rule", "key"},
+        "file": {"description", "entries", "contents", "file", "verdict"},
+        "tree": {"description", "target", "entries", "contents", "recursive", "expect"}
+        | {"directories", "files", "entry", "reason"},
+        "clean": {"description", "target", "entries", "contents", "recursive", "expect"}
+        | {"removed", "entry", "reason"},
+    }
+    for kind, keys in shapes.items():
+        for case in CONFORMANCE[kind]:
+            assert set(case) <= keys | known, (kind, case)
+            assert case.get("platform", "macos") in HOSTS
+            assert isinstance(case.get("unsafe", False), bool)
+            assert isinstance(case.get("age-hours", 0), int)
 
 
 #: The words of the shared vocabulary of reasons, as the Rust crate's
-#: conformance harness writes them (tests/conformance.rs): every one must be
-#: a reason the package knows, ``named-streams`` (Windows only) included.
+#: conformance harness writes them (src/tests.rs): every one must be a
+#: reason the package knows, ``named-streams`` (Windows only) included.
 REASONS = [
     "unlisted",
     "unsafe",
@@ -118,43 +187,63 @@ REASONS = [
 def test_the_vocabulary_of_reasons_is_shared() -> None:
     """The package knows every word of the vocabulary, and no other; every case uses one."""
     assert sorted(reason.value for reason in NonJunkReason) == sorted(REASONS)
-    for case in CONFORMANCE["tree"]:
-        if case["expect"] != "removed":
-            assert NonJunkReason(case["reason"]).value in REASONS
+    for kind, accepted in (("tree", "removed"), ("clean", "cleaned")):
+        for case in CONFORMANCE[kind]:
+            if case["expect"] != accepted:
+                assert NonJunkReason(case["reason"]).value in REASONS
 
 
-@pytest.mark.parametrize("case", CONFORMANCE["name"], ids=lambda case: repr(case["name"]))
-def test_names_classify_as_specified(case: dict[str, str]) -> None:
-    """Every file-name case classifies as the file says."""
-    check_name(case, classify_name)
+@pytest.mark.parametrize(("case", "host"), cases("name"))
+def test_names_classify_as_specified(case: dict[str, Any], host: Platform | None) -> None:
+    """Every file-name case classifies as the file says (a name has an age only if given one)."""
+    age = case["age-hours"] * HOUR if "age-hours" in case else None
+    verdict = _classify_aged(case["name"].encode(), judge(case, host), age)
+    assert described(verdict) == (case["verdict"], case.get("rule"), case.get("key"))
 
 
-@pytest.mark.parametrize("case", CONFORMANCE["dirname"], ids=lambda case: repr(case["name"]))
-def test_directory_names_classify_as_specified(case: dict[str, str]) -> None:
-    """Every directory-name case classifies as the file says."""
-    check_name(case, classify_directory_name)
+@pytest.mark.parametrize(("case", "host"), cases("dirname"))
+def test_directory_names_classify_as_specified(case: dict[str, Any], host: Platform | None) -> None:
+    """Every directory-name case classifies as the file says; options and ages change no folder."""
+    verdict = _classify_directory_bytes(case["name"].encode(), host)
+    assert described(verdict) == (case["verdict"], case.get("rule"), case.get("key"))
 
 
-@pytest.mark.parametrize("case", CONFORMANCE["file"], ids=lambda case: case["description"])
-def test_files_classify_as_specified(case: dict[str, Any], tmp_path: Path) -> None:
-    """Every file on disk classifies as the file says, its neighbours included."""
-    build(tmp_path, case["entries"])
-    assert classify(tmp_path / case["file"]).verdict.value == case["verdict"]
+@pytest.mark.parametrize(("case", "host"), cases("file"))
+def test_files_classify_as_specified(
+    case: dict[str, Any], host: Platform | None, tmp_path: Path
+) -> None:
+    """Every file on disk classifies as the file says, its neighbours and contents included."""
+    build(tmp_path, case["entries"], case.get("contents", {}))
+    assert _classify(tmp_path / case["file"], judge(case, host)).verdict.value == case["verdict"]
 
 
-@pytest.mark.parametrize("case", CONFORMANCE["tree"], ids=lambda case: case["description"])
-def test_trees_remove_as_specified(case: dict[str, Any], tmp_path: Path) -> None:
+@pytest.mark.parametrize(("case", "host"), cases("tree"))
+def test_trees_remove_as_specified(
+    case: dict[str, Any], host: Platform | None, tmp_path: Path
+) -> None:
     """Every tree is removed, or refused untouched, exactly as the file says.
 
     The directory to remove is ``t`` in a fresh folder, or the case's
     ``target`` (a relative path, "/"-separated), whose folders are created
     first.
     """
-    root = tmp_path.joinpath(*case.get("target", "t").split("/"))
-    root.mkdir(parents=True)
-    build(root, case["entries"])
+    root = fresh(tmp_path, case)
+    judged = judge(case, host)
+
+    def remove() -> Any:
+        """Remove the tree as the case judges it."""
+        return _run(
+            _default_backend(),
+            root,
+            case["recursive"],
+            remove=True,
+            unsafe=judged.unsafe,
+            host=host,
+            now=judged.now,
+        )
+
     if case["expect"] == "removed":
-        outcome = remove_empty_dir(root, recursive=case["recursive"])
+        outcome = remove()
         assert (outcome.directories_removed, outcome.files_removed) == (
             case["directories"],
             case["files"],
@@ -162,13 +251,58 @@ def test_trees_remove_as_specified(case: dict[str, Any], tmp_path: Path) -> None
         assert not root.exists()
         return
     with pytest.raises(ContainsNonJunkError) as caught:
-        remove_empty_dir(root, recursive=case["recursive"])
+        remove()
     # The entry is compared with "/" between components, whatever the platform;
     # the directory to remove itself is the empty entry, as in the Rust harness.
-    relative = Path(caught.value.path).relative_to(root)
-    entry = "" if relative == Path() else relative.as_posix()
     # The reason is read as a word of the shared vocabulary, so that a word
     # the package does not know fails here rather than passing unnoticed.
-    assert (entry, caught.value.reason) == (case["entry"], NonJunkReason(case["reason"]))
+    found = (relative(root, caught.value.path), caught.value.reason)
+    assert found == (case["entry"], NonJunkReason(case["reason"]))
     for listed in case["entries"]:
         assert (root / listed.rstrip("/")).exists(), "a refused tree must be untouched"
+
+
+@pytest.mark.parametrize(("case", "host"), cases("clean"))
+def test_cleanings_remove_as_specified(
+    case: dict[str, Any], host: Platform | None, tmp_path: Path
+) -> None:
+    """Every cleaning removes exactly the files the file says, in its order, and nothing else.
+
+    The check runs first, and must report the same and remove nothing; then
+    the cleaning, which must leave every other entry, every folder
+    included. A refused target is refused by both, untouched.
+    """
+    root = fresh(tmp_path, case)
+    judged = judge(case, host)
+
+    def clean(*, remove: bool) -> CleanOutcome:
+        """Clean, or check, the tree as the case judges it."""
+        return _clean(
+            _default_backend(),
+            root,
+            recursive=case["recursive"],
+            unsafe=judged.unsafe,
+            remove=remove,
+            host=host,
+            now=judged.now,
+        )
+
+    if case["expect"] != "cleaned":
+        for remove in (False, True):
+            with pytest.raises(ContainsNonJunkError) as caught:
+                clean(remove=remove)
+            found = (relative(root, caught.value.path), caught.value.reason)
+            assert found == (case["entry"], NonJunkReason(case["reason"]))
+        for listed in case["entries"]:
+            assert (root / listed.rstrip("/")).exists(), "a refused target must be untouched"
+        return
+    checked = clean(remove=False)
+    assert [relative(root, path) for path in checked.removed] == case["removed"]
+    for listed in case["entries"]:
+        assert (root / listed.rstrip("/")).exists(), "a check removes nothing"
+    cleaned = clean(remove=True)
+    assert [relative(root, path) for path in cleaned.removed] == case["removed"]
+    for listed in case["entries"]:
+        name = listed.rstrip("/")
+        assert (root / name).exists() != (name in case["removed"]), name
+    assert root.is_dir(), "the target is never removed"

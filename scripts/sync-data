@@ -68,7 +68,10 @@
 #   5. The Python package is imported from python/src, which validates the
 #      copies by the same schema, and the sizes of its tables are reported:
 #      extensions, file names, directory names, patterns and (since schema
-#      4, version 2.1.0 of this script) directory patterns.
+#      4, version 2.1.0 of this script) directory patterns; then (since
+#      schema 5, version 2.2.0) every rule that the unsafe option may
+#      delete what it matches of (overridable), by kind and key, so that a
+#      change of that set is seen whenever the data is copied.
 #
 #   With --check nothing in the repository is changed: the run fails with
 #   status 3 if any copy is out of date. With --dry-run nothing is changed
@@ -107,7 +110,7 @@ fi
 set -f
 
 script_name='sync-data'
-script_version='2.1.0'
+script_version='2.2.0'
 
 # The temporary file of a copy in progress, removed if the run stops.
 temporary=''
@@ -569,9 +572,24 @@ print(", ".join([
     counted(junk_cleaner.patterns(), "pattern", "patterns"),
     counted(junk_cleaner.directory_patterns(), "directory pattern", "directory patterns"),
 ]))
+# Schema 5: the rules whose matches the unsafe option may delete, on a line
+# of their own, every one named, so that the set is seen whenever the data
+# is copied (only rules for files can be overridable).
+overridable = [
+    str(rule)
+    for rules in (junk_cleaner.extensions(), junk_cleaner.filenames(), junk_cleaner.patterns())
+    for rule in rules
+    if rule.overridable
+]
+named = ": " + ", ".join(overridable) if overridable else ""
+print(counted(overridable, "rule", "rules") + " overridable with the unsafe option" + named)
 ' "${root}/python/src" || fail "the Python package rejected the data (see its message above)"
-    tables="$(cat -- "${work}/tables.out")"
+    # The first line counts the tables, the second names the overridable
+    # rules.
+    tables="$(awk 'NR == 1' "${work}/tables.out")"
+    overridable="$(awk 'NR == 2' "${work}/tables.out")"
     log "the Python package accepts the data: ${tables}"
+    log "${overridable}"
 fi
 
 if [ "${stale}" -gt 0 ] && [ "${mode}" = 'check' ]

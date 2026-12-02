@@ -68,6 +68,14 @@
 //! program gives the same name to things that would fail that test. Rules
 //! that are not safe are kept in the data, with the reason in their
 //! [`note`](Rule::note), so that every classification can explain itself.
+//!
+//! Every unsafe rule for **files** also says whether it is
+//! [`overridable`](Rule::overridable): whether the only risk of deleting a
+//! file it matches is the loss of a temporary or backup copy, which a person
+//! may decide not to need. The `unsafe` option of the libraries and the
+//! programs ([`Options::allow_unsafe`](crate::Options::allow_unsafe)) deletes
+//! such a file, and nothing else that is unsafe: no rule for folders is ever
+//! overridable.
 
 use std::fmt;
 use std::str::FromStr;
@@ -129,6 +137,81 @@ impl Category {
 }
 
 impl fmt::Display for Category {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// A platform that a rule can name in `protected-on` (data schema 5): the
+/// one on which the protection of a companion or a describer applies.
+///
+/// `.DS_Store` and `._NAME` are written and read by macOS alone, so they
+/// keep their protection when jetsam runs on macOS, and are plain junk on
+/// every other platform, where nothing reads them (the owner's decision 7
+/// of 2nd December 2026), but for a `._NAME` that holds a resource fork with
+/// content, which is kept (decision 14: see [`ForkCheck`]). `.AppleDouble`
+/// and `@eaDir` name no platform:
+/// Linux servers that serve Macs (Netatalk, Synology DSM) write and read
+/// them, so they are protected everywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum Platform {
+    /// macOS, the only platform that reads `.DS_Store` and `._NAME`.
+    MacOs,
+}
+
+impl Platform {
+    /// The name of the platform as written in the data files: `"macos"`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MacOs => "macos",
+        }
+    }
+
+    /// The platform that jetsam runs on, if it is one that a rule can name:
+    /// `Some(MacOs)` on macOS, and `None` everywhere else. Only the public
+    /// functions ask it: every judgement takes the platform as an input of
+    /// its own, so that the judgement of each platform is tested on every
+    /// platform.
+    #[must_use]
+    pub fn current() -> Option<Self> {
+        // One expression, so that each platform runs all of it.
+        cfg!(target_os = "macos").then_some(Self::MacOs)
+    }
+}
+
+/// A format in which a companion is read, where the protection of its rule
+/// does not apply (`fork-check`, data schema 5; the owner's decision 14 of
+/// 2nd December 2026).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum ForkCheck {
+    /// `AppleDouble` (Apple's `AppleSingle` and `AppleDouble` formats, RFC
+    /// 1740 for version 1): a `._NAME` is kept if it holds a resource fork
+    /// with content, which Samba's `vfs_fruit` keeps there for the files of a
+    /// Linux server that serves Macs.
+    AppleDouble,
+}
+
+impl ForkCheck {
+    /// The name of the format as written in the data files:
+    /// `"appledouble"`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AppleDouble => "appledouble",
+        }
+    }
+}
+
+impl fmt::Display for ForkCheck {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl fmt::Display for Platform {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
     }
@@ -210,6 +293,10 @@ impl fmt::Display for RuleKind {
 /// One rule of the canonical data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each flag is a key of the data files, read and documented on its own; an enum of states would only hide which keys a rule carries"
+)]
 pub struct Rule {
     /// Which part of a name the rule matches.
     pub kind: RuleKind,
@@ -229,6 +316,51 @@ pub struct Rule {
     /// the Finder), and so is junk only once every other entry of its folder
     /// is gone or junk (always `false` for extensions and patterns).
     pub describer: bool,
+    /// Whether the `unsafe` option
+    /// ([`Options::allow_unsafe`](crate::Options::allow_unsafe)) may treat a
+    /// file this rule matches as junk: whether the only risk of deleting it
+    /// is the loss of a temporary or backup copy (unsaved edits kept for
+    /// recovery, an earlier version, a staged copy), which a person may
+    /// decide not to need. Only an unsafe rule for files can be overridable
+    /// (an extension, an exact file name or a pattern, each reviewed and
+    /// marked in the data); a safe rule and every rule for folders never are.
+    /// A name matched by several unsafe rules counts as junk with the option
+    /// only if every one of them is overridable.
+    pub overridable: bool,
+    /// The one platform on which the protection of a companion or a
+    /// describer applies, if the rule names one (`protected-on`): on every
+    /// other platform a name the rule matches is plain junk, whatever lies
+    /// beside it, unless the rule also reads the file
+    /// ([`fork_check`](Self::fork_check)). `Some(Platform::MacOs)` for
+    /// `.DS_Store` and `._*` alone;
+    /// `None` for every other rule, `.AppleDouble` and `@eaDir` included,
+    /// whose protection applies everywhere.
+    pub protected_on: Option<Platform>,
+    /// The age in hours after which a file this rule matches is junk
+    /// without the `unsafe` option (`junk-after-hours`), for an unsafe rule
+    /// that is not overridable: the extension `tmp` alone, 720 hours (30
+    /// days), by the owner's decision 9 of 2nd December 2026. A file's age
+    /// is the time since the newest of its modification, change and
+    /// creation times (never its access time); a timestamp in the future
+    /// makes it young. Only the functions that look at a file on disk can
+    /// judge an age: to the judgement of a name alone, such a file is
+    /// unsafe.
+    pub junk_after_hours: Option<u64>,
+    /// The age in hours after which a file this rule matches is junk with
+    /// the `unsafe` option (`overridable-after-hours`): 48 hours (2 days)
+    /// for `tmp`, and smaller than [`junk_after_hours`](Rule::junk_after_hours)
+    /// where both are given.
+    pub overridable_after_hours: Option<u64>,
+    /// How a companion that this rule names is read where the protection of
+    /// [`protected_on`](Rule::protected_on) does not apply (`fork-check`):
+    /// `Some(ForkCheck::AppleDouble)` for `._*` alone. Off macOS a `._NAME`
+    /// beside a file that stays is then kept unless reading it shows, with
+    /// certainty, that it holds no resource fork with content (the owner's
+    /// decision 14 of 2nd December 2026: Samba's `vfs_fruit` keeps the
+    /// resource forks of a Linux server's files in `._NAME` files). A name
+    /// alone cannot be read: to the judgement of a name, such a file is a
+    /// companion on every platform.
+    pub fork_check: Option<ForkCheck>,
     /// Why the rule exists and, for a rule that is not safe, why not.
     pub note: Option<&'static str>,
 }
@@ -251,7 +383,7 @@ impl fmt::Display for Rule {
 
 /// The tables generated by the build script from the data files.
 mod generated {
-    use super::{Category, Rule, RuleKind};
+    use super::{Category, ForkCheck, Platform, Rule, RuleKind};
 
     include!(concat!(env!("OUT_DIR"), "/junk_data.rs"));
 }
@@ -525,6 +657,24 @@ mod tests {
                 && !rule.companion
                 && !rule.describer
         }));
+        // Only an unsafe rule for files can be overridable: never a safe
+        // rule, and never a rule for folders.
+        for rule in extensions()
+            .iter()
+            .chain(filenames())
+            .chain(directories())
+            .chain(patterns())
+            .chain(directory_patterns())
+        {
+            let file_rule = matches!(
+                rule.kind,
+                RuleKind::Extension | RuleKind::Filename | RuleKind::Pattern
+            );
+            assert!(
+                !rule.overridable || (file_rule && !rule.safe),
+                "{rule} is overridable"
+            );
+        }
         // Every rule that is not safe says why.
         for rule in extensions()
             .iter()
@@ -667,5 +817,135 @@ mod tests {
             .find(|rule| rule.key == "._*")
             .expect("the AppleDouble pattern is listed");
         assert!(companion.safe && companion.companion);
+    }
+
+    /// Only `.DS_Store` and `._*` name a platform, macOS; the folder
+    /// describers are protected everywhere; the platform is named as the
+    /// data names it, and is macOS where this test runs on macOS.
+    #[test]
+    fn only_the_macos_metadata_is_protected_on_macos_alone() {
+        let named: Vec<String> = extensions()
+            .iter()
+            .chain(filenames())
+            .chain(directories())
+            .chain(patterns())
+            .chain(directory_patterns())
+            .filter(|rule| rule.protected_on.is_some())
+            .map(|rule| format!("{rule} {}", rule.protected_on.map_or("", Platform::as_str)))
+            .collect();
+        assert_eq!(
+            named,
+            ["file name \".DS_Store\" macos", "pattern \"._*\" macos"]
+        );
+        for name in [".AppleDouble", "@eaDir"] {
+            assert_eq!(find_directory(name).expect("listed").protected_on, None);
+        }
+        assert_eq!(Platform::MacOs.to_string(), "macos");
+        // The companion of macOS is read off macOS (decision 14), and no
+        // other rule is.
+        let read: Vec<_> = patterns()
+            .iter()
+            .chain(filenames())
+            .chain(extensions())
+            .chain(directories())
+            .chain(directory_patterns())
+            .filter(|rule| rule.fork_check.is_some())
+            .map(|rule| (rule.key, rule.fork_check.map(ForkCheck::as_str)))
+            .collect();
+        assert_eq!(read, [("._*", Some("appledouble"))]);
+        assert_eq!(ForkCheck::AppleDouble.to_string(), "appledouble");
+        #[cfg(target_os = "macos")]
+        assert_eq!(Platform::current(), Some(Platform::MacOs));
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(Platform::current(), None);
+    }
+
+    /// The overridable rules are the 34 of the review that the owner
+    /// approved on 2nd December 2026 (decision 8), and nothing else; `tmp`
+    /// alone is judged by age (decision 9), 720 hours and 48.
+    #[test]
+    fn the_approved_overridable_rules_hold() {
+        let overridable: Vec<String> = extensions()
+            .iter()
+            .chain(filenames())
+            .chain(directories())
+            .chain(patterns())
+            .chain(directory_patterns())
+            .filter(|rule| rule.overridable)
+            .map(ToString::to_string)
+            .collect();
+        let mut expected: Vec<String> = [
+            "bak",
+            "old",
+            "umb",
+            "sik",
+            "swo",
+            "swn",
+            "kate-swp",
+            "autosave",
+            "orig",
+            "rpmsave",
+            "pacsave",
+            "dpkg-old",
+            "rpmnew",
+            "pacnew",
+            "dpkg-dist",
+            "blend1",
+            "vbox-prev",
+        ]
+        .iter()
+        .map(|key| format!("extension {key:?}"))
+        .chain(
+            [
+                ".swp", ".swo", ".swn", ".swm", ".swl", ".swk", ".swh", ".swj", ".swi",
+            ]
+            .iter()
+            .map(|key| format!("file name {key:?}")),
+        )
+        .chain(
+            [
+                ".*.swp",
+                "*.swo",
+                "*.!qB",
+                ".goutputstream-*",
+                "*.*~",
+                "#*#",
+                "*___jb_tmp___",
+                "*___jb_old___",
+            ]
+            .iter()
+            .map(|key| format!("pattern {key:?}")),
+        )
+        .collect();
+        let mut overridable = overridable;
+        overridable.sort();
+        expected.sort();
+        assert_eq!(overridable, expected);
+        // *.swp is not overridable (SOLIDWORKS macros), so a Vim swap of a
+        // named file, which it matches too, stays refused.
+        let swp = patterns()
+            .iter()
+            .find(|rule| rule.key == "*.swp")
+            .expect("listed");
+        assert!(!swp.overridable);
+        assert!(!find_extension("log").expect("listed").overridable);
+        let tmp = find_extension("tmp").expect("listed");
+        assert!(!tmp.overridable && !tmp.safe);
+        assert_eq!(
+            (tmp.junk_after_hours, tmp.overridable_after_hours),
+            (Some(720), Some(48))
+        );
+        let aged: Vec<_> = extensions()
+            .iter()
+            .chain(filenames())
+            .chain(directories())
+            .chain(patterns())
+            .chain(directory_patterns())
+            .filter(|rule| {
+                rule.junk_after_hours.is_some() || rule.overridable_after_hours.is_some()
+            })
+            .map(|rule| rule.key)
+            .collect();
+        assert_eq!(aged, ["tmp"]);
     }
 }

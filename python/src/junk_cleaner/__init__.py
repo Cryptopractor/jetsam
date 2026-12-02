@@ -57,6 +57,13 @@ Removal: :func:`remove_empty_dir` removes a directory (or, with
 ``recursive``, a tree) that holds nothing but junk, and :func:`check_removable`
 reports what it would remove. Nothing that is not junk is ever removed.
 
+Cleaning: :func:`clean_dir` removes the junk files of a directory (or, with
+``recursive``, of a tree) and nothing else, never a directory, carrying on
+past every failure; :func:`check_clean` reports what it would remove. Both
+take ``unsafe``, by keyword, as every function that judges files does: a
+file whose name only overridable unsafe rules match (``report.bak``) then
+counts as junk.
+
 The rules themselves: :func:`extensions`, :func:`filenames`,
 :func:`directories`, :func:`patterns`, :func:`directory_patterns`,
 :func:`find_extension`, :func:`find_filename` and :func:`find_directory`.
@@ -65,8 +72,12 @@ Every exception derives from :class:`JunkCleanerError`.
 """
 
 # The rules of the canonical data.
+# The cleaning of directory trees.
+from ._clean_dir import CleanOutcome, check_clean, clean_dir
 from ._data import (
     Category,
+    ForkCheck,
+    Platform,
     Rule,
     RuleKind,
     directories,
@@ -98,6 +109,7 @@ from ._remove_empty import RemoveOutcome, check_removable, remove_empty_dir
 from .exceptions import (
     ContainsNonJunkError,
     DataError,
+    IncompleteCleanError,
     IncompleteRemovalError,
     JunkCleanerError,
     JunkCleanerIOError,
@@ -112,7 +124,7 @@ from .exceptions import (
 )
 
 #: The version of the package, the same as the Rust crate's (sync-data checks).
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 #: The public interface; everything else is private and may change.
 #: NotADirectoryError is public too, imported by name; it is not listed here
@@ -121,9 +133,12 @@ __version__ = "0.3.1"
 #: longer catch the built-in that os, pathlib and open raise.
 __all__ = [
     "Category",
+    "CleanOutcome",
     "ContainsNonJunkError",
     "DataError",
     "FileKind",
+    "ForkCheck",
+    "IncompleteCleanError",
     "IncompleteRemovalError",
     "JunkCleanerError",
     "JunkCleanerIOError",
@@ -131,15 +146,18 @@ __all__ = [
     "NonJunkReason",
     "NotAFileError",
     "PathNotFoundError",
+    "Platform",
     "RemoveOutcome",
     "Rule",
     "RuleKind",
     "Verdict",
     "__version__",
+    "check_clean",
     "check_removable",
     "classify",
     "classify_directory_name",
     "classify_name",
+    "clean_dir",
     "directories",
     "directory_patterns",
     "extensions",

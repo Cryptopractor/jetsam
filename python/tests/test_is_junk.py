@@ -29,13 +29,17 @@
 
 from __future__ import annotations
 
+import dataclasses
 import errno
 import ntpath
 import os
 import socket
 import stat
 import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -43,10 +47,12 @@ import pytest
 from junk_cleaner import (
     Category,
     FileKind,
+    ForkCheck,
     JunkCleanerIOError,
     NameVerdict,
     NotAFileError,
     PathNotFoundError,
+    Platform,
     Rule,
     RuleKind,
     Verdict,
@@ -55,11 +61,52 @@ from junk_cleaner import (
     classify,
     classify_directory_name,
     classify_name,
+    find_filename,
     is_junk_file,
     is_junk_name,
 )
+from junk_cleaner._appledouble import BLANK_FORK, HEAD_LIMIT
 
 POSIX = os.name == "posix"
+
+#: Whether these tests run on macOS, where ``.DS_Store`` and ``._NAME`` keep
+#: their protection; on every other platform they are plain junk, whatever
+#: lies beside them (the owner's decision 7 of 2nd December 2026). The
+#: package judges each platform's case on every platform through its
+#: internal input; the public functions tested here judge for the one they
+#: run on.
+MAC = sys.platform == "darwin"
+
+
+def mac(*, unsafe: bool = False) -> _is_junk._Judge:
+    """The judgement on macOS, where ``.DS_Store`` and ``._NAME`` are protected, now."""
+    return _is_junk._Judge(unsafe=unsafe, host=Platform.MACOS, now=time.time_ns())
+
+
+def elsewhere(*, unsafe: bool = False) -> _is_junk._Judge:
+    """The judgement on every other platform, where they are plain junk, now."""
+    return _is_junk._Judge(unsafe=unsafe, host=None, now=time.time_ns())
+
+
+def name_mac(name: str | bytes) -> NameVerdict:
+    """The verdict on a file name alone, as on macOS, where companions and describers are kept."""
+    return _is_junk._classify_bytes(os.fsencode(name), Platform.MACOS)
+
+
+def junk_name_mac(name: str | bytes) -> bool:
+    """Whether a file name alone is junk, as on macOS."""
+    return name_mac(name).is_junk
+
+
+def classify_mac(path: Any, *, unsafe: bool = False) -> NameVerdict:
+    """The verdict on a file on disk, as on macOS (the scenarios of 0.3.x, on every platform)."""
+    return _is_junk._classify(path, mac(unsafe=unsafe))
+
+
+def junk_mac(path: Any, *, unsafe: bool = False) -> bool:
+    """Whether a file on disk is junk, as on macOS; any failure answers False."""
+    return _is_junk._is_junk(path, mac(unsafe=unsafe))
+
 
 #: Whether this process runs as the superuser (never on Windows, which has no
 #: user numbers). A test of sys.platform, which mypy follows: checking as
@@ -460,14 +507,14 @@ def test_ties_between_safe_patterns_go_to_the_first(monkeypatch: pytest.MonkeyPa
 
 def test_companion_names() -> None:
     """The companion pattern yields to unsafe rules, and needs a real name after its prefix."""
-    verdict = classify_name("._photo.jpg")
+    verdict = name_mac("._photo.jpg")
     assert verdict.verdict is Verdict.COMPANION
     assert verdict.rule is not None
     assert verdict.rule.key == "._*"
     assert not verdict.is_junk
-    assert classify_name("._notes.swp").verdict is Verdict.UNSAFE
+    assert name_mac("._notes.swp").verdict is Verdict.UNSAFE
     for name in ["._", "._.", "._.."]:
-        assert classify_name(name).verdict is Verdict.UNLISTED, name
+        assert name_mac(name).verdict is Verdict.UNLISTED, name
     assert _is_junk._companion_target(verdict.rule, b"._a.b") == b"a.b"
     assert _is_junk._companion_target(verdict.rule, b"x._a") is None
 
@@ -475,7 +522,7 @@ def test_companion_names() -> None:
 def test_describer_names() -> None:
     """Describers are conditional by name, as files and as directories."""
     for verdict in [
-        classify_name(".DS_Store"),
+        name_mac(".DS_Store"),
         classify_directory_name(".AppleDouble"),
         classify_directory_name(b"@eaDir"),
     ]:
@@ -483,7 +530,7 @@ def test_describer_names() -> None:
         assert not verdict.is_junk
         assert verdict.rule is not None
         assert verdict.rule.describer
-    assert not is_junk_name(".DS_Store")
+    assert not junk_name_mac(".DS_Store")
 
 
 def test_directory_names_are_classified() -> None:
@@ -561,16 +608,33 @@ def test_a_safe_directory_pattern_decides_nothing(monkeypatch: pytest.MonkeyPatc
     assert unsafe.rule.key == ".Trash-*"
 
 
-def test_disposable_neighbours() -> None:
-    """What a companion or a describer may count as beside it."""
+@pytest.mark.parametrize(
+    "judge",
+    [mac(), mac(unsafe=True), elsewhere(), elsewhere(unsafe=True)],
+    ids=["mac", "mac-unsafe", "elsewhere", "elsewhere-unsafe"],
+)
+def test_disposable_neighbours(judge: _is_junk._Judge) -> None:
+    """What a companion or a describer may count as beside it, on macOS and elsewhere."""
     disposable = _is_junk._disposable_by_name
-    assert disposable(b"a.temp", FileKind.REGULAR_FILE)
-    assert disposable(b".DS_Store", FileKind.REGULAR_FILE)
-    assert disposable(b"@eaDir", FileKind.DIRECTORY)
-    assert not disposable(b"a.temp", FileKind.DIRECTORY)
-    assert not disposable(b"main.rs", FileKind.REGULAR_FILE)
-    assert not disposable(b"._x", FileKind.REGULAR_FILE)
-    assert not disposable(b"a.temp", FileKind.SYMLINK)
+    assert disposable(b"a.temp", FileKind.REGULAR_FILE, None, judge)
+    assert disposable(b".DS_Store", FileKind.REGULAR_FILE, None, judge)
+    assert disposable(b"@eaDir", FileKind.DIRECTORY, None, judge)
+    assert disposable(b".AppleDouble", FileKind.DIRECTORY, None, judge)
+    assert not disposable(b"a.temp", FileKind.DIRECTORY, None, judge)
+    assert not disposable(b".Trashes", FileKind.DIRECTORY, None, judge)
+    assert not disposable(b"main.rs", FileKind.REGULAR_FILE, None, judge)
+    assert not disposable(b"a.tmp", FileKind.REGULAR_FILE, None, judge)
+    assert not disposable(b"a.temp", FileKind.SYMLINK, None, judge)
+    assert not disposable(b"a.bak", FileKind.DIRECTORY, None, judge)
+    # A .tmp counts once old enough, never as a folder.
+    old = hours(721)
+    assert disposable(b"a.tmp", FileKind.REGULAR_FILE, old, judge)
+    assert not disposable(b"a.tmp", FileKind.DIRECTORY, old, judge)
+    # A companion never counts by its name: off macOS too it is read before
+    # it goes (decision 14).
+    assert not disposable(b"._x", FileKind.REGULAR_FILE, None, judge)
+    # An overridable file counts with the unsafe option alone.
+    assert disposable(b"a.bak", FileKind.REGULAR_FILE, None, judge) is judge.unsafe
 
 
 def test_verdicts_report_their_rule() -> None:
@@ -659,12 +723,12 @@ def test_kinds_have_names() -> None:
 def test_companions_resolve_against_their_files(tmp_path: Path) -> None:
     """A companion is junk once its file is gone, and kept while it is there."""
     companion = touch(tmp_path, "._photo.jpg")
-    assert classify_name("._photo.jpg").verdict is Verdict.COMPANION
-    assert not is_junk_name("._photo.jpg")
-    assert is_junk_file(companion)
+    assert name_mac("._photo.jpg").verdict is Verdict.COMPANION
+    assert not junk_name_mac("._photo.jpg")
+    assert junk_mac(companion)
     touch(tmp_path, "photo.jpg")
-    assert classify(companion).verdict is Verdict.COMPANION
-    assert not is_junk_file(companion)
+    assert classify_mac(companion).verdict is Verdict.COMPANION
+    assert not junk_mac(companion)
 
 
 def test_unreadable_neighbours_keep_companions(
@@ -686,7 +750,7 @@ def test_unreadable_neighbours_keep_companions(
         return real_lstat(path)
 
     monkeypatch.setattr(os, "lstat", lstat)
-    assert classify(companion).verdict is Verdict.COMPANION
+    assert classify_mac(companion).verdict is Verdict.COMPANION
 
 
 @pytest.mark.skipif(not POSIX, reason="needs POSIX links and pipes")
@@ -698,7 +762,7 @@ def test_companions_of_special_files_are_kept(tmp_path: Path) -> None:
     (tmp_path / "@eaDir").mkdir()
     (tmp_path / "Photos").mkdir()
     for name, junk in [("link", False), ("pipe", False), ("@eaDir", True), ("Photos", False)]:
-        assert is_junk_file(touch(tmp_path, f"._{name}")) is junk, name
+        assert junk_mac(touch(tmp_path, f"._{name}")) is junk, name
 
 
 def test_companions_are_judged_by_the_stored_name(tmp_path: Path) -> None:
@@ -712,11 +776,11 @@ def test_companions_are_judged_by_the_stored_name(tmp_path: Path) -> None:
     touch(tmp_path, "Desktop.ini")
     (tmp_path / "@EaDir").mkdir()
     expected = Verdict.COMPANION if case_insensitive(tmp_path) else Verdict.JUNK
-    assert classify(touch(tmp_path, "._desktop.ini")).verdict is expected
-    assert classify(touch(tmp_path, "._@eaDir")).verdict is expected
+    assert classify_mac(touch(tmp_path, "._desktop.ini")).verdict is expected
+    assert classify_mac(touch(tmp_path, "._@eaDir")).verdict is expected
     # Under its own stored name, the junk file releases its companion.
     touch(tmp_path, "Thumbs.db")
-    assert classify(touch(tmp_path, "._Thumbs.db")).verdict is Verdict.JUNK
+    assert classify_mac(touch(tmp_path, "._Thumbs.db")).verdict is Verdict.JUNK
 
 
 def test_companions_are_kept_when_their_folder_cannot_be_listed(
@@ -725,23 +789,23 @@ def test_companions_are_kept_when_their_folder_cannot_be_listed(
     """If the stored name cannot be read back, the companion is kept (the safe outcome)."""
     touch(tmp_path, "a.temp")
     companion = touch(tmp_path, "._a.temp")
-    assert classify(companion).verdict is Verdict.JUNK
+    assert classify_mac(companion).verdict is Verdict.JUNK
 
     def listdir(_path: Any) -> list[bytes]:
         """Refuse every listing, as a folder without read permission would."""
         raise PermissionError(errno.EACCES, "Permission denied")
 
     monkeypatch.setattr(os, "listdir", listdir)
-    assert classify(companion).verdict is Verdict.COMPANION
+    assert classify_mac(companion).verdict is Verdict.COMPANION
 
 
 def test_companions_of_companions_and_describers(tmp_path: Path) -> None:
     """A companion of a junk companion or of a junk describer is junk; of a kept one, kept."""
     touch(tmp_path, ".DS_Store")
     companion = touch(tmp_path, "._.DS_Store")
-    assert classify(companion).verdict is Verdict.JUNK
+    assert classify_mac(companion).verdict is Verdict.JUNK
     touch(tmp_path, "notes.txt")
-    assert classify(companion).verdict is Verdict.COMPANION
+    assert classify_mac(companion).verdict is Verdict.COMPANION
 
 
 # --- Describers on disk -----------------------------------------------------------------
@@ -750,16 +814,16 @@ def test_companions_of_companions_and_describers(tmp_path: Path) -> None:
 def test_describers_are_settled_by_their_folder(tmp_path: Path) -> None:
     """A describer is junk alone or beside junk, and kept beside anything it may describe."""
     store = touch(tmp_path, ".DS_Store")
-    assert is_junk_file(store), "alone, it describes nothing"
+    assert junk_mac(store), "alone, it describes nothing"
     touch(tmp_path, "a.temp")
     touch(tmp_path, "._gone.jpg")
     (tmp_path / "@eaDir").mkdir()
-    assert is_junk_file(store), "beside junk only, it describes nothing worth keeping"
+    assert junk_mac(store), "beside junk only, it describes nothing worth keeping"
     photo = touch(tmp_path, "photo.jpg")
-    assert classify(store).verdict is Verdict.DESCRIBER, "it may hold the photo's comment"
+    assert classify_mac(store).verdict is Verdict.DESCRIBER, "it may hold the photo's comment"
     photo.unlink()
     (tmp_path / "sub").mkdir()
-    assert not is_junk_file(store), "a subdirectory is described too"
+    assert not junk_mac(store), "a subdirectory is described too"
 
 
 @pytest.mark.parametrize(
@@ -784,7 +848,7 @@ def test_describer_neighbours(tmp_path: Path, entries: list[str], verdict: Verdi
             (tmp_path / entry.rstrip("/")).mkdir()
         else:
             touch(tmp_path, entry)
-    assert classify(touch(tmp_path, ".DS_Store")).verdict is verdict
+    assert classify_mac(touch(tmp_path, ".DS_Store")).verdict is verdict
 
 
 def test_describers_are_kept_when_their_folder_cannot_be_read(
@@ -803,7 +867,7 @@ def test_describers_are_kept_when_their_folder_cannot_be_read(
         return [*real_listdir(path), b"vanished.py"]
 
     monkeypatch.setattr(os, "listdir", listdir)
-    assert classify(store).verdict is Verdict.JUNK
+    assert classify_mac(store).verdict is Verdict.JUNK
     refused = os.fsencode(tmp_path / "vanished.py")
 
     def lstat(path: Any) -> os.stat_result:
@@ -813,7 +877,7 @@ def test_describers_are_kept_when_their_folder_cannot_be_read(
         return real_lstat(path)
 
     monkeypatch.setattr(os, "lstat", lstat)
-    assert classify(store).verdict is Verdict.DESCRIBER
+    assert classify_mac(store).verdict is Verdict.DESCRIBER
 
 
 # --- Windows --------------------------------------------------------------------------
@@ -900,3 +964,605 @@ def test_paths_are_handed_to_the_system_unchanged_except_on_windows() -> None:
     assert _is_junk._os_path(long_path, "win32") == "\\\\?\\" + long_path
     assert _is_junk._os_path(long_path.encode(), "win32") == b"\\\\?\\" + long_path.encode()
     assert _is_junk._os_path(b"/tmp/x", "linux") == b"/tmp/x"
+
+
+# --- The unsafe option ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "key"), [("report.bak", "bak"), ("notes.txt~", "*.*~"), ("ARCHIVE.BAK", "bak")]
+)
+def test_the_unsafe_option_makes_overridable_names_junk(name: str, key: str) -> None:
+    """A name that only overridable unsafe rules match is junk with the option alone."""
+    verdict = _is_junk._classify_bytes_with(name.encode(), mac(unsafe=True))
+    assert verdict.verdict is Verdict.JUNK
+    assert verdict.rule is not None
+    assert verdict.rule.key == key
+    assert not verdict.rule.safe
+    assert verdict.rule.overridable
+    assert not is_junk_name(name)
+    assert is_junk_name(name, unsafe=True)
+    # The classification itself is unchanged, and its rule says it is overridable.
+    unchanged = classify_name(name)
+    assert unchanged.verdict is Verdict.UNSAFE
+    assert unchanged.rule is not None
+    assert unchanged.rule.overridable
+
+
+@pytest.mark.parametrize(
+    ("name", "key"),
+    [
+        (".#notes.bak", ".#*"),
+        ("~$report.bak", "~$*"),
+        (".#notes.txt~", ".#*"),
+        ("report.tmp", "tmp"),
+        (".VolumeIcon.icns", ".VolumeIcon.icns"),
+        # *.swp is not overridable (SOLIDWORKS macros), and refuses the Vim
+        # swap of a named file, which the overridable .*.swp matches too.
+        (".notes.swp", "*.swp"),
+        ("._x.swp", "*.swp"),
+    ],
+)
+def test_the_unsafe_option_fails_closed(name: str, key: str) -> None:
+    """A name that any rule that is not overridable matches stays refused, named by that rule."""
+    verdict = _is_junk._classify_bytes_with(name.encode(), mac(unsafe=True))
+    assert verdict.verdict is Verdict.UNSAFE
+    assert verdict.rule is not None
+    assert verdict.rule.key == key
+    assert not verdict.rule.overridable
+    assert not is_junk_name(name, unsafe=True)
+
+
+@pytest.mark.parametrize("name", ["x.temp", "._photo.jpg", ".DS_Store", "main.rs", ""])
+@pytest.mark.parametrize("host", [Platform.MACOS, None], ids=["mac", "elsewhere"])
+def test_the_unsafe_option_changes_nothing_else(name: str, host: Platform | None) -> None:
+    """Junk, companions, describers and unlisted names are as the classification has them."""
+    judge = _is_junk._Judge(unsafe=True, host=host, now=time.time_ns())
+    assert _is_junk._classify_bytes_with(name.encode(), judge) == _is_junk._classify_bytes(
+        name.encode(), host
+    )
+
+
+def built(
+    key: str, *, safe: bool, overridable: bool, ages: tuple[int | None, int | None] = (None, None)
+) -> Rule:
+    """A pattern rule built by hand, of the category backup, with the ages that let it go."""
+    return Rule(
+        RuleKind.PATTERN,
+        key,
+        Category.BACKUP,
+        safe,
+        None,
+        overridable=overridable,
+        junk_after_hours=ages[0],
+        overridable_after_hours=ages[1],
+    )
+
+
+def overridable(rule: Rule) -> bool:
+    """Whether a rule is overridable: the condition of the unsafe option alone."""
+    return rule.overridable
+
+
+def test_refusing_rules_are_found_among_the_matches() -> None:
+    """The first unsafe rule that does not let go refuses; an exact name decides alone."""
+    opened = built("open", safe=False, overridable=True)
+    shut = built("shut", safe=False, overridable=False)
+    later = built("later", safe=False, overridable=False)
+    safe = built("safe", safe=True, overridable=False)
+    refusing = _is_junk._refusing_among
+    assert refusing(None, [opened, safe], opened, overridable) is None
+    assert refusing(None, [opened, shut, later], opened, overridable) is shut
+    assert refusing(None, [opened], shut, overridable) is shut
+    assert refusing(None, [], None, overridable) is None
+    assert refusing(opened, [shut], shut, overridable) is None
+    assert refusing(shut, [opened], None, overridable) is shut
+    assert refusing(safe, [shut], shut, overridable) is None
+
+
+def test_the_unsafe_option_judges_files_and_their_neighbours(tmp_path: Path) -> None:
+    """An overridable file is junk with the option, and counts as junk beside a describer."""
+    backup = tmp_path / "report.bak"
+    backup.touch()
+    assert not junk_mac(backup)
+    assert junk_mac(backup, unsafe=True)
+    verdict = classify_mac(backup)
+    assert verdict.verdict is Verdict.UNSAFE
+    assert verdict.rule is not None
+    assert verdict.rule.overridable
+    store = tmp_path / ".DS_Store"
+    store.touch()
+    assert not junk_mac(store)
+    assert junk_mac(store, unsafe=True)
+    # A companion of the backup is junk once the backup is (its own name ends
+    # in .bak too, so the option decides it by its name already).
+    companion = tmp_path / "._report.bak"
+    companion.touch()
+    assert junk_mac(companion, unsafe=True)
+    # Fail closed: an Emacs lock beside them is not overridable, and keeps the
+    # describer with the option too.
+    lock = tmp_path / ".#report.bak"
+    lock.touch()
+    assert not junk_mac(lock, unsafe=True)
+    assert not junk_mac(store, unsafe=True)
+
+
+# --- The platform rule (decision 7) --------------------------------------------------
+
+
+def test_the_running_platform_is_read_in_one_place() -> None:
+    """_host names macOS for darwin alone; the public judge is made for it."""
+    assert _is_junk._host("darwin") is Platform.MACOS
+    for platform in ("linux", "win32", "freebsd14", "cygwin"):
+        assert _is_junk._host(platform) is None
+    assert _is_junk._host() is (Platform.MACOS if MAC else None)
+    before = time.time_ns()
+    here = _is_junk._Judge.here()
+    assert (here.unsafe, here.host) == (False, _is_junk._host())
+    assert before <= here.now <= time.time_ns()
+    assert _is_junk._Judge.here(unsafe=True).unsafe
+
+
+def test_protection_applies_where_the_rule_says() -> None:
+    """A rule naming no platform is protected everywhere; one naming macOS, there alone."""
+    describer = find_filename(".DS_Store")
+    assert describer is not None
+    everywhere = dataclasses.replace(describer, protected_on=None)
+    assert _is_junk._protected_here(everywhere, None)
+    assert _is_junk._protected_here(everywhere, Platform.MACOS)
+    assert _is_junk._protected_here(describer, Platform.MACOS)
+    assert not _is_junk._protected_here(describer, None)
+
+
+def test_the_macos_metadata_is_protected_on_macos_alone() -> None:
+    """A .DS_Store: a describer on macOS, plain junk elsewhere; a ._NAME a companion everywhere.
+
+    Off macOS the ._NAME is read before it goes (decision 14), which its
+    name alone cannot settle: by name it is a companion on every platform,
+    read off macOS alone.
+    """
+    protected = _is_junk._classify_bytes(b".DS_Store", Platform.MACOS)
+    assert protected.verdict is Verdict.DESCRIBER
+    elsewhere_verdict = _is_junk._classify_bytes(b".DS_Store", None)
+    assert elsewhere_verdict.verdict is Verdict.JUNK
+    assert elsewhere_verdict.rule is protected.rule
+    assert protected.rule is not None
+    assert protected.rule.protected_on is Platform.MACOS
+    # The public classification is that of the platform it runs on.
+    assert classify_name(".DS_Store") == (protected if MAC else elsewhere_verdict)
+    assert is_junk_name(".DS_Store") is not MAC
+    for host in (Platform.MACOS, None):
+        companion = _is_junk._classify_bytes(b"._photo.jpg", host)
+        assert companion.verdict is Verdict.COMPANION
+        assert companion.rule is not None
+        assert companion.rule.fork_check is ForkCheck.APPLEDOUBLE
+        assert companion.rule.protected_on is Platform.MACOS
+        assert _is_junk._fork_checked(companion.rule, host) is (host is None)
+    assert classify_name("._photo.jpg").verdict is Verdict.COMPANION
+    assert not is_junk_name("._photo.jpg")
+
+
+@pytest.mark.parametrize("name", [b".AppleDouble", b"@eaDir"])
+@pytest.mark.parametrize("host", [Platform.MACOS, None], ids=["mac", "elsewhere"])
+def test_folder_describers_are_protected_everywhere(name: bytes, host: Platform | None) -> None:
+    """Netatalk and Synology DSM read .AppleDouble and @eaDir on Linux: protected on every host."""
+    verdict = _is_junk._classify_directory_bytes(name, host)
+    assert verdict.verdict is Verdict.DESCRIBER
+    assert verdict.rule is not None
+    assert verdict.rule.protected_on is None
+
+
+@pytest.mark.parametrize("host", [Platform.MACOS, None], ids=["mac", "elsewhere"])
+def test_unsafe_names_are_unsafe_on_every_platform(host: Platform | None) -> None:
+    """A companion's guard and every unsafe rule refuse alike on every platform."""
+    verdict = _is_junk._classify_bytes(b"._notes.swn", host)
+    assert verdict.verdict is Verdict.UNSAFE
+    assert verdict.rule is not None
+    assert verdict.rule.key == "swn"
+    assert _is_junk._unsafe_directory_rule(b".trashes") is not None
+
+
+def test_files_on_disk_are_judged_for_the_platform_given(tmp_path: Path) -> None:
+    """Beside a file that stays, macOS keeps .DS_Store and ._NAME; elsewhere a .DS_Store is junk.
+
+    Off macOS the ._NAME is read (decision 14): an empty file is no
+    AppleDouble file read with certainty, so it is kept everywhere.
+    """
+    touch(tmp_path, "notes.txt")
+    store = touch(tmp_path, ".DS_Store")
+    companion = touch(tmp_path, "._notes.txt")
+    assert _is_junk._classify(store, mac()).verdict is Verdict.DESCRIBER
+    assert _is_junk._classify(companion, mac()).verdict is Verdict.COMPANION
+    assert _is_junk._classify(store, elsewhere()).verdict is Verdict.JUNK
+    assert _is_junk._classify(companion, elsewhere()).verdict is Verdict.COMPANION
+    assert not _is_junk._is_junk(store, mac())
+    assert _is_junk._is_junk(store, elsewhere())
+    # The public functions judge for the platform they run on.
+    assert is_junk_file(store) is not MAC
+    assert not is_junk_file(companion)
+    assert classify(store).is_junk is not MAC
+    # A companion of a .DS_Store that is kept on macOS is kept there too, and
+    # elsewhere is junk with it.
+    of_store = touch(tmp_path, "._.DS_Store")
+    assert _is_junk._classify(of_store, mac()).verdict is Verdict.COMPANION
+    assert _is_junk._classify(of_store, elsewhere()).verdict is Verdict.JUNK
+    # A failure to look answers False whatever the platform.
+    assert not _is_junk._is_junk(tmp_path / "missing", elsewhere())
+
+
+# --- Reading a companion off macOS (decision 14) --------------------------------------
+
+
+def appledouble_file(fork: bytes | None) -> bytes:
+    """An AppleDouble file of one entry: Finder information alone, or a resource fork of ``fork``.
+
+    As the Rust crate's test helper ``appledouble_file``: version 2, the
+    filler of macOS, one entry at offset 38.
+    """
+    entry, content = (9, bytes(32)) if fork is None else (2, fork)
+    return (
+        (0x0005_1607).to_bytes(4, "big")
+        + (0x0002_0000).to_bytes(4, "big")
+        + b"Mac OS X        "
+        + (1).to_bytes(2, "big")
+        + entry.to_bytes(4, "big")
+        + (38).to_bytes(4, "big")
+        + len(content).to_bytes(4, "big")
+        + content
+    )
+
+
+def test_companions_are_read_off_macos(tmp_path: Path) -> None:
+    """Off macOS a ._NAME beside a file that stays is junk only if it holds no resource fork.
+
+    The owner's decision 14: none, an empty one, or the placeholder that
+    macOS writes, read with certainty; a real fork, a placeholder changed by
+    one byte, or anything that is not AppleDouble keeps it. On macOS it is
+    never read; by name alone it is a companion everywhere; orphaned, it is
+    junk everywhere, without being read. As the Rust crate's
+    ``companions_are_read_off_macos``.
+    """
+    placeholder = appledouble_file(BLANK_FORK)
+    nearly = placeholder[:-1] + bytes([placeholder[-1] ^ 1])
+    touch(tmp_path, "photo.jpg")
+    companion = tmp_path / "._photo.jpg"
+    for content, junk in [
+        (appledouble_file(None), True),
+        (appledouble_file(b""), True),
+        (placeholder, True),
+        (nearly, False),
+        (appledouble_file(b"a real resource fork"), False),
+        (b"not AppleDouble", False),
+    ]:
+        companion.write_bytes(content)
+        off = _is_junk._classify(companion, elsewhere())
+        assert off.is_junk is junk, content
+        assert off.rule is not None
+        assert off.rule.key == "._*"
+        assert off.verdict is (Verdict.JUNK if junk else Verdict.COMPANION)
+        assert _is_junk._is_junk(companion, elsewhere()) is junk
+        assert _is_junk._classify(companion, mac()).verdict is Verdict.COMPANION
+        # The public functions judge for the platform they run on.
+        assert is_junk_file(companion) is (junk and not MAC)
+    # Orphaned: junk everywhere, never read.
+    companion.write_bytes(b"anything")
+    (tmp_path / "photo.jpg").unlink()
+    for judge in (mac(), elsewhere()):
+        assert _is_junk._classify(companion, judge).verdict is Verdict.JUNK
+
+
+@pytest.mark.skipif(not POSIX or SUPERUSER, reason="needs an ordinary POSIX user")
+def test_unreadable_companions_are_kept(tmp_path: Path) -> None:
+    """A companion that cannot be read is kept off macOS (the superuser reads every file)."""
+    touch(tmp_path, "photo.jpg")
+    companion = tmp_path / "._photo.jpg"
+    companion.write_bytes(appledouble_file(None))
+    companion.chmod(0)
+    try:
+        assert _is_junk._classify(companion, elsewhere()).verdict is Verdict.COMPANION
+    finally:
+        companion.chmod(0o644)
+    assert _is_junk._classify(companion, elsewhere()).verdict is Verdict.JUNK
+
+
+def test_forks_are_read_with_certainty() -> None:
+    """The reading of a fork: the head, then the placeholder's bytes, every one compared.
+
+    A size that changes in between is not certain; a failure of either read
+    is raised, for the caller to keep the companion. As the Rust crate's
+    ``forks_are_read_with_certainty``.
+    """
+    placeholder = appledouble_file(BLANK_FORK)
+    calls: list[tuple[int, int]] = []
+
+    def reader(
+        *, shrink: bool = False, fail_at: int = 0
+    ) -> Callable[[int, int], tuple[bytes, int]]:
+        """Read ``placeholder``; report a smaller size after the head, or fail the nth read."""
+
+        def read(offset: int, length: int) -> tuple[bytes, int]:
+            """Read part of the placeholder file."""
+            calls.append((offset, length))
+            if len(calls) == fail_at:
+                raise PermissionError(errno.EACCES, "Permission denied")
+            size = len(placeholder) - (1 if shrink and offset else 0)
+            return placeholder[offset : offset + length], size
+
+        return read
+
+    assert _is_junk._fork_is_empty(reader())
+    # The head of HEAD_LIMIT bytes, then the 286 bytes of the fork at 38.
+    assert calls == [(0, HEAD_LIMIT), (38, len(BLANK_FORK))]
+    calls.clear()
+    assert not _is_junk._fork_is_empty(reader(shrink=True))
+    for nth in (1, 2):
+        calls.clear()
+        with pytest.raises(PermissionError):
+            _is_junk._fork_is_empty(reader(fail_at=nth))
+    # A file read in one look: no fork, or a fork kept, needs no second.
+    calls.clear()
+    assert _is_junk._fork_is_empty(lambda offset, length: (appledouble_file(None), 70))
+    assert not _is_junk._fork_is_empty(lambda offset, length: (b"x", 1))
+
+
+def test_companions_are_read_by_path_as_regular_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reader of a path reads part of a regular file, and refuses anything else.
+
+    A folder or a device is refused (on POSIX a folder opens, and is no
+    regular file; Windows refuses to open it at all); so is a file whose
+    path names another object once it is open (a link followed, where the
+    system cannot be told not to, or a file put in its place); a path that
+    cannot be opened answers that the fork is not known to be empty.
+    """
+    path = tmp_path / "f"
+    path.write_bytes(b"0123456789")
+    raw = os.fsencode(path)
+    assert _is_junk._read_file(raw, 2, 4) == (b"2345", 10)
+    assert _is_junk._read_file(raw, 8, 100) == (b"89", 10)
+    assert _is_junk._read_file(raw, 50, 4) == (b"", 10)
+    assert _is_junk._read_file(raw, 0, 0) == (b"", 10)
+    with pytest.raises(OSError):  # noqa: PT011 - a folder: not opened, or no regular file
+        _is_junk._read_file(os.fsencode(tmp_path), 0, 4)
+    device = os.fsencode("\\\\.\\NUL" if sys.platform == "win32" else os.devnull)
+    with pytest.raises(OSError, match=_is_junk.NOT_REGULAR):
+        _is_junk._read_file(device, 0, 4)
+    other = tmp_path / "other"
+    other.write_bytes(b"")
+    elsewhere_status = os.lstat(other)
+    monkeypatch.setattr(os, "lstat", lambda _path: elsewhere_status)
+    with pytest.raises(OSError, match="not the file that its path names"):
+        _is_junk._read_file(raw, 0, 4)
+    monkeypatch.undo()
+    assert not _is_junk._fork_read_is_empty(os.fsencode(tmp_path / "missing"))
+
+
+@pytest.mark.skipif(not POSIX, reason="needs POSIX links and pipes")
+def test_links_and_pipes_are_never_read_as_companions(tmp_path: Path) -> None:
+    """A link is not followed, and followed it names another object; a pipe never waits."""
+    (tmp_path / "f").write_bytes(appledouble_file(None))
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path / "f")
+    with pytest.raises(OSError):  # noqa: PT011 - ELOOP, or the like, by platform
+        _is_junk._read_file(os.fsencode(link), 0, 4)
+    with pytest.raises(OSError, match="not the file that its path names"):
+        _is_junk._read_file(os.fsencode(link), 0, 4, flags=os.O_RDONLY)
+    pipe = tmp_path / "pipe"
+    make_fifo(pipe)
+    with pytest.raises(OSError, match=_is_junk.NOT_REGULAR):
+        _is_junk._read_file(os.fsencode(pipe), 0, 4)
+
+
+def test_reads_stop_where_files_end(tmp_path: Path) -> None:
+    """A span is read in as many reads as it takes, and stops at the end of the file."""
+    path = tmp_path / "f"
+    path.write_bytes(b"abcdef")
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        assert _is_junk._read_span(descriptor, 1, 3) == b"bcd"
+        assert _is_junk._read_span(descriptor, 4, 10) == b"ef"
+        assert _is_junk._read_span(descriptor, 9, 10) == b""
+        assert _is_junk._read_span(descriptor, 0, 0) == b""
+    finally:
+        os.close(descriptor)
+
+
+# --- Files judged by their age (decision 9) ------------------------------------------
+
+
+def hours(count: int) -> int:
+    """A number of hours, in nanoseconds."""
+    return count * 3_600 * 1_000_000_000
+
+
+def test_birth_times_are_read_where_a_status_has_one() -> None:
+    """st_birthtime_ns first, then st_birthtime (a float), then none at all."""
+    exact = SimpleNamespace(st_birthtime_ns=7, st_birthtime=99.0)
+    assert _is_junk._birth_ns(exact) == 7
+    assert _is_junk._birth_ns(SimpleNamespace(st_birthtime=1.5)) == 1_500_000_000
+    assert _is_junk._birth_ns(SimpleNamespace()) is None
+    assert _is_junk._birth_ns(SimpleNamespace(st_birthtime_ns=None, st_birthtime=None)) is None
+
+
+def test_the_newest_time_decides() -> None:
+    """The newest of the times known decides; none known is none; the access time never counts."""
+    assert _is_junk._newest([10, None, 20]) == 20
+    assert _is_junk._newest([None, None]) is None
+    status = SimpleNamespace(
+        st_mtime_ns=10, st_ctime_ns=30, st_atime_ns=99, st_birthtime_ns=20, st_birthtime=0.0
+    )
+    assert _is_junk._newest_of_status(status) == 30  # type: ignore[arg-type]
+    status = SimpleNamespace(st_mtime_ns=40, st_ctime_ns=30, st_atime_ns=99)
+    assert _is_junk._newest_of_status(status) == 40  # type: ignore[arg-type]
+
+
+def test_ages_fail_closed() -> None:
+    """The age is the time since the newest; a future time, or none, makes a file young.
+
+    A file is old only past a threshold, never at it; a rule without one
+    lets no file go by age. As the Rust crate's ``ages_fail_closed``.
+    """
+    now = hours(10)
+    assert _is_junk._age(hours(1), now) == hours(9)
+    assert _is_junk._age(now, now) == 0
+    assert _is_junk._age(now + 1, now) is None
+    assert _is_junk._age(None, now) is None
+    nine = hours(9)
+    assert _is_junk._older_than(nine, 8)
+    assert not _is_junk._older_than(nine, 9), "at the threshold, not past it"
+    assert not _is_junk._older_than(nine, 10)
+    assert not _is_junk._older_than(nine, None)
+    assert not _is_junk._older_than(None, 1)
+    judge = mac()
+    assert judge.age_of(None) is None
+    assert judge.age_of(judge.now - 5) == 5
+
+
+def test_files_on_disk_have_times(tmp_path: Path) -> None:
+    """A file just made has a newest time, and is young."""
+    file = tmp_path / "x.tmp"
+    file.touch()
+    newest = _is_junk._newest_of_status(os.lstat(file))
+    assert newest is not None
+    judge = mac()
+    assert not _is_junk._older_than(judge.age_of(newest), 1)
+
+
+def test_rules_let_files_go_by_their_age() -> None:
+    """A rule lets a file go by its own condition: overridable with the option, or old enough.
+
+    As the Rust crate's test of the same name: with the unsafe option, if
+    the rule is overridable or the file is older than its
+    overridable-after-hours; without it, if older than its junk-after-hours;
+    a file of unknown age is never old enough; the fail-closed rule holds
+    across rules, each by its own condition.
+    """
+    plain = mac()
+    allowing = mac(unsafe=True)
+    aged = built("aged", safe=False, overridable=False, ages=(720, 48))
+    opened = built("open", safe=False, overridable=True)
+    shut = built("shut", safe=False, overridable=False)
+    for age, without, with_option in [
+        (None, False, False),
+        (hours(1), False, False),
+        (hours(48), False, False),
+        (hours(49), False, True),
+        (hours(720), False, True),
+        (hours(721), True, True),
+    ]:
+        assert _is_junk._lets_go(aged, plain, age) is without, age
+        assert _is_junk._lets_go(aged, allowing, age) is with_option, age
+    assert not _is_junk._lets_go(opened, plain, hours(10_000))
+    assert _is_junk._lets_go(opened, allowing, None)
+    assert not _is_junk._lets_go(shut, allowing, hours(10_000))
+    old = hours(721)
+
+    def lets(judge: _is_junk._Judge) -> Callable[[Rule], bool]:
+        """Whether a rule lets the old file go, as ``judge`` judges."""
+        return lambda rule: _is_junk._lets_go(rule, judge, old)
+
+    refusing = _is_junk._refusing_among
+    assert refusing(None, [opened], aged, lets(plain)) is opened
+    assert refusing(None, [opened], aged, lets(allowing)) is None
+    assert refusing(None, [shut], aged, lets(allowing)) is shut
+
+
+def test_tmp_files_are_judged_by_their_age() -> None:
+    """A .tmp is unsafe by name alone, and junk once old enough: 720 hours, 48 with the option.
+
+    An Office owner file of the same extension never is; whether a verdict
+    rested on the age is told apart. As the Rust crate's test of the same
+    name.
+    """
+    plain = mac()
+    allowing = mac(unsafe=True)
+    name = b"setup.TMP"
+    verdict = _is_junk._classify_bytes_with(name, allowing)
+    assert verdict.verdict is Verdict.UNSAFE
+    assert verdict.rule is not None
+    assert verdict.rule.key == "tmp"
+    for age, without, with_option in [
+        (None, False, False),
+        (hours(47), False, False),
+        (hours(49), False, True),
+        (hours(721), True, True),
+    ]:
+        assert _is_junk._classify_aged(name, plain, age).is_junk is without, age
+        assert _is_junk._classify_aged(name, allowing, age).is_junk is with_option, age
+        assert _is_junk._junk_by_age(name, plain, age) is without, age
+    old = _is_junk._classify_aged(name, plain, hours(721))
+    assert old.verdict is Verdict.JUNK
+    assert old.rule is not None
+    assert old.rule.key == "tmp"
+    assert not old.rule.safe
+    # The Office owner file ~$*, not overridable and of no age, refuses an
+    # old ~$x.tmp, with the option too.
+    owner = _is_junk._classify_aged(b"~$x.tmp", allowing, hours(10_000))
+    assert owner.verdict is Verdict.UNSAFE
+    assert owner.rule is not None
+    assert owner.rule.key == "~$*"
+    # A name that is junk without an age does not rest on it.
+    assert not _is_junk._junk_by_age(b"a.temp", plain, hours(721))
+    assert not _is_junk._junk_by_age(b"a.bak", allowing, hours(721))
+
+
+def test_files_on_disk_are_judged_with_their_age(tmp_path: Path) -> None:
+    """A .tmp on disk is judged by its own age: young now, old to a judge some days later.
+
+    A file's change time cannot be set back, so the judge's clock is set
+    forward instead; the public functions, which read the clock now, find
+    a file just made young.
+    """
+    tmp = tmp_path / "setup.tmp"
+    tmp.touch()
+    assert not is_junk_file(tmp)
+    assert not is_junk_file(tmp, unsafe=True)
+    later = dataclasses.replace(mac(), now=mac().now + hours(721))
+    assert _is_junk._classify(tmp, later).is_junk
+    soon = dataclasses.replace(mac(unsafe=True), now=mac().now + hours(49))
+    assert _is_junk._is_junk(tmp, soon)
+    assert not _is_junk._is_junk(tmp, dataclasses.replace(soon, unsafe=False))
+    # Old, beside a describer: it counts as junk there, as in the Rust crate.
+    store = tmp_path / ".DS_Store"
+    store.touch()
+    assert not _is_junk._is_junk(store, mac())
+    assert _is_junk._is_junk(store, later)
+
+
+def test_describers_are_released_by_their_whole_folder() -> None:
+    """A describer goes once nothing it may describe is left; in a cleaning, no folder may stay.
+
+    As the Rust crate's ``describer_released``: other describers, junk
+    files, companions of nothing that stays and junk folders let it go;
+    anything else keeps it; with folders_stay, any other folder keeps it.
+    """
+    judge = mac()
+    neighbour = _is_junk._Neighbour
+
+    def released(entries: list[_is_junk._Neighbour], *, folders_stay: bool = False) -> bool:
+        """Whether the .DS_Store among ``entries`` may go."""
+        return _is_junk._describer_released(b".DS_Store", entries, judge, folders_stay=folders_stay)
+
+    store = neighbour(b".DS_Store", FileKind.REGULAR_FILE, None)
+    junk = neighbour(b"a.temp", FileKind.REGULAR_FILE, None)
+    kept = neighbour(b"notes.txt", FileKind.REGULAR_FILE, None)
+    orphan = neighbour(b"._gone.jpg", FileKind.REGULAR_FILE, None)
+    own = neighbour(b"._.DS_Store", FileKind.REGULAR_FILE, None)
+    companion = neighbour(b"._notes.txt", FileKind.REGULAR_FILE, None)
+    junk_folder = neighbour(b"__pycache__", FileKind.DIRECTORY, None)
+    folder = neighbour(b"Photos", FileKind.DIRECTORY, None)
+    old_tmp = neighbour(b"x.tmp", FileKind.REGULAR_FILE, judge.now - hours(721))
+    young_tmp = neighbour(b"y.tmp", FileKind.REGULAR_FILE, judge.now)
+    assert released([store])
+    assert released([store, junk, orphan, own, junk_folder, old_tmp])
+    assert not released([store, kept])
+    assert not released([store, kept, companion])
+    assert not released([store, companion, kept])
+    assert not released([store, folder])
+    assert not released([store, young_tmp])
+    assert not released([store, junk_folder], folders_stay=True)
+    assert released([store, junk, old_tmp], folders_stay=True)
+    # A companion whose name names no file (the bare prefix) keeps it.
+    bare = neighbour(b"._", FileKind.REGULAR_FILE, None)
+    assert not released([store, bare])

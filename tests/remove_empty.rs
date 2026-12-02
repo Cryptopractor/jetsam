@@ -30,7 +30,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use jetsam::{
-    FileKind, JetsamError, NonJunkReason, RemoveOutcome, check_removable, remove_empty_dir,
+    FileKind, JetsamError, NonJunkReason, Options, RemoveOutcome, check_removable, remove_empty_dir,
 };
 use tempfile::TempDir;
 
@@ -55,7 +55,7 @@ fn files(dir: &Path, names: &[&str]) {
 fn empty_directory_is_removed() {
     let (_guard, root) = fresh();
     // One directory (the target itself) and no files.
-    let outcome = remove_empty_dir(&root, false).expect("removed");
+    let outcome = remove_empty_dir(&root, &Options::new()).expect("removed");
     assert_eq!(
         outcome,
         RemoveOutcome {
@@ -73,7 +73,7 @@ fn temp_files_only_is_removed() {
     // Extensions match in any ASCII case: b.TEMP is as much junk as a.temp.
     files(&root, &["a.temp", "b.TEMP", "c.temp"]);
     assert_eq!(
-        remove_empty_dir(&root, false)
+        remove_empty_dir(&root, &Options::new())
             .expect("removed")
             .files_removed,
         3
@@ -88,7 +88,7 @@ fn python_file_blocks_removal() {
     // One junk file beside the offender: the refusal must leave it in place,
     // because nothing is removed unless everything can be.
     files(&root, &["a.temp", "script.py"]);
-    match remove_empty_dir(&root, false) {
+    match remove_empty_dir(&root, &Options::new()) {
         Err(JetsamError::ContainsNonJunk { path, reason }) => {
             assert_eq!(path, root.join("script.py"));
             assert_eq!(reason, NonJunkReason::Unlisted);
@@ -105,7 +105,7 @@ fn nested_junk_is_removed_recursively() {
     fs::create_dir_all(root.join("a/b")).expect("create directories");
     // Three levels, each with one junk file: three directories, three files.
     files(&root, &["x.temp", "a/.DS_Store", "a/b/Thumbs.db"]);
-    let outcome = remove_empty_dir(&root, true).expect("removed");
+    let outcome = remove_empty_dir(&root, &Options::new().recursive(true)).expect("removed");
     assert_eq!((outcome.directories_removed, outcome.files_removed), (3, 3));
     assert!(!root.exists());
 }
@@ -120,7 +120,7 @@ fn nested_non_junk_removes_nothing() {
     // anything is removed, so even x.temp at the top must survive.
     files(&root, &["x.temp", "a/.DS_Store", "a/b/notes.txt"]);
     assert!(matches!(
-        remove_empty_dir(&root, true),
+        remove_empty_dir(&root, &Options::new().recursive(true)),
         Err(JetsamError::ContainsNonJunk {
             reason: NonJunkReason::Unlisted,
             ..
@@ -138,7 +138,7 @@ fn subdirectory_blocks_flat_removal() {
     // Even an empty subdirectory blocks a removal that is not recursive.
     fs::create_dir(root.join("sub")).expect("create a subdirectory");
     assert!(matches!(
-        remove_empty_dir(&root, false),
+        remove_empty_dir(&root, &Options::new()),
         Err(JetsamError::ContainsNonJunk {
             reason: NonJunkReason::Subdirectory,
             ..
@@ -154,7 +154,7 @@ fn missing_path_is_not_found() {
     // The error carries the path exactly as it was given.
     let missing = root.join("absent");
     assert!(
-        matches!(remove_empty_dir(&missing, true), Err(JetsamError::NotFound(path)) if path == missing)
+        matches!(remove_empty_dir(&missing, &Options::new().recursive(true)), Err(JetsamError::NotFound(path)) if path == missing)
     );
 }
 
@@ -165,7 +165,7 @@ fn file_is_not_a_directory() {
     files(&root, &["a.temp"]);
     assert!(matches!(
         // A regular file, however junk its name, is not a directory to remove.
-        remove_empty_dir(root.join("a.temp"), false),
+        remove_empty_dir(root.join("a.temp"), &Options::new()),
         Err(JetsamError::NotADirectory {
             kind: FileKind::RegularFile,
             ..
@@ -179,7 +179,7 @@ fn unsafe_junk_blocks_removal() {
     let (_guard, root) = fresh();
     // Listed, but unsafe: the message must name the rule and say why.
     files(&root, &["Cargo.lock"]);
-    let error = remove_empty_dir(&root, false).expect_err("refused");
+    let error = remove_empty_dir(&root, &Options::new()).expect_err("refused");
     assert!(
         error.to_string().starts_with(&format!(
             "found non-junk entry '{}': extension \"lock\" lists it as lock, but not as safe to delete",
@@ -197,11 +197,11 @@ fn check_changes_nothing() {
     files(&root, &["x.temp", "a/y.temp"]);
     // The counts are those a removal would report, and nothing changes; the
     // same tree without recursion is refused, because of the subdirectory.
-    let outcome = check_removable(&root, true).expect("removable");
+    let outcome = check_removable(&root, &Options::new().recursive(true)).expect("removable");
     assert_eq!(outcome.to_string(), "2 directories, 2 files");
     assert!(root.join("a/y.temp").exists());
     assert!(matches!(
-        check_removable(&root, false),
+        check_removable(&root, &Options::new()),
         Err(JetsamError::ContainsNonJunk { .. })
     ));
 }
@@ -236,7 +236,7 @@ mod unix {
         let link = guard.path().join("link");
         symlink(&root, &link).expect("create a link");
         assert!(matches!(
-            remove_empty_dir(&link, true),
+            remove_empty_dir(&link, &Options::new().recursive(true)),
             Err(JetsamError::NotADirectory {
                 kind: FileKind::Symlink,
                 ..
@@ -254,7 +254,7 @@ mod unix {
         fs::write(&outside, b"").expect("create a file");
         symlink(&outside, root.join("link.temp")).expect("create a link");
         assert!(matches!(
-            remove_empty_dir(&root, true),
+            remove_empty_dir(&root, &Options::new().recursive(true)),
             Err(JetsamError::ContainsNonJunk {
                 reason: NonJunkReason::NotRegular(FileKind::Symlink),
                 ..
