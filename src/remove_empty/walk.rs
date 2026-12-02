@@ -266,6 +266,8 @@ use crate::is_junk::{
 };
 use crate::pending::Pending;
 
+use super::system_folders::{self, Protected};
+
 /// The group of an entry in the order of the removal: ordinary entries
 /// first, then companions, then describers (see the module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -715,6 +717,9 @@ pub(super) struct Walk<'a, B: Backend> {
     /// reports a folder that left its place in words of its own
     /// ([`MOVED_CLEANING`]).
     pub(super) cleaning: bool,
+    /// The folders of the operating system and of installed software, none
+    /// of which the walk enters (see `system_folders`).
+    pub(super) protected: &'a Protected,
 }
 
 impl<B: Backend> Walk<'_, B> {
@@ -1409,6 +1414,15 @@ impl<B: Backend> Walk<'_, B> {
                 "it was replaced while it was being examined",
             )));
         }
+        // A folder of the operating system or of installed software, by its
+        // identity, is never entered, and a tree that holds one is not
+        // removed (decision S2; see system_folders).
+        if let Some(folder) = self.protected.holding(opened.identity()) {
+            return Err(io_error(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                system_folders::folder_words(&folder.shown),
+            )));
+        }
         let meta = opened;
         // Its own data streams, in both phases: in the check, so that the
         // refusal comes before anything is removed, and again on entering it
@@ -1917,6 +1931,21 @@ pub(crate) fn run_listed<B: Backend>(
     remove: bool,
     pending: Pending,
 ) -> Result<RemoveOutcome> {
+    run_guarded(backend, path, judge, remove, pending, &Protected::here())
+}
+
+/// [`run_listed`], with the folders of the system `protected` given (the
+/// tests give their own): a target that is, or lies inside, one of them is
+/// refused, and a tree that holds one is not removed (decision S2; see
+/// `system_folders`).
+pub(crate) fn run_guarded<B: Backend>(
+    backend: &B,
+    path: &Path,
+    judge: Judge,
+    remove: bool,
+    pending: Pending,
+    protected: &Protected,
+) -> Result<RemoveOutcome> {
     // Find and open the target; every refusal here happens before anything
     // in the tree has been looked at, let alone changed.
     let target = resolve(path)?;
@@ -1926,6 +1955,13 @@ pub(crate) fn run_listed<B: Backend>(
         location,
         root_meta,
     } = open_target(backend, path, &target, false)?;
+    protected.refuse(
+        path,
+        &location,
+        &target.name,
+        root_meta.identity(),
+        system_folders::examine,
+    )?;
     let walk = Walk {
         backend,
         display: path,
@@ -1940,6 +1976,7 @@ pub(crate) fn run_listed<B: Backend>(
         }),
         pending,
         cleaning: false,
+        protected,
     };
 
     // Phase 1: the target itself must be removable from its parent, and

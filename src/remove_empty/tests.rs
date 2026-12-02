@@ -7589,6 +7589,7 @@ mod hostile_review {
         Cleaned, Listed, SYSTEM_VOLUME_CLEANED, SystemRoot, below, is_system_volume,
         run_listed as clean_listed,
     };
+    use crate::remove_empty::system_folders::Protected;
 
     /// The cleaning of `root` through `backend` as `judge` judges, with the
     /// list `pending`, removing or checking, every file reported collected.
@@ -7954,6 +7955,7 @@ mod hostile_review {
                 Listed {
                     pending: Pending::none(),
                     systems,
+                    protected: &Protected::default(),
                 },
                 Cleaned {
                     remove,
@@ -8077,4 +8079,466 @@ mod hostile_review {
         /// The check names a plain lack of permission as such.
         checks_name_plain_permissions => plain_permissions
     );
+}
+
+mod system_folders {
+    //! Tests of the owner's decision S2: the folders of the operating system
+    //! and of installed software, refused as targets by a removal and a
+    //! cleaning and never entered by a walk, against every backend, with the
+    //! folders injected (the test's own folders given as folders of the
+    //! system); the lists of the platforms as data; and the real folders,
+    //! through checks alone, where that is harmless.
+
+    use super::*;
+    use crate::clean::CleanOutcome;
+    use crate::remove_empty::clean::{Cleaned, Listed, below};
+    use crate::remove_empty::system_folders::{
+        Guarded, LINUX, MACOS, MACOS_EXCEPTED, Protected, UNEXAMINED, WINDOWS_STANDARD,
+        WINDOWS_VARIABLES, examine, folder_words, key_of, windows_folders,
+    };
+
+    /// The folders `folders`, and the excepted folders `excepted`, as the
+    /// module sees the real ones.
+    fn guarded(folders: &[PathBuf], excepted: &[PathBuf]) -> Protected {
+        Protected::seen(folders, excepted, examine)
+    }
+
+    /// The recursive cleaning (or check) of `path` through `backend`, with
+    /// the folders of the system `protected`.
+    fn cleaning<B: Backend>(
+        backend: &B,
+        path: &Path,
+        protected: &Protected,
+        remove: bool,
+    ) -> crate::error::Result<CleanOutcome> {
+        below(
+            backend,
+            path,
+            &walk::resolve(path).expect("resolved"),
+            mac(Options::new().recursive(true)),
+            Listed {
+                pending: Pending::none(),
+                systems: &[],
+                protected,
+            },
+            Cleaned {
+                remove,
+                report: &mut |_| {},
+            },
+        )
+    }
+
+    /// The recursive removal (or check) of `path` through `backend`, with
+    /// the folders of the system `protected`.
+    fn removal<B: Backend>(
+        backend: &B,
+        path: &Path,
+        protected: &Protected,
+        remove: bool,
+    ) -> crate::error::Result<RemoveOutcome> {
+        walk::run_guarded(
+            backend,
+            path,
+            mac(Options::new().recursive(true)),
+            remove,
+            Pending::none(),
+            protected,
+        )
+    }
+
+    /// Whether `result` is the refusal of the folder of the system `folder`.
+    fn refused_for<T: std::fmt::Debug>(result: &crate::error::Result<T>, folder: &Path) -> bool {
+        matches!(result, Err(JetsamError::Io { source, .. })
+            if source.kind() == io::ErrorKind::InvalidInput && source.to_string() == folder_words(folder))
+    }
+
+    /// A target that is, or lies inside, a folder of the system is refused
+    /// by a cleaning and a removal, in both phases, naming that folder, and
+    /// nothing is removed; an excepted folder inside it, and anything inside
+    /// that, stays cleanable; a folder of one's own is cleaned and removed.
+    fn targets<B: Backend + Copy>(backend: B) {
+        let (_guard, root) = tree(&[
+            "sys/",
+            "sys/inside/",
+            "sys/inside/a.temp",
+            "sys/kept/",
+            "sys/kept/deep/",
+            "sys/kept/deep/b.temp",
+            "mine/",
+            "mine/c.temp",
+        ]);
+        let sys = root.join("sys");
+        let protected = guarded(std::slice::from_ref(&sys), &[sys.join("kept")]);
+        for remove in [false, true] {
+            for target in [sys.clone(), sys.join("inside")] {
+                let cleaned = cleaning(&backend, &target, &protected, remove);
+                assert!(refused_for(&cleaned, &sys), "{target:?}: {cleaned:?}");
+                let removed = removal(&backend, &target, &protected, remove);
+                assert!(refused_for(&removed, &sys), "{target:?}: {removed:?}");
+            }
+            assert!(sys.join("inside").join("a.temp").exists());
+            let deep = sys.join("kept").join("deep");
+            let cleaned = cleaning(&backend, &deep, &protected, remove).expect("cleaned");
+            assert_eq!(cleaned.removed, [deep.join("b.temp")]);
+            let cleaned = cleaning(&backend, &sys.join("kept"), &protected, remove);
+            assert!(cleaned.is_ok(), "{cleaned:?}");
+        }
+        let mine = root.join("mine");
+        let removed = removal(&backend, &mine, &protected, true).expect("removed");
+        assert_eq!(removed.files_removed, 1);
+        assert!(!mine.exists());
+    }
+    both_backends!(
+        /// Targets that are, or lie inside, folders of the system are
+        /// refused, but in an excepted folder.
+        folders_of_the_system_are_refused_as_targets => targets
+    );
+
+    /// The identity of a folder above the target decides, whatever its path
+    /// (a link, a firmlink, a bind mount or a `subst` drive changes the path
+    /// and not the identity), and so does the canonical path, whatever the
+    /// identity (where none can be had).
+    fn identities_and_paths<B: Backend + Copy>(backend: B) {
+        let (_guard, root) = tree(&["sys/", "sys/inside/"]);
+        let sys = root.join("sys");
+        let inside = sys.join("inside");
+        let by_identity = Protected {
+            folders: vec![Guarded {
+                shown: PathBuf::from("elsewhere"),
+                key: b"nothing of this tree".to_vec(),
+                identity: examine(&sys).expect("examined"),
+            }],
+            excepted: Vec::new(),
+        };
+        let cleaned = cleaning(&backend, &inside, &by_identity, false);
+        assert!(refused_for(&cleaned, Path::new("elsewhere")), "{cleaned:?}");
+        let canonical = fs::canonicalize(&sys).expect("canonical");
+        let by_path = Protected {
+            folders: vec![Guarded {
+                shown: sys.clone(),
+                key: key_of(canonical.as_os_str().as_encoded_bytes(), cfg!(windows)),
+                identity: Identity::UNKNOWN,
+            }],
+            excepted: Vec::new(),
+        };
+        let removed = removal(&backend, &inside, &by_path, false);
+        assert!(refused_for(&removed, &sys), "{removed:?}");
+    }
+    both_backends!(
+        /// Folders of the system are recognised by identity and by path.
+        folders_of_the_system_are_recognised_by_identity_and_path => identities_and_paths
+    );
+
+    /// A folder of the system met inside a tree, by its identity, is never
+    /// entered: a cleaning leaves it as it is, and a removal refuses the
+    /// tree, removing nothing. A backend that reads no identity (the
+    /// path-based one on Windows) cannot recognise it inside a walk.
+    fn never_entered<B: Backend + Copy>(backend: B) {
+        let (_guard, root) = tree(&["a.temp", "sys/", "sys/b.temp"]);
+        let sys = root.join("sys");
+        let known = backend
+            .stat_path(&sys)
+            .expect("its status")
+            .identity()
+            .known();
+        let protected = guarded(std::slice::from_ref(&sys), &[]);
+        let cleaned = cleaning(&backend, &root, &protected, true).expect("cleaned");
+        if known {
+            assert_eq!(cleaned.removed, [root.join("a.temp")]);
+            assert!(sys.join("b.temp").exists());
+        } else {
+            assert_eq!(cleaned.removed.len(), 2);
+        }
+        fs::write(root.join("a.temp"), b"").expect("make it again");
+        fs::write(sys.join("b.temp"), b"").expect("make it again");
+        let removed = removal(&backend, &root, &protected, true);
+        if known {
+            assert!(
+                matches!(&removed, Err(JetsamError::Io { path, source })
+                    if path == &sys && source.to_string() == folder_words(&sys)),
+                "{removed:?}"
+            );
+            assert!(root.join("a.temp").exists() && sys.join("b.temp").exists());
+        } else {
+            assert!(removed.is_ok(), "{removed:?}");
+        }
+    }
+    both_backends!(
+        /// Folders of the system are never entered by a walk.
+        folders_of_the_system_are_never_entered => never_entered
+    );
+
+    /// A folder above the target that cannot be examined refuses it (it
+    /// fails closed), but for one that is not there, which is compared by
+    /// its path alone; without folders to compare with, nothing is
+    /// examined.
+    #[test]
+    fn folders_above_that_cannot_be_examined_refuse_the_target() {
+        let (_guard, root) = tree(&["sys/"]);
+        let protected = guarded(&[root.join("sys")], &[]);
+        let failing =
+            |_: &Path| -> io::Result<Identity> { Err(error(io::ErrorKind::PermissionDenied)) };
+        let refused = protected.refuse(&root, &root, OsStr::new("x"), Identity::UNKNOWN, failing);
+        assert!(
+            matches!(&refused, Err(JetsamError::Io { source, .. }) if source.to_string() == UNEXAMINED),
+            "{refused:?}"
+        );
+        let none = Protected::default();
+        assert!(
+            none.refuse(&root, &root, OsStr::new("x"), Identity::UNKNOWN, failing)
+                .is_ok()
+        );
+        let missing = |_: &Path| -> io::Result<Identity> { Err(error(io::ErrorKind::NotFound)) };
+        assert!(
+            protected
+                .refuse(&root, &root, OsStr::new("x"), Identity::UNKNOWN, missing)
+                .is_ok()
+        );
+        let by_path = Protected {
+            folders: vec![Guarded {
+                shown: root.clone(),
+                key: key_of(root.as_os_str().as_encoded_bytes(), cfg!(windows)),
+                identity: Identity::UNKNOWN,
+            }],
+            excepted: Vec::new(),
+        };
+        let refused = by_path.refuse(&root, &root, OsStr::new("x"), Identity::UNKNOWN, missing);
+        assert!(
+            matches!(&refused, Err(JetsamError::Io { source, .. }) if source.to_string() == folder_words(&root)),
+            "{refused:?}"
+        );
+    }
+
+    /// A folder that is not there is left out of the folders; one that
+    /// cannot be examined is kept with its path alone, made canonical where
+    /// it can be, as given where it cannot.
+    #[test]
+    fn folders_are_seen_as_they_are() {
+        let (_guard, root) = tree(&["sys/"]);
+        let sys = root.join("sys");
+        let seen = Protected::seen(&[root.join("missing"), sys.clone()], &[], |path: &Path| {
+            if path.ends_with("sys") {
+                Err(error(io::ErrorKind::PermissionDenied))
+            } else {
+                Err(error(io::ErrorKind::NotFound))
+            }
+        });
+        let canonical = fs::canonicalize(&sys).expect("canonical");
+        assert_eq!(
+            seen.folders,
+            [Guarded {
+                shown: sys,
+                key: key_of(canonical.as_os_str().as_encoded_bytes(), cfg!(windows)),
+                identity: Identity::UNKNOWN,
+            }]
+        );
+        assert_eq!(seen.excepted, []);
+        let gone = root.join("gone");
+        let unseen = Protected::seen(std::slice::from_ref(&gone), &[], |_: &Path| {
+            Ok(Identity::UNKNOWN)
+        });
+        assert_eq!(
+            unseen.folders[0].key,
+            key_of(gone.as_os_str().as_encoded_bytes(), cfg!(windows))
+        );
+    }
+
+    /// The folders of macOS and of Linux, as the owner decided them.
+    #[test]
+    fn the_folders_of_macos_and_linux() {
+        assert_eq!(
+            MACOS,
+            [
+                "/System",
+                "/Library",
+                "/usr",
+                "/bin",
+                "/sbin",
+                "/private",
+                "/Applications",
+                "/opt"
+            ]
+        );
+        assert_eq!(
+            MACOS_EXCEPTED,
+            ["/private/tmp", "/private/var/tmp", "/private/var/folders"]
+        );
+        assert_eq!(
+            LINUX,
+            [
+                "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/boot",
+                "/opt", "/var", "/proc", "/sys", "/dev", "/run"
+            ]
+        );
+    }
+
+    /// The folders of Windows: the folder of Windows that the system
+    /// reports, those of the variables, and the standard ones on the
+    /// system's drive, each once whatever its spelling; the drive from the
+    /// folder of Windows, else the variables, else `SystemDrive`, else `C:`.
+    #[test]
+    fn the_folders_of_windows() {
+        assert_eq!(
+            WINDOWS_VARIABLES,
+            [
+                "SystemRoot",
+                "windir",
+                "ProgramFiles",
+                "ProgramFiles(x86)",
+                "ProgramW6432",
+                "ProgramData",
+                "ALLUSERSPROFILE"
+            ]
+        );
+        assert_eq!(
+            WINDOWS_STANDARD,
+            [
+                "Windows",
+                "Program Files",
+                "Program Files (x86)",
+                "ProgramData"
+            ]
+        );
+        let paths = |folders: Vec<PathBuf>| -> Vec<String> {
+            folders
+                .iter()
+                .map(|folder| folder.to_string_lossy().into_owned())
+                .collect()
+        };
+        let usual = |name: &str| -> Option<OsString> {
+            match name {
+                "SystemRoot" | "windir" => Some(OsString::from(r"C:\WINDOWS")),
+                "ProgramFiles" | "ProgramW6432" => Some(OsString::from(r"C:\Program Files")),
+                "ProgramFiles(x86)" => Some(OsString::from(r"C:\Program Files (x86)")),
+                "ProgramData" | "ALLUSERSPROFILE" => Some(OsString::from(r"C:\ProgramData")),
+                "SystemDrive" => Some(OsString::from("C:")),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            paths(windows_folders(Some(OsString::from(r"C:\Windows")), usual)),
+            [
+                r"C:\Windows",
+                r"C:\Program Files",
+                r"C:\Program Files (x86)",
+                r"C:\ProgramData"
+            ]
+        );
+        // A system on another drive, reported verbatim, with nothing else
+        // known: its folder, and the standard ones on its drive.
+        assert_eq!(
+            paths(windows_folders(
+                Some(OsString::from(r"\\?\D:\Windows")),
+                |_| None
+            )),
+            [
+                r"\\?\D:\Windows",
+                r"D:\Program Files",
+                r"D:\Program Files (x86)",
+                r"D:\ProgramData"
+            ]
+        );
+        // Programs elsewhere, and empty values, which name nothing.
+        let moved = |name: &str| -> Option<OsString> {
+            match name {
+                "windir" => Some(OsString::from(r"E:\Windows")),
+                "ProgramFiles" => Some(OsString::from(r"F:\Apps")),
+                _ => Some(OsString::new()),
+            }
+        };
+        assert_eq!(
+            paths(windows_folders(None, moved)),
+            [
+                r"E:\Windows",
+                r"F:\Apps",
+                r"E:\Program Files",
+                r"E:\Program Files (x86)",
+                r"E:\ProgramData"
+            ]
+        );
+        // Nothing but SystemDrive; and no drive at all, which fails closed.
+        let drive = |name: &str| (name == "SystemDrive").then(|| OsString::from("G:"));
+        assert_eq!(paths(windows_folders(None, drive))[0], r"G:\Windows");
+        assert_eq!(
+            paths(windows_folders(Some(OsString::from("Windows")), |_| None)),
+            [
+                "Windows",
+                r"C:\Windows",
+                r"C:\Program Files",
+                r"C:\Program Files (x86)",
+                r"C:\ProgramData"
+            ]
+        );
+    }
+
+    /// The keys by which paths are compared: on Windows without the verbatim
+    /// prefixes, with one separator, in lower case and with no separator at
+    /// the end; elsewhere the bytes, with no `/` at the end but for the
+    /// root.
+    #[test]
+    fn paths_are_compared_by_their_keys() {
+        for (path, key) in [
+            (r"\\?\C:\Windows\", r"c:\windows"),
+            (r"\??\C:\Program Files", r"c:\program files"),
+            (r"\\?\UNC\server\share\x", r"\\server\share\x"),
+            ("C:/ProgramData/", r"c:\programdata"),
+        ] {
+            assert_eq!(key_of(path.as_bytes(), true), key.as_bytes(), "{path}");
+        }
+        for (path, key) in [
+            ("/usr/", "/usr"),
+            ("/", "/"),
+            ("//", "/"),
+            (r"/a\b", r"/a\b"),
+        ] {
+            assert_eq!(key_of(path.as_bytes(), false), key.as_bytes(), "{path}");
+        }
+    }
+
+    /// The real folders of this platform, through checks alone: `/usr` and
+    /// a folder inside it are refused by both checks, naming `/usr`; a
+    /// folder in `/tmp` is not.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_real_folders_of_unix_are_refused() {
+        let usr = Path::new("/usr");
+        let options = Options::new();
+        for target in [usr.to_path_buf(), usr.join("bin")] {
+            assert!(
+                refused_for(&crate::check_clean(&target, &options), usr),
+                "{target:?}"
+            );
+            assert!(
+                refused_for(&crate::check_removable(&target, &options), usr),
+                "{target:?}"
+            );
+        }
+        let here = Protected::here();
+        assert!(here.folders.iter().any(|folder| folder.shown == usr));
+        let temporary = tempfile::tempdir_in("/tmp").expect("a folder in /tmp");
+        assert!(crate::check_clean(temporary.path(), &options).is_ok());
+    }
+
+    /// The real folders of Windows, through checks alone: the folder of
+    /// Windows and a folder inside it are refused by both checks.
+    #[cfg(windows)]
+    #[test]
+    fn the_real_folders_of_windows_are_refused() {
+        let here = Protected::here();
+        let windows = PathBuf::from(
+            crate::remove_empty::windows::windows_folder().expect("the folder of Windows"),
+        );
+        assert!(here.folders.iter().any(|folder| folder.shown == windows));
+        let options = Options::new();
+        for target in [windows.clone(), windows.join("System32")] {
+            assert!(
+                refused_for(&crate::check_clean(&target, &options), &windows),
+                "{target:?}"
+            );
+            assert!(
+                refused_for(&crate::check_removable(&target, &options), &windows),
+                "{target:?}"
+            );
+        }
+    }
 }

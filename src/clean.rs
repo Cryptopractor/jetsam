@@ -106,6 +106,14 @@ impl fmt::Display for CleanOutcome {
 /// - The target is refused if it is a root of the system under another path,
 ///   by its identity: a Linux bind mount of `/`, or on macOS the root of the
 ///   data volume, `/System/Volumes/Data`.
+/// - The target is refused if it is, or lies inside, a folder of the
+///   operating system or of installed software, compared by identity and by
+///   canonical path (`C:\Windows`, `C:\Program Files` and `C:\ProgramData`
+///   as Windows and its environment name them; `/System`, `/Library`, `/usr`,
+///   `/private` but for the users' temporary folders, `/Applications` and
+///   `/opt` on macOS; `/usr`, `/etc`, `/var` and the like on Linux: the
+///   lists are in the README), and a folder with the identity of one of them
+///   is never entered.
 ///
 /// # On failure
 ///
@@ -134,8 +142,10 @@ impl fmt::Display for CleanOutcome {
 ///   directory (a symbolic link to one is not one);
 /// - [`ContainsNonJunk`](crate::JetsamError::ContainsNonJunk): the target
 ///   is, or lies inside, a folder listed as unsafe; nothing was removed;
-/// - [`Io`](crate::JetsamError::Io): the target could not be opened or
-///   listed; nothing was removed;
+/// - [`Io`](crate::JetsamError::Io): the target is the root of the system,
+///   or is, or lies inside, a folder of the operating system or of
+///   installed software, or could not be opened or listed; nothing was
+///   removed;
 /// - [`IncompleteClean`](crate::JetsamError::IncompleteClean): the cleaning
 ///   met failures, and went on.
 ///

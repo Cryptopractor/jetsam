@@ -137,6 +137,15 @@ cleaning would sweep the operating system; and so is any other path to it
 (a bind mount of /) or to the volume that holds the data of macOS
 (/System/Volumes/Data).
 
+PATH is refused too if it is, or lies inside, a folder of the operating
+system or of installed software, found by its identity whatever the path
+to it: on Windows the folder of Windows, Program Files, Program Files (x86)
+and ProgramData; on macOS /System, /Library, /usr, /bin, /sbin, /private
+(but for the users' temporary folders /private/tmp, /private/var/tmp and
+/private/var/folders), /Applications and /opt; on Linux /usr, /bin, /sbin,
+/lib, /lib32, /lib64, /libx32, /etc, /boot, /opt, /var, /proc, /sys, /dev
+and /run. A folder with the identity of one of these is never entered.
+
 Each file is examined through its folder, never following a link, and judged
 again as it is removed, and nothing is removed in a folder that has left the
 tree. A file that cannot be removed, or a folder that cannot be entered or
@@ -150,8 +159,9 @@ Exit status:
   0  cleaned, with no failure; with --dry-run, it would be
   1  not cleaned: PATH is, or lies inside, a folder listed as not safe;
      nothing was removed
-  2  PATH does not exist, is not a directory, is the root of the system or
-     cannot be read, or a usage error; nothing was removed
+  2  PATH does not exist, is not a directory, is the root of the system, is
+     or lies inside a folder of the system, or cannot be read, or a usage
+     error; nothing was removed
   3  the cleaning met failures and carried on: each is printed, and only
      junk was removed; with --dry-run, failures are foreseen
 

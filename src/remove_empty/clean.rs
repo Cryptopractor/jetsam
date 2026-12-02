@@ -65,14 +65,21 @@
 //! look that a cleaning takes at the parent of its target before each
 //! deletion is taken at the root itself, by its path.
 //!
+//! A target below a parent that is, or lies inside, a folder of the
+//! operating system or of installed software is refused too, after the
+//! roots of the system, whose refusal says more of what it is (the owner's
+//! decision S2; see `system_folders`).
+//!
 //! # What is entered
 //!
 //! - Without `recursive`, the target's own entries alone: no subfolder is
 //!   entered, junk folders included.
 //! - With it, every subfolder, except an unsafe folder (never entered, in
 //!   any spelling or by pattern, but inside a junk folder: below), a folder
-//!   on another device or mount (never crossed into), and a link or a
-//!   junction (never followed). A describer folder (`.AppleDouble`,
+//!   on another device or mount (never crossed into), a link or a
+//!   junction (never followed), and a folder with the identity of a folder
+//!   of the operating system or of installed software (never entered: see
+//!   `system_folders`). A describer folder (`.AppleDouble`,
 //!   `@eaDir`) is entered only once it is junk (below). A junk or describer
 //!   folder named as the target is judged entry by entry, like any target.
 //!
@@ -160,6 +167,8 @@ use crate::is_junk::{
     classify_directory_bytes, describer_released, fork_checked, junk_by_age, quiet,
 };
 use crate::pending::Pending;
+
+use super::system_folders::{self, Protected};
 
 /// The refusal of the root of the system as the directory to clean (see
 /// "Roots" in the module docs).
@@ -813,6 +822,11 @@ impl<B: Backend> Cleaning<'_, '_, '_, B> {
             });
             return Step::Next;
         }
+        // A folder of the operating system or of installed software, by its
+        // identity, is never entered (decision S2; see system_folders).
+        if self.walk.protected.holding(opened.identity()).is_some() {
+            return Step::Next;
+        }
         match self.walk.list_ordered(&child, Phase::Remove, junk) {
             Ok(entries) => Step::Enter(Box::new(Frame {
                 dir: child,
@@ -888,6 +902,7 @@ pub(crate) fn run_listed<B: Backend>(
 ) -> Result<CleanOutcome> {
     // A link given with a trailing separator names the directory it leads
     // to, as POSIX resolves it: a cleaning removes no folder.
+    let protected = Protected::here();
     match resolve_target(path, Trailing::Directory)? {
         Ok(target) => below(
             backend,
@@ -897,6 +912,7 @@ pub(crate) fn run_listed<B: Backend>(
             Listed {
                 pending,
                 systems: &seen(backend, &system_volumes()),
+                protected: &protected,
             },
             Cleaned { remove, report },
         ),
@@ -912,6 +928,7 @@ pub(crate) fn run_listed<B: Backend>(
                 Listed {
                     pending,
                     systems: &systems,
+                    protected: &protected,
                 },
                 Cleaned { remove, report },
             )
@@ -934,12 +951,16 @@ fn seen<B: Backend>(backend: &B, systems: &[PathBuf]) -> Vec<SystemRoot> {
 }
 
 /// What a cleaning keeps whatever its judgement says: the files of the list
-/// of reboot operations of Windows, and the roots of the system.
+/// of reboot operations of Windows, the roots of the system, and the folders
+/// of the operating system and of installed software.
 pub(crate) struct Listed<'s> {
     /// The list of reboot operations of Windows (see `crate::pending`).
     pub(crate) pending: Pending,
     /// The roots of the system, each with its identity.
     pub(crate) systems: &'s [SystemRoot],
+    /// The folders of the operating system and of installed software (see
+    /// `system_folders`).
+    pub(crate) protected: &'s Protected,
 }
 
 /// Whether a cleaning removes, and whom it tells of each file as it goes.
@@ -991,6 +1012,7 @@ pub(crate) fn run_below<B: Backend>(
         Listed {
             pending,
             systems: &seen(backend, &system_volumes()),
+            protected: &Protected::here(),
         },
         Cleaned {
             remove,
@@ -1013,7 +1035,11 @@ pub(crate) fn below<B: Backend>(
     listed: Listed<'_>,
     cleaned: Cleaned<'_>,
 ) -> Result<CleanOutcome> {
-    let Listed { pending, systems } = listed;
+    let Listed {
+        pending,
+        systems,
+        protected,
+    } = listed;
     // Refused as a removal refuses its target, but for a mount point: the
     // target is never removed, so the root of a mounted volume is cleaned.
     let Opened {
@@ -1028,12 +1054,13 @@ pub(crate) fn below<B: Backend>(
         judge,
         euid: backend.effective_uid(),
         place: (!backend.pins_folders()).then(|| Place {
-            path: location,
+            path: location.clone(),
             identity: parent_meta.identity(),
             shown: target.parent.clone(),
         }),
         pending,
         cleaning: true,
+        protected,
     };
     let io_error = |source: io::Error| JetsamError::Io {
         path: path.to_path_buf(),
@@ -1058,6 +1085,16 @@ pub(crate) fn below<B: Backend>(
             SYSTEM_VOLUME_CLEANED,
         )));
     }
+    // A folder of the operating system or of installed software, or one
+    // inside it (decision S2; see system_folders), after the roots of the
+    // system, whose refusal says more of what it is.
+    protected.refuse(
+        path,
+        &location,
+        &target.name,
+        opened.identity(),
+        system_folders::examine,
+    )?;
     clean_from(
         &walk,
         Some(&parent),
@@ -1099,7 +1136,11 @@ pub(crate) fn run_root<B: Backend>(
         path,
         root,
         judge,
-        Listed { pending, systems },
+        Listed {
+            pending,
+            systems,
+            protected: &Protected::here(),
+        },
         Cleaned {
             remove,
             report: &mut |_| {},
@@ -1120,7 +1161,11 @@ fn root_of<B: Backend>(
     listed: Listed<'_>,
     cleaned: Cleaned<'_>,
 ) -> Result<CleanOutcome> {
-    let Listed { pending, systems } = listed;
+    let Listed {
+        pending,
+        systems,
+        protected,
+    } = listed;
     let io_error = |source: io::Error| JetsamError::Io {
         path: path.to_path_buf(),
         source,
@@ -1155,6 +1200,7 @@ fn root_of<B: Backend>(
         }),
         pending,
         cleaning: true,
+        protected,
     };
     clean_from(&walk, None, dir, opened, std::ffi::OsString::new(), cleaned)
 }

@@ -45,6 +45,7 @@ mod fd;
 // every scenario against it as well.
 #[cfg(any(not(any(unix, windows)), test))]
 pub(crate) mod portable;
+mod system_folders;
 #[cfg(test)]
 mod tests;
 mod walk;
@@ -134,7 +135,10 @@ impl fmt::Display for RemoveOutcome {
 /// would remove while the link was left dangling ([`clean_dir`](crate::clean_dir),
 /// which removes no folder, takes them as POSIX resolves them); a junk or
 /// describer folder given as `path` is judged entry by entry, like any
-/// other.
+/// other. Nor may `path` be, or lie inside, a folder of the operating system
+/// or of installed software, compared by identity and by canonical path
+/// (`C:\Windows`, `C:\Program Files`, `/usr`, `/Library`, `/etc`: the lists
+/// are in the README), and a tree that holds one is not removed.
 ///
 /// # Guarantees
 ///
@@ -170,10 +174,11 @@ impl fmt::Display for RemoveOutcome {
 ///   directory (a symbolic link to a directory is not one);
 /// - [`ContainsNonJunk`](crate::JetsamError::ContainsNonJunk): the tree
 ///   holds an entry that is not junk; nothing was removed;
-/// - [`Io`](crate::JetsamError::Io): the system refused an operation, or
-///   the check predicted that it would (for lack of permission, a flag, a
-///   sticky directory, or because `path` is a mount point); nothing was
-///   removed;
+/// - [`Io`](crate::JetsamError::Io): `path` is, or lies inside, a folder
+///   of the operating system or of installed software, or the tree holds
+///   one; the system refused an operation, or the check predicted that it
+///   would (for lack of permission, a flag, a sticky directory, or because
+///   `path` is a mount point); nothing was removed;
 /// - [`Incomplete`](crate::JetsamError::Incomplete): removal began and
 ///   stopped; its source says why.
 ///

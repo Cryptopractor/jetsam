@@ -548,6 +548,27 @@ fn bad_targets_exit_with_two() {
         .stderr(predicate::str::contains("not a directory"));
 }
 
+/// A folder of the operating system or of installed software, and a folder
+/// inside one, are refused by both programs with exit status 2, in words
+/// that name the folder (the owner's decision S2 of 2nd December 2026); the
+/// dry runs alone are run, and refused before anything is examined.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn folders_of_the_system_are_refused() {
+    for name in ["remove-empty-dir", "clean-dir"] {
+        for target in ["/usr", "/usr/bin", "/usr/"] {
+            program(name)
+                .args(["--dry-run", "--recursive", target])
+                .assert()
+                .code(2)
+                .stderr(predicate::str::contains(
+                    "it is a folder of the operating system or of installed software (/usr), \
+                     or lies inside one; clean or remove a folder of your own instead",
+                ));
+        }
+    }
+}
+
 /// A symbolic link given as the target of a removal, with a trailing
 /// separator or `/.` too, is refused as a link (status 2), in the dry run
 /// and the removal, and nothing is removed: a removal never follows a link

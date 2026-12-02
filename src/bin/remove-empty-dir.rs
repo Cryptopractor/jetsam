@@ -110,6 +110,16 @@ lies in the tree (but inside a junk folder, as above), is PATH itself or
 holds PATH; a symbolic link, which is never followed; a special file; the
 mount point of another file system.
 
+PATH is refused, and nothing removed, if it is, or lies inside, a folder of
+the operating system or of installed software, found by its identity
+whatever the path to it: on Windows the folder of Windows, Program Files,
+Program Files (x86) and ProgramData; on macOS /System, /Library, /usr, /bin,
+/sbin, /private (but for the users' temporary folders /private/tmp,
+/private/var/tmp and /private/var/folders), /Applications and /opt; on Linux
+/usr, /bin, /sbin, /lib, /lib32, /lib64, /libx32, /etc, /boot, /opt, /var,
+/proc, /sys, /dev and /run. A tree that holds such a folder is not removed
+either.
+
 The whole tree is checked before anything is removed, and each entry is
 checked again as it is removed, so a tree that does not change is removed
 all or nothing. Refusals that can be foreseen (permissions, flags, sticky
@@ -123,8 +133,9 @@ Exit status:
   0  removed; with --dry-run, it would be removed
   1  not removed: the tree holds something that is not junk; nothing was
      removed
-  2  PATH does not exist or is not a directory, a permission or I/O error,
-     or a usage error; nothing was removed
+  2  PATH does not exist, is not a directory, or is or lies inside a folder
+     of the system, a permission or I/O error, or a usage error; nothing
+     was removed
   3  the removal began and stopped part-way; only junk was removed
 
 The result goes to standard output, refusals and errors to standard error.

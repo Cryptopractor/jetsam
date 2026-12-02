@@ -655,10 +655,16 @@ pub(crate) fn dos_devices() -> io::Result<crate::pending::Devices> {
 /// (`GetSystemWindowsDirectoryW`), and the drive that the variable
 /// `SystemDrive` names, each that can be had, never a letter written here.
 pub(crate) fn system_roots() -> Vec<PathBuf> {
-    roots_of(
-        info::final_path(system::windows_directory).map(|folder| OsString::from_wide(&folder)),
-        std::env::var_os("SystemDrive"),
-    )
+    roots_of(windows_folder(), std::env::var_os("SystemDrive"))
+}
+
+/// The folder of Windows, as the system reports it
+/// (`GetSystemWindowsDirectoryW`), where it can be had: the drive of the
+/// system's root (see [`system_roots`]), and the first of the folders of the
+/// system that a target may be neither, nor lie inside (see
+/// `system_folders`).
+pub(crate) fn windows_folder() -> Option<OsString> {
+    info::final_path(system::windows_directory).map(|folder| OsString::from_wide(&folder))
 }
 
 /// The roots of the system from the folder of Windows `windows` and the
