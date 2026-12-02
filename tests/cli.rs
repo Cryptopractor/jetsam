@@ -43,7 +43,7 @@ use predicates::prelude::*;
 use tempfile::TempDir;
 
 /// Every program of the crate.
-const PROGRAMS: [&str; 2] = ["is-junk-file", "remove-empty-dir"];
+const PROGRAMS: [&str; 3] = ["is-junk-file", "remove-empty-dir", "clean-dir"];
 
 /// The locale variables, all of which a test that sets its own locale
 /// removes first, so that nothing inherited from the machine decides.
@@ -978,4 +978,283 @@ fn help_documents_unsafe() {
         .stdout(predicate::str::contains(
             "unsafe folder (.Trashes, snapshots, version stores)",
         ));
+}
+
+/// The report of a cleaning: each path after `verb`, one to a line, and
+/// then their count, as clean-dir prints it.
+fn cleaning_report(verb: &str, paths: &[PathBuf]) -> String {
+    let unit = if paths.len() == 1 { "file" } else { "files" };
+    paths
+        .iter()
+        .map(|path| format!("{verb} {}\n", path.display()))
+        .chain(std::iter::once(format!("{verb} {} {unit}\n", paths.len())))
+        .collect()
+}
+
+/// clean-dir removes the junk files of PATH alone, then with -r of the
+/// whole tree, and never a folder; it prints each file and their count;
+/// --dry-run prints the same with "would remove", and removes nothing.
+#[test]
+fn clean_dir_removes_junk_files_and_never_a_folder() {
+    let (_guard, root) = fresh();
+    for folder in ["sub", "__pycache__", "empty"] {
+        fs::create_dir(root.join(folder)).expect("create a folder");
+    }
+    for file in ["a.temp", "keep.txt", "sub/b.temp", "__pycache__/x.pyc"] {
+        fs::write(root.join(file), b"").expect("create a file");
+    }
+    program("clean-dir")
+        .arg("--dry-run")
+        .arg(&root)
+        .assert()
+        .code(0)
+        .stdout(cleaning_report("would remove", &[root.join("a.temp")]))
+        .stderr("");
+    assert!(root.join("a.temp").exists(), "a dry run removes nothing");
+    program("clean-dir")
+        .arg(&root)
+        .assert()
+        .code(0)
+        .stdout(cleaning_report("removed", &[root.join("a.temp")]))
+        .stderr("");
+    let deeper = [root.join("__pycache__/x.pyc"), root.join("sub/b.temp")];
+    program("clean-dir")
+        .arg("-n")
+        .arg("-r")
+        .arg(&root)
+        .assert()
+        .code(0)
+        .stdout(cleaning_report("would remove", &deeper));
+    program("clean-dir")
+        .arg("--recursive")
+        .arg(&root)
+        .assert()
+        .code(0)
+        .stdout(cleaning_report("removed", &deeper));
+    for folder in ["sub", "__pycache__", "empty"] {
+        assert!(root.join(folder).is_dir(), "{folder} is kept");
+    }
+    assert!(root.join("keep.txt").exists());
+    // A clean tree: nothing to remove, and success.
+    program("clean-dir")
+        .arg("-r")
+        .arg(&root)
+        .assert()
+        .code(0)
+        .stdout("removed 0 files\n");
+}
+
+/// clean-dir refuses PATH as remove-empty-dir does: an unsafe folder, or
+/// one inside it, with 1 ("not cleaned"); a path that does not exist or is
+/// not a directory with 2 ("error"); nothing is removed.
+#[test]
+fn clean_dir_refuses_its_target() {
+    let (_guard, root) = fresh();
+    let trash = root.join(".Trashes");
+    fs::create_dir_all(trash.join("501")).expect("create a Trash");
+    fs::write(trash.join("a.temp"), b"").expect("create a file");
+    for target in [trash.clone(), trash.join("501")] {
+        program("clean-dir")
+            .arg("-r")
+            .arg(&target)
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(predicate::str::starts_with("clean-dir: not cleaned: "));
+    }
+    assert!(trash.join("a.temp").exists());
+    program("clean-dir")
+        .arg(root.join("missing"))
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr(predicate::str::starts_with("clean-dir: error: "));
+    fs::write(root.join("file.temp"), b"").expect("create a file");
+    program("clean-dir")
+        .arg(root.join("file.temp"))
+        .assert()
+        .code(2)
+        .stderr(predicate::str::starts_with("clean-dir: error: "));
+    assert!(root.join("file.temp").exists());
+    // A folder listed as not safe is never entered: no failure.
+    program("clean-dir")
+        .arg("-r")
+        .arg(&root)
+        .assert()
+        .code(0)
+        .stdout(cleaning_report("removed", &[root.join("file.temp")]));
+    assert!(trash.join("a.temp").exists());
+}
+
+/// A cleaning that meets failures carries on, prints what it removed, then
+/// their count and every failure on standard error, and exits with 3; the
+/// dry run foresees the same failure.
+#[cfg(unix)]
+#[test]
+fn clean_dir_carries_on_past_failures() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_guard, root) = fresh();
+    let locked = root.join("locked");
+    fs::create_dir(&locked).expect("create a folder");
+    fs::write(locked.join("b.temp"), b"").expect("create a file");
+    fs::write(root.join("a.temp"), b"").expect("create a file");
+    fs::write(root.join("c.temp"), b"").expect("create a file");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).expect("chmod 555");
+    // The superuser writes in any folder: the failure cannot be staged.
+    let probe = locked.join("probe");
+    let restricted = fs::write(&probe, b"").is_err();
+    let _ = fs::remove_file(&probe);
+    let check = program("clean-dir")
+        .arg("-rn")
+        .arg(&root)
+        .output()
+        .expect("run");
+    let output = program("clean-dir")
+        .arg("-r")
+        .arg(&root)
+        .output()
+        .expect("run");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+    if !restricted {
+        return;
+    }
+    let failure = format!(
+        "I/O error on '{}': Permission denied (os error 13)",
+        locked.join("b.temp").display()
+    );
+    assert_eq!(check.status.code(), Some(3), "{}", errors_of(&check));
+    assert_eq!(
+        String::from_utf8(check.stdout.clone()).expect("UTF-8"),
+        cleaning_report("would remove", &[root.join("a.temp"), root.join("c.temp")])
+    );
+    // The check foresees it in the words of the platform: on macOS the
+    // system's answer to whether the file may be deleted, elsewhere the
+    // folder that cannot be written.
+    let foreseen = errors_of(&check);
+    assert!(
+        foreseen.starts_with(&format!(
+            "clean-dir: incomplete: 1 failure\nclean-dir: would fail: I/O error on '{}': ",
+            locked.join("b.temp").display()
+        )) && foreseen.lines().count() == 2,
+        "{foreseen}"
+    );
+    assert_eq!(output.status.code(), Some(3), "{}", errors_of(&output));
+    assert_eq!(
+        String::from_utf8(output.stdout.clone()).expect("UTF-8"),
+        cleaning_report("removed", &[root.join("a.temp"), root.join("c.temp")])
+    );
+    assert_eq!(
+        errors_of(&output),
+        format!("clean-dir: incomplete: 1 failure\nclean-dir: failed: {failure}\n")
+    );
+    assert!(locked.join("b.temp").exists() && !root.join("c.temp").exists());
+}
+
+/// --unsafe makes clean-dir remove overridable files, and nothing that any
+/// other unsafe rule matches.
+#[test]
+fn clean_dir_follows_unsafe() {
+    let (_guard, root) = fresh();
+    for file in ["report.bak", ".#report.bak", "notes.log"] {
+        fs::write(root.join(file), b"").expect("create a file");
+    }
+    program("clean-dir")
+        .arg(&root)
+        .assert()
+        .code(0)
+        .stdout("removed 0 files\n");
+    program("clean-dir")
+        .arg("--unsafe")
+        .arg(&root)
+        .assert()
+        .code(0)
+        .stdout(cleaning_report("removed", &[root.join("report.bak")]));
+    assert!(root.join(".#report.bak").exists() && root.join("notes.log").exists());
+}
+
+/// On a Mac a `.DS_Store` beside a file that stays is kept; on every other
+/// platform it goes.
+#[test]
+fn clean_dir_keeps_a_ds_store_on_a_mac_alone() {
+    let (_guard, root) = fresh();
+    fs::write(root.join(".DS_Store"), b"").expect("create a .DS_Store");
+    fs::write(root.join("photo.jpg"), b"").expect("create a file");
+    let expected = if cfg!(target_os = "macos") {
+        cleaning_report("removed", &[])
+    } else {
+        cleaning_report("removed", &[root.join(".DS_Store")])
+    };
+    program("clean-dir")
+        .arg(&root)
+        .assert()
+        .code(0)
+        .stdout(expected);
+    assert_eq!(root.join(".DS_Store").exists(), cfg!(target_os = "macos"));
+}
+
+/// The help of clean-dir says, prominently (in -h, and at the head of
+/// --help), why a `.DS_Store` stays beside live files on a Mac, and that it
+/// goes everywhere else; and what is removed, and the exit statuses.
+#[test]
+fn help_of_clean_dir_says_why_a_ds_store_stays_on_a_mac() {
+    program("clean-dir").arg("-h").assert().code(0).stdout(
+        predicate::str::contains("On a Mac a .DS_Store beside files that stay is kept: it holds the\nonly copy of their Finder comments that the Finder reads.")
+            .and(predicate::str::contains("Exit status:").not()),
+    );
+    program("clean-dir").arg("--help").assert().code(0).stdout(
+        predicate::str::contains(
+            "Why clean-dir on a Mac keeps a .DS_Store beside files that stay:",
+        )
+        .and(predicate::str::contains(
+            "com.apple.metadata:kMDItemFinderComment",
+        ))
+        .and(predicate::str::contains("but the Finder does\n  not read it"))
+        .and(predicate::str::contains(
+            "On every other platform,\n  where only a Mac would read it, a .DS_Store is plain junk and always goes.",
+        ))
+        .and(predicate::str::contains("no directory is\never removed"))
+        .and(predicate::str::contains("A .tmp file older than 30 days"))
+        .and(predicate::str::contains("A companion, ._NAME"))
+        .and(predicate::str::contains("Exit status:"))
+        .and(predicate::str::contains(
+            "3  the cleaning met failures and carried on",
+        )),
+    );
+}
+
+/// A cleaning that has happened keeps its status when its result cannot
+/// be written, and gives the result on standard error instead.
+#[test]
+fn broken_output_keeps_the_status_of_a_cleaning() {
+    let (_guard, root) = fresh();
+    fs::write(root.join("a.temp"), b"").expect("create a file");
+    let output = plain("clean-dir")
+        .arg(&root)
+        .stdout(broken_pipe())
+        .output()
+        .expect("run");
+    let errors = errors_of(&output);
+    assert_eq!(output.status.code(), Some(0), "{errors}");
+    assert!(!root.join("a.temp").exists(), "the cleaning happened");
+    assert!(
+        errors.ends_with("\nclean-dir: it would have printed: removed 1 file\n"),
+        "{errors}"
+    );
+}
+
+/// Counts follow the locale in clean-dir too.
+#[test]
+fn clean_dir_counts_follow_the_locale() {
+    let (_guard, root) = fresh();
+    for index in 0..1_234 {
+        fs::write(root.join(format!("{index}.temp")), b"").expect("create a file");
+    }
+    let output = program("clean-dir")
+        .arg("-n")
+        .arg(&root)
+        .output()
+        .expect("run");
+    let report = String::from_utf8(output.stdout).expect("UTF-8");
+    assert!(report.ends_with("\nwould remove 1,234 files\n"), "{report}");
+    assert_eq!(report.lines().count(), 1_235);
 }

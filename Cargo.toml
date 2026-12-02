@@ -69,6 +69,11 @@ name = "remove-empty-dir"
 path = "src/bin/remove-empty-dir.rs"
 required-features = ["cli"]
 
+[[bin]]
+name = "clean-dir"
+path = "src/bin/clean-dir.rs"
+required-features = ["cli"]
+
 [features]
 default = ["cli"]
 # The command-line programs. A library user who does not want them, nor the

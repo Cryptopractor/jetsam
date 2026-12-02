@@ -25,10 +25,10 @@
  * along with this program.  If not, see https://www.gnu.org/licenses/.
  * ************************************************************************* */
 
-//! Support shared by the command-line programs `is-junk-file` and
-//! `remove-empty-dir`.
+//! Support shared by the command-line programs `is-junk-file`,
+//! `remove-empty-dir` and `clean-dir`.
 //!
-//! This module exists for the two programs of this crate and is **not part
+//! This module exists for the programs of this crate and is **not part
 //! of the public interface**: it may change in any release.
 //!
 //! # Output that never panics
@@ -59,7 +59,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use crate::data::Platform;
-use crate::{JetsamError, NameVerdict, Options, RemoveOutcome};
+use crate::{CleanOutcome, JetsamError, NameVerdict, Options, RemoveOutcome};
 
 /// The version line and licence, as `-v` and `--version` print them after
 /// the name of the program.
@@ -103,20 +103,22 @@ pub mod exit {
     /// path that does not exist or is of the wrong kind, an I/O error, or
     /// a usage error.
     pub const ERROR: u8 = 2;
-    /// A removal began and stopped part-way; only junk was removed.
+    /// A removal began and stopped part-way, or a cleaning met failures
+    /// and carried on; only junk was removed.
     pub const INCOMPLETE: u8 = 3;
 }
 
-/// The exit status for an error of `remove-empty-dir`.
+/// The exit status for an error of `remove-empty-dir` or `clean-dir`.
 #[must_use]
 pub fn exit_code(error: &JetsamError) -> u8 {
     match error {
         // A refusal is a definite "no": the tree holds something that is not
         // junk, and nothing was removed, so it mirrors is-junk-file's 1.
         JetsamError::ContainsNonJunk { .. } => exit::NEGATIVE,
-        // Something was removed before the removal stopped: a caller must be
-        // able to tell this apart from both success and refusal.
-        JetsamError::Incomplete { .. } => exit::INCOMPLETE,
+        // Something was removed before the removal stopped, or a cleaning
+        // went on past failures: a caller must be able to tell this apart
+        // from both success and refusal.
+        JetsamError::Incomplete { .. } | JetsamError::IncompleteClean { .. } => exit::INCOMPLETE,
         // Everything else (not found, not a directory, I/O and permission
         // errors, refusals the check predicted) means the question could not
         // be answered; nothing was removed. JetsamError is non-exhaustive, so
@@ -853,8 +855,26 @@ pub fn outcome(removed: RemoveOutcome, grouping: Grouping) -> String {
     )
 }
 
+/// The report of a cleaning: each file removed (or, from a check, that
+/// would be), after `verb`, one to a line, and then their count, such as
+/// `removed t/a.temp` and `removed 1 file`. A path that is not valid
+/// Unicode is shown with its invalid bytes replaced (U+FFFD).
+#[must_use]
+pub fn cleaning(cleaned: &CleanOutcome, verb: &str, grouping: Grouping) -> String {
+    let mut lines: Vec<String> = cleaned
+        .removed
+        .iter()
+        .map(|path| format!("{verb} {}", path.display()))
+        .collect();
+    lines.push(format!(
+        "{verb} {}",
+        count(cleaned.files_removed(), "file", "files", grouping)
+    ));
+    lines.join("\n")
+}
+
 /// An error with the whole chain of its causes, the counts of an
-/// incomplete removal formatted with `grouping`.
+/// incomplete removal or cleaning formatted with `grouping`.
 #[must_use]
 pub fn render_error(error: &JetsamError, grouping: Grouping) -> String {
     // An incomplete removal is rendered here rather than through Display,
@@ -865,6 +885,13 @@ pub fn render_error(error: &JetsamError, grouping: Grouping) -> String {
             "removal stopped after removing {}: {}",
             outcome(*removed, grouping),
             render_error(source, grouping)
+        );
+    }
+    // The failures themselves are the program's to print, each on a line.
+    if let JetsamError::IncompleteClean { failures, .. } = error {
+        return format!(
+            "cleaning met {}",
+            count(failures.len(), "failure", "failures", grouping)
         );
     }
     // The library's messages do not repeat their causes (the Rust API
@@ -1548,6 +1575,48 @@ mod tests {
             exit_code(&JetsamError::NotFound(PathBuf::from("y"))),
             exit::ERROR
         );
+        // A cleaning that met failures: their count, grouped, and status 3.
+        let failures: Vec<_> = (0..1_234)
+            .map(|_| JetsamError::NotFound(PathBuf::from("z")))
+            .collect();
+        let incomplete = JetsamError::IncompleteClean {
+            cleaned: CleanOutcome::default(),
+            failures,
+        };
+        assert_eq!(
+            render_error(&incomplete, comma),
+            "cleaning met 1,234 failures"
+        );
+        assert_eq!(exit_code(&incomplete), exit::INCOMPLETE);
+        let one = JetsamError::IncompleteClean {
+            cleaned: CleanOutcome::default(),
+            failures: vec![JetsamError::NotFound(PathBuf::from("z"))],
+        };
+        assert_eq!(render_error(&one, comma), "cleaning met 1 failure");
+    }
+
+    /// A cleaning is reported file by file, and then by its count.
+    #[test]
+    fn cleanings_are_reported_file_by_file() {
+        let comma = Grouping::COMMA;
+        assert_eq!(
+            cleaning(&CleanOutcome::default(), "removed", comma),
+            "removed 0 files"
+        );
+        let mut cleaned = CleanOutcome {
+            removed: vec![PathBuf::from("t/a.temp")],
+        };
+        assert_eq!(
+            cleaning(&cleaned, "would remove", comma),
+            "would remove t/a.temp\nwould remove 1 file"
+        );
+        cleaned.removed = (0..1_000)
+            .map(|index| PathBuf::from(format!("t/{index}.temp")))
+            .collect();
+        let report = cleaning(&cleaned, "removed", comma);
+        assert_eq!(report.lines().count(), 1_001);
+        assert!(report.starts_with("removed t/0.temp\nremoved t/1.temp\n"));
+        assert!(report.ends_with("\nremoved t/999.temp\nremoved 1,000 files"));
     }
 
     /// The refusals added with describers and unsafe ancestors read as

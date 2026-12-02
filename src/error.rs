@@ -35,6 +35,7 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+use crate::clean::CleanOutcome;
 use crate::data::Rule;
 use crate::is_junk::FileKind;
 use crate::remove_empty::RemoveOutcome;
@@ -192,6 +193,26 @@ pub enum JetsamError {
         #[source]
         source: Box<JetsamError>,
     },
+
+    /// A cleaning ([`clean_dir`](crate::clean_dir), or the check of one,
+    /// [`check_clean`](crate::check_clean)) met failures, and carried on:
+    /// it removed every other junk file it could (or, from the check, would
+    /// remove them), and each failure says what failed and why. Each file
+    /// was removed or left untouched; no directory was removed.
+    #[error(
+        "cleaning met {} {}",
+        failures.len(),
+        if failures.len() == 1 { "failure" } else { "failures" }
+    )]
+    IncompleteClean {
+        /// What was removed (or, from the check, would be).
+        cleaned: CleanOutcome,
+        /// Every failure, in the order met, each an error of its own with
+        /// the path concerned and its cause (`Io` for a file that could not
+        /// be removed, a folder that could not be entered, or one that
+        /// moved or was replaced while the cleaning was inside it).
+        failures: Vec<JetsamError>,
+    },
 }
 
 /// The result type of this crate.
@@ -304,5 +325,19 @@ mod tests {
         );
         let source = std::error::Error::source(&stopped).expect("a source");
         assert_eq!(source.to_string(), "path does not exist: 'x'");
+        for (count, words) in [
+            (1, "cleaning met 1 failure"),
+            (2, "cleaning met 2 failures"),
+        ] {
+            let failures = (0..count)
+                .map(|_| JetsamError::NotFound(PathBuf::from("x")))
+                .collect();
+            let incomplete = JetsamError::IncompleteClean {
+                cleaned: CleanOutcome::default(),
+                failures,
+            };
+            assert_eq!(incomplete.to_string(), words);
+            assert!(std::error::Error::source(&incomplete).is_none());
+        }
     }
 }

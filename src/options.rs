@@ -29,13 +29,14 @@
 //! One type, [`Options`], serves every function that takes options
 //! ([`is_junk_name`](crate::is_junk_name), [`is_junk_file`](crate::is_junk_file),
 //! [`remove_empty_dir`](crate::remove_empty_dir),
-//! and [`check_removable`](crate::check_removable)). It is `#[non_exhaustive]` and
+//! [`check_removable`](crate::check_removable), [`clean_dir`](crate::clean_dir)
+//! and [`check_clean`](crate::check_clean)). It is `#[non_exhaustive]` and
 //! built with methods, so that an option added in a later release breaks no
 //! caller (the owner's decision 4 of 2nd December 2026: 0.4.0 breaks the
 //! callers of the Rust crate once, and only once).
 
-/// The options of a judgement or a removal: whether it is recursive, and
-/// whether it allows the overridable unsafe files.
+/// The options of a judgement, a removal or a cleaning: whether it is
+/// recursive, and whether it allows the overridable unsafe files.
 ///
 /// Every option is off by default, which is how 0.3.x behaved: a removal
 /// that is not recursive, and that deletes nothing a rule calls unsafe.
@@ -56,8 +57,10 @@
 ///
 /// - **Recursive** ([`recursive`](Options::recursive)): a removal enters
 ///   every subfolder that is not unsafe, rather than only the junk folders
-///   ([`remove_empty_dir`](crate::remove_empty_dir)). The judgement of a
-///   name or a file ([`is_junk_name`](crate::is_junk_name),
+///   ([`remove_empty_dir`](crate::remove_empty_dir)); a cleaning cleans the
+///   whole tree, rather than the target's own files alone
+///   ([`clean_dir`](crate::clean_dir)). The judgement of a name or a file
+///   ([`is_junk_name`](crate::is_junk_name),
 ///   [`is_junk_file`](crate::is_junk_file)) ignores it.
 /// - **Unsafe** ([`allow_unsafe`](Options::allow_unsafe); `unsafe` is a
 ///   reserved word of Rust): a regular file whose name only overridable
@@ -71,7 +74,8 @@
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Options {
-    /// Whether a removal descends into every subfolder that is not unsafe.
+    /// Whether a removal or a cleaning descends into every subfolder that
+    /// is not unsafe.
     recursive: bool,
     /// Whether a regular file whose name only overridable unsafe rules
     /// match counts as junk.
@@ -89,9 +93,9 @@ impl Options {
         }
     }
 
-    /// The same options, recursive or not: a removal descends into every
-    /// subfolder that is not unsafe. The judgement of a name or a file
-    /// ignores it.
+    /// The same options, recursive or not: a removal or a cleaning
+    /// descends into every subfolder that is not unsafe. The judgement of a
+    /// name or a file ignores it.
     #[must_use]
     pub const fn recursive(self, recursive: bool) -> Self {
         Self { recursive, ..self }
@@ -109,7 +113,8 @@ impl Options {
         }
     }
 
-    /// Whether a removal descends into every subfolder that is not unsafe.
+    /// Whether a removal or a cleaning descends into every subfolder that
+    /// is not unsafe.
     #[must_use]
     pub const fn is_recursive(self) -> bool {
         self.recursive

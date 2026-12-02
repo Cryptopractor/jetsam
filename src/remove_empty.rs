@@ -36,6 +36,7 @@ use crate::is_junk::Judge;
 use crate::options::Options;
 
 mod backend;
+mod clean;
 #[cfg(unix)]
 mod fd;
 // The path-based backend serves the platforms that have no handle-based
@@ -190,6 +191,15 @@ pub fn remove_empty_dir(path: impl AsRef<Path>, options: &Options) -> Result<Rem
         Judge::here(*options),
         true,
     )
+}
+
+/// Cleans the directory at `path` (or, unless `remove`, checks what a
+/// cleaning would remove), as `judge` judges, through the backend of this
+/// platform: the walk of [`clean_dir`](crate::clean_dir) and
+/// [`check_clean`](crate::check_clean), which reuses the machinery of the
+/// removal (see the private module `clean`).
+pub(crate) fn clean(path: &Path, judge: Judge, remove: bool) -> Result<crate::CleanOutcome> {
+    clean::run(&DefaultBackend::default(), path, judge, remove)
 }
 
 /// Checks whether [`remove_empty_dir`] would remove the directory at

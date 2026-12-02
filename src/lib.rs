@@ -92,6 +92,36 @@
 //! # }
 //! ```
 //!
+//! # Cleaning
+//!
+//! [`clean_dir`] removes the junk files of a directory, or with
+//! [`recursive`](Options::recursive) of a whole tree, and nothing else: no
+//! directory is ever removed, the target included. In a junk folder
+//! (`__pycache__`) every file goes and every folder stays; unsafe folders
+//! are never entered. On macOS a `.DS_Store` beside files that stay is
+//! kept, since it holds the only copy of their Finder comments that the
+//! Finder reads; on every other platform it goes. Unlike a removal, a
+//! cleaning carries on past failures and reports every one at the end
+//! ([`JetsamError::IncompleteClean`]); [`check_clean`] reports what it
+//! would remove.
+//!
+//! ```
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use jetsam::Options;
+//!
+//! let scratch = tempfile::tempdir()?;
+//! let project = scratch.path().join("project");
+//! std::fs::create_dir_all(project.join("src").join("__pycache__"))?;
+//! std::fs::write(project.join("src").join("main.py"), b"")?;
+//! std::fs::write(project.join("src").join("__pycache__").join("main.cpython-312.pyc"), b"")?;
+//!
+//! let cleaned = jetsam::clean_dir(&project, &Options::new().recursive(true))?;
+//! assert_eq!(cleaned.to_string(), "1 file");
+//! assert!(project.join("src").join("__pycache__").is_dir());
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # Guarantees
 //!
 //! A removal checks the whole tree before removing anything, then checks
@@ -104,12 +134,14 @@
 //!
 //! # Features
 //!
-//! - `cli` (default): the programs `is-junk-file` and `remove-empty-dir`.
+//! - `cli` (default): the programs `is-junk-file`, `remove-empty-dir` and
+//!   `clean-dir`.
 //!   Without it (`default-features = false`) the crate does not depend on
 //!   `clap`.
 
 mod age;
 mod appledouble;
+mod clean;
 #[cfg(feature = "cli")]
 #[doc(hidden)]
 pub mod cli;
@@ -125,6 +157,7 @@ mod remove_empty;
 #[cfg(test)]
 mod schema;
 
+pub use clean::{CleanOutcome, check_clean, clean_dir};
 pub use error::{JetsamError, NonJunkReason, Result};
 pub use is_junk::{
     FileKind, NameVerdict, classify, classify_directory_name, classify_name, is_junk_file,
