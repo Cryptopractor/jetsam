@@ -1956,3 +1956,311 @@ recursive = false
 expect = "cleaned"
 removed = ["a.temp"]
 listed = ["x.temp"]
+
+# --- Added with decision 12: the backup in progress of Time Machine -----------
+#
+# On an APFS backup disk Time Machine copies the backup being made into a
+# folder <datestamp>.inprogress at the root of the volume. The folder pattern
+# *.inprogress is unsafe and, as every folder pattern, matches in any ASCII
+# case: such a folder is refused as the target, a folder inside it is
+# refused as lying inside an unsafe folder, a removal that meets it stops,
+# and a cleaning never enters it, with or without the unsafe option. A FILE
+# of that name is judged by the extension inprogress (an Apache Spark event
+# log), never by the folder pattern.
+
+[[dirname]]
+name = "2026-12-02-143000.inprogress"
+verdict = "unsafe"
+rule = "directory-pattern"
+key = "*.inprogress"
+
+[[dirname]]
+name = "2026-12-02-143000.INPROGRESS"
+verdict = "unsafe"
+rule = "directory-pattern"
+key = "*.inprogress"
+
+# "*" stands for any run of characters, including none.
+[[dirname]]
+name = ".InProgress"
+verdict = "unsafe"
+rule = "directory-pattern"
+key = "*.inprogress"
+
+# The unsafe option changes no folder.
+[[dirname]]
+name = "2026-12-02-143000.inprogress"
+verdict = "unsafe"
+rule = "directory-pattern"
+key = "*.inprogress"
+unsafe = true
+
+[[dirname]]
+name = "inprogress"
+verdict = "unlisted"
+
+# Forms never cross: a file of that name is judged by its extension.
+[[name]]
+name = "app-20261202143000-0001.inprogress"
+verdict = "unsafe"
+rule = "extension"
+key = "inprogress"
+
+[[tree]]
+description = "A backup in progress of Time Machine stops a recursive removal that meets it."
+entries = ["2026-12-02-143000.inprogress/", "2026-12-02-143000.inprogress/Data/", "2026-12-02-143000.inprogress/Data/a.temp"]
+recursive = true
+expect = "contains-non-junk"
+entry = "2026-12-02-143000.inprogress"
+reason = "unsafe"
+
+[[tree]]
+description = "Without a recursive removal, a backup in progress in another ASCII case is refused as unsafe, not as a subdirectory."
+entries = ["2026-12-02-143000.InProgress/", "2026-12-02-143000.InProgress/a.temp"]
+recursive = false
+expect = "contains-non-junk"
+entry = "2026-12-02-143000.InProgress"
+reason = "unsafe"
+
+[[tree]]
+description = "With the unsafe option a backup in progress still stops a removal that meets it."
+entries = ["2026-12-02-143000.inprogress/", "2026-12-02-143000.inprogress/old.bak"]
+recursive = true
+expect = "contains-non-junk"
+entry = "2026-12-02-143000.inprogress"
+reason = "unsafe"
+unsafe = true
+
+[[tree]]
+description = "A backup in progress of Time Machine is refused as the target."
+target = "2026-12-02-143000.inprogress"
+entries = ["a.temp"]
+recursive = false
+expect = "contains-non-junk"
+entry = ""
+reason = "unsafe"
+
+[[tree]]
+description = "A backup in progress in another ASCII case is refused as the target of a recursive removal."
+target = "2026-12-02-143000.INPROGRESS"
+entries = ["Data/", "Data/a.temp"]
+recursive = true
+expect = "contains-non-junk"
+entry = ""
+reason = "unsafe"
+
+[[tree]]
+description = "A folder inside a backup in progress is refused as the target."
+target = "2026-12-02-143000.inprogress/Data"
+entries = ["a.temp"]
+recursive = true
+expect = "contains-non-junk"
+entry = ""
+reason = "inside-unsafe"
+
+[[clean]]
+description = "A recursive cleaning never enters a backup in progress of Time Machine, in any ASCII case."
+entries = ["2026-12-02-143000.inprogress/", "2026-12-02-143000.inprogress/a.temp", "2026-12-01-090000.INPROGRESS/", "2026-12-01-090000.INPROGRESS/b.temp", "c.temp"]
+recursive = true
+expect = "cleaned"
+removed = ["c.temp"]
+
+[[clean]]
+description = "A cleaning without recursion removes the target's own junk beside a backup in progress, and does not enter it."
+entries = ["2026-12-02-143000.inprogress/", "2026-12-02-143000.inprogress/a.temp", "c.temp"]
+recursive = false
+expect = "cleaned"
+removed = ["c.temp"]
+
+[[clean]]
+description = "With the unsafe option a cleaning still never enters a backup in progress."
+entries = ["2026-12-02-143000.inprogress/", "2026-12-02-143000.inprogress/old.bak", "new.bak"]
+recursive = true
+expect = "cleaned"
+removed = ["new.bak"]
+unsafe = true
+
+[[clean]]
+description = "A backup in progress of Time Machine is refused as the target of a cleaning."
+target = "2026-12-02-143000.inprogress"
+entries = ["a.temp"]
+recursive = false
+expect = "contains-non-junk"
+entry = ""
+reason = "unsafe"
+
+[[clean]]
+description = "A backup in progress in another ASCII case is refused as the target of a recursive cleaning."
+target = "2026-12-02-143000.InProgress"
+entries = ["Data/", "Data/a.temp"]
+recursive = true
+expect = "contains-non-junk"
+entry = ""
+reason = "unsafe"
+
+[[clean]]
+description = "A folder inside a backup in progress is refused as the target of a cleaning."
+target = "2026-12-02-143000.inprogress/Data"
+entries = ["a.temp"]
+recursive = true
+expect = "contains-non-junk"
+entry = ""
+reason = "inside-unsafe"
+
+# --- Added with decision 13: the partial downloads of torrent clients ---------
+#
+# *.!ut (uTorrent), *.!bt (BitTorrent) and *.bc! (BitComet) are unsafe and
+# overridable, as *.!qB (qBittorrent) is: kept by default, because if the
+# swarm has died a partial file is the only copy of what was fetched, and
+# deleted with the unsafe option. (movie.mkv.!ut, unsafe by default, is
+# among the candidates of the hostile review above.)
+
+[[name]]
+name = "movie.mkv.!ut"
+verdict = "junk"
+rule = "pattern"
+key = "*.!ut"
+unsafe = true
+
+[[name]]
+name = "album.zip.!bt"
+verdict = "unsafe"
+rule = "pattern"
+key = "*.!bt"
+
+[[name]]
+name = "album.zip.!bt"
+verdict = "junk"
+rule = "pattern"
+key = "*.!bt"
+unsafe = true
+
+[[name]]
+name = "game.iso.bc!"
+verdict = "unsafe"
+rule = "pattern"
+key = "*.bc!"
+
+[[name]]
+name = "game.iso.bc!"
+verdict = "junk"
+rule = "pattern"
+key = "*.bc!"
+unsafe = true
+
+[[name]]
+name = "movie.mkv.!qB"
+verdict = "unsafe"
+rule = "pattern"
+key = "*.!qB"
+
+[[name]]
+name = "movie.mkv.!qB"
+verdict = "junk"
+rule = "pattern"
+key = "*.!qB"
+unsafe = true
+
+# Fail closed: the Office owner pattern ~$* is not overridable.
+[[name]]
+name = "~$movie.mkv.!ut"
+verdict = "unsafe"
+rule = "pattern"
+key = "~$*"
+unsafe = true
+
+[[tree]]
+description = "A partial download of uTorrent blocks a removal."
+entries = ["a.temp", "movie.mkv.!ut"]
+recursive = false
+expect = "contains-non-junk"
+entry = "movie.mkv.!ut"
+reason = "unsafe"
+
+[[tree]]
+description = "With the unsafe option a partial download of uTorrent is removed with its folder."
+entries = ["a.temp", "movie.mkv.!ut"]
+recursive = false
+expect = "removed"
+directories = 1
+files = 2
+unsafe = true
+
+[[tree]]
+description = "A partial download of BitTorrent deep in the tree blocks a recursive removal."
+entries = ["Downloads/", "Downloads/album.zip.!bt"]
+recursive = true
+expect = "contains-non-junk"
+entry = "Downloads/album.zip.!bt"
+reason = "unsafe"
+
+[[tree]]
+description = "With the unsafe option a partial download of BitTorrent deep in the tree is removed with it."
+entries = ["Downloads/", "Downloads/album.zip.!bt"]
+recursive = true
+expect = "removed"
+directories = 2
+files = 1
+unsafe = true
+
+[[tree]]
+description = "A partial download of BitComet blocks a removal."
+entries = ["game.iso.bc!"]
+recursive = false
+expect = "contains-non-junk"
+entry = "game.iso.bc!"
+reason = "unsafe"
+
+[[tree]]
+description = "With the unsafe option a partial download of BitComet is removed with its folder."
+entries = ["game.iso.bc!"]
+recursive = false
+expect = "removed"
+directories = 1
+files = 1
+unsafe = true
+
+[[clean]]
+description = "A cleaning keeps a partial download of uTorrent."
+entries = ["a.temp", "movie.mkv.!ut"]
+recursive = false
+expect = "cleaned"
+removed = ["a.temp"]
+
+[[clean]]
+description = "With the unsafe option a cleaning removes a partial download of uTorrent."
+entries = ["a.temp", "movie.mkv.!ut"]
+recursive = false
+expect = "cleaned"
+removed = ["a.temp", "movie.mkv.!ut"]
+unsafe = true
+
+[[clean]]
+description = "A recursive cleaning keeps a partial download of BitTorrent."
+entries = ["Downloads/", "Downloads/album.zip.!bt", "Downloads/b.temp"]
+recursive = true
+expect = "cleaned"
+removed = ["Downloads/b.temp"]
+
+[[clean]]
+description = "With the unsafe option a recursive cleaning removes a partial download of BitTorrent."
+entries = ["Downloads/", "Downloads/album.zip.!bt", "Downloads/b.temp"]
+recursive = true
+expect = "cleaned"
+removed = ["Downloads/album.zip.!bt", "Downloads/b.temp"]
+unsafe = true
+
+[[clean]]
+description = "A cleaning keeps a partial download of BitComet."
+entries = ["game.iso.bc!", "~$game.iso.bc!"]
+recursive = false
+expect = "cleaned"
+removed = []
+
+[[clean]]
+description = "With the unsafe option a cleaning removes a partial download of BitComet, but not an Office owner file that also matches it."
+entries = ["game.iso.bc!", "~$game.iso.bc!"]
+recursive = false
+expect = "cleaned"
+removed = ["game.iso.bc!"]
+unsafe = true
