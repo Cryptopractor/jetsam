@@ -243,10 +243,12 @@ mod tests {
             .checked_sub(Duration::from_secs(FILETIME_EPOCH_SECONDS))
             .expect("1st January 1601 is a time of every platform");
         assert!(!after_1601(epoch));
+        // A function, not a closure, judges it: on Windows there is no such
+        // moment, and nothing of this test is left unrun there.
         assert!(
-            epoch
+            !epoch
                 .checked_sub(Duration::from_secs(1))
-                .is_none_or(|before| !after_1601(before))
+                .is_some_and(after_1601)
         );
         assert!(after_1601(epoch + Duration::from_nanos(100)));
         assert!(after_1601(UNIX_EPOCH));

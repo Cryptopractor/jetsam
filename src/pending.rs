@@ -1001,10 +1001,10 @@ mod tests {
     fn the_systems_list_is_read_from_the_registry() {
         use crate::remove_empty::portable::PortableBackend;
         let value = read_here().expect("the session manager's key is readable by every user");
-        let paths = match &value {
-            Some(multi) => win32_paths(multi, devices_here).expect("every entry resolves"),
-            None => Vec::new(),
-        };
+        // Resolved whether or not the values are there (an absent list is an
+        // empty one), so that the test runs alike on every machine.
+        let paths = win32_paths(value.as_deref().unwrap_or_default(), devices_here)
+            .expect("every entry resolves");
         let (pending, by) = prepare(&PortableBackend, || Ok(value.clone()));
         assert_eq!(by, AgeBy::Modified);
         assert_eq!(pending.is_empty(), paths.is_empty());
