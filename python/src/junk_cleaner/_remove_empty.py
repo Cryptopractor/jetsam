@@ -369,6 +369,7 @@ from ._is_junk import (
     _unsafe_directory_rule,
 )
 from ._pending import _NO_PENDING, UNKNOWN, AgeBy, Identity, _Pending, _prepare
+from ._system_folders import Protected, examine, folder_words
 from .exceptions import (
     ContainsNonJunkError,
     IncompleteRemovalError,
@@ -1751,6 +1752,9 @@ class _Walk(Generic[D]):
     cleaning: bool = False
     """Whether this walk is a cleaning's, which removes no folder, and so reports a folder
     that left its place in words of its own (:data:`~junk_cleaner._backend.MOVED_CLEANING`)."""
+    protected: Protected = field(default_factory=Protected)
+    """The folders of the operating system and of installed software, none of which the walk
+    enters (see :mod:`junk_cleaner._system_folders`); none by default."""
 
     @property
     def _moved(self) -> str:
@@ -2301,6 +2305,12 @@ class _Walk(Generic[D]):
             raise ContainsNonJunkError(shown, NonJunkReason.MOUNT_POINT)
         if _differ(frame.meta.inode, opened.inode):
             raise JunkCleanerIOError(None, _REPLACED, shown)
+        # A folder of the operating system or of installed software, by its
+        # identity, is never entered, and a tree that holds one is not removed
+        # (decision S2; see junk_cleaner._system_folders).
+        folder = self.protected.holding(opened.device, opened.inode)
+        if folder is not None:
+            raise JunkCleanerIOError(errno.EINVAL, folder_words(folder.shown), shown)
         frame.meta = opened
         try:
             # In either phase: streams added between the phases are met
@@ -2719,6 +2729,7 @@ def _run(  # noqa: PLR0913 - a tree, a phase, and how it is judged
     host: Platform | _Running | None = _Running.PLATFORM,
     now: int | None = None,
     reboot: Sequence[str] | _Running | None = _Running.PLATFORM,
+    protected: Protected | None = None,
 ) -> RemoveOutcome:
     """Check the tree at ``path`` and, if ``remove`` is set, remove it.
 
@@ -2734,8 +2745,14 @@ def _run(  # noqa: PLR0913 - a tree, a phase, and how it is judged
     strings of the registry value (see :mod:`junk_cleaner._pending`): by
     default the system's, read once when the removal starts, through
     ``backend``; None, a list that cannot be read; the tests give their
-    own.
+    own. ``protected`` holds the folders of the operating system and of
+    installed software (decision S2): a target that is, or lies inside, one
+    of them is refused, and a tree that holds one is not removed; by default
+    those of this system (see :mod:`junk_cleaner._system_folders`), the
+    tests give their own.
     """
+    if protected is None:
+        protected = Protected.here()
     judge = _Judge.here(unsafe=unsafe)
     if host is not _Running.PLATFORM:
         judge = replace(judge, host=host)
@@ -2759,9 +2776,17 @@ def _run(  # noqa: PLR0913 - a tree, a phase, and how it is judged
     # Held from the next instruction on (finding PC4).
     try:
         parent_meta, root_meta, location = _open_target(backend, shown, parent_path, parent, name)
+        protected.refuse(shown, location, name, (root_meta.device, root_meta.inode), examine)
         place = _Place(location, parent_meta.device, parent_meta.inode, parent_path)
         walk = _Walk(
-            backend, shown, recursive, place, backend.effective_uid(), judge=judge, pending=pending
+            backend,
+            shown,
+            recursive,
+            place,
+            backend.effective_uid(),
+            judge=judge,
+            pending=pending,
+            protected=protected,
         )
         # Phase 1: the target itself must be removable from its parent, and
         # then the whole tree is checked. The flags come first: a parent marked
@@ -2871,7 +2896,7 @@ def remove_empty_dir(
     *,
     unsafe: bool = False,
 ) -> RemoveOutcome:
-    """Remove the directory at ``path`` if it holds nothing but junk files.
+    r"""Remove the directory at ``path`` if it holds nothing but junk files.
 
     Without ``recursive``, the directory may hold only junk files, junk
     directories (``__pycache__``) and describer directories
@@ -2890,7 +2915,11 @@ def remove_empty_dir(
     same with a backslash, are refused as the link: a removal never reaches
     the directory that the link leads to, which it would remove while the
     link was left dangling), and may be neither an unsafe directory nor
-    inside one. A junk or describer directory given as ``path`` is judged
+    inside one, nor a folder of the operating system or of installed
+    software nor inside one (compared by identity and by canonical path:
+    ``C:\Windows``, ``C:\Program Files``, ``/usr``, ``/Library``, ``/etc``;
+    see :mod:`junk_cleaner._system_folders`), and a tree that holds one is
+    not removed. A junk or describer directory given as ``path`` is judged
     entry by entry, like any other.
 
     With ``unsafe``, a regular file whose name only overridable unsafe rules
@@ -2919,8 +2948,10 @@ def remove_empty_dir(
         NotADirectoryError: ``path`` is not a directory.
         ContainsNonJunkError: The tree holds an entry that is not junk; nothing
             was removed.
-        JunkCleanerIOError: The system refused an operation, or the check
-            predicted it would; nothing was removed.
+        JunkCleanerIOError: ``path`` is, or lies inside, a folder of the
+            operating system or of installed software, or the tree holds one;
+            the system refused an operation, or the check predicted it would;
+            nothing was removed.
         IncompleteRemovalError: Removal began and stopped; only junk was
             removed, and ``__cause__`` says why it stopped (in the process
             that raised it: see :mod:`junk_cleaner.exceptions` for what

@@ -71,6 +71,7 @@ from junk_cleaner._clean_dir import (
 from junk_cleaner._is_junk import _Judge
 from junk_cleaner._pending import _NO_PENDING
 from junk_cleaner._remove_empty import PathBackend
+from junk_cleaner._system_folders import Protected
 from test_is_junk import appledouble_file, case_insensitive, nt_listed
 from test_remove_empty import (
     BACKENDS,
@@ -1015,6 +1016,7 @@ def clean_root(
         remove=remove,
         systems=systems,
         pending=_NO_PENDING,
+        protected=Protected(),
     )
 
 

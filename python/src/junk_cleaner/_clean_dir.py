@@ -181,6 +181,7 @@ from ._remove_empty import (
     _Running,
     _Walk,
 )
+from ._system_folders import Protected, examine
 from .exceptions import (
     IncompleteCleanError,
     JunkCleanerError,
@@ -815,6 +816,10 @@ class _Cleaning(Generic[D]):
         if _differ(meta.inode, opened.inode):
             self._fail(JunkCleanerIOError(None, _REPLACED, shown))
             return None
+        # A folder of the operating system or of installed software, by its
+        # identity, is never entered (decision S2; see junk_cleaner._system_folders).
+        if self.walk.protected.holding(opened.device, opened.inode) is not None:
+            return None
         try:
             entries = self.walk._list_ordered(child, _Phase.REMOVE, junk=junk)
         except OSError as error:
@@ -975,13 +980,15 @@ def _clean_root(  # noqa: PLR0913 - a root, how it is judged, and the roots of t
     remove: bool,
     systems: Sequence[_SystemRoot],
     pending: _Pending,
+    protected: Protected,
 ) -> CleanOutcome:
     """Clean the root of a file system ``root`` (named ``shown``), which has no parent.
 
     Opened directly, refused if it is a root of the system (one of
     ``systems``; see "Roots" in the module docs), and walked with the root
-    itself in the place of a parent, the files of ``pending`` kept. As the
-    Rust crate's ``run_root``.
+    itself in the place of a parent, the files of ``pending`` kept, never
+    entering the folders of the system ``protected``. As the Rust crate's
+    ``run_root``.
     """
     try:
         directory = backend.open_dir(root)
@@ -1009,6 +1016,7 @@ def _clean_root(  # noqa: PLR0913 - a root, how it is judged, and the roots of t
             judge=judge,
             pending=pending,
             cleaning=True,
+            protected=protected,
         )
         cleaning = _Cleaning(walk, remove)
         try:
@@ -1123,6 +1131,7 @@ def _clean(  # noqa: PLR0913 - a tree, whether it is cleaned, and how it is judg
     reboot: Sequence[str] | _Running | None = _Running.PLATFORM,
     systems: Sequence[_SystemRoot] | None = None,
     volumes: Sequence[_SystemRoot] | None = None,
+    protected: Protected | None = None,
 ) -> CleanOutcome:
     """Clean the directory at ``path`` (or, unless ``remove``, check what a cleaning would remove).
 
@@ -1135,9 +1144,12 @@ def _clean(  # noqa: PLR0913 - a tree, whether it is cleaned, and how it is judg
     Windows' list of operations pending at the next restart (see
     :mod:`junk_cleaner._pending`), read once, through ``backend``, ``systems`` the
     roots of the system (by default the system's own; see
-    :func:`_system_roots`), and ``volumes`` those that a target below a
+    :func:`_system_roots`), ``volumes`` those that a target below a
     parent is compared with by its identity (by default those of
-    :func:`_system_volume_paths`). As the Rust crate's ``clean::run``.
+    :func:`_system_volume_paths`), and ``protected`` the folders of the
+    operating system and of installed software (decision S2: by default this
+    system's; see :mod:`junk_cleaner._system_folders`). As the Rust crate's
+    ``clean::run``.
 
     Raises:
         PathNotFoundError: Nothing exists at ``path``.
@@ -1145,11 +1157,14 @@ def _clean(  # noqa: PLR0913 - a tree, whether it is cleaned, and how it is judg
         ContainsNonJunkError: The target is, or lies inside, an unsafe folder;
             nothing was removed.
         JunkCleanerIOError: The target is the root of the system (by its path,
-            or, below a parent, by its identity), or could
-            not be opened or listed; nothing was removed.
+            or, below a parent, by its identity), is or lies inside a folder of
+            the operating system or of installed software, or could not be
+            opened or listed; nothing was removed.
         IncompleteCleanError: The cleaning met failures, and went on; it
             holds what was removed (or would be) and every failure.
     """
+    if protected is None:
+        protected = Protected.here()
     judge = _Judge.here(unsafe=unsafe)
     if host is not _Running.PLATFORM:
         judge = replace(judge, host=host)
@@ -1171,6 +1186,7 @@ def _clean(  # noqa: PLR0913 - a tree, whether it is cleaned, and how it is judg
             remove=remove,
             systems=_system_roots(backend) if systems is None else systems,
             pending=pending,
+            protected=protected,
         )
     parent_path, name = target
     try:
@@ -1199,12 +1215,17 @@ def _clean(  # noqa: PLR0913 - a tree, whether it is cleaned, and how it is judg
             judge=judge,
             pending=pending,
             cleaning=True,
+            protected=protected,
         )
         cleaning = _Cleaning(walk, remove)
         if volumes is None:
             volumes = _system_roots(backend, _system_volume_paths())
         root = _open_root(walk, parent, name, root_meta, volumes)
         try:
+            # A folder of the operating system or of installed software, or
+            # one inside it (decision S2), after the roots of the system, whose
+            # refusal says more of what it is.
+            protected.refuse(shown, location, name, (root.meta.device, root.meta.inode), examine)
             cleaning.walk_tree(parent, root)
         finally:
             # The backend's own close, a function of C called directly, here
@@ -1258,6 +1279,15 @@ def clean_dir(path: PathArg, *, recursive: bool = False, unsafe: bool = False) -
     - The target is refused if it is a root of the system under another
       path, by its identity: a Linux bind mount of ``/``, or on macOS the
       root of the data volume, ``/System/Volumes/Data``.
+    - The target is refused if it is, or lies inside, a folder of the
+      operating system or of installed software, compared by identity and
+      by canonical path (``C:\Windows``, ``C:\Program Files`` and
+      ``C:\ProgramData`` as Windows and its environment name them;
+      ``/System``, ``/Library``, ``/usr``, ``/private`` but for the users'
+      temporary folders, ``/Applications`` and ``/opt`` on macOS; ``/usr``,
+      ``/etc``, ``/var`` and the like on Linux: see
+      :mod:`junk_cleaner._system_folders`), and a folder with the identity
+      of one of them is never entered.
 
     On failure the cleaning carries on: a file that cannot be removed is
     skipped, a folder that cannot be entered is skipped, a folder that moved
@@ -1291,8 +1321,9 @@ def clean_dir(path: PathArg, *, recursive: bool = False, unsafe: bool = False) -
         ContainsNonJunkError: The target is, or lies inside, a folder listed
             as unsafe; nothing was removed.
         JunkCleanerIOError: The target is the root of the system (by its path,
-            or, below a parent, by its identity), or could
-            not be opened or listed; nothing was removed.
+            or, below a parent, by its identity), is or lies inside a folder of
+            the operating system or of installed software, or could not be
+            opened or listed; nothing was removed.
         IncompleteCleanError: The cleaning met failures, and went on.
     """
     return _clean(_default_backend(), path, recursive=recursive, unsafe=unsafe, remove=True)
