@@ -320,10 +320,17 @@ pub(crate) struct Meta {
     /// of a Windows file.
     pub(crate) immutable: bool,
     /// The newest of its modification, change and creation times, where
-    /// the platform gives them (see [`crate::age`]): the time from which its
-    /// age is reckoned, never its access time. `None` where none is known:
-    /// the file is then young.
+    /// the platform gives them (see [`crate::age`]): what a deletion bound
+    /// to the file compares again (any change keeps the file), and the time
+    /// from which its age is reckoned where the list of reboot operations of
+    /// Windows cannot be read (the owner's decision 15). Never its access
+    /// time. `None` where none is known.
     pub(crate) newest: Option<SystemTime>,
+    /// Its last modification time, where the platform gives it: the time
+    /// from which its age is reckoned (the owner's decision 15 of 2nd
+    /// December 2026; see [`crate::age`]). `None` where it is not known:
+    /// the file is then young.
+    pub(crate) modified: Option<SystemTime>,
 }
 
 impl Meta {
@@ -532,6 +539,7 @@ mod tests {
             sticky: false,
             immutable: false,
             newest: None,
+            modified: None,
         }
     }
 

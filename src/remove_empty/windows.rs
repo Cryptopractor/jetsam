@@ -548,6 +548,7 @@ fn examine(handle: BorrowedHandle<'_>) -> io::Result<Examined> {
         device,
         inode,
         newest: info::basic_newest(&basic)?,
+        modified: info::basic_modified(&basic)?,
     })
 }
 
@@ -619,6 +620,12 @@ fn read_part(file: &fs::File, offset: u64, len: usize) -> Reading {
     }
     bytes.truncate(filled);
     Ok((bytes, size))
+}
+
+/// The value `PendingFileRenameOperations` of the registry, `None` if it is
+/// absent (see `crate::pending` and `windows_info::pending_value`).
+pub(crate) fn pending_value() -> io::Result<Option<Vec<u16>>> {
+    info::pending_value(system::pending_renames)
 }
 
 /// The roots of the system, as Windows reports them (see the cleaning's

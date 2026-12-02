@@ -45,6 +45,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::is_junk::AgeBy;
+use crate::pending::Pending;
+
 use super::RemoveOutcome;
 use super::backend::{Backend, Excerpt, IN_USE, Identity, MOVED, Meta, refused as refused_as};
 #[cfg(unix)]
@@ -365,6 +368,7 @@ fn mac(options: Options) -> Judge {
         options,
         host: Some(Platform::MacOs),
         now: SystemTime::now(),
+        age_by: AgeBy::Modified,
     }
 }
 
@@ -375,6 +379,7 @@ fn elsewhere(options: Options) -> Judge {
         options,
         host: None,
         now: SystemTime::now(),
+        age_by: AgeBy::Modified,
     }
 }
 
@@ -652,8 +657,9 @@ fn ages<B: Backend + Copy>(backend: B) {
         Err(JetsamError::ContainsNonJunk { reason: NonJunkReason::Unsafe(rule), .. }) if rule.key == "~$*"
     ));
     // Young again at the moment of its deletion: the status that the walk
-    // reads in the removal says the file was just changed (a time later
-    // than the judgement's now), so it is refused, and the removal stops
+    // reads in the removal says the file was just modified (a time later
+    // than the judgement's now: its age is that of its last modification,
+    // the owner's decision 15), so it is refused, and the removal stops
     // part-way with what it removed.
     let (_guard, root) = tree(&["a.temp", "b.tmp"]);
     let judge = later(plain, 721);
@@ -663,6 +669,7 @@ fn ages<B: Backend + Copy>(backend: B) {
     let faulty = Faulty::new(backend)
         .meta(move |op, name, mut meta| {
             if op == Op::StatAt && name == OsStr::new("b.tmp") && seen.get() > 0 {
+                meta.modified = Some(renewed);
                 meta.newest = Some(renewed);
             }
             meta
@@ -688,6 +695,98 @@ fn ages<B: Backend + Copy>(backend: B) {
     }
     assert!(root.join("b.tmp").exists(), "a young .tmp stays");
 }
+/// The owner's decision 15 in a removal and a cleaning: a file's age is
+/// that of its last modification (staged through the metadata hook: an old
+/// modification, the other times just now), and where the list of reboot
+/// operations of Windows cannot be read the newest of its times decides
+/// instead; a file on that list (here injected, by its identity) is never
+/// junk, whatever its name or age: the removal refuses it, in both phases,
+/// and the cleaning keeps it.
+fn modified_and_listed<B: Backend + Copy>(backend: B) {
+    let plain = Options::new();
+    let judge = mac(plain);
+    let long_ago = judge.now - std::time::Duration::from_secs(1_000 * 3_600);
+    let aged = Faulty::new(backend).meta(move |op, name, mut meta| {
+        if op == Op::StatAt && name == OsStr::new("b.tmp") {
+            meta.modified = Some(long_ago);
+        }
+        meta
+    });
+    let (_guard, root) = tree(&["b.tmp"]);
+    assert!(matches!(
+        walk::run_listed(&aged, &root, judge.reckoning(AgeBy::Newest), false, Pending::none()),
+        Err(JetsamError::ContainsNonJunk { reason: NonJunkReason::Unsafe(rule), .. }) if rule.key == "tmp"
+    ));
+    assert_eq!(
+        counts(walk::run_listed(&aged, &root, judge, false, Pending::none()).expect("checked")),
+        (1, 1)
+    );
+    // Listed for the next restart: never junk.
+    for remove in [false, true] {
+        let (_guard, root) = tree(&["a.temp"]);
+        let listed = {
+            let dir = backend.open_dir(&root).expect("open");
+            backend
+                .stat_at(&dir, OsStr::new("a.temp"))
+                .expect("stat")
+                .identity()
+        };
+        let pending = Pending::of(&[vec![u16::from(b'x')]], move |_| Some(listed));
+        let refused = walk::run_listed(&backend, &root, judge, remove, pending.clone());
+        assert!(
+            matches!(&refused, Err(JetsamError::ContainsNonJunk { path, reason: NonJunkReason::PendingReboot }) if path == &root.join("a.temp"))
+                || listed.inode.is_none(),
+            "{refused:?}"
+        );
+        let cleaned = crate::remove_empty::clean::run_below(
+            &backend,
+            &root,
+            &walk::resolve(&root).expect("resolved"),
+            mac(plain.recursive(true)),
+            remove,
+            pending,
+        );
+        if listed.inode.is_some() {
+            assert_eq!(
+                cleaned.expect("cleaned"),
+                crate::clean::CleanOutcome::default()
+            );
+            assert!(root.join("a.temp").exists());
+        }
+    }
+}
+/// A file on the reboot list found by its final path, read back from its
+/// folder's handle (the list's spelling of it, its identity not examined):
+/// refused by a removal, kept by a cleaning.
+fn listed_by_path<B: Backend + Copy>(backend: B) {
+    let (_guard, root) = tree(&["a.temp"]);
+    let final_path = {
+        let dir = backend.open_dir(&root).expect("open");
+        backend.dir_path(&dir).map(|folder| folder.join("a.temp"))
+    };
+    let Some(final_path) = final_path else {
+        return;
+    };
+    let units: Vec<u16> = final_path.to_string_lossy().encode_utf16().collect();
+    let pending = Pending::of(&[units], |_| None);
+    assert!(matches!(
+        walk::run_listed(&backend, &root, mac(Options::new()), false, pending),
+        Err(JetsamError::ContainsNonJunk {
+            reason: NonJunkReason::PendingReboot,
+            ..
+        })
+    ));
+}
+both_backends!(
+    /// Files on the reboot list are found by their final paths too.
+    listed_files_are_found_by_their_final_paths => listed_by_path
+);
+
+both_backends!(
+    /// Ages by the modification time, the fallback, and the reboot list.
+    ages_are_modifications_and_listed_files_stay => modified_and_listed
+);
+
 both_backends!(
     /// .tmp files are judged by their age in a removal, in both phases.
     tmp_files_are_removed_by_their_age => ages
@@ -6538,6 +6637,55 @@ mod cleaning {
         ));
     }
 
+    /// Off macOS a companion that cannot be read beside a file that stays is
+    /// kept, and the failure reported (a reading that another program's
+    /// oplock holds beyond the limits fails so); one gone as it is read is
+    /// kept too, without a failure.
+    fn unreadable_companions<B: Backend + Copy>(backend: B) {
+        let options = elsewhere(Options::new());
+        for (kind, reported) in [
+            (io::ErrorKind::PermissionDenied, true),
+            (io::ErrorKind::NotFound, false),
+        ] {
+            let (_guard, root) = tree(&["photo.jpg"]);
+            fs::write(root.join("._photo.jpg"), appledouble_file(None)).expect("write");
+            let failing =
+                Faulty::new(backend).on(move |op, _| (op == Op::Read).then(|| error(kind)));
+            let result = clean(&failing, &root, options, true);
+            if reported {
+                assert!(
+                    matches!(&result, Err(JetsamError::IncompleteClean { cleaned, failures })
+                        if cleaned.removed.is_empty()
+                            && matches!(&failures[..], [JetsamError::Io { path, .. }] if path == &root.join("._photo.jpg"))),
+                    "{result:?}"
+                );
+            } else {
+                assert_eq!(result.expect("cleaned"), CleanOutcome::default());
+            }
+            assert!(root.join("._photo.jpg").exists());
+        }
+        // A root that cannot be opened.
+        let (_guard, root) = tree(&[]);
+        let unopenable = Faulty::new(backend)
+            .on(|op, _| (op == Op::OpenDir).then(|| error(io::ErrorKind::PermissionDenied)));
+        assert!(matches!(
+            crate::remove_empty::clean::run_root(
+                &unopenable,
+                &root,
+                &root,
+                options,
+                true,
+                &not_this_tree(),
+                Pending::none()
+            ),
+            Err(JetsamError::Io { .. })
+        ));
+    }
+    both_backends!(
+        /// Companions that cannot be read are kept, and reported.
+        unreadable_companions_are_kept_and_reported => unreadable_companions
+    );
+
     /// Roots of the system that are not the root of these tests' tree: the
     /// key of `/`, on a device that nothing is on.
     fn not_this_tree() -> [crate::remove_empty::clean::SystemRoot; 1] {
@@ -6569,7 +6717,15 @@ mod cleaning {
             backend.stat_dir(&dir).expect("its status").identity()
         };
         let (_guard, root) = tree(&["a.temp", "keep.txt", "sub/", "sub/b.temp"]);
-        let result = run_root(&backend, &root, &root, options, true, &not_this_tree());
+        let result = run_root(
+            &backend,
+            &root,
+            &root,
+            options,
+            true,
+            &not_this_tree(),
+            Pending::none(),
+        );
         if identity_of(&root).device.is_none() {
             assert!(refused_so(&result, &root), "{result:?}");
             assert!(root.join("a.temp").exists());
@@ -6591,9 +6747,25 @@ mod cleaning {
             } else {
                 vec![]
             };
-            let refused = run_root(&backend, &root, &root, options, false, &systems);
+            let refused = run_root(
+                &backend,
+                &root,
+                &root,
+                options,
+                false,
+                &systems,
+                Pending::none(),
+            );
             assert!(refused_so(&refused, &root), "{refused:?}");
-            let refused = run_root(&backend, &root, &root, options, true, &systems);
+            let refused = run_root(
+                &backend,
+                &root,
+                &root,
+                options,
+                true,
+                &systems,
+                Pending::none(),
+            );
             assert!(refused_so(&refused, &root), "{refused:?}");
             assert!(root.join("a.temp").exists());
         }
@@ -6606,10 +6778,25 @@ mod cleaning {
                 &missing,
                 options,
                 true,
-                &not_this_tree()
+                &not_this_tree(),
+                Pending::none()
             ),
             Err(JetsamError::NotFound(_))
         ));
+    }
+
+    both_backends!(
+        /// Roots of file systems are cleaned, but for the system's.
+        roots_of_file_systems_are_cleaned_but_the_systems => roots
+    );
+
+    /// Where folders are not pinned, a root being cleaned is looked at by
+    /// its own path before each deletion: found replaced, the cleaning
+    /// stops, having removed nothing, with that one failure, naming the
+    /// root.
+    fn replaced_roots<B: Backend + Copy>(backend: B) {
+        use crate::remove_empty::clean::run_root;
+        let options = mac(Options::new().recursive(true));
         // Where folders are not pinned, the root itself is looked at by its
         // path before each deletion: found replaced, the cleaning stops,
         // having removed nothing, with that one failure, naming the root.
@@ -6620,7 +6807,15 @@ mod cleaning {
             }
             meta
         });
-        match run_root(&lying, &root, &root, options, true, &not_this_tree()) {
+        match run_root(
+            &lying,
+            &root,
+            &root,
+            options,
+            true,
+            &not_this_tree(),
+            Pending::none(),
+        ) {
             Err(JetsamError::IncompleteClean { cleaned, failures }) => {
                 assert_eq!(cleaned, CleanOutcome::default());
                 assert!(
@@ -6634,8 +6829,8 @@ mod cleaning {
         assert!(root.join("a.temp").exists() && root.join("b.temp").exists());
     }
     both_backends!(
-        /// Roots of file systems are cleaned, but for the system's.
-        roots_of_file_systems_are_cleaned_but_the_systems => roots
+        /// A root found replaced by its path stops the cleaning.
+        roots_found_replaced_stop_the_cleaning => replaced_roots
     );
 
     /// A folder moved out of a root being cleaned is never cleaned again,
@@ -6656,7 +6851,15 @@ mod cleaning {
             }
             None
         });
-        match run_root(&relocating, &root, &root, options, true, &not_this_tree()) {
+        match run_root(
+            &relocating,
+            &root,
+            &root,
+            options,
+            true,
+            &not_this_tree(),
+            Pending::none(),
+        ) {
             Err(JetsamError::IncompleteClean { cleaned, failures }) => {
                 assert_eq!(files(&root, &cleaned), ["a/x.temp", "b/z.temp"]);
                 assert!(

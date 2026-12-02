@@ -72,6 +72,12 @@ pub enum NonJunkReason {
     /// folders are refused too. Only Windows reports them; the streams of a
     /// junk file go with the file, as its contents do.
     NamedStreams,
+    /// The file is named in Windows' list of the files to rename or delete
+    /// at its next start (`PendingFileRenameOperations`), where installers
+    /// stage the files they could not replace while they were in use: it is
+    /// kept whatever its name or age (the owner's decision 15 of 2nd
+    /// December 2026). Only Windows has the list.
+    PendingReboot,
 }
 
 impl fmt::Display for NonJunkReason {
@@ -122,6 +128,9 @@ impl fmt::Display for NonJunkReason {
             // The same words as the Python package's.
             Self::NamedStreams => formatter.write_str(
                 "it carries named data streams, which are not entries and may hold data that is not junk",
+            ),
+            Self::PendingReboot => formatter.write_str(
+                "it is named in the system's list of files to rename or delete at the next restart",
             ),
         }
     }
@@ -253,6 +262,10 @@ mod tests {
         assert_eq!(
             NonJunkReason::NamedStreams.to_string(),
             "it carries named data streams, which are not entries and may hold data that is not junk"
+        );
+        assert_eq!(
+            NonJunkReason::PendingReboot.to_string(),
+            "it is named in the system's list of files to rename or delete at the next restart"
         );
     }
 

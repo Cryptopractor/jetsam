@@ -81,9 +81,12 @@
 #   (schema 5; the owner's decision 9 of 2nd December 2026): older than
 #   junk-after-hours, a file of it is junk; older than
 #   overridable-after-hours (the smaller), junk with the unsafe option. Its
-#   age is the time since the newest of its modification, change and
-#   creation times, never its access time; a time in the future makes it
-#   young. Only tmp is so judged: 720 hours (30 days) and 48 (2 days).
+#   age is the time since its last modification (the owner's decision 15
+#   of 2nd December 2026; where Windows' list of reboot operations cannot
+#   be read, since the newest of its modification, change and creation
+#   times), never its access time; a time in the future makes it young; on
+#   Windows a file on that list is never junk. Only tmp is so judged: 720
+#   hours (30 days) and 48 (2 days).
 #
 # PROVENANCE
 #

@@ -71,7 +71,9 @@ a file are read in one case alone, a ._NAME off macOS (below):
      older than 30 days (2 days with --unsafe), since a younger one may be
      the working file of a running program, a library that an installer
      staged, or after a crash the only copy of a document. Its age is the
-     time since the newest of its modification, change and creation times.
+     time since it was last modified (a copy keeps that time). On Windows
+     a file on the system's list of files to rename or delete at the next
+     restart is never junk, whatever its name or age.
   3. Otherwise a pattern or extension listed as safe makes it junk: *.temp
      and *.crdownload, for example.
   4. A name that matches no rule is not junk.

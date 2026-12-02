@@ -38,8 +38,9 @@
 /// The options of a judgement, a removal or a cleaning: whether it is
 /// recursive, and whether it allows the overridable unsafe files.
 ///
-/// Every option is off by default, which is how 0.3.x behaved: a removal
-/// that is not recursive, and that deletes nothing a rule calls unsafe.
+/// Every option is off by default: a removal that is not recursive, and
+/// that deletes nothing a rule calls unsafe (what the rules call junk by
+/// default changed in 0.4.0, as the README's Changes say).
 /// Options are built from [`Options::new`] (or [`Options::default`], the
 /// same) with the methods [`recursive`](Options::recursive) and
 /// [`allow_unsafe`](Options::allow_unsafe), and read back with

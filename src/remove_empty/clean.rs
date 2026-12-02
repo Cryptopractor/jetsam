@@ -134,6 +134,7 @@ use crate::is_junk::{
     FileKind, Judge, NameVerdict, Neighbour, accompanied_name, classify_aged,
     classify_directory_bytes, describer_released, disposable_by_name, fork_checked, junk_by_age,
 };
+use crate::pending::Pending;
 
 /// The refusal of the root of the system as the directory to clean (see
 /// "Roots" in the module docs).
@@ -147,8 +148,9 @@ const REPLACED: &str = "it was replaced while it was being examined";
 enum Step<D> {
     /// Go on with the next entry of the same folder.
     Next,
-    /// Enter this folder, and come back to the same one after it.
-    Enter(Frame<D>),
+    /// Enter this folder, and come back to the same one after it (boxed:
+    /// a frame is large, and the other steps are small).
+    Enter(Box<Frame<D>>),
     /// Abandon the folder at this position of the chain (from the target
     /// down), and every folder below it: it has left its place.
     Abandon(usize),
@@ -206,7 +208,7 @@ impl<B: Backend> Cleaning<'_, '_, B> {
                 Step::Next => stack.push(frame),
                 Step::Enter(child) => {
                     stack.push(frame);
-                    stack.push(child);
+                    stack.push(*child);
                 }
                 // The folder at `level` and everything below it are given
                 // up; the walk goes on with the folder that holds it.
@@ -267,7 +269,7 @@ impl<B: Backend> Cleaning<'_, '_, B> {
     ) -> Step<B::Dir> {
         let judge = self.judge();
         let bytes = name.as_encoded_bytes();
-        let age = judge.age_of(meta.newest);
+        let age = judge.age_of(meta.modified, meta.newest);
         // Inside a junk folder every file is junk; elsewhere the judgement
         // decides, companions and describers by what lies beside them.
         let junk = frame.junk
@@ -279,7 +281,10 @@ impl<B: Backend> Cleaning<'_, '_, B> {
                 NameVerdict::Describer(_) => self.describer_goes(frame, name, relative),
                 NameVerdict::Unsafe(_) | NameVerdict::Unlisted => false,
             };
-        if !junk {
+        // A file on the list of reboot operations of Windows is never junk,
+        // whatever its name or age (see crate::pending): kept, as any file
+        // that is not junk is.
+        if !junk || self.walk.held_for_restart(frame, name, meta) {
             return Step::Next;
         }
         let shown = self.walk.shown(relative);
@@ -392,17 +397,15 @@ impl<B: Backend> Cleaning<'_, '_, B> {
         self.walk
             .parent_in_place()
             .map_err(|failure| (Level::Parent, failure))?;
-        let mut chain = above.iter().chain(iter::once(frame)).enumerate();
         // A root was looked at by its path, as a parent is: the chain by
-        // names begins in it.
+        // names begins in it (the first folder of the chain, or the folder
+        // of `frame` where it is the root itself).
         let mut container = match parent {
             Some(parent) => parent,
-            None => match chain.next() {
-                Some((_, root)) => &root.dir,
-                None => return Ok(()),
-            },
+            None => &above.first().unwrap_or(frame).dir,
         };
-        for (level, folder) in chain {
+        let skip = usize::from(parent.is_none());
+        for (level, folder) in above.iter().chain(iter::once(frame)).enumerate().skip(skip) {
             match self
                 .walk
                 .in_place(container, &folder.name, &folder.meta, &folder.relative)
@@ -504,7 +507,11 @@ impl<B: Backend> Cleaning<'_, '_, B> {
     ) -> io::Result<bool> {
         let judge = self.judge();
         Ok(
-            match classify_aged(name.as_encoded_bytes(), judge, judge.age_of(meta.newest)) {
+            match classify_aged(
+                name.as_encoded_bytes(),
+                judge,
+                judge.age_of(meta.modified, meta.newest),
+            ) {
                 NameVerdict::Junk(_) => true,
                 NameVerdict::Companion(rule) => {
                     self.accompanied_released(frame, name, rule)?
@@ -554,6 +561,7 @@ impl<B: Backend> Cleaning<'_, '_, B> {
                     name: name.as_encoded_bytes().to_vec(),
                     kind: meta.kind,
                     newest: meta.newest,
+                    modified: meta.modified,
                 }),
                 Err(cause) if cause.kind() == io::ErrorKind::NotFound => {}
                 Err(cause) => return Err(cause),
@@ -644,7 +652,7 @@ impl<B: Backend> Cleaning<'_, '_, B> {
             return Step::Next;
         }
         match self.walk.list_ordered(&child, Phase::Remove, junk) {
-            Ok(entries) => Step::Enter(Frame {
+            Ok(entries) => Step::Enter(Box::new(Frame {
                 dir: child,
                 meta: opened,
                 name: name.to_owned(),
@@ -654,7 +662,7 @@ impl<B: Backend> Cleaning<'_, '_, B> {
                 relists: 0,
                 junk,
                 gated: false,
-            }),
+            })),
             Err(cause) => {
                 self.fail(JetsamError::Io {
                     path: shown,
@@ -686,8 +694,13 @@ pub(crate) fn run<B: Backend>(
     judge: Judge,
     remove: bool,
 ) -> Result<CleanOutcome> {
+    // The list of reboot operations of this system, read once (see
+    // crate::pending: one that cannot be read makes ages be reckoned by the
+    // newest of a file's times).
+    let (pending, age_by) = crate::pending::prepare(backend, crate::pending::read_here);
+    let judge = judge.reckoning(age_by);
     match resolve_target(path)? {
-        Ok(target) => run_below(backend, path, &target, judge, remove),
+        Ok(target) => run_below(backend, path, &target, judge, remove, pending),
         Err(root) => {
             // Each root of the system, by its spelling and by its identity
             // as this backend sees it (unknown if it cannot be examined).
@@ -700,7 +713,7 @@ pub(crate) fn run<B: Backend>(
                         .map_or(UNKNOWN, |meta| meta.identity()),
                 })
                 .collect();
-            run_root(backend, path, &root, judge, remove, &systems)
+            run_root(backend, path, &root, judge, remove, &systems, pending)
         }
     }
 }
@@ -721,13 +734,15 @@ const UNKNOWN: Identity = Identity {
     inode: None,
 };
 
-/// Cleans the directory `target` (named `path`), which has a parent.
-fn run_below<B: Backend>(
+/// Cleans the directory `target` (named `path`), which has a parent, the
+/// files of `pending` kept.
+pub(crate) fn run_below<B: Backend>(
     backend: &B,
     path: &Path,
     target: &super::walk::Target,
     judge: Judge,
     remove: bool,
+    pending: Pending,
 ) -> Result<CleanOutcome> {
     // Refused as a removal refuses its target, but for a mount point: the
     // target is never removed, so the root of a mounted volume is cleaned.
@@ -747,6 +762,7 @@ fn run_below<B: Backend>(
             identity: parent_meta.identity(),
             shown: target.parent.clone(),
         }),
+        pending,
     };
     let io_error = |source: io::Error| JetsamError::Io {
         path: path.to_path_buf(),
@@ -776,7 +792,7 @@ fn run_below<B: Backend>(
 /// Cleans the root of a file system `root` (named `path`), which has no
 /// parent: opened directly, refused if it is a root of the system (one of
 /// `systems`; see "Roots" in the module docs), and walked with the root
-/// itself in the place of a parent.
+/// itself in the place of a parent, the files of `pending` kept.
 pub(crate) fn run_root<B: Backend>(
     backend: &B,
     path: &Path,
@@ -784,6 +800,7 @@ pub(crate) fn run_root<B: Backend>(
     judge: Judge,
     remove: bool,
     systems: &[SystemRoot],
+    pending: Pending,
 ) -> Result<CleanOutcome> {
     let io_error = |source: io::Error| JetsamError::Io {
         path: path.to_path_buf(),
@@ -817,6 +834,7 @@ pub(crate) fn run_root<B: Backend>(
             identity: opened.identity(),
             shown: path.to_path_buf(),
         }),
+        pending,
     };
     clean_from(&walk, None, dir, opened, std::ffi::OsString::new(), remove)
 }

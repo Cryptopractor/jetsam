@@ -352,6 +352,9 @@ pub(crate) const ERROR_LOCK_VIOLATION: u32 = 33;
 /// `ERROR_HANDLE_EOF`: what `FileStreamInfo` reports for an object with no
 /// stream at all (a directory without named streams).
 pub(crate) const ERROR_HANDLE_EOF: u32 = 38;
+/// `ERROR_MORE_DATA`: a buffer too small for what a call would write (a
+/// registry value; a listing).
+pub(crate) const ERROR_MORE_DATA_CODE: u32 = 234;
 /// `ERROR_OPERATION_ABORTED`: a synchronous call that `CancelSynchronousIo`
 /// ended (a reading that waited on another program's opportunistic lock).
 pub(crate) const ERROR_OPERATION_ABORTED: u32 = 995;
@@ -785,6 +788,14 @@ pub(crate) fn basic_newest(raw: &[u8]) -> io::Result<Option<SystemTime>> {
         Ok(file_time(i64::from_le_bytes(value.to_le_bytes())))
     };
     Ok(crate::age::newest([time(0)?, time(16)?, time(24)?]))
+}
+
+/// The last write time of a `FILE_BASIC_INFO` (at offset 16), from which a
+/// file's age is reckoned (the owner's decision 15 of 2nd December 2026:
+/// see `crate::age`); `None` if the file system keeps none.
+pub(crate) fn basic_modified(raw: &[u8]) -> io::Result<Option<SystemTime>> {
+    let value = u64_at(raw, 16, INFORMATION)?;
+    Ok(file_time(i64::from_le_bytes(value.to_le_bytes())))
 }
 
 /// Checks that a file opened for its deletion, whose judgement rested on
@@ -1374,6 +1385,38 @@ impl<T: Send + 'static> Waiter<T> {
     }
 }
 
+/// The value `PendingFileRenameOperations` (see `crate::pending`), read
+/// through `ask`, which asks the system once with a buffer of the size in
+/// bytes it is given, and answers the size in bytes it wrote with the
+/// buffer, or its failure: `None` if the key or the value is absent
+/// (`ERROR_FILE_NOT_FOUND`), which is an empty list; the value, its UTF-16
+/// units, cut to the size written; a buffer too small (`ERROR_MORE_DATA`,
+/// the value having grown since the size was asked for) asked again, a few
+/// times, larger; any other failure, and a value still too large after
+/// those, an error, on which the caller's judgement of ages falls back (it
+/// fails closed).
+pub(crate) fn pending_value(
+    mut ask: impl FnMut(usize) -> Result<(usize, Vec<u16>), Failure>,
+) -> io::Result<Option<Vec<u16>>> {
+    let mut capacity = 4096;
+    for _ in 0..4 {
+        match ask(capacity) {
+            Ok((written, mut units)) => {
+                units.truncate(written / 2);
+                return Ok(Some(units));
+            }
+            Err(failure) if failure.code == ERROR_FILE_NOT_FOUND => return Ok(None),
+            Err(failure) if failure.code == ERROR_MORE_DATA_CODE => {
+                capacity = capacity.saturating_mul(4);
+            }
+            Err(failure) => return Err(failure.into_error()),
+        }
+    }
+    Err(io::Error::other(
+        "the list of reboot operations kept growing as it was read",
+    ))
+}
+
 /// Settles what a reading made through a [`Waiter`] answered (see
 /// `Backend::read_at`): its own outcome, but for a reading that was
 /// cancelled (`ERROR_OPERATION_ABORTED`: another program's opportunistic lock
@@ -1687,6 +1730,8 @@ pub(crate) struct Examined {
     /// The newest of its creation, last write and change times (see
     /// [`basic_newest`]).
     pub(crate) newest: Option<SystemTime>,
+    /// Its last write time (see [`basic_modified`]).
+    pub(crate) modified: Option<SystemTime>,
 }
 
 impl Examined {
@@ -1718,6 +1763,7 @@ pub(crate) const fn entry_meta(examined: &Examined) -> Meta {
         immutable: matches!(examined.kind, FileKind::RegularFile | FileKind::Directory)
             && examined.attributes & FILE_ATTRIBUTE_READONLY != 0,
         newest: examined.newest,
+        modified: examined.modified,
     }
 }
 
@@ -2141,6 +2187,38 @@ mod tests {
                 options | FILE_COMPLETE_IF_OPLOCKED
             );
         }
+    }
+
+    /// The list of reboot operations: absent, an empty list; read, cut to
+    /// what was written; grown while it was read, asked again larger; still
+    /// growing, or refused, an error (the caller falls back).
+    #[test]
+    fn the_list_of_reboot_operations_is_read() {
+        assert_eq!(
+            pending_value(|_| Err(Failure::win32(ERROR_FILE_NOT_FOUND))).expect("read"),
+            None
+        );
+        let value = pending_value(|capacity| Ok((4, vec![0x41; capacity / 2]))).expect("read");
+        assert_eq!(value, Some(vec![0x41, 0x41]));
+        let mut asked = Vec::new();
+        let value = pending_value(|capacity| {
+            asked.push(capacity);
+            if asked.len() < 3 {
+                Err(Failure::win32(ERROR_MORE_DATA_CODE))
+            } else {
+                Ok((2, vec![0x42; capacity / 2]))
+            }
+        })
+        .expect("read");
+        assert_eq!(value, Some(vec![0x42]));
+        assert_eq!(asked, [4096, 16_384, 65_536]);
+        assert!(pending_value(|_| Err(Failure::win32(ERROR_MORE_DATA_CODE))).is_err());
+        let denied =
+            pending_value(|_| Err(Failure::win32(ERROR_ACCESS_DENIED))).expect_err("denied");
+        assert_eq!(
+            denied.raw_os_error(),
+            i32::try_from(ERROR_ACCESS_DENIED).ok()
+        );
     }
 
     /// A reading made through a waiter answers its own outcome, but for one
@@ -2791,6 +2869,7 @@ mod tests {
             device: 3,
             inode: 1 << 90,
             newest: None,
+            modified: None,
         };
         let meta = entry_meta(&examined);
         assert!(meta.immutable);
@@ -2854,12 +2933,22 @@ mod tests {
         );
         assert_eq!(basic_newest(&info([0; 4])).expect("readable"), None);
         assert!(basic_newest(&[0; 20]).is_err());
+        // The last write time alone, from which an age is reckoned
+        // (decision 15): neither the creation nor the change time.
+        let raw = info([second(9), second(99), second(3), second(8)]);
+        assert_eq!(
+            basic_modified(&raw).expect("readable"),
+            Some(UNIX_EPOCH + Duration::from_secs(3))
+        );
+        assert_eq!(basic_modified(&info([0; 4])).expect("readable"), None);
+        assert!(basic_modified(&[0; 20]).is_err());
         let examined = Examined {
             kind: FileKind::RegularFile,
             attributes: 0,
             device: 1,
             inode: 2,
             newest: Some(UNIX_EPOCH + Duration::from_secs(3)),
+            modified: Some(UNIX_EPOCH + Duration::from_secs(3)),
         };
         assert!(unchanged(&examined, None).is_ok());
         assert!(unchanged(&examined, examined.newest).is_ok());
@@ -2878,6 +2967,7 @@ mod tests {
             device: 1,
             inode: 2,
             newest: None,
+            modified: None,
         };
         assert!(verified(&file, FileKind::RegularFile, file.identity()).is_ok());
         assert!(verified(&file, FileKind::RegularFile, Identity::UNKNOWN).is_ok());

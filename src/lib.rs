@@ -150,6 +150,7 @@ mod error;
 mod is_junk;
 mod matching;
 mod options;
+mod pending;
 mod remove_empty;
 
 /// The schema of the data files, shared with the build script; compiled

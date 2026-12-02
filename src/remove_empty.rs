@@ -36,7 +36,7 @@ use crate::error::Result;
 use crate::is_junk::Judge;
 use crate::options::Options;
 
-mod backend;
+pub(crate) mod backend;
 mod clean;
 #[cfg(unix)]
 mod fd;
@@ -44,7 +44,7 @@ mod fd;
 // backend; on Unix and Windows it is compiled for the tests alone, which run
 // every scenario against it as well.
 #[cfg(any(not(any(unix, windows)), test))]
-mod portable;
+pub(crate) mod portable;
 #[cfg(test)]
 mod tests;
 mod walk;
@@ -208,6 +208,28 @@ pub(crate) fn read_beside(path: &Path, offset: u64, len: usize) -> io::Result<(V
     let dir = backend::Backend::open_dir(&backend, folder)?;
     let excerpt = backend::Backend::read_at(&backend, &dir, name, offset, len)?;
     Ok((excerpt.bytes, excerpt.size))
+}
+
+/// The list of reboot operations of this system, read once, through the
+/// backend of this platform, and how ages are reckoned for the call (see
+/// `crate::pending`).
+pub(crate) fn pending_here() -> (crate::pending::Pending, crate::is_junk::AgeBy) {
+    crate::pending::prepare(&DefaultBackend::default(), crate::pending::read_here)
+}
+
+/// The identity of what `path` names, through the backend of this
+/// platform; `None` if it cannot be examined.
+pub(crate) fn identity_at(path: &Path) -> Option<backend::Identity> {
+    backend::Backend::stat_path(&DefaultBackend::default(), path)
+        .ok()
+        .map(|meta| meta.identity())
+}
+
+/// The value `PendingFileRenameOperations` of Windows' registry, `None` if
+/// it is absent (see `crate::pending`).
+#[cfg(windows)]
+pub(crate) fn pending_value() -> io::Result<Option<Vec<u16>>> {
+    windows::pending_value()
 }
 
 /// Removes the directory at `path` (or, unless `remove`, checks whether it

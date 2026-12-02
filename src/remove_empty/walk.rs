@@ -228,6 +228,7 @@ use crate::is_junk::{
     classify_directory_bytes, disposable_by_name, fork_checked, fork_is_empty, junk_by_age,
     lstat_error, unsafe_directory_rule,
 };
+use crate::pending::Pending;
 
 /// The group of an entry in the order of the removal: ordinary entries
 /// first, then companions, then describers (see the module docs).
@@ -592,9 +593,29 @@ pub(super) struct Walk<'a, B: Backend> {
     /// chain; `None` for a backend that pins its folders, which holds the
     /// parent in its place.
     pub(super) place: Option<Place>,
+    /// The files that Windows renames or deletes at its next start, which
+    /// are never junk (see `crate::pending`); empty elsewhere.
+    pub(super) pending: Pending,
 }
 
 impl<B: Backend> Walk<'_, B> {
+    /// Whether the regular file `name` of the folder of `frame`, examined
+    /// as `meta`, is on the list of reboot operations of Windows (see
+    /// `crate::pending`): by its identity, or by its final path, read back
+    /// from its folder's handle.
+    pub(super) fn held_for_restart(
+        &self,
+        frame: &Frame<B::Dir>,
+        name: &OsStr,
+        meta: &Meta,
+    ) -> bool {
+        self.pending.holds(meta.identity(), || {
+            self.backend
+                .dir_path(&frame.dir)
+                .map(|folder| folder.join(name))
+        })
+    }
+
     /// The path to show for an entry of the tree.
     pub(super) fn shown(&self, relative: &Path) -> PathBuf {
         // Joining an empty path would add a trailing separator.
@@ -702,7 +723,7 @@ impl<B: Backend> Walk<'_, B> {
         // The file's age, from the status just read through its folder's
         // handle: a rule that judges by age (.tmp) is judged by it here, in
         // each phase, as the name is.
-        let age = self.judge.age_of(meta.newest);
+        let age = self.judge.age_of(meta.modified, meta.newest);
         // Inside a junk directory every file is junk; elsewhere the name
         // decides (an overridable one too, with the unsafe option; one old
         // enough, where a rule judges by age), and companions and
@@ -726,6 +747,14 @@ impl<B: Backend> Walk<'_, B> {
                     reason,
                 });
             }
+        }
+        // A file on the list of reboot operations of Windows is never junk,
+        // whatever its name or age, in a junk folder too.
+        if self.held_for_restart(frame, name, meta) {
+            return Err(JetsamError::ContainsNonJunk {
+                path: self.shown(relative),
+                reason: NonJunkReason::PendingReboot,
+            });
         }
         if phase == Phase::Check {
             // Predict the refusals that flags, sticky directories and access
@@ -825,12 +854,16 @@ impl<B: Backend> Walk<'_, B> {
         // file with the unsafe option).
         let bytes = target.as_encoded_bytes();
         let disposable = stored
-            && (disposable_by_name(bytes, meta.kind, self.judge.age_of(meta.newest), self.judge)
-                || (meta.kind == FileKind::RegularFile
-                    && matches!(
-                        classify_bytes(bytes, self.judge.host),
-                        NameVerdict::Companion(_)
-                    )));
+            && (disposable_by_name(
+                bytes,
+                meta.kind,
+                self.judge.age_of(meta.modified, meta.newest),
+                self.judge,
+            ) || (meta.kind == FileKind::RegularFile
+                && matches!(
+                    classify_bytes(bytes, self.judge.host),
+                    NameVerdict::Companion(_)
+                )));
         // Off macOS a ._NAME beside a file that stays goes only if it holds
         // no resource fork with content (decision 14), read now, through a
         // descriptor or handle opened relative to its folder; the file read
@@ -1633,12 +1666,28 @@ fn open_root<B: Backend>(
 
 /// Checks the tree at `path` and, if `remove` is set, removes it, as
 /// `judge` judges (whether the removal is recursive, whether overridable
-/// unsafe files count as junk, and the platform it judges for).
+/// unsafe files count as junk, and the platform it judges for), with the
+/// list of reboot operations of this system, read once (see
+/// `crate::pending`: one that cannot be read makes ages be reckoned by the
+/// newest of a file's times).
 pub(crate) fn run<B: Backend>(
     backend: &B,
     path: &Path,
     judge: Judge,
     remove: bool,
+) -> Result<RemoveOutcome> {
+    let (pending, age_by) = crate::pending::prepare(backend, crate::pending::read_here);
+    run_listed(backend, path, judge.reckoning(age_by), remove, pending)
+}
+
+/// [`run`], with the list of reboot operations `pending` given (the tests
+/// give their own).
+pub(crate) fn run_listed<B: Backend>(
+    backend: &B,
+    path: &Path,
+    judge: Judge,
+    remove: bool,
+    pending: Pending,
 ) -> Result<RemoveOutcome> {
     // Find and open the target; every refusal here happens before anything
     // in the tree has been looked at, let alone changed.
@@ -1661,6 +1710,7 @@ pub(crate) fn run<B: Backend>(
             identity: parent_meta.identity(),
             shown: target.parent.clone(),
         }),
+        pending,
     };
 
     // Phase 1: the target itself must be removable from its parent, and
