@@ -299,7 +299,7 @@ pub(crate) fn clean(path: &Path, judge: Judge, remove: bool) -> Result<crate::Cl
     clean_reporting(path, judge, remove, &mut |_| {})
 }
 
-/// [`clean`], telling `report` of each file as it is removed (or, in the
+/// [`clean()`], telling `report` of each file as it is removed (or, in the
 /// check, found removable), at once: the path given joined with the file's
 /// path within the tree. The hook through which `clean-dir` prints each
 /// removal as it happens, so that an interrupted cleaning has shown what it
