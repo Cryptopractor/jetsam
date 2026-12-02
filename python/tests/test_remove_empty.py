@@ -38,6 +38,7 @@ import socket
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager, suppress
@@ -102,6 +103,7 @@ def _run(
     *,
     unsafe: bool = False,
     host: Platform | None = Platform.MACOS,
+    now: int | None = None,
 ) -> RemoveOutcome:
     """Remove (or check) the tree at ``path`` through ``backend``, judged as on macOS by default.
 
@@ -111,9 +113,10 @@ def _run(
     for a fresh look at its folder, a companion for one at its file), and
     they test it on every platform, as the Rust crate's helper ``run`` does
     with ``mac(...)``. A test of another platform's judgement gives
-    ``host=None``.
+    ``host=None``. ``now`` sets the clock against which ages are reckoned
+    (the clock's own by default).
     """
-    return _remove_empty._run(backend, path, recursive, remove, unsafe=unsafe, host=host)
+    return _remove_empty._run(backend, path, recursive, remove, unsafe=unsafe, host=host, now=now)
 
 
 #: The words of the refusal of a folder that left its place, or was
@@ -359,6 +362,13 @@ class Faulty:
         """Remove a file, once the hook has run."""
         self._before("unlink", name)
         self.inner.unlink_at(directory, name, expected)
+
+    def unlink_aged(
+        self, directory: Any, name: str, expected: Meta | None, newest: int | None
+    ) -> None:
+        """Remove a file judged junk by its age, once the hook (of an unlink) has run."""
+        self._before("unlink", name)
+        self.inner.unlink_aged(directory, name, expected, newest)
 
     def rmdir_at(self, directory: Any, name: str, expected: Meta | None = None) -> None:
         """Remove an empty directory, once the hook has run."""
@@ -2844,8 +2854,13 @@ def test_meta_on_each_platform() -> None:
         st_uid = 501
         st_flags = stat.UF_IMMUTABLE
         st_file_attributes = stat.FILE_ATTRIBUTE_READONLY
+        st_mtime_ns = 10
+        st_ctime_ns = 20
 
     assert _meta_of(Flagged(), "darwin").immutable  # type: ignore[arg-type]
+    # The newest of the times (st_ctime is the creation time on Windows).
+    assert _meta_of(Flagged(), "darwin").newest == 20  # type: ignore[arg-type]
+    assert darwin.newest is None
     windows = _meta_of(Flagged(), "win32")  # type: ignore[arg-type]
     assert (windows.device, windows.inode, windows.owner, windows.sticky, windows.immutable) == (
         None,
@@ -3234,3 +3249,131 @@ def test_the_public_removal_judges_for_the_running_platform(tmp_path: Path) -> N
     assert counts(check_removable(root)) == (1, 3)
     assert counts(remove_empty_dir(root)) == (1, 3)
     assert not root.exists()
+
+
+# --- Files judged by their age (decision 9) ------------------------------------------
+
+
+def later(hours: int) -> int:
+    """The clock, ``hours`` hours from now, in nanoseconds: every file made before is that old.
+
+    A file's change time cannot be set back, so the clock of the judgement
+    is set forward instead, as the Rust crate's tests do.
+    """
+    return time.time_ns() + hours * 3_600 * 1_000_000_000
+
+
+@pytest.mark.parametrize(
+    ("unsafe", "hours", "removed"),
+    [(False, 1, False), (False, 721, True), (True, 47, False), (True, 49, True)],
+)
+def test_tmp_files_are_removed_by_their_age(
+    backend: Any, tmp_path: Path, unsafe: bool, hours: int, removed: bool
+) -> None:
+    """A tree of .tmp files is refused while they are young, removed once old enough.
+
+    720 hours without the unsafe option, 48 with it, in both phases; as the
+    Rust crate's scenario ``ages``.
+    """
+    root = tree(tmp_path, ["setup.tmp", "sub/", "sub/~WRD0001.TMP", "a.temp"])
+    now = later(hours)
+    if not removed:
+        with pytest.raises(ContainsNonJunkError) as refused:
+            _run(backend, root, True, remove=False, unsafe=unsafe, now=now)
+        assert refused.value.reason is NonJunkReason.UNSAFE
+        assert refused.value.rule is not None
+        assert refused.value.rule.key == "tmp"
+        assert (root / "setup.tmp").exists()
+        return
+    assert counts(_run(backend, root, True, remove=False, unsafe=unsafe, now=now)) == (2, 3)
+    assert counts(_run(backend, root, True, remove=True, unsafe=unsafe, now=now)) == (2, 3)
+    assert not root.exists()
+
+
+def test_office_owner_files_are_refused_at_any_age(backend: Any, tmp_path: Path) -> None:
+    """~$report.tmp: the owner file ~$*, never overridable and of no age, refuses the tree."""
+    root = tree(tmp_path, ["~$report.tmp"])
+    with pytest.raises(ContainsNonJunkError) as refused:
+        _run(backend, root, False, remove=True, unsafe=True, now=later(10_000))
+    assert refused.value.rule is not None
+    assert refused.value.rule.key == "~$*"
+    assert (root / "~$report.tmp").exists()
+
+
+def test_tmp_files_young_again_stop_the_removal(backend: Any, tmp_path: Path) -> None:
+    """A .tmp whose status, read just before its deletion, is young again stays.
+
+    The status that the walk reads in the removal says that the file was
+    just changed (a time later than the judgement's now), so it is refused,
+    and the removal stops part-way, with the junk before it removed.
+    """
+    root = tree(tmp_path, ["a.temp", "b.tmp"])
+    now = later(721)
+    unlinked: list[str] = []
+
+    def count(op: str, name: str) -> None:
+        """Count the deletions, so that the renewal comes in the removal alone."""
+        if op == "unlink":
+            unlinked.append(name)
+
+    def renew(op: str, name: str, meta: Meta) -> Meta:
+        """Make b.tmp young again once the removal has deleted something."""
+        if op == "stat_at" and name == "b.tmp" and unlinked:
+            return dataclasses.replace(meta, newest=now + 1)
+        return meta
+
+    faulty = Faulty(backend, count, renew)
+    with pytest.raises(IncompleteRemovalError) as stopped:
+        _run(faulty, root, False, remove=True, now=now)
+    assert counts(stopped.value.removed) == (0, 1)
+    cause = stopped.value.__cause__
+    assert isinstance(cause, ContainsNonJunkError)
+    assert cause.rule is not None
+    assert cause.rule.key == "tmp"
+    assert (root / "b.tmp").exists()
+
+
+def test_aged_files_are_deleted_through_unlink_aged(tmp_path: Path) -> None:
+    """The walk deletes a file judged junk by its age through unlink_aged, with its newest time.
+
+    Any other file goes through unlink_at; the descriptor and path backends
+    delete through unlink_at in either case, having examined the name just
+    before.
+    """
+    calls: list[tuple[str, str, int | None]] = []
+
+    class Recording(PathBackend):
+        """The path backend, recording how each file is deleted."""
+
+        def unlink_at(self, directory: Any, name: str, expected: Meta | None = None) -> None:
+            """Record a plain deletion, and make it."""
+            calls.append(("unlink_at", name, None))
+            super().unlink_at(directory, name, expected)
+
+        def unlink_aged(
+            self, directory: Any, name: str, expected: Meta | None, newest: int | None
+        ) -> None:
+            """Record a deletion by age, and make it."""
+            calls.append(("unlink_aged", name, newest))
+            super().unlink_aged(directory, name, expected, newest)
+
+    root = tree(tmp_path, ["a.temp", "b.tmp"])
+    assert counts(_run(Recording(), root, False, remove=True, now=later(721))) == (1, 2)
+    assert [(how, name) for how, name, _newest in calls] == [
+        ("unlink_at", "a.temp"),
+        ("unlink_aged", "b.tmp"),
+        # The path backend deletes a file judged by its age as unlink_at does.
+        ("unlink_at", "b.tmp"),
+    ]
+    assert calls[1][2] is not None
+    if _remove_empty._USE_FD:
+        fd_root = tree(tmp_path / "fd", ["c.tmp"])
+        assert counts(_run(FdBackend(), fd_root, False, remove=True, now=later(721))) == (1, 1)
+
+
+def test_public_removals_judge_ages_by_the_clock(tmp_path: Path) -> None:
+    """The public functions read the clock: a .tmp just made is young, and refuses the tree."""
+    root = tree(tmp_path, ["setup.tmp"])
+    with pytest.raises(ContainsNonJunkError):
+        check_removable(root, unsafe=True)
+    assert (root / "setup.tmp").exists()

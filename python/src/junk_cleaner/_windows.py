@@ -614,6 +614,7 @@ from typing import Final, Literal, NewType, Protocol, TypeVar
 
 from ._backend import (
     BEING_DELETED,
+    CHANGED,
     DENIED,
     IN_USE,
     LINGERING,
@@ -630,7 +631,7 @@ from ._backend import (
     NamedStreamsError,
     RefusalError,
 )
-from ._is_junk import _NAME_SURROGATE, FileKind, _os_path
+from ._is_junk import _NAME_SURROGATE, FileKind, _newest, _os_path
 
 #: A Windows handle, as an integer.
 Handle = NewType("Handle", int)
@@ -705,6 +706,7 @@ _FILE_TYPE_CHAR: Final = 2
 _FILE_TYPE_PIPE: Final = 3
 
 #: The classes of ``FILE_INFO_BY_HANDLE_CLASS`` this backend reads.
+_FILE_BASIC_INFO: Final = 0
 _FILE_STANDARD_INFO: Final = 1
 _FILE_STREAM_INFO: Final = 7
 _FILE_ATTRIBUTE_TAG_INFO: Final = 9
@@ -861,6 +863,13 @@ _THREAD_TERMINATE: Final = 0x0000_0001
 
 #: ``FILE_ATTRIBUTE_TAG_INFO``: the attributes and the reparse tag.
 _ATTRIBUTE_TAG: Final = struct.Struct("<II")
+#: ``FILE_BASIC_INFO``: the creation, last access, last write and change
+#: times (``FILETIME``, signed 64-bit) and the attributes, padded to eight
+#: bytes (40 bytes in all).
+_BASIC: Final = struct.Struct("<qqqqI4x")
+#: The number of 100-nanosecond intervals of a ``FILETIME`` between 1st
+#: January 1601, its epoch, and 1st January 1970, the Unix epoch.
+_FILETIME_UNIX_EPOCH: Final = 116_444_736_000_000_000
 #: ``FILE_ID_INFO``: the 64-bit volume serial number and the 128-bit file ID.
 _ID_INFO: Final = struct.Struct("<Q16s")
 #: ``BY_HANDLE_FILE_INFORMATION``: the attributes, three times (skipped), the
@@ -1152,6 +1161,32 @@ def _is_directory(attributes: int, tag: int) -> bool:
     return bool(attributes & _FILE_ATTRIBUTE_DIRECTORY) and not surrogate
 
 
+def _file_time(value: int) -> int | None:
+    """The time that a ``FILETIME`` value names, in nanoseconds since the Unix epoch.
+
+    A ``FILETIME`` counts 100-nanosecond intervals since 1st January 1601.
+    0 names no time (a file system that keeps none reports it: FAT keeps no
+    change time), and neither does a negative value. As the Rust crate's
+    ``windows_info::file_time``.
+    """
+    if value <= 0:
+        return None
+    return (value - _FILETIME_UNIX_EPOCH) * 100
+
+
+def _basic_newest(raw: bytes) -> int | None:
+    """The newest of the creation, last write and change times of a ``FILE_BASIC_INFO``.
+
+    In nanoseconds since the Unix epoch: the time from which a file's age is
+    reckoned (data schema 5). The last access time is never looked at (see
+    the age of files in :mod:`junk_cleaner._is_junk`). None if the file
+    system keeps none of them. As the Rust crate's
+    ``windows_info::basic_newest``.
+    """
+    created, _accessed, written, changed, _attributes = _BASIC.unpack(raw)
+    return _newest([_file_time(created), _file_time(written), _file_time(changed)])
+
+
 @dataclass(frozen=True, slots=True)
 class _Examined:
     """What the backend reads of an open object."""
@@ -1164,6 +1199,8 @@ class _Examined:
     """The serial number of its volume."""
     inode: int
     """Its file identifier on that volume."""
+    newest: int | None = None
+    """The newest of its creation, last write and change times (see :func:`_basic_newest`)."""
 
 
 def _entry_meta(examined: _Examined) -> Meta:
@@ -1185,6 +1222,7 @@ def _entry_meta(examined: _Examined) -> Meta:
         sticky=False,
         immutable=examined.kind in (FileKind.REGULAR_FILE, FileKind.DIRECTORY)
         and bool(examined.attributes & _FILE_ATTRIBUTE_READONLY),
+        newest=examined.newest,
     )
 
 
@@ -1207,6 +1245,7 @@ def _directory_meta(examined: _Examined) -> Meta:
         owner=meta.owner,
         sticky=meta.sticky,
         immutable=False,
+        newest=meta.newest,
     )
 
 
@@ -1958,10 +1997,17 @@ class WindowsBackend:
         return _kind(attributes, tag, self._native.file_type(handle)), attributes
 
     def _examine(self, handle: int, shown: str | None) -> _Examined:
-        """Everything the backend reads of the object of ``handle``."""
+        """Everything the backend reads of the object of ``handle``.
+
+        Its kind and attributes, its identity, and its times, from which a
+        file's age is reckoned (data schema 5): the creation, last write and
+        change times of ``FileBasicInfo``, which every file system and
+        redirector answers; never the last access time.
+        """
         kind, attributes = self._kind_of(handle, shown)
         device, inode = self._identity(handle, shown)
-        return _Examined(kind, attributes, device, inode)
+        basic = self._query(handle, _FILE_BASIC_INFO, _BASIC.size, shown)
+        return _Examined(kind, attributes, device, inode, _basic_newest(basic))
 
     def _pending(self, handle: int, shown: str) -> bool:
         """Whether the object of ``handle`` is marked for deletion, or has no name left.
@@ -2173,19 +2219,23 @@ class WindowsBackend:
             self._pause,
         )
 
-    def _delete(
+    def _delete(  # noqa: PLR0913 - the object, how it is opened, and what it must still be
         self,
         directory: _Directory,
         name: str,
         kind: FileKind,
         options: int,
         expected: Meta | None,
+        *,
+        newest: int | None = None,
     ) -> tuple[tuple[int, int], bool]:
         """Open ``name`` once, examine it, and delete it through that one handle.
 
         The steps of "Deleting the object that was checked, through one
         handle" in the module docs: the handle shares no deletion, so the
-        entry stays what and where it is until the handle closes. Returns
+        entry stays what and where it is until the handle closes. Where
+        ``newest`` is given (a file judged junk by its age), its newest
+        time, read through that handle, must still be ``newest``. Returns
         the identity of the object deleted, and whether its disposition was
         classic (it then goes once every handle to it has closed).
         """
@@ -2206,6 +2256,10 @@ class WindowsBackend:
             self._verify_listed(directory, name, handle)
             if _another(expected, examined):
                 raise OSError(None, MOVED, name)
+            # A file judged by its age that has changed since is young again
+            # (the Rust crate's windows_info::unchanged).
+            if newest is not None and examined.newest != newest:
+                raise OSError(None, CHANGED, name)
             if self._pending(handle, name):
                 # Someone else's deletion: gone, and never counted as ours.
                 raise BeingDeletedError(errno.ENOENT, BEING_DELETED, name)
@@ -2443,6 +2497,29 @@ class WindowsBackend:
         """
         identity, classic = self._delete(
             directory, name, FileKind.REGULAR_FILE, _FILE_NON_DIRECTORY_FILE, expected
+        )
+        if classic:
+            self._after_removal(directory, name, identity, folder=False)
+
+    def unlink_aged(
+        self, directory: _Directory, name: str, expected: Meta | None, newest: int | None
+    ) -> None:
+        """Remove a plain file judged junk by its age, unless it has changed since.
+
+        As :meth:`unlink_at`, and, through the very handle that deletes it,
+        the file's times are read again: one written to, or otherwise
+        changed, since the walk judged it by its age is young again, and
+        stays (:data:`~junk_cleaner._backend.CHANGED`; data schema 5, the
+        owner's decision 9 of 2nd December 2026). As the Rust crate's
+        ``unlink_aged`` of its Windows backend.
+        """
+        identity, classic = self._delete(
+            directory,
+            name,
+            FileKind.REGULAR_FILE,
+            _FILE_NON_DIRECTORY_FILE,
+            expected,
+            newest=newest,
         )
         if classic:
             self._after_removal(directory, name, identity, folder=False)

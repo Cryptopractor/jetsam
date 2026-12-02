@@ -43,6 +43,16 @@ of a temporary or backup copy, so that the ``unsafe`` option of the package
 (``unsafe=True``) may delete it. It is refused on a safe rule, which is junk
 without it, and on every rule for folders, which the option never removes.
 
+An unsafe file rule that is not overridable may also carry
+``junk-after-hours`` and ``overridable-after-hours``, added in schema 5 too
+(the owner's decision 9 of 2nd December 2026): positive whole numbers of
+hours, after which a file the rule matches is junk without the ``unsafe``
+option, or with it; when both are given, ``overridable-after-hours`` must be
+the smaller. A file's age is the time since the newest of its modification,
+change and creation times. They are refused on a safe rule, on an
+overridable rule and on every folder rule. They are set on the extension
+``tmp`` alone (720 and 48).
+
 A companion or a describer rule may also carry ``protected-on``, added in
 schema 5 too, whose one value is ``"macos"`` (:class:`Platform`): the
 rule's protection (a companion kept while its file stays, a describer kept
@@ -248,6 +258,23 @@ class Rule:
     for ``.DS_Store`` and ``._*`` alone; None for every other rule,
     ``.AppleDouble`` and ``@eaDir`` included, whose protection applies
     everywhere.
+    """
+    junk_after_hours: int | None = None
+    """The age in hours after which a file this rule matches is junk without the option.
+
+    The key ``junk-after-hours`` of the data, for an unsafe rule that is not
+    overridable: the extension ``tmp`` alone, 720 hours (30 days), by the
+    owner's decision 9 of 2nd December 2026. A file's age is the time since
+    the newest of its modification, change and creation times (never its
+    access time); a timestamp in the future makes it young. Only the
+    functions that look at a file on disk can judge an age: to the
+    judgement of a name alone, such a file is unsafe.
+    """
+    overridable_after_hours: int | None = None
+    """The age in hours after which a file this rule matches is junk with the unsafe option.
+
+    The key ``overridable-after-hours`` of the data: 48 hours (2 days) for
+    ``tmp``, and smaller than :attr:`junk_after_hours` where both are given.
     """
 
     def __str__(self) -> str:
@@ -467,6 +494,58 @@ def _check_overridable(kind: RuleKind, *, safe: bool, overridable: bool | None) 
     return OVERRIDABLE_MISSING if overridable is None else None
 
 
+#: The two keys that judge a file by its age (schema 5), in the order in
+#: which they are checked.
+_AGE_KEYS: Final = ("junk-after-hours", "overridable-after-hours")
+
+
+def _check_age(  # noqa: PLR0911 - one return per rule of the schema, as _check_common
+    kind: RuleKind, *, safe: bool, overridable: bool | None, ages: tuple[object, object]
+) -> str | None:
+    """Return why the keys that judge a file by its age are wrong, or None (schema 5).
+
+    ``ages`` holds the values of ``junk-after-hours`` and
+    ``overridable-after-hours``, in that order, None where absent (the owner's
+    decision 9 of 2nd December 2026). They belong to an unsafe file rule that
+    is not overridable (a folder is never judged by its age, a safe rule is
+    junk at any age, and an overridable rule at any age with the unsafe
+    option), and each must be a positive number of hours; when both are
+    given, the unsafe option may only shorten the wait. A misplaced key is
+    refused before its value. As ``check_age`` in ``src/schema.rs``, in its
+    words (a value that is no whole number, which the Rust crate's parser
+    refuses before any check, is refused here too).
+    """
+    for key, hours in zip(_AGE_KEYS, ages, strict=True):
+        if hours is None:
+            continue
+        if kind not in _FILE_KINDS:
+            return (
+                f"{key} is never on a folder rule: no folder is judged by its age, so drop the key"
+            )
+        if safe:
+            return (
+                f"{key} belongs to unsafe file rules only: a safe rule is junk at any age, "
+                "so drop the key"
+            )
+        if overridable:
+            return (
+                f"{key} belongs to rules that are not overridable: an overridable rule is junk "
+                "with the unsafe option at any age, so drop the key"
+            )
+        # type() rather than isinstance(): True is an int to isinstance().
+        if type(hours) is not int:
+            return f"{key} must be a whole number of hours, not {hours!r}"
+        if hours <= 0:
+            return f"{key} = {hours} must be a positive number of hours"
+    junk, allowed = ages
+    if type(junk) is int and type(allowed) is int and allowed >= junk:
+        return (
+            f"overridable-after-hours = {allowed} must be smaller than junk-after-hours = "
+            f"{junk}: the unsafe option may only shorten the wait"
+        )
+    return None
+
+
 #: The platforms that ``protected-on`` may name, as written in the data.
 _PLATFORM_VALUES: Final = frozenset(member.value for member in Platform)
 
@@ -553,14 +632,16 @@ def _parse_rule(place: str, kind: RuleKind, raw: dict[str, Any]) -> Rule:
     key_name = _KEYS[kind]
     # Every rule needs its key, a category and safe; a pattern must also say
     # whether it is a companion, and an exact name whether it is a describer.
-    # Three keys are optional to the parser: note; overridable, which the
+    # Five keys are optional to the parser: note; overridable, which the
     # checks below require or refuse by the kind of the rule and its safe;
-    # and protected-on, which they refuse on a rule that is neither a
-    # companion nor a describer (both read on every table, so that they are
-    # refused in the words of the Rust crate, which reads them there for
-    # the same reason).
+    # the two keys of age, which they refuse but on an unsafe file rule
+    # that is not overridable; and protected-on, which they refuse on a
+    # rule that is neither a companion nor a describer (all read on every
+    # table, so that they are refused in the words of the Rust crate, which
+    # reads them there for the same reason).
     required = {key_name, "category", "safe"} | _FLAGS[kind]
-    unknown = sorted(set(raw) - required - {"note", "overridable", "protected-on"})
+    optional = {"note", "overridable", "protected-on", *_AGE_KEYS}
+    unknown = sorted(set(raw) - required - optional)
     if unknown:
         raise DataError(f"{place}: unknown field(s) {unknown}")
     missing = sorted(required - set(raw))
@@ -580,9 +661,10 @@ def _parse_rule(place: str, kind: RuleKind, raw: dict[str, Any]) -> Rule:
         raise DataError(f"{place}: overridable must be true or false, not {overridable!r}")
     safe = raw["safe"]
     protected_on = raw.get("protected-on")
+    ages = (raw.get(_AGE_KEYS[0]), raw.get(_AGE_KEYS[1]))
     # The checks run in the order of validate_record in src/schema.rs: the
     # key (with the form of a companion, and for a directory pattern that it
-    # is unsafe), the shared fields, the flags, overridable, then
+    # is unsafe), the shared fields, the flags, overridable, the ages, then
     # protected-on.
     problem = (
         _CHECKS[kind](key)
@@ -591,6 +673,7 @@ def _parse_rule(place: str, kind: RuleKind, raw: dict[str, Any]) -> Rule:
         or _check_common(raw["category"], safe, raw.get("note"))
         or _check_flags(safe=safe, companion=flags["companion"], describer=flags["describer"])
         or _check_overridable(kind, safe=safe, overridable=overridable)
+        or _check_age(kind, safe=safe, overridable=overridable, ages=ages)
         or _check_protected_on(
             companion=flags["companion"], describer=flags["describer"], protected_on=protected_on
         )
@@ -607,6 +690,9 @@ def _parse_rule(place: str, kind: RuleKind, raw: dict[str, Any]) -> Rule:
         describer=flags["describer"],
         overridable=bool(overridable),
         protected_on=None if protected_on is None else Platform(protected_on),
+        # Checked above: whole numbers, or absent.
+        junk_after_hours=ages[0] if type(ages[0]) is int else None,
+        overridable_after_hours=ages[1] if type(ages[1]) is int else None,
     )
 
 

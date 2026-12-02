@@ -243,7 +243,7 @@ import re
 import stat
 import sys
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Final, Generic
 
 from ._backend import (
@@ -262,14 +262,15 @@ from ._is_junk import (
     FileKind,
     PathArg,
     Verdict,
+    _classify_aged,
     _classify_bytes,
-    _classify_bytes_with,
     _classify_directory_bytes,
     _companion_target,
     _disposable_by_name,
-    _host,
     _Judge,
+    _junk_by_age,
     _kind_of,
+    _newest_of_status,
     _os_path,
     _unsafe_directory_rule,
 )
@@ -375,6 +376,10 @@ def _meta_of(
         owner=None if windows else status.st_uid,
         sticky=not windows and bool(status.st_mode & stat.S_ISVTX),
         immutable=immutable,
+        # The times of the status, from which a file's age is reckoned: the
+        # newest of the modification, change and birth times (see
+        # junk_cleaner._is_junk), as the Rust backends read them.
+        newest=_newest_of_status(status),
     )
 
 
@@ -643,6 +648,19 @@ class FdBackend:  # pragma: not windows
         # unlink never removes a directory, and removes a link rather than its target.
         os.unlink(name, dir_fd=directory)
 
+    def unlink_aged(
+        self, directory: int, name: str, expected: Meta | None, newest: int | None
+    ) -> None:
+        """Remove a file judged junk by its age: the walk examined it just before, by name.
+
+        A descriptor cannot be bound to the object a name holds, so the
+        walk's own look, just before this, at the file and its age is the
+        check (the last instant of the README), as the Rust crate's default
+        ``unlink_aged``.
+        """
+        del newest
+        self.unlink_at(directory, name, expected)
+
     def rmdir_at(self, directory: int, name: str, expected: Meta | None = None) -> None:
         """Remove an empty directory."""
         # The walk has compared what holds the name with the directory it
@@ -849,6 +867,18 @@ class PathBackend:
         del expected  # An unlink by path cannot be told which object to remove.
         self._verify(directory)
         os.unlink(_os_path(os.path.join(directory.path, name)))
+
+    def unlink_aged(
+        self, directory: _PathDir, name: str, expected: Meta | None, newest: int | None
+    ) -> None:
+        """Remove a file judged junk by its age, as :meth:`unlink_at` does.
+
+        A path cannot be bound to an object, nor to its times: the walk
+        examined the name just before, as the Rust crate's default
+        ``unlink_aged``.
+        """
+        del newest
+        self.unlink_at(directory, name, expected)
 
     def rmdir_at(self, directory: _PathDir, name: str, expected: Meta | None = None) -> None:
         """Remove an empty directory, once its directory is verified to be the one opened."""
@@ -1488,12 +1518,17 @@ class _Walk(Generic[D]):
         counts: _Counts,
     ) -> None:
         """Count or remove a regular file that is junk; refuse one that is not."""
+        # The file's age, from the status just read through its folder: a
+        # rule that judges by age (.tmp) is judged by it here, in each phase,
+        # as the name is.
+        age = self.judge.age_of(meta.newest)
         # Inside a junk directory every file is junk; elsewhere the name
-        # decides, and companions and describers count as junk (see the module
-        # docstring), a companion being looked at once more just before it is
-        # unlinked.
+        # decides (an overridable one too, with the unsafe option; one old
+        # enough, where a rule judges by age), and companions and describers
+        # count as junk (see the module docstring), a companion being looked
+        # at once more just before it is unlinked.
         if not frame.junk:
-            verdict = _classify_bytes_with(os.fsencode(name), self.judge)
+            verdict = _classify_aged(os.fsencode(name), self.judge, age)
             if (
                 verdict.verdict is Verdict.COMPANION
                 and phase is _Phase.REMOVE
@@ -1520,9 +1555,14 @@ class _Walk(Generic[D]):
         if not self.backend.pins_folders():
             confirm()
         # The file must be the one just judged (the backend compares it with
-        # ``meta`` where it can).
+        # ``meta`` where it can), and, where the verdict rested on its age,
+        # one that has not changed since (its newest time is another: it is
+        # young again, and stays).
         try:
-            self.backend.unlink_at(frame.directory, name, meta)
+            if not frame.junk and _junk_by_age(os.fsencode(name), self.judge, age):
+                self.backend.unlink_aged(frame.directory, name, meta, meta.newest)
+            else:
+                self.backend.unlink_at(frame.directory, name, meta)
         except FileNotFoundError:
             # Removed by someone else meanwhile, or (Windows, where the
             # deletion takes effect only once every handle has closed) marked
@@ -1563,7 +1603,7 @@ class _Walk(Generic[D]):
         # A companion of a companion counts with the files that will go;
         # anything else must be disposable by its own name.
         disposable = stored and (
-            _disposable_by_name(target, meta.kind, self.judge)
+            _disposable_by_name(target, meta.kind, self.judge.age_of(meta.newest), self.judge)
             or (
                 meta.kind is FileKind.REGULAR_FILE
                 and _classify_bytes(target, self.judge.host).verdict is Verdict.COMPANION
@@ -2045,6 +2085,7 @@ def _run(  # noqa: PLR0913 - a tree, a phase, and how it is judged
     *,
     unsafe: bool = False,
     host: Platform | _Running | None = _Running.PLATFORM,
+    now: int | None = None,
 ) -> RemoveOutcome:
     """Check the tree at ``path`` and, if ``remove`` is set, remove it.
 
@@ -2053,9 +2094,16 @@ def _run(  # noqa: PLR0913 - a tree, a phase, and how it is judged
     (off macOS a ``.DS_Store`` and a ``._NAME`` are plain junk): by default
     the platform the package runs on, which only the public functions use;
     the tests give it, so that every platform's judgement is tested on
-    every platform.
+    every platform. ``now`` (nanoseconds since the Unix epoch) is the time
+    against which the ages of files are reckoned: by default the clock's,
+    read once when the removal starts; the tests give a later one, since a
+    file's change time cannot be set back.
     """
-    judge = _Judge(unsafe=unsafe, host=_host() if host is _Running.PLATFORM else host)
+    judge = _Judge.here(unsafe=unsafe)
+    if host is not _Running.PLATFORM:
+        judge = replace(judge, host=host)
+    if now is not None:
+        judge = replace(judge, now=now)
     shown = os.fsdecode(os.fspath(path))
     # Find and open the target; every refusal here happens before anything in
     # the tree has been looked at, let alone changed.

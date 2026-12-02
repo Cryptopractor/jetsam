@@ -159,8 +159,40 @@ def test_tables_are_sorted_and_consistent() -> None:
         assert not rule.overridable or (file_rule and not rule.safe), f"{rule} is overridable"
 
 
-def test_the_provisional_overridable_rules_hold() -> None:
-    """Until the owner approves the review, bak and *.*~ alone are overridable."""
+#: The 34 rules of the review that the owner approved on 2nd December 2026
+#: (decision 8), as the Rust crate's test of the same name lists them.
+APPROVED_OVERRIDABLE = sorted(
+    [
+        *(
+            f'extension "{key}"'
+            for key in (
+                "bak", "old", "umb", "sik", "swo", "swn", "kate-swp", "autosave", "orig",
+                "rpmsave", "pacsave", "dpkg-old", "rpmnew", "pacnew", "dpkg-dist", "blend1",
+                "vbox-prev",
+            )
+        ),
+        *(
+            f'file name "{key}"'
+            for key in (".swp", ".swo", ".swn", ".swm", ".swl", ".swk", ".swh", ".swj", ".swi")
+        ),
+        *(
+            f'pattern "{key}"'
+            for key in (
+                ".*.swp", "*.swo", "*.!qB", ".goutputstream-*", "*.*~", "#*#",
+                "*___jb_tmp___", "*___jb_old___",
+            )
+        ),
+    ]
+)  # fmt: skip
+
+
+def test_the_approved_overridable_rules_hold() -> None:
+    """The 34 rules of the approved review are overridable, and nothing else; tmp alone ages.
+
+    *.swp is not overridable (SOLIDWORKS saves VBA macros as .swp), so a
+    Vim swap of a named file, which it matches too, stays refused even with
+    the option; tmp is judged by its age, 720 hours and 48 (decision 9).
+    """
     every = (
         *_data.extensions(),
         *_data.filenames(),
@@ -168,14 +200,24 @@ def test_the_provisional_overridable_rules_hold() -> None:
         *_data.patterns(),
         *_data.directory_patterns(),
     )
-    assert [str(rule) for rule in every if rule.overridable] == [
-        'extension "bak"',
-        'pattern "*.*~"',
+    assert len(APPROVED_OVERRIDABLE) == 34
+    assert sorted(str(rule) for rule in every if rule.overridable) == APPROVED_OVERRIDABLE
+    swp = next(rule for rule in _data.patterns() if rule.key == "*.swp")
+    assert not swp.overridable
+    log = _data.find_extension("log")
+    assert log is not None
+    assert not log.overridable
+    tmp = _data.find_extension("tmp")
+    assert tmp is not None
+    assert not tmp.overridable
+    assert not tmp.safe
+    assert (tmp.junk_after_hours, tmp.overridable_after_hours) == (720, 48)
+    aged = [
+        rule.key
+        for rule in every
+        if rule.junk_after_hours is not None or rule.overridable_after_hours is not None
     ]
-    for ext in ("tmp", "log"):
-        rule = _data.find_extension(ext)
-        assert rule is not None
-        assert not rule.overridable
+    assert aged == ["tmp"]
 
 
 def test_extension_lookup_ignores_ascii_case() -> None:
@@ -1152,3 +1194,111 @@ def test_only_the_macos_metadata_is_protected_on_macos_alone() -> None:
     assert Platform.MACOS.value == "macos"
     assert str(Platform.MACOS) == "macos"
     assert "Platform" in junk_cleaner.__all__
+
+
+# --- The keys of age (schema 5, decision 9) -------------------------------------------
+
+#: The keys that judge a file by its age, in the order in which they are checked.
+AGE_KEYS = ("junk-after-hours", "overridable-after-hours")
+
+
+def unsafe_tmp(extra: str) -> str:
+    """An extensions file of one unsafe extension that is not overridable, with ``extra`` keys."""
+    return extensions_file(
+        entry("tmp", "temp", "false", f'overridable = false\n{extra}note = "Why."\n')
+    )
+
+
+def test_ages_are_kept_on_unsafe_file_rules_that_are_not_overridable() -> None:
+    """Both keys, or either alone, on an extension, an exact file name and a pattern."""
+    rules = _data.parse_extensions(
+        "x.toml", unsafe_tmp("junk-after-hours = 720\noverridable-after-hours = 48\n")
+    )
+    assert (rules[0].junk_after_hours, rules[0].overridable_after_hours) == (720, 48)
+    for key in AGE_KEYS:
+        assert _data.parse_extensions("x.toml", unsafe_tmp(f"{key} = 1\n"))
+        extra = f'overridable = false\n{key} = 1\nnote = "Why."\n'
+        tables = _data.parse_filenames(
+            "f.toml",
+            filenames_file(
+                name_table("entry", "x", extra, safe="false")
+                + pattern("xy*", extra=extra, safe="false")
+            ),
+        )
+        assert len(tables.names) + len(tables.patterns) == 2
+        named = tables.names[0]
+        hours = named.junk_after_hours or named.overridable_after_hours
+        assert hours == 1
+    plain = _data.parse_extensions("x.toml", unsafe_tmp(""))
+    assert (plain[0].junk_after_hours, plain[0].overridable_after_hours) == (None, None)
+
+
+@pytest.mark.parametrize("key", AGE_KEYS)
+def test_ages_are_refused_where_they_do_not_belong(key: str) -> None:
+    """On a folder rule, a safe rule and an overridable rule, in the words of the Rust crate."""
+    for safe in (True, False):
+        text = filenames_file(directory(".x", safe=safe) + f"{key} = 1\n")
+        assert rejected(text, filenames=True) == (
+            f'f.toml: [[directory]] number 1 (".x"): {key} is never on a folder rule: no folder '
+            "is judged by its age, so drop the key"
+        )
+    text = filenames_file(directory_pattern(".x-*", extra=f"{key} = 1\n"))
+    assert rejected(text, filenames=True).endswith(
+        f"{key} is never on a folder rule: no folder is judged by its age, so drop the key"
+    )
+    assert rejected(extensions_file(entry(extra=f"{key} = 1\n"))) == (
+        f'x.toml: [[entry]] number 1 ("temp"): {key} belongs to unsafe file rules only: a safe '
+        "rule is junk at any age, so drop the key"
+    )
+    overridable = entry("bak", "backup", "false", f'overridable = true\n{key} = 1\nnote = "Why."\n')
+    assert rejected(extensions_file(overridable)) == (
+        f'x.toml: [[entry]] number 1 ("bak"): {key} belongs to rules that are not overridable: '
+        "an overridable rule is junk with the unsafe option at any age, so drop the key"
+    )
+
+
+@pytest.mark.parametrize("key", AGE_KEYS)
+@pytest.mark.parametrize("hours", [0, -1])
+def test_ages_must_be_positive(key: str, hours: int) -> None:
+    """A number of hours that is not positive is refused, in the words of the Rust crate."""
+    assert rejected(unsafe_tmp(f"{key} = {hours}\n")) == (
+        f'x.toml: [[entry]] number 1 ("tmp"): {key} = {hours} must be a positive number of hours'
+    )
+
+
+@pytest.mark.parametrize(("junk", "allowed"), [(48, 48), (48, 720)])
+def test_the_unsafe_option_may_only_shorten_the_wait(junk: int, allowed: int) -> None:
+    """With both keys, overridable-after-hours must be the smaller."""
+    text = unsafe_tmp(f"junk-after-hours = {junk}\noverridable-after-hours = {allowed}\n")
+    assert rejected(text) == (
+        f'x.toml: [[entry]] number 1 ("tmp"): overridable-after-hours = {allowed} must be '
+        f"smaller than junk-after-hours = {junk}: the unsafe option may only shorten the wait"
+    )
+
+
+@pytest.mark.parametrize("value", ["1.5", "true", '"48"'])
+def test_ages_must_be_whole_numbers(value: str) -> None:
+    """A value that is no whole number is refused (the Rust crate's parser refuses it first)."""
+    message = rejected(unsafe_tmp(f"junk-after-hours = {value}\n"))
+    assert "junk-after-hours must be a whole number of hours, not " in message
+
+
+def test_ages_are_checked_after_overridable_and_before_protected_on() -> None:
+    """The order of validate_record in src/schema.rs: overridable, the ages, protected-on."""
+    no_overridable = extensions_file(
+        entry("tmp", "temp", "false", 'junk-after-hours = 1\nnote = "Why."\n')
+    )
+    assert rejected(no_overridable).endswith(OVERRIDABLE_MISSING)
+    both = name_table(
+        "entry",
+        "x",
+        'overridable = true\njunk-after-hours = 1\nprotected-on = "macos"\nnote = "Why."\n',
+        safe="false",
+    )
+    assert "junk-after-hours belongs to rules that are not overridable" in rejected(
+        filenames_file(both), filenames=True
+    )
+    check = _data._check_age
+    assert check(RuleKind.EXTENSION, safe=False, overridable=False, ages=(None, None)) is None
+    assert check(RuleKind.EXTENSION, safe=False, overridable=False, ages=(720, 48)) is None
+    assert check(RuleKind.PATTERN, safe=False, overridable=False, ages=(None, 1)) is None

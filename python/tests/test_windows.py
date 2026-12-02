@@ -87,6 +87,7 @@ from junk_cleaner import (
 )
 from junk_cleaner._backend import (
     BEING_DELETED,
+    CHANGED,
     DENIED,
     IN_USE,
     LINGERING,
@@ -555,6 +556,9 @@ class Node:
     """The directory that holds it."""
     name: str = ""
     """Its name there."""
+    times: tuple[int, int, int, int] = (0, 0, 0, 0)
+    """Its creation, last access, last write and change times (``FILETIME``; 0 is none),
+    which ``FileBasicInfo`` reports."""
 
 
 #: What a model's hook is called with: the method and its arguments.
@@ -807,6 +811,8 @@ class Model:
         node = self._node(handle)
         if info_class == _windows._FILE_ATTRIBUTE_TAG_INFO:
             data = struct.pack("<II", node.attributes, node.tag)
+        elif info_class == _windows._FILE_BASIC_INFO:
+            data = struct.pack("<qqqqI4x", *node.times, node.attributes)
         elif info_class == _windows._FILE_ID_INFO and self.id_info:
             data = struct.pack("<Q16s", SERIAL, node.identity.to_bytes(16, "little"))
         elif info_class == _windows._FILE_STANDARD_INFO:
@@ -5775,7 +5781,7 @@ def test_companions_of_names_that_are_not_valid_utf16(tmp_path: Path) -> None:
     Windows itself a ``._NAME`` is plain junk (the owner's decision 7 of 2nd
     December 2026), and the look for its file would not be made.
     """
-    on_macos = _is_junk._Judge(unsafe=False, host=Platform.MACOS)
+    on_macos = _is_junk._Judge(unsafe=False, host=Platform.MACOS, now=time.time_ns())
     backend = WindowsBackend(real_system())
     companion = "._\ud800x.jpg"
     root = tree(tmp_path / "1", ["a.temp"])
@@ -5913,3 +5919,170 @@ def test_removals_over_smb(tmp_path: Path) -> None:
         _run(WindowsBackend(Proxy(real_system(), unidentified)), smb_path(root), False, remove=True)
     assert "does not identify its entries" in str(caught.value)
     assert (root / "a.temp").exists()
+
+
+# --- Files judged by their age (decision 9) ------------------------------------------
+
+#: An hour, in nanoseconds.
+HOUR = 3_600 * 1_000_000_000
+
+
+def filetime(nanoseconds: int) -> int:
+    """The ``FILETIME`` (100 ns since 1601) of a moment given in nanoseconds since 1970."""
+    return nanoseconds // 100 + _windows._FILETIME_UNIX_EPOCH
+
+
+def test_file_times_name_their_moments() -> None:
+    """FILETIME values: 0 and negative values name no time; the epochs convert exactly.
+
+    As the Rust crate's ``basic_information_gives_the_newest_time``: the
+    newest of creation, last write and change decides, never the last
+    access; a file system without a change time (FAT) reports 0 for it.
+    """
+    epoch = _windows._FILETIME_UNIX_EPOCH
+    assert _windows._file_time(0) is None
+    assert _windows._file_time(-1) is None
+    assert _windows._file_time(epoch) == 0
+    assert _windows._file_time(epoch + 10_000_000) == 1_000_000_000
+    assert _windows._file_time(epoch - 10_000_000) == -1_000_000_000
+    assert _windows._BASIC.size == 40
+    second = 1_000_000_000
+
+    def basic(created: int, accessed: int, written: int, changed: int) -> bytes:
+        """A FILE_BASIC_INFO of the times given, in seconds since 1970 (0: no time)."""
+        times = [
+            filetime(value * second) if value else 0
+            for value in (created, accessed, written, changed)
+        ]
+        return _windows._BASIC.pack(*times, 0)
+
+    assert _windows._basic_newest(basic(1, 99, 3, 2)) == 3 * second
+    assert _windows._basic_newest(basic(5, 99, 3, 0)) == 5 * second
+    assert _windows._basic_newest(basic(0, 0, 0, 0)) is None
+    examined = _Examined(FileKind.REGULAR_FILE, 0, 1, 2, 3 * second)
+    assert _entry_meta(examined).newest == 3 * second
+    assert _directory_meta(examined).newest == 3 * second
+    assert _Examined(FileKind.REGULAR_FILE, 0, 1, 2).newest is None
+
+
+def test_times_are_read_through_handles(model: Model) -> None:
+    """The status of an entry and of an open folder carry the newest of their times."""
+    backend = WindowsBackend(model)
+    moment = 1_700_000_000 * 1_000_000_000
+    file = model.file(model.root, "a.tmp")
+    file.times = (filetime(moment - HOUR), filetime(moment + HOUR), filetime(moment), 0)
+    model.root.times = (filetime(moment), 0, 0, filetime(moment + 2 * HOUR))
+    with no_leaks(model):
+        parent = opened(backend)
+        assert backend.stat_at(parent, "a.tmp").newest == moment
+        assert backend.stat_dir(parent).newest == moment + 2 * HOUR
+        backend.close(parent)
+
+
+def test_deletions_by_age_refuse_files_changed_since(model: Model) -> None:
+    """unlink_aged reads the times through the deleting handle: a file changed since stays.
+
+    A file unchanged goes; a file whose times changed after the walk judged
+    it is refused with the words of the Rust crate (errno None), and stays;
+    with no time given, nothing is compared. As the Rust crate's
+    ``WindowsBackend::unlink_aged`` with ``unchanged``.
+    """
+    backend = WindowsBackend(model)
+    moment = 1_700_000_000 * 1_000_000_000
+    old = (filetime(moment), 0, filetime(moment), filetime(moment))
+    for name in ("a.tmp", "b.tmp", "c.tmp"):
+        model.file(model.root, name).times = old
+    with no_leaks(model):
+        parent = opened(backend)
+        judged = backend.stat_at(parent, "a.tmp")
+        backend.unlink_aged(parent, "a.tmp", judged, judged.newest)
+        assert "a.tmp" not in (model.root.children or {})
+        judged = backend.stat_at(parent, "b.tmp")
+        children = model.root.children or {}
+        children["b.tmp"].times = (old[0], 0, old[2], filetime(moment + HOUR))
+        with pytest.raises(OSError, match=CHANGED) as changed:
+            backend.unlink_aged(parent, "b.tmp", judged, judged.newest)
+        assert changed.value.errno is None
+        assert "b.tmp" in children
+        judged = backend.stat_at(parent, "c.tmp")
+        children["c.tmp"].times = (old[0], 0, filetime(moment + HOUR), old[3])
+        backend.unlink_aged(parent, "c.tmp", judged, None)
+        assert "c.tmp" not in children
+        backend.close(parent)
+
+
+def test_removals_by_age_against_the_model(model: Model) -> None:
+    """The walk removes an old .tmp through unlink_aged, and stops at one changed meanwhile.
+
+    The .tmp files of the model were last touched 800 hours before the
+    judgement's now: junk without the option. One whose change time moves
+    after the walk examined it (as a program writing to it would move it) is
+    refused through the deleting handle, and the removal stops part-way.
+    """
+    now = 1_700_000_000 * 1_000_000_000
+    long_ago = now - 800 * HOUR
+    old = (filetime(long_ago), 0, filetime(long_ago), filetime(long_ago))
+    root = build(model, ["a.temp", "b.tmp"])
+    for node in (root.children or {}).values():
+        node.times = old
+    backend = WindowsBackend(model)
+    with no_leaks(model):
+        assert counts(_run(backend, target(model), False, remove=False, now=now)) == (1, 2)
+        assert counts(_run(backend, target(model), False, remove=True, now=now)) == (1, 2)
+    assert model.root.children == {}
+    root = build(model, ["a.temp", "b.tmp"])
+    for node in (root.children or {}).values():
+        node.times = old
+    tmp = (root.children or {})["b.tmp"]
+    opens: list[int] = []
+
+    disposed: list[int] = []
+
+    def written(method: str, arguments: tuple[Any, ...]) -> None:
+        """Move b.tmp's change time once its deletion has opened it (a write by another).
+
+        Only in the removal: once a.temp has been disposed of, the next open
+        of b.tmp that asks for DELETE is its deletion's (the check's own open
+        comes before any disposition).
+        """
+        if method == "set_information":
+            disposed.append(1)
+        deleting = method == "open_at" and arguments[1] == "b.tmp"
+        if deleting and disposed and arguments[2] & _windows._DELETE:
+            opens.append(1)
+            tmp.times = (old[0], 0, old[2], filetime(now - HOUR))
+
+    model.hook = written
+    with no_leaks(model), pytest.raises(IncompleteRemovalError) as stopped:
+        _run(backend, target(model), False, remove=True, now=now)
+    assert opens
+    assert counts(stopped.value.removed) == (0, 1)
+    assert CHANGED in str(stopped.value.__cause__)
+    assert "b.tmp" in (root.children or {})
+
+
+def test_classic_deletions_by_age_look_at_the_name_afterwards() -> None:
+    """Without POSIX semantics a file deleted by its age is looked at once its handle closes.
+
+    As for :meth:`WindowsBackend.unlink_at`: a file that another program
+    still holds stays, marked, and is not counted; one that nothing else
+    holds has gone.
+    """
+    model = Model(posix=False)
+    backend = WindowsBackend(model)
+    moment = 1_700_000_000 * 1_000_000_000
+    old = (filetime(moment), 0, filetime(moment), filetime(moment))
+    held = model.file(model.root, "a.tmp")
+    held.times = old
+    model.file(model.root, "b.tmp").times = old
+    parent = opened(backend)
+    keeper = model.hold(held)
+    judged = backend.stat_at(parent, "a.tmp")
+    with pytest.raises(BeingDeletedError):
+        backend.unlink_aged(parent, "a.tmp", judged, judged.newest)
+    assert held.pending
+    model.close(keeper)
+    judged = backend.stat_at(parent, "b.tmp")
+    backend.unlink_aged(parent, "b.tmp", judged, judged.newest)
+    assert backend.list(parent) == []
+    backend.close(parent)

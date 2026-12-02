@@ -36,7 +36,10 @@ import os
 import socket
 import stat
 import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -74,13 +77,13 @@ MAC = sys.platform == "darwin"
 
 
 def mac(*, unsafe: bool = False) -> _is_junk._Judge:
-    """The judgement on macOS, where ``.DS_Store`` and ``._NAME`` are protected."""
-    return _is_junk._Judge(unsafe=unsafe, host=Platform.MACOS)
+    """The judgement on macOS, where ``.DS_Store`` and ``._NAME`` are protected, now."""
+    return _is_junk._Judge(unsafe=unsafe, host=Platform.MACOS, now=time.time_ns())
 
 
 def elsewhere(*, unsafe: bool = False) -> _is_junk._Judge:
-    """The judgement on every other platform, where they are plain junk."""
-    return _is_junk._Judge(unsafe=unsafe, host=None)
+    """The judgement on every other platform, where they are plain junk, now."""
+    return _is_junk._Judge(unsafe=unsafe, host=None, now=time.time_ns())
 
 
 def name_mac(name: str | bytes) -> NameVerdict:
@@ -611,20 +614,24 @@ def test_a_safe_directory_pattern_decides_nothing(monkeypatch: pytest.MonkeyPatc
 def test_disposable_neighbours(judge: _is_junk._Judge) -> None:
     """What a companion or a describer may count as beside it, on macOS and elsewhere."""
     disposable = _is_junk._disposable_by_name
-    assert disposable(b"a.temp", FileKind.REGULAR_FILE, judge)
-    assert disposable(b".DS_Store", FileKind.REGULAR_FILE, judge)
-    assert disposable(b"@eaDir", FileKind.DIRECTORY, judge)
-    assert disposable(b".AppleDouble", FileKind.DIRECTORY, judge)
-    assert not disposable(b"a.temp", FileKind.DIRECTORY, judge)
-    assert not disposable(b".Trashes", FileKind.DIRECTORY, judge)
-    assert not disposable(b"main.rs", FileKind.REGULAR_FILE, judge)
-    assert not disposable(b"a.tmp", FileKind.REGULAR_FILE, judge)
-    assert not disposable(b"a.temp", FileKind.SYMLINK, judge)
-    assert not disposable(b"a.bak", FileKind.DIRECTORY, judge)
+    assert disposable(b"a.temp", FileKind.REGULAR_FILE, None, judge)
+    assert disposable(b".DS_Store", FileKind.REGULAR_FILE, None, judge)
+    assert disposable(b"@eaDir", FileKind.DIRECTORY, None, judge)
+    assert disposable(b".AppleDouble", FileKind.DIRECTORY, None, judge)
+    assert not disposable(b"a.temp", FileKind.DIRECTORY, None, judge)
+    assert not disposable(b".Trashes", FileKind.DIRECTORY, None, judge)
+    assert not disposable(b"main.rs", FileKind.REGULAR_FILE, None, judge)
+    assert not disposable(b"a.tmp", FileKind.REGULAR_FILE, None, judge)
+    assert not disposable(b"a.temp", FileKind.SYMLINK, None, judge)
+    assert not disposable(b"a.bak", FileKind.DIRECTORY, None, judge)
+    # A .tmp counts once old enough, never as a folder.
+    old = hours(721)
+    assert disposable(b"a.tmp", FileKind.REGULAR_FILE, old, judge)
+    assert not disposable(b"a.tmp", FileKind.DIRECTORY, old, judge)
     # A companion counts by its name only off macOS, where it is junk.
-    assert disposable(b"._x", FileKind.REGULAR_FILE, judge) is (judge.host is None)
+    assert disposable(b"._x", FileKind.REGULAR_FILE, None, judge) is (judge.host is None)
     # An overridable file counts with the unsafe option alone.
-    assert disposable(b"a.bak", FileKind.REGULAR_FILE, judge) is judge.unsafe
+    assert disposable(b"a.bak", FileKind.REGULAR_FILE, None, judge) is judge.unsafe
 
 
 def test_verdicts_report_their_rule() -> None:
@@ -986,8 +993,11 @@ def test_the_unsafe_option_makes_overridable_names_junk(name: str, key: str) -> 
         ("~$report.bak", "~$*"),
         (".#notes.txt~", ".#*"),
         ("report.tmp", "tmp"),
-        (".swp", ".swp"),
-        ("._x.swn", "swn"),
+        (".VolumeIcon.icns", ".VolumeIcon.icns"),
+        # *.swp is not overridable (SOLIDWORKS macros), and refuses the Vim
+        # swap of a named file, which the overridable .*.swp matches too.
+        (".notes.swp", "*.swp"),
+        ("._x.swp", "*.swp"),
     ],
 )
 def test_the_unsafe_option_fails_closed(name: str, key: str) -> None:
@@ -1004,31 +1014,47 @@ def test_the_unsafe_option_fails_closed(name: str, key: str) -> None:
 @pytest.mark.parametrize("host", [Platform.MACOS, None], ids=["mac", "elsewhere"])
 def test_the_unsafe_option_changes_nothing_else(name: str, host: Platform | None) -> None:
     """Junk, companions, describers and unlisted names are as the classification has them."""
-    judge = _is_junk._Judge(unsafe=True, host=host)
+    judge = _is_junk._Judge(unsafe=True, host=host, now=time.time_ns())
     assert _is_junk._classify_bytes_with(name.encode(), judge) == _is_junk._classify_bytes(
         name.encode(), host
     )
 
 
+def built(
+    key: str, *, safe: bool, overridable: bool, ages: tuple[int | None, int | None] = (None, None)
+) -> Rule:
+    """A pattern rule built by hand, of the category backup, with the ages that let it go."""
+    return Rule(
+        RuleKind.PATTERN,
+        key,
+        Category.BACKUP,
+        safe,
+        None,
+        overridable=overridable,
+        junk_after_hours=ages[0],
+        overridable_after_hours=ages[1],
+    )
+
+
+def overridable(rule: Rule) -> bool:
+    """Whether a rule is overridable: the condition of the unsafe option alone."""
+    return rule.overridable
+
+
 def test_refusing_rules_are_found_among_the_matches() -> None:
-    """The first unsafe rule that is not overridable refuses; an exact name decides alone."""
-
-    def rule(key: str, *, safe: bool, overridable: bool) -> Rule:
-        """A pattern rule built by hand."""
-        return Rule(RuleKind.PATTERN, key, Category.BACKUP, safe, None, overridable=overridable)
-
-    opened = rule("open", safe=False, overridable=True)
-    shut = rule("shut", safe=False, overridable=False)
-    later = rule("later", safe=False, overridable=False)
-    safe = rule("safe", safe=True, overridable=False)
+    """The first unsafe rule that does not let go refuses; an exact name decides alone."""
+    opened = built("open", safe=False, overridable=True)
+    shut = built("shut", safe=False, overridable=False)
+    later = built("later", safe=False, overridable=False)
+    safe = built("safe", safe=True, overridable=False)
     refusing = _is_junk._refusing_among
-    assert refusing(None, [opened, safe], opened) is None
-    assert refusing(None, [opened, shut, later], opened) is shut
-    assert refusing(None, [opened], shut) is shut
-    assert refusing(None, [], None) is None
-    assert refusing(opened, [shut], shut) is None
-    assert refusing(shut, [opened], None) is shut
-    assert refusing(safe, [shut], shut) is None
+    assert refusing(None, [opened, safe], opened, overridable) is None
+    assert refusing(None, [opened, shut, later], opened, overridable) is shut
+    assert refusing(None, [opened], shut, overridable) is shut
+    assert refusing(None, [], None, overridable) is None
+    assert refusing(opened, [shut], shut, overridable) is None
+    assert refusing(shut, [opened], None, overridable) is shut
+    assert refusing(safe, [shut], shut, overridable) is None
 
 
 def test_the_unsafe_option_judges_files_and_their_neighbours(tmp_path: Path) -> None:
@@ -1067,7 +1093,10 @@ def test_the_running_platform_is_read_in_one_place() -> None:
     for platform in ("linux", "win32", "freebsd14", "cygwin"):
         assert _is_junk._host(platform) is None
     assert _is_junk._host() is (Platform.MACOS if MAC else None)
-    assert _is_junk._Judge.here() == _is_junk._Judge(unsafe=False, host=_is_junk._host())
+    before = time.time_ns()
+    here = _is_junk._Judge.here()
+    assert (here.unsafe, here.host) == (False, _is_junk._host())
+    assert before <= here.now <= time.time_ns()
     assert _is_junk._Judge.here(unsafe=True).unsafe
 
 
@@ -1141,3 +1170,203 @@ def test_files_on_disk_are_judged_for_the_platform_given(tmp_path: Path) -> None
     assert _is_junk._classify(of_store, elsewhere()).verdict is Verdict.JUNK
     # A failure to look answers False whatever the platform.
     assert not _is_junk._is_junk(tmp_path / "missing", elsewhere())
+
+
+# --- Files judged by their age (decision 9) ------------------------------------------
+
+
+def hours(count: int) -> int:
+    """A number of hours, in nanoseconds."""
+    return count * 3_600 * 1_000_000_000
+
+
+def test_birth_times_are_read_where_a_status_has_one() -> None:
+    """st_birthtime_ns first, then st_birthtime (a float), then none at all."""
+    exact = SimpleNamespace(st_birthtime_ns=7, st_birthtime=99.0)
+    assert _is_junk._birth_ns(exact) == 7
+    assert _is_junk._birth_ns(SimpleNamespace(st_birthtime=1.5)) == 1_500_000_000
+    assert _is_junk._birth_ns(SimpleNamespace()) is None
+    assert _is_junk._birth_ns(SimpleNamespace(st_birthtime_ns=None, st_birthtime=None)) is None
+
+
+def test_the_newest_time_decides() -> None:
+    """The newest of the times known decides; none known is none; the access time never counts."""
+    assert _is_junk._newest([10, None, 20]) == 20
+    assert _is_junk._newest([None, None]) is None
+    status = SimpleNamespace(
+        st_mtime_ns=10, st_ctime_ns=30, st_atime_ns=99, st_birthtime_ns=20, st_birthtime=0.0
+    )
+    assert _is_junk._newest_of_status(status) == 30  # type: ignore[arg-type]
+    status = SimpleNamespace(st_mtime_ns=40, st_ctime_ns=30, st_atime_ns=99)
+    assert _is_junk._newest_of_status(status) == 40  # type: ignore[arg-type]
+
+
+def test_ages_fail_closed() -> None:
+    """The age is the time since the newest; a future time, or none, makes a file young.
+
+    A file is old only past a threshold, never at it; a rule without one
+    lets no file go by age. As the Rust crate's ``ages_fail_closed``.
+    """
+    now = hours(10)
+    assert _is_junk._age(hours(1), now) == hours(9)
+    assert _is_junk._age(now, now) == 0
+    assert _is_junk._age(now + 1, now) is None
+    assert _is_junk._age(None, now) is None
+    nine = hours(9)
+    assert _is_junk._older_than(nine, 8)
+    assert not _is_junk._older_than(nine, 9), "at the threshold, not past it"
+    assert not _is_junk._older_than(nine, 10)
+    assert not _is_junk._older_than(nine, None)
+    assert not _is_junk._older_than(None, 1)
+    judge = mac()
+    assert judge.age_of(None) is None
+    assert judge.age_of(judge.now - 5) == 5
+
+
+def test_files_on_disk_have_times(tmp_path: Path) -> None:
+    """A file just made has a newest time, and is young."""
+    file = tmp_path / "x.tmp"
+    file.touch()
+    newest = _is_junk._newest_of_status(os.lstat(file))
+    assert newest is not None
+    judge = mac()
+    assert not _is_junk._older_than(judge.age_of(newest), 1)
+
+
+def test_rules_let_files_go_by_their_age() -> None:
+    """A rule lets a file go by its own condition: overridable with the option, or old enough.
+
+    As the Rust crate's test of the same name: with the unsafe option, if
+    the rule is overridable or the file is older than its
+    overridable-after-hours; without it, if older than its junk-after-hours;
+    a file of unknown age is never old enough; the fail-closed rule holds
+    across rules, each by its own condition.
+    """
+    plain = mac()
+    allowing = mac(unsafe=True)
+    aged = built("aged", safe=False, overridable=False, ages=(720, 48))
+    opened = built("open", safe=False, overridable=True)
+    shut = built("shut", safe=False, overridable=False)
+    for age, without, with_option in [
+        (None, False, False),
+        (hours(1), False, False),
+        (hours(48), False, False),
+        (hours(49), False, True),
+        (hours(720), False, True),
+        (hours(721), True, True),
+    ]:
+        assert _is_junk._lets_go(aged, plain, age) is without, age
+        assert _is_junk._lets_go(aged, allowing, age) is with_option, age
+    assert not _is_junk._lets_go(opened, plain, hours(10_000))
+    assert _is_junk._lets_go(opened, allowing, None)
+    assert not _is_junk._lets_go(shut, allowing, hours(10_000))
+    old = hours(721)
+
+    def lets(judge: _is_junk._Judge) -> Callable[[Rule], bool]:
+        """Whether a rule lets the old file go, as ``judge`` judges."""
+        return lambda rule: _is_junk._lets_go(rule, judge, old)
+
+    refusing = _is_junk._refusing_among
+    assert refusing(None, [opened], aged, lets(plain)) is opened
+    assert refusing(None, [opened], aged, lets(allowing)) is None
+    assert refusing(None, [shut], aged, lets(allowing)) is shut
+
+
+def test_tmp_files_are_judged_by_their_age() -> None:
+    """A .tmp is unsafe by name alone, and junk once old enough: 720 hours, 48 with the option.
+
+    An Office owner file of the same extension never is; whether a verdict
+    rested on the age is told apart. As the Rust crate's test of the same
+    name.
+    """
+    plain = mac()
+    allowing = mac(unsafe=True)
+    name = b"setup.TMP"
+    verdict = _is_junk._classify_bytes_with(name, allowing)
+    assert verdict.verdict is Verdict.UNSAFE
+    assert verdict.rule is not None
+    assert verdict.rule.key == "tmp"
+    for age, without, with_option in [
+        (None, False, False),
+        (hours(47), False, False),
+        (hours(49), False, True),
+        (hours(721), True, True),
+    ]:
+        assert _is_junk._classify_aged(name, plain, age).is_junk is without, age
+        assert _is_junk._classify_aged(name, allowing, age).is_junk is with_option, age
+        assert _is_junk._junk_by_age(name, plain, age) is without, age
+    old = _is_junk._classify_aged(name, plain, hours(721))
+    assert old.verdict is Verdict.JUNK
+    assert old.rule is not None
+    assert old.rule.key == "tmp"
+    assert not old.rule.safe
+    # The Office owner file ~$*, not overridable and of no age, refuses an
+    # old ~$x.tmp, with the option too.
+    owner = _is_junk._classify_aged(b"~$x.tmp", allowing, hours(10_000))
+    assert owner.verdict is Verdict.UNSAFE
+    assert owner.rule is not None
+    assert owner.rule.key == "~$*"
+    # A name that is junk without an age does not rest on it.
+    assert not _is_junk._junk_by_age(b"a.temp", plain, hours(721))
+    assert not _is_junk._junk_by_age(b"a.bak", allowing, hours(721))
+
+
+def test_files_on_disk_are_judged_with_their_age(tmp_path: Path) -> None:
+    """A .tmp on disk is judged by its own age: young now, old to a judge some days later.
+
+    A file's change time cannot be set back, so the judge's clock is set
+    forward instead; the public functions, which read the clock now, find
+    a file just made young.
+    """
+    tmp = tmp_path / "setup.tmp"
+    tmp.touch()
+    assert not is_junk_file(tmp)
+    assert not is_junk_file(tmp, unsafe=True)
+    later = dataclasses.replace(mac(), now=mac().now + hours(721))
+    assert _is_junk._classify(tmp, later).is_junk
+    soon = dataclasses.replace(mac(unsafe=True), now=mac().now + hours(49))
+    assert _is_junk._is_junk(tmp, soon)
+    assert not _is_junk._is_junk(tmp, dataclasses.replace(soon, unsafe=False))
+    # Old, beside a describer: it counts as junk there, as in the Rust crate.
+    store = tmp_path / ".DS_Store"
+    store.touch()
+    assert not _is_junk._is_junk(store, mac())
+    assert _is_junk._is_junk(store, later)
+
+
+def test_describers_are_released_by_their_whole_folder() -> None:
+    """A describer goes once nothing it may describe is left; in a cleaning, no folder may stay.
+
+    As the Rust crate's ``describer_released``: other describers, junk
+    files, companions of nothing that stays and junk folders let it go;
+    anything else keeps it; with folders_stay, any other folder keeps it.
+    """
+    judge = mac()
+    neighbour = _is_junk._Neighbour
+
+    def released(entries: list[_is_junk._Neighbour], *, folders_stay: bool = False) -> bool:
+        """Whether the .DS_Store among ``entries`` may go."""
+        return _is_junk._describer_released(b".DS_Store", entries, judge, folders_stay=folders_stay)
+
+    store = neighbour(b".DS_Store", FileKind.REGULAR_FILE, None)
+    junk = neighbour(b"a.temp", FileKind.REGULAR_FILE, None)
+    kept = neighbour(b"notes.txt", FileKind.REGULAR_FILE, None)
+    orphan = neighbour(b"._gone.jpg", FileKind.REGULAR_FILE, None)
+    own = neighbour(b"._.DS_Store", FileKind.REGULAR_FILE, None)
+    companion = neighbour(b"._notes.txt", FileKind.REGULAR_FILE, None)
+    junk_folder = neighbour(b"__pycache__", FileKind.DIRECTORY, None)
+    folder = neighbour(b"Photos", FileKind.DIRECTORY, None)
+    old_tmp = neighbour(b"x.tmp", FileKind.REGULAR_FILE, judge.now - hours(721))
+    young_tmp = neighbour(b"y.tmp", FileKind.REGULAR_FILE, judge.now)
+    assert released([store])
+    assert released([store, junk, orphan, own, junk_folder, old_tmp])
+    assert not released([store, kept])
+    assert not released([store, kept, companion])
+    assert not released([store, companion, kept])
+    assert not released([store, folder])
+    assert not released([store, young_tmp])
+    assert not released([store, junk_folder], folders_stay=True)
+    assert released([store, junk, old_tmp], folders_stay=True)
+    # A companion whose name names no file (the bare prefix) keeps it.
+    bare = neighbour(b"._", FileKind.REGULAR_FILE, None)
+    assert not released([store, bare])
