@@ -149,8 +149,10 @@ def test_lists_are_prepared_or_fall_back(tmp_path: Path) -> None:
     """An absent list is empty; an unreadable one makes ages fall back; a list is examined.
 
     A listed path in the NT form is examined verbatim, which on POSIX names
-    nothing; its final path matches all the same. As the Rust crate's
-    ``lists_are_prepared_or_fall_back``.
+    nothing; its final path matches all the same. On Windows the path-based
+    backend gives no identity, so a file with no final path either cannot be
+    told from a listed one, and is held (it fails closed). As the Rust
+    crate's ``lists_are_prepared_or_fall_back``.
     """
     backend = PathBackend()
     assert _prepare(backend, []) == (_NO_PENDING, "modified")
@@ -162,7 +164,9 @@ def test_lists_are_prepared_or_fall_back(tmp_path: Path) -> None:
     meta = backend.stat_path(str(file))
     identity = (meta.device, meta.inode)
     if WINDOWS:
-        assert pending.holds(identity, lambda: None) is (meta.device is not None)
+        # Held by its identity where the backend gives one, and otherwise
+        # because nothing can tell it from a listed file (it fails closed).
+        assert pending.holds(identity, lambda: None), "unknown, and no final path: held"
     else:
         assert not pending.holds(identity, lambda: None), "a POSIX path is not opened verbatim"
     assert pending.holds(identity, lambda: str(file))

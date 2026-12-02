@@ -3603,18 +3603,24 @@ def test_files_whose_listing_cannot_be_told_are_kept(
     Through the path-based backend, which reads no path back from a folder,
     its statuses made to give no identity, and the canonical path of the
     file failing: with a list that names anything, the file is refused as
-    listed (it fails closed), as the Rust crate's ``holds``.
+    listed (it fails closed), as the Rust crate's ``holds``. Only the file's
+    canonical path fails: the target and the folder that holds it are
+    located as ever (on Windows the removal refuses a target it cannot
+    locate, before any file is judged), so that the walk reaches the file on
+    every platform.
     """
     root = tree(tmp_path, ["a.temp"])
+    real_realpath = os.path.realpath
 
     def no_identity(_op: str, _name: str, meta: Meta) -> Meta:
         """A status that gives no identity."""
         return dataclasses.replace(meta, inode=None)
 
-    def unresolvable(path: Any, *, strict: bool = False) -> str:
-        """No final path can be had."""
-        del path, strict
-        raise OSError(errno.EIO, "unresolvable")
+    def unresolvable(path: Any, *, strict: bool = False) -> Any:
+        """No final path can be had for the file; any other path resolves as ever."""
+        if os.path.basename(os.fsdecode(path)) == "a.temp":
+            raise OSError(errno.EIO, "unresolvable")
+        return real_realpath(path, strict=strict)
 
     blind = Faulty(PathBackend(), meta_hook=no_identity)
     monkeypatch.setattr(os.path, "realpath", unresolvable)
