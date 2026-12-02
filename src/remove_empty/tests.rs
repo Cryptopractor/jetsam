@@ -7536,6 +7536,13 @@ mod hostile_review {
             assert_eq!(cleaned.expect("cleaned"), CleanOutcome::default());
         }
         assert!(root.join("a.temp").exists() && root.join("._a.temp").exists());
+        // A companion of the companion of a listed file stays too: neither
+        // is released by the file, which stays.
+        let (_guard, root) = tree(&["x", "._x", "._._x"]);
+        let pending = listing(&backend, &root.join("x"));
+        let (cleaned, _) = cleaning(&backend, &root, mac(Options::new()), true, pending);
+        assert_eq!(cleaned.expect("cleaned"), CleanOutcome::default());
+        assert!(root.join("._._x").exists());
     }
     both_backends!(
         /// Companions of listed files are kept by the removal and the
@@ -7636,7 +7643,18 @@ mod hostile_review {
         );
         let cleaned = result.expect("cleaned");
         assert_eq!(cleaned.removed.is_empty(), checks);
-        // A failure to look is reported, and the file kept.
+    }
+    both_backends!(
+        /// Each file is looked at again immediately before its unlink.
+        files_are_looked_at_again_before_their_unlink => looks_before_unlinks
+    );
+
+    /// In the removal, a look before an unlink that fails stops the removal,
+    /// the file kept, on every backend that looks; one that finds the file
+    /// gone does not remove it then, and its folder, found not empty, is
+    /// listed again, and the file goes on the next turn.
+    fn removals_that_look_again<B: Backend + Copy>(backend: B) {
+        let checks = !backend.pins_folders();
         let (_guard, root) = tree(&["a.temp"]);
         let mut looks = 0;
         let failing = Faulty::new(backend).on(move |op, name| {
@@ -7650,10 +7668,27 @@ mod hostile_review {
         });
         let result = walk::run(&failing, &root, mac(Options::new()), true);
         assert_eq!(result.is_err(), checks, "{result:?}");
+        // Gone at the removal's look: not removed then; its folder, found
+        // not empty, is listed again, and the file goes on the next turn.
+        let (_guard, root) = tree(&["a.temp"]);
+        let mut looks = 0;
+        let vanishing = Faulty::new(backend).on(move |op, name| {
+            if op == Op::StatAt && name == OsStr::new("a.temp") {
+                looks += 1;
+                if looks == 3 {
+                    return Some(error(io::ErrorKind::NotFound));
+                }
+            }
+            None
+        });
+        let removed = walk::run(&vanishing, &root, mac(Options::new()), true).expect("removed");
+        assert_eq!(removed.files_removed, 1);
+        assert!(!root.exists());
     }
     both_backends!(
-        /// Each file is looked at again immediately before its unlink.
-        files_are_looked_at_again_before_their_unlink => looks_before_unlinks
+        /// The removal's looks before its unlinks, failing or finding
+        /// nothing.
+        removals_look_again_before_their_unlinks => removals_that_look_again
     );
 
     /// A companion read off macOS is read only once the chain of folders

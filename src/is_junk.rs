@@ -2066,7 +2066,8 @@ mod tests {
             judge,
             read(vec![(Some(1), Some(judge.now)), (Some(1), old)])
         ));
-        // Not quiet when examined: never read.
+        // Not quiet when examined: kept, though readings that would release
+        // it are there to be had (it is never read).
         let young = Examined {
             newest: Some(judge.now),
             ..examined(Some(1))
@@ -2075,9 +2076,7 @@ mod tests {
             path,
             &young,
             judge,
-            |_, _, _| -> io::Result<Excerpt> {
-                panic!("a companion within its quiet period is read")
-            }
+            read(vec![(Some(1), old), (Some(1), old)])
         ));
     }
 

@@ -1017,6 +1017,11 @@ mod tests {
             let version = VERSIONS[usize::try_from(random.below(2)).expect("small")];
             agrees(&file(version, &entries, &body));
         }
+        // Samba's leftover agrees with the independent reading too: an
+        // empty fork, and the 286 bytes after it at the end of the file.
+        let mut leftover = file(0x0002_0000, &[(9, 50, 32), (2, 82, 0)], &FINDER);
+        leftover.extend_from_slice(&BLANK_FORK);
+        agrees(&leftover);
         // Every valid file of the tests above, with one byte changed at
         // random, many times over.
         let mut body = FINDER.to_vec();
