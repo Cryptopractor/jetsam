@@ -73,7 +73,7 @@
 //! [`overridable`](Rule::overridable): whether the only risk of deleting a
 //! file it matches is the loss of a temporary or backup copy, which a person
 //! may decide not to need. The `unsafe` option of the libraries and the
-//! programs (`Options::allow_unsafe` in this crate) deletes
+//! programs ([`Options::allow_unsafe`](crate::Options::allow_unsafe)) deletes
 //! such a file, and nothing else that is unsafe: no rule for folders is ever
 //! overridable.
 
@@ -242,7 +242,7 @@ pub struct Rule {
     /// is gone or junk (always `false` for extensions and patterns).
     pub describer: bool,
     /// Whether the `unsafe` option
-    /// (`Options::allow_unsafe` in this crate) may treat a
+    /// ([`Options::allow_unsafe`](crate::Options::allow_unsafe)) may treat a
     /// file this rule matches as junk: whether the only risk of deleting it
     /// is the loss of a temporary or backup copy (unsaved edits kept for
     /// recovery, an earlier version, a staged copy), which a person may

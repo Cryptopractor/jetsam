@@ -22,10 +22,11 @@
  * along with this program.  If not, see https://www.gnu.org/licenses/.
  * ************************************************************************* */
 
-//! `is-junk-file [--explain] PATH`: prints `true` and exits with 0 if the
-//! file is junk, prints `false` and exits with 1 if it is not, and reports
-//! an error and exits with 2 if the path does not exist, is not a regular
-//! file, or cannot be examined.
+//! `is-junk-file [--explain] [--unsafe] PATH`: prints `true` and exits with
+//! 0 if the file is junk, prints `false` and exits with 1 if it is not, and
+//! reports an error and exits with 2 if the path does not exist, is not a
+//! regular file, or cannot be examined. With `--unsafe`, a file whose name
+//! only overridable unsafe rules match is junk too.
 //!
 //! The exit status is the answer: if the answer cannot be written to
 //! standard output (a closed pipe, a full disk), that is reported on
@@ -36,6 +37,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{ArgAction, Parser};
+use jetsam::Options;
 use jetsam::cli::{self, Grouping, exit};
 
 /// The name of the program, which every message on standard error begins
@@ -80,7 +82,11 @@ Two kinds of junk depend on what lies beside the file:
     its folder (Finder comments, for example), is junk only once everything
     else in its folder is gone or is junk.
 
-When what lies beside such a file cannot be examined, it is not junk.";
+When what lies beside such a file cannot be examined, it is not junk.
+
+With --unsafe, a file whose name only overridable unsafe rules match is junk
+too: a temporary or backup copy (*.bak, NAME~) whose loss is that of the copy
+alone. A name that any other unsafe rule also matches is still not junk.";
 
 /// What `--help` prints after the options, before the version and licence.
 const EXIT_STATUS: &str = "\
@@ -109,6 +115,17 @@ it, its category, what the verdict means (safe to delete, not safe
 to delete, or kept until a condition is met) and the note of the
 rule, which says why.";
 
+/// What `-h` says of `--unsafe`.
+const UNSAFE_HELP: &str = "Count overridable unsafe files (*.bak, NAME~) as junk";
+
+/// What `--help` says of `--unsafe`.
+const UNSAFE_LONG_HELP: &str = "\
+Also count as junk a file whose name only overridable unsafe rules
+match: a temporary or backup copy (*.bak, NAME~), whose loss is that
+of the copy alone. A name that any unsafe rule that is not
+overridable also matches (.#notes.bak, an Emacs lock) is still not
+junk, and an exact file name decides alone.";
+
 /// The arguments of `is-junk-file`. The help texts are the constants
 /// [`ABOUT`], [`LONG_ABOUT`] and [`EXIT_STATUS`] rather than this comment,
 /// so that they can be laid out exactly.
@@ -131,6 +148,12 @@ struct Arguments {
     #[arg(short, long, help = EXPLAIN_HELP, long_help = EXPLAIN_LONG_HELP)]
     explain: bool,
 
+    /// Count overridable unsafe files as junk (see [`UNSAFE_HELP`] and
+    /// [`UNSAFE_LONG_HELP`]). `unsafe` is a reserved word of Rust, hence the
+    /// name of the field.
+    #[arg(long = "unsafe", help = UNSAFE_HELP, long_help = UNSAFE_LONG_HELP)]
+    allow_unsafe: bool,
+
     /// Print the version, licence and warranty disclaimer, and exit.
     #[arg(short = 'v', long = "version", action = ArgAction::Version)]
     version: Option<bool>,
@@ -142,9 +165,11 @@ fn main() -> ExitCode {
     // clap prints help or version and exits 0, or reports a usage error and
     // exits 2, before this line is reached.
     let arguments = Arguments::parse();
-    // classify (rather than is_junk_file) tells a definite "no" apart from
-    // "cannot say", which need different exit statuses.
-    match jetsam::classify(&arguments.path) {
+    // The classification under the options (rather than is_junk_file)
+    // tells a definite "no" apart from "cannot say", which need different
+    // exit statuses.
+    let options = Options::new().allow_unsafe(arguments.allow_unsafe);
+    match cli::classify(&arguments.path, &options) {
         Ok(verdict) => {
             // The answer on standard output, for scripts: "true" or "false",
             // and with --explain the rule on a second line. It is written in

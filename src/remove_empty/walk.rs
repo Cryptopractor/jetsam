@@ -37,6 +37,9 @@
 //!      whatever it holds;
 //!    - with `recursive`, any other directory, which is entered and judged
 //!      entry by entry; without it, such a directory is refused;
+//!    - with the unsafe option ([`Options::allow_unsafe`]), a regular file
+//!      whose name only overridable unsafe rules match (`report.bak`); a
+//!      folder is never affected by it;
 //!
 //!    and anything else is refused: a file that is not junk, a directory
 //!    whose name is listed as unsafe (`.Trashes`) in any ASCII case of it
@@ -220,9 +223,10 @@ use super::backend::{
 use crate::data::{self, Rule};
 use crate::error::{JetsamError, NonJunkReason, Result};
 use crate::is_junk::{
-    FileKind, NameVerdict, accompanied_name, classify_bytes, classify_directory_bytes,
-    disposable_by_name, lstat_error, unsafe_directory_rule,
+    FileKind, NameVerdict, accompanied_name, classify_bytes, classify_bytes_with,
+    classify_directory_bytes, disposable_by_name, lstat_error, unsafe_directory_rule,
 };
+use crate::options::Options;
 
 /// The group of an entry in the order of the removal: ordinary entries
 /// first, then companions, then describers (see the module docs).
@@ -560,8 +564,10 @@ struct Walk<'a, B: Backend> {
     backend: &'a B,
     /// The path as given, from which the paths in errors are built.
     display: &'a Path,
-    /// Whether directories that are not junk directories are entered.
-    recursive: bool,
+    /// The options of the removal: whether directories that are not junk
+    /// directories are entered, and whether overridable unsafe files count
+    /// as junk.
+    options: Options,
     /// The effective user of the process, for the sticky rule.
     euid: Option<u32>,
     /// Where the parent of the target lies, looked at with the rest of the
@@ -671,10 +677,10 @@ impl<B: Backend> Walk<'_, B> {
     ) -> Result<()> {
         let frame = chain.frame;
         // Inside a junk directory every file is junk; elsewhere the name
-        // decides, and companions and describers count as junk (see the
-        // module docs).
+        // decides (an overridable one too, with the unsafe option), and
+        // companions and describers count as junk (see the module docs).
         if !frame.junk {
-            let reason = match classify_bytes(name.as_encoded_bytes()) {
+            let reason = match classify_bytes_with(name.as_encoded_bytes(), self.options) {
                 // In the removal, a companion is looked at once more, just
                 // before it is unlinked.
                 NameVerdict::Companion(rule) if phase == Phase::Remove => {
@@ -774,10 +780,11 @@ impl<B: Backend> Walk<'_, B> {
             .iter()
             .any(|listed| listed.as_encoded_bytes() == target.as_encoded_bytes());
         // A companion of a companion counts with the files that will go;
-        // anything else must be disposable by its own name.
+        // anything else must be disposable by its own name (an overridable
+        // file with the unsafe option).
         let bytes = target.as_encoded_bytes();
         let disposable = stored
-            && (disposable_by_name(bytes, meta.kind)
+            && (disposable_by_name(bytes, meta.kind, self.options)
                 || (meta.kind == FileKind::RegularFile
                     && matches!(classify_bytes(bytes), NameVerdict::Companion(_))));
         Ok((!disposable).then_some(NonJunkReason::Accompanies(rule)))
@@ -1006,7 +1013,9 @@ impl<B: Backend> Walk<'_, B> {
             || match classify_directory_bytes(name.as_encoded_bytes()) {
                 NameVerdict::Junk(_) | NameVerdict::Describer(_) => true,
                 NameVerdict::Unsafe(rule) => return refuse(NonJunkReason::Unsafe(rule)),
-                _ if !self.recursive => return refuse(NonJunkReason::Subdirectory),
+                _ if !self.options.is_recursive() => {
+                    return refuse(NonJunkReason::Subdirectory);
+                }
                 _ => false,
             };
         // Another file system is never entered, junk directory or not.
@@ -1517,11 +1526,13 @@ fn open_root<B: Backend>(
     Ok((root, opened))
 }
 
-/// Checks the tree at `path` and, if `remove` is set, removes it.
+/// Checks the tree at `path` and, if `remove` is set, removes it, under
+/// `options` (whether the removal is recursive, and whether overridable
+/// unsafe files count as junk).
 pub(crate) fn run<B: Backend>(
     backend: &B,
     path: &Path,
-    recursive: bool,
+    options: Options,
     remove: bool,
 ) -> Result<RemoveOutcome> {
     // Find and open the target; every refusal here happens before anything
@@ -1536,7 +1547,7 @@ pub(crate) fn run<B: Backend>(
     let walk = Walk {
         backend,
         display: path,
-        recursive,
+        options,
         euid: backend.effective_uid(),
         // A backend that does not pin its folders looks at the parent, by
         // the path at which it was located, with the rest of the chain.

@@ -900,3 +900,112 @@ def test_paths_are_handed_to_the_system_unchanged_except_on_windows() -> None:
     assert _is_junk._os_path(long_path, "win32") == "\\\\?\\" + long_path
     assert _is_junk._os_path(long_path.encode(), "win32") == b"\\\\?\\" + long_path.encode()
     assert _is_junk._os_path(b"/tmp/x", "linux") == b"/tmp/x"
+
+
+# --- The unsafe option ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "key"), [("report.bak", "bak"), ("notes.txt~", "*.*~"), ("ARCHIVE.BAK", "bak")]
+)
+def test_the_unsafe_option_makes_overridable_names_junk(name: str, key: str) -> None:
+    """A name that only overridable unsafe rules match is junk with the option alone."""
+    verdict = _is_junk._classify_bytes_with(name.encode(), unsafe=True)
+    assert verdict.verdict is Verdict.JUNK
+    assert verdict.rule is not None
+    assert verdict.rule.key == key
+    assert not verdict.rule.safe
+    assert verdict.rule.overridable
+    assert not is_junk_name(name)
+    assert is_junk_name(name, unsafe=True)
+    # The classification itself is unchanged, and its rule says it is overridable.
+    unchanged = classify_name(name)
+    assert unchanged.verdict is Verdict.UNSAFE
+    assert unchanged.rule is not None
+    assert unchanged.rule.overridable
+
+
+@pytest.mark.parametrize(
+    ("name", "key"),
+    [
+        (".#notes.bak", ".#*"),
+        ("~$report.bak", "~$*"),
+        (".#notes.txt~", ".#*"),
+        ("report.tmp", "tmp"),
+        (".swp", ".swp"),
+        ("._x.swn", "swn"),
+    ],
+)
+def test_the_unsafe_option_fails_closed(name: str, key: str) -> None:
+    """A name that any rule that is not overridable matches stays refused, named by that rule."""
+    verdict = _is_junk._classify_bytes_with(name.encode(), unsafe=True)
+    assert verdict.verdict is Verdict.UNSAFE
+    assert verdict.rule is not None
+    assert verdict.rule.key == key
+    assert not verdict.rule.overridable
+    assert not is_junk_name(name, unsafe=True)
+
+
+@pytest.mark.parametrize("name", ["x.temp", "._photo.jpg", ".DS_Store", "main.rs", ""])
+def test_the_unsafe_option_changes_nothing_else(name: str) -> None:
+    """Junk, companions, describers and unlisted names are as the classification has them."""
+    assert _is_junk._classify_bytes_with(name.encode(), unsafe=True) == classify_name(name)
+
+
+def test_refusing_rules_are_found_among_the_matches() -> None:
+    """The first unsafe rule that is not overridable refuses; an exact name decides alone."""
+
+    def rule(key: str, *, safe: bool, overridable: bool) -> Rule:
+        """A pattern rule built by hand."""
+        return Rule(RuleKind.PATTERN, key, Category.BACKUP, safe, None, overridable=overridable)
+
+    opened = rule("open", safe=False, overridable=True)
+    shut = rule("shut", safe=False, overridable=False)
+    later = rule("later", safe=False, overridable=False)
+    safe = rule("safe", safe=True, overridable=False)
+    refusing = _is_junk._refusing_among
+    assert refusing(None, [opened, safe], opened) is None
+    assert refusing(None, [opened, shut, later], opened) is shut
+    assert refusing(None, [opened], shut) is shut
+    assert refusing(None, [], None) is None
+    assert refusing(opened, [shut], shut) is None
+    assert refusing(shut, [opened], None) is shut
+    assert refusing(safe, [shut], shut) is None
+
+
+def test_disposable_neighbours_with_the_unsafe_option() -> None:
+    """An overridable file counts beside its neighbours with the option; a folder never does."""
+    for unsafe in (False, True):
+        assert _is_junk._disposable_by_name(b"a.temp", FileKind.REGULAR_FILE, unsafe=unsafe)
+        assert not _is_junk._disposable_by_name(b"a.tmp", FileKind.REGULAR_FILE, unsafe=unsafe)
+        assert not _is_junk._disposable_by_name(b".Trashes", FileKind.DIRECTORY, unsafe=unsafe)
+    assert not _is_junk._disposable_by_name(b"a.bak", FileKind.REGULAR_FILE)
+    assert _is_junk._disposable_by_name(b"a.bak", FileKind.REGULAR_FILE, unsafe=True)
+    assert not _is_junk._disposable_by_name(b"a.bak", FileKind.DIRECTORY, unsafe=True)
+
+
+def test_the_unsafe_option_judges_files_and_their_neighbours(tmp_path: Path) -> None:
+    """An overridable file is junk with the option, and counts as junk beside a describer."""
+    backup = tmp_path / "report.bak"
+    backup.touch()
+    assert not is_junk_file(backup)
+    assert is_junk_file(backup, unsafe=True)
+    verdict = classify(backup)
+    assert verdict.verdict is Verdict.UNSAFE
+    assert verdict.rule is not None
+    assert verdict.rule.overridable
+    store = tmp_path / ".DS_Store"
+    store.touch()
+    assert not is_junk_file(store)
+    assert is_junk_file(store, unsafe=True)
+    # A companion of the backup is junk once the backup is (its own name ends
+    # in .bak too, so the option decides it by its name already).
+    companion = tmp_path / "._report.bak"
+    companion.touch()
+    assert is_junk_file(companion, unsafe=True)
+    # Fail closed: an Emacs lock beside them is not overridable, and keeps the
+    # describer with the option too.
+    lock = tmp_path / ".#report.bak"
+    lock.touch()
+    assert not is_junk_file(lock, unsafe=True)
+    assert not is_junk_file(store, unsafe=True)

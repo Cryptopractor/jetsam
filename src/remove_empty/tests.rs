@@ -49,11 +49,12 @@ use super::backend::{Backend, IN_USE, Identity, MOVED, Meta, refused as refused_
 #[cfg(unix)]
 use super::fd::FdBackend;
 use super::portable::PortableBackend;
-use super::walk::{MAX_RELISTS, run};
+use super::walk::{self, MAX_RELISTS};
 #[cfg(windows)]
 use super::windows::WindowsBackend;
 use crate::error::{JetsamError, NonJunkReason};
 use crate::is_junk::FileKind;
+use crate::options::Options;
 
 /// The operations of a [`Backend`], as the hooks see them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,6 +323,18 @@ fn tree(spec: &[&str]) -> (tempfile::TempDir, PathBuf) {
     (guard, root)
 }
 
+/// Runs the removal of the tree at `path` through `backend`, recursive or
+/// not, removing (`remove`) or checking only, and nothing unsafe allowed:
+/// the scenarios of 0.3.x, written before the options, which they keep.
+fn run<B: Backend>(
+    backend: &B,
+    path: &Path,
+    recursive: bool,
+    remove: bool,
+) -> crate::error::Result<RemoveOutcome> {
+    walk::run(backend, path, Options::new().recursive(recursive), remove)
+}
+
 /// The counts as a pair, for brief assertions.
 fn counts(outcome: RemoveOutcome) -> (usize, usize) {
     (outcome.directories_removed, outcome.files_removed)
@@ -382,6 +395,86 @@ fn junk_only<B: Backend>(backend: B) {
 both_backends!(
     /// A directory holding only junk files is removed.
     junk_only_directory_is_removed => junk_only
+);
+
+/// The unsafe option: a tree whose unsafe files are all overridable is
+/// refused without it and removed with it, in both phases; a name that a
+/// rule that is not overridable also matches refuses the tree with it,
+/// naming that rule; an unsafe folder refuses it whatever the option says,
+/// recursive or not; an overridable file counts as junk beside a describer
+/// and as what a companion accompanies.
+fn unsafe_option<B: Backend>(backend: B) {
+    let plain = Options::new();
+    let allowing = Options::new().allow_unsafe(true);
+    let spec = [
+        "report.bak",
+        "notes.txt~",
+        "deep/",
+        "deep/old.bak",
+        ".DS_Store",
+    ];
+    let (_guard, root) = tree(&spec);
+    // Depth first, in bytewise order: the backup in "deep" is met first.
+    assert!(matches!(
+        walk::run(&backend, &root, plain.recursive(true), true),
+        Err(JetsamError::ContainsNonJunk { path, reason: NonJunkReason::Unsafe(rule) })
+            if rule.key == "bak" && path == root.join("deep").join("old.bak")
+    ));
+    assert!(root.join("report.bak").exists(), "nothing removed");
+    assert_eq!(
+        counts(walk::run(&backend, &root, allowing.recursive(true), false).expect("checked")),
+        (2, 4)
+    );
+    assert!(root.join("report.bak").exists(), "a check removes nothing");
+    assert_eq!(
+        counts(walk::run(&backend, &root, allowing.recursive(true), true).expect("removed")),
+        (2, 4)
+    );
+    assert!(!root.exists());
+    // Fail closed: an Emacs lock is not overridable, whatever else matches.
+    let (_guard, root) = tree(&["report.bak", ".#report.bak"]);
+    match walk::run(&backend, &root, allowing, true) {
+        Err(JetsamError::ContainsNonJunk {
+            path,
+            reason: NonJunkReason::Unsafe(rule),
+        }) => {
+            assert_eq!(path, root.join(".#report.bak"));
+            assert_eq!(rule.key, ".#*");
+            assert!(!rule.overridable);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(root.join("report.bak").exists(), "nothing removed");
+    // Folders never: an unsafe folder refuses the tree with the option, in
+    // any spelling, recursive or not.
+    for recursive in [false, true] {
+        for folder in [".Trashes/", ".trash/"] {
+            let (_guard, root) = tree(&["report.bak", folder]);
+            assert!(
+                matches!(
+                    walk::run(&backend, &root, allowing.recursive(recursive), true),
+                    Err(JetsamError::ContainsNonJunk { reason: NonJunkReason::Unsafe(rule), .. })
+                        if rule.kind == crate::data::RuleKind::Directory
+                ),
+                "{folder} {recursive}"
+            );
+            assert!(root.join("report.bak").exists(), "nothing removed");
+        }
+    }
+    // Without recursion an ordinary subfolder still refuses the tree.
+    let (_guard, root) = tree(&["report.bak", "sub/"]);
+    assert!(matches!(
+        walk::run(&backend, &root, allowing, true),
+        Err(JetsamError::ContainsNonJunk {
+            reason: NonJunkReason::Subdirectory,
+            ..
+        })
+    ));
+}
+both_backends!(
+    /// The unsafe option removes overridable files, and nothing else that
+    /// is unsafe.
+    the_unsafe_option_removes_overridable_files_only => unsafe_option
 );
 
 /// Checking counts what would be removed and changes nothing.
@@ -1808,9 +1901,9 @@ fn another_spelling_of_the_trash_on_the_macs_own_volume() {
     );
     for remove in [false, true] {
         let result = if remove {
-            crate::remove_empty_dir(&base, true)
+            crate::remove_empty_dir(&base, &Options::new().recursive(true))
         } else {
-            crate::check_removable(&base, true)
+            crate::check_removable(&base, &Options::new().recursive(true))
         };
         assert!(
             matches!(
@@ -1871,7 +1964,7 @@ fn folded_spellings_of_unsafe_directories() {
     if !folded.exists() {
         return; // A volume that does not fold Unicode case.
     }
-    let result = crate::remove_empty_dir(&folded, false);
+    let result = crate::remove_empty_dir(&folded, &Options::new());
     assert!(
         matches!(
             &result,

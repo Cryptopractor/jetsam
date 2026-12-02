@@ -30,7 +30,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use jetsam::data::RuleKind;
-use jetsam::{FileKind, JetsamError, NameVerdict, classify, is_junk_file};
+use jetsam::{FileKind, JetsamError, NameVerdict, Options, classify, is_junk_file};
 use tempfile::TempDir;
 
 /// Creates an empty regular file called `name` in `dir`, returning its path.
@@ -51,7 +51,10 @@ fn temp_file_is_junk() {
     let dir = scratch();
     // The extension "temp" is listed as safe (unlike "tmp", which can hold
     // the only copy of a document after a crash).
-    assert!(is_junk_file(touch(dir.path(), "report.temp")));
+    assert!(is_junk_file(
+        touch(dir.path(), "report.temp"),
+        &Options::new()
+    ));
 }
 
 /// Brief: a `.py` file is not junk.
@@ -60,7 +63,7 @@ fn python_file_is_not_junk() {
     let dir = scratch();
     // "py" is not listed: the file is unlisted, not junk.
     let path = touch(dir.path(), "script.py");
-    assert!(!is_junk_file(&path));
+    assert!(!is_junk_file(&path, &Options::new()));
     assert!(matches!(classify(&path), Ok(NameVerdict::Unlisted)));
 }
 
@@ -68,14 +71,20 @@ fn python_file_is_not_junk() {
 #[test]
 fn thumbs_db_is_junk() {
     let dir = scratch();
-    assert!(is_junk_file(touch(dir.path(), "Thumbs.db")));
+    assert!(is_junk_file(
+        touch(dir.path(), "Thumbs.db"),
+        &Options::new()
+    ));
 }
 
 /// Brief: `report.pdf` is not junk.
 #[test]
 fn pdf_is_not_junk() {
     let dir = scratch();
-    assert!(!is_junk_file(touch(dir.path(), "report.pdf")));
+    assert!(!is_junk_file(
+        touch(dir.path(), "report.pdf"),
+        &Options::new()
+    ));
 }
 
 /// Brief: a path that does not exist is not junk, and classify says why.
@@ -84,7 +93,7 @@ fn missing_path_is_not_junk() {
     let dir = scratch();
     // A junk name is not enough: nothing exists at the path.
     let path = dir.path().join("absent.temp");
-    assert!(!is_junk_file(&path));
+    assert!(!is_junk_file(&path, &Options::new()));
     assert!(matches!(classify(&path), Err(JetsamError::NotFound(p)) if p == path));
     assert!(matches!(classify(""), Err(JetsamError::NotFound(_))));
 }
@@ -96,8 +105,8 @@ fn directory_is_not_junk() {
     // A directory named like junk is still a directory, never a junk file.
     let sub = dir.path().join("cache.temp");
     fs::create_dir(&sub).expect("create a directory");
-    assert!(!is_junk_file(&sub));
-    assert!(!is_junk_file(dir.path()));
+    assert!(!is_junk_file(&sub, &Options::new()));
+    assert!(!is_junk_file(dir.path(), &Options::new()));
     assert!(matches!(
         classify(&sub),
         Err(JetsamError::NotAFile {
@@ -113,7 +122,10 @@ fn extension_case_is_ignored() {
     let dir = scratch();
     // Only ASCII letters are folded, which is all an extension can hold.
     for name in ["upper.TEMP", "mixed.Temp", "lower.temp"] {
-        assert!(is_junk_file(touch(dir.path(), name)), "{name}");
+        assert!(
+            is_junk_file(touch(dir.path(), name), &Options::new()),
+            "{name}"
+        );
     }
 }
 
@@ -124,8 +136,14 @@ fn filename_case_matters() {
     // On a case-insensitive file system the two names are one file, so the
     // files live in separate directories.
     let lower = scratch();
-    assert!(is_junk_file(touch(dir.path(), ".DS_Store")));
-    assert!(!is_junk_file(touch(lower.path(), ".ds_store")));
+    assert!(is_junk_file(
+        touch(dir.path(), ".DS_Store"),
+        &Options::new()
+    ));
+    assert!(!is_junk_file(
+        touch(lower.path(), ".ds_store"),
+        &Options::new()
+    ));
 }
 
 /// Edge case: a listed but unsafe extension is not junk, and classify names
@@ -135,7 +153,7 @@ fn unsafe_rules_are_not_junk() {
     let dir = scratch();
     // "lock" is listed but unsafe: committed lockfiles must never be junk.
     let path = touch(dir.path(), "Cargo.lock");
-    assert!(!is_junk_file(&path));
+    assert!(!is_junk_file(&path, &Options::new()));
     let verdict = classify(&path).expect("a regular file");
     assert!(matches!(verdict, NameVerdict::Unsafe(rule) if rule.key == "lock"));
 }
@@ -147,10 +165,16 @@ fn dotfiles_and_extensionless_files() {
     let dir = scratch();
     // ".temp" has no extension (its only dot is its first character);
     // ".cache.temp" has "temp"; "README" and "trailing." have none.
-    assert!(!is_junk_file(touch(dir.path(), ".temp")));
-    assert!(is_junk_file(touch(dir.path(), ".cache.temp")));
-    assert!(!is_junk_file(touch(dir.path(), "README")));
-    assert!(!is_junk_file(touch(dir.path(), "trailing.")));
+    assert!(!is_junk_file(touch(dir.path(), ".temp"), &Options::new()));
+    assert!(is_junk_file(
+        touch(dir.path(), ".cache.temp"),
+        &Options::new()
+    ));
+    assert!(!is_junk_file(touch(dir.path(), "README"), &Options::new()));
+    assert!(!is_junk_file(
+        touch(dir.path(), "trailing."),
+        &Options::new()
+    ));
 }
 
 /// Edge case: a path that runs through a file does not exist.
@@ -176,10 +200,13 @@ fn directories_and_companions() {
     assert!(!jetsam::classify_directory_name(".DS_Store").is_junk());
     let dir = scratch();
     let companion = touch(dir.path(), "._photo.jpg");
-    assert!(is_junk_file(&companion), "an orphaned companion is junk");
+    assert!(
+        is_junk_file(&companion, &Options::new()),
+        "an orphaned companion is junk"
+    );
     touch(dir.path(), "photo.jpg");
     assert!(
-        !is_junk_file(&companion),
+        !is_junk_file(&companion, &Options::new()),
         "a companion of a kept file is kept"
     );
 }
@@ -240,12 +267,15 @@ fn unsafe_folder_names_in_any_ascii_case() {
 fn describers_are_settled_by_their_folder() {
     let dir = scratch();
     let store = touch(dir.path(), ".DS_Store");
-    assert!(is_junk_file(&store), "alone, it describes nothing");
+    assert!(
+        is_junk_file(&store, &Options::new()),
+        "alone, it describes nothing"
+    );
     touch(dir.path(), "a.temp");
     touch(dir.path(), "._gone.jpg");
     fs::create_dir(dir.path().join("@eaDir")).expect("create a describer folder");
     assert!(
-        is_junk_file(&store),
+        is_junk_file(&store, &Options::new()),
         "beside junk only, it describes nothing worth keeping"
     );
     let photo = touch(dir.path(), "photo.jpg");
@@ -255,7 +285,10 @@ fn describers_are_settled_by_their_folder() {
     );
     fs::remove_file(&photo).expect("remove the photo");
     fs::create_dir(dir.path().join("sub")).expect("create a subdirectory");
-    assert!(!is_junk_file(&store), "a subdirectory is described too");
+    assert!(
+        !is_junk_file(&store, &Options::new()),
+        "a subdirectory is described too"
+    );
 }
 
 #[cfg(unix)]
@@ -278,7 +311,7 @@ mod unix {
         let target = touch(dir.path(), "target.temp");
         let link = dir.path().join("link.temp");
         symlink(&target, &link).expect("create a symbolic link");
-        assert!(!is_junk_file(&link));
+        assert!(!is_junk_file(&link, &Options::new()));
         assert!(matches!(
             classify(&link),
             Err(JetsamError::NotAFile {
@@ -288,7 +321,7 @@ mod unix {
         ));
         let dangling = dir.path().join("dangling.temp");
         symlink(dir.path().join("nowhere"), &dangling).expect("create a dangling link");
-        assert!(!is_junk_file(&dangling));
+        assert!(!is_junk_file(&dangling, &Options::new()));
         assert!(matches!(
             classify(&dangling),
             Err(JetsamError::NotAFile {
@@ -326,7 +359,7 @@ mod unix {
             .expect("run mkfifo");
         assert!(status.success());
         let companion = touch(dir.path(), "._pipe");
-        assert!(!is_junk_file(&companion));
+        assert!(!is_junk_file(&companion, &Options::new()));
     }
 
     /// A named pipe and a socket are never junk, whatever their names.
@@ -341,7 +374,7 @@ mod unix {
             .status()
             .expect("run mkfifo");
         assert!(status.success());
-        assert!(!is_junk_file(&fifo));
+        assert!(!is_junk_file(&fifo, &Options::new()));
         assert!(matches!(
             classify(&fifo),
             Err(JetsamError::NotAFile {
@@ -405,14 +438,14 @@ mod unix {
         // an ordinary user.
         let restricted = fs::read_dir(&locked).is_err();
         let result = classify(&inside);
-        let junk = is_junk_file(&inside);
+        let junk = is_junk_file(&inside, &Options::new());
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("chmod 755");
         if restricted {
             assert!(matches!(result, Err(JetsamError::Io { .. })), "{result:?}");
             assert!(!junk, "an unexaminable file must not be junk");
         }
         // With permission restored, the same file is junk again.
-        assert!(is_junk_file(&inside));
+        assert!(is_junk_file(&inside, &Options::new()));
     }
 
     /// A name that is not valid UTF-8 is still classified by its bytes.
@@ -426,9 +459,40 @@ mod unix {
         // Bytes 0xFF 0xFE are not UTF-8; the extension is still found and matched.
         let path = dir.path().join(OsStr::from_bytes(b"\xff\xfe.temp"));
         fs::write(&path, b"").expect("create a file with a non-UTF-8 name");
-        assert!(is_junk_file(&path));
+        assert!(is_junk_file(&path, &Options::new()));
         let path = dir.path().join(OsStr::from_bytes(b"\xff\xfe.py"));
         fs::write(&path, b"").expect("create a file with a non-UTF-8 name");
-        assert!(!is_junk_file(&path));
+        assert!(!is_junk_file(&path, &Options::new()));
     }
+}
+
+/// With the unsafe option, a file that only overridable unsafe rules match
+/// is junk, and counts as junk beside a describer; a name that a rule that
+/// is not overridable also matches is not; the classification itself is
+/// unchanged, and says that its rule is overridable; `recursive` means
+/// nothing to a file.
+#[test]
+fn the_unsafe_option_judges_overridable_files_as_junk() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let plain = Options::new();
+    let allowing = Options::new().allow_unsafe(true);
+    let backup = touch(dir.path(), "report.bak");
+    assert!(!is_junk_file(&backup, &plain));
+    assert!(is_junk_file(&backup, &allowing));
+    assert!(is_junk_file(&backup, &allowing.recursive(true)));
+    assert!(!is_junk_file(&backup, &plain.recursive(true)));
+    assert!(matches!(
+        classify(&backup),
+        Ok(NameVerdict::Unsafe(rule)) if rule.key == "bak" && rule.overridable
+    ));
+    // A describer beside the backup: kept while the backup is not junk, and
+    // junk with the option, which makes the backup junk too.
+    let store = touch(dir.path(), ".DS_Store");
+    assert!(!is_junk_file(&store, &plain));
+    assert!(is_junk_file(&store, &allowing));
+    // Fail closed: an Emacs lock beside them is not overridable, and keeps
+    // the describer with the option too.
+    let lock = touch(dir.path(), ".#report.bak");
+    assert!(!is_junk_file(&lock, &allowing));
+    assert!(!is_junk_file(&store, &allowing));
 }

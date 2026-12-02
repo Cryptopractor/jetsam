@@ -34,8 +34,8 @@ use std::fs;
 use std::path::Path;
 
 use jetsam::{
-    JetsamError, NameVerdict, NonJunkReason, classify, classify_directory_name, classify_name,
-    remove_empty_dir,
+    JetsamError, NameVerdict, NonJunkReason, Options, classify, classify_directory_name,
+    classify_name, remove_empty_dir,
 };
 use serde::Deserialize;
 
@@ -271,7 +271,7 @@ fn run_tree_case(case: &TreeCase) -> Option<String> {
         .join(Path::new(case.target.as_deref().unwrap_or("t")));
     fs::create_dir_all(&root).expect("create the tree root");
     build(&root, &case.entries);
-    let result = remove_empty_dir(&root, case.recursive);
+    let result = remove_empty_dir(&root, &Options::new().recursive(case.recursive));
     let actual = match &result {
         Ok(outcome) => format!(
             "removed {} {}",

@@ -32,6 +32,7 @@ use std::fmt;
 use std::path::Path;
 
 use crate::error::Result;
+use crate::options::Options;
 
 mod backend;
 #[cfg(unix)]
@@ -102,12 +103,18 @@ impl fmt::Display for RemoveOutcome {
     }
 }
 
-/// Removes the directory at `path` if it holds nothing but junk files.
+/// Removes the directory at `path` if it holds nothing but junk files,
+/// under `options`.
 ///
-/// - If `recursive` is `false`, the directory may hold only junk files; a
-///   subdirectory, even an empty one, makes it not removable.
-/// - If `recursive` is `true`, every directory of the tree may hold only
-///   junk files and directories that satisfy the same rule.
+/// - Without [`Options::recursive`], the directory may hold only junk
+///   files and junk folders (`@eaDir`, `__pycache__`, removed whole); any
+///   other subdirectory, even an empty one, makes it not removable.
+/// - With it, every directory of the tree may hold only junk files and
+///   directories that satisfy the same rule.
+/// - With [`Options::allow_unsafe`], a regular file whose name only
+///   overridable unsafe rules match counts as junk (see
+///   [`is_junk_name`](crate::is_junk_name)); a folder never changes, so an
+///   unsafe folder (`.Trashes`) still refuses the removal.
 ///
 /// A junk file is a regular file whose name is junk by the rules of
 /// [`data`](crate::data) (see [`is_junk_file`](crate::is_junk_file)).
@@ -134,7 +141,11 @@ impl fmt::Display for RemoveOutcome {
 /// (entries are taken in bytewise order, depth first). If the tree changes
 /// or the system refuses an operation that could not be predicted after
 /// removal has begun, the error is [`JetsamError::Incomplete`], which
-/// counts what was removed.
+/// counts what was removed: the removal stops at the first failure that
+/// its check could not foresee, since a tree that cannot be removed whole
+/// need not be emptied further, and one that changes under a removal is
+/// best left alone at once (the owner's decision 5 of 2nd December 2026;
+/// `clean_dir` carries on instead).
 ///
 /// [`JetsamError::Incomplete`]: crate::JetsamError::Incomplete
 ///
@@ -159,22 +170,30 @@ impl fmt::Display for RemoveOutcome {
 /// std::fs::write(tree.join(".DS_Store"), b"")?;
 /// std::fs::write(tree.join("draft.temp"), b"")?;
 ///
-/// let outcome = jetsam::remove_empty_dir(&tree, false)?;
+/// let outcome = jetsam::remove_empty_dir(&tree, &jetsam::Options::new())?;
 /// assert_eq!(outcome.to_string(), "1 directory, 2 files");
 /// assert!(!tree.exists());
+///
+/// // A backup is not junk, unless the unsafe option allows it.
+/// std::fs::create_dir(&tree)?;
+/// std::fs::write(tree.join("draft.bak"), b"")?;
+/// assert!(jetsam::remove_empty_dir(&tree, &jetsam::Options::new()).is_err());
+/// let allowing = jetsam::Options::new().allow_unsafe(true);
+/// assert_eq!(jetsam::remove_empty_dir(&tree, &allowing)?.to_string(), "1 directory, 1 file");
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub fn remove_empty_dir(path: impl AsRef<Path>, recursive: bool) -> Result<RemoveOutcome> {
-    walk::run(&DefaultBackend::default(), path.as_ref(), recursive, true)
+pub fn remove_empty_dir(path: impl AsRef<Path>, options: &Options) -> Result<RemoveOutcome> {
+    walk::run(&DefaultBackend::default(), path.as_ref(), *options, true)
 }
 
 /// Checks whether [`remove_empty_dir`] would remove the directory at
-/// `path`, without changing anything, and returns what it would remove.
+/// `path` under `options`, without changing anything, and returns what it
+/// would remove.
 ///
 /// # Errors
 ///
 /// As [`remove_empty_dir`], except that the error is never
 /// [`Incomplete`](crate::JetsamError::Incomplete).
-pub fn check_removable(path: impl AsRef<Path>, recursive: bool) -> Result<RemoveOutcome> {
-    walk::run(&DefaultBackend::default(), path.as_ref(), recursive, false)
+pub fn check_removable(path: impl AsRef<Path>, options: &Options) -> Result<RemoveOutcome> {
+    walk::run(&DefaultBackend::default(), path.as_ref(), *options, false)
 }

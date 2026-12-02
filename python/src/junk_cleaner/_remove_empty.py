@@ -40,6 +40,8 @@ step for step, and is written once for both backends. It has two phases:
      whatever it holds;
    - with ``recursive``, any other directory, entered and judged entry by
      entry; without it, such a directory is refused;
+   - with ``unsafe``, a regular file whose name only overridable unsafe
+     rules match (``report.bak``); a folder is never affected by it;
 
    and anything else is refused: a file that is not junk, a directory listed
    as unsafe (``.Trashes``), a symbolic link, a special file, a mount point,
@@ -261,6 +263,7 @@ from ._is_junk import (
     PathArg,
     Verdict,
     _classify_bytes,
+    _classify_bytes_with,
     _classify_directory_bytes,
     _companion_target,
     _disposable_by_name,
@@ -1331,6 +1334,8 @@ class _Walk(Generic[D]):
     by a backend that does not pin its folders (see :class:`_Place`)."""
     euid: int | None = field(default=None)
     """The effective user of the process, for the sticky rule."""
+    unsafe: bool = field(default=False)
+    """Whether a regular file whose name only overridable unsafe rules match is junk."""
 
     def _shown(self, relative: str) -> str:
         """The path to show for an entry of the tree."""
@@ -1478,7 +1483,7 @@ class _Walk(Generic[D]):
         # docstring), a companion being looked at once more just before it is
         # unlinked.
         if not frame.junk:
-            verdict = _classify_bytes(os.fsencode(name))
+            verdict = _classify_bytes_with(os.fsencode(name), unsafe=self.unsafe)
             if (
                 verdict.verdict is Verdict.COMPANION
                 and phase is _Phase.REMOVE
@@ -1548,7 +1553,7 @@ class _Walk(Generic[D]):
         # A companion of a companion counts with the files that will go;
         # anything else must be disposable by its own name.
         disposable = stored and (
-            _disposable_by_name(target, meta.kind)
+            _disposable_by_name(target, meta.kind, unsafe=self.unsafe)
             or (
                 meta.kind is FileKind.REGULAR_FILE
                 and _classify_bytes(target).verdict is Verdict.COMPANION
@@ -2011,8 +2016,19 @@ def _walk_root(  # noqa: PLR0913, PLR0917 - a phase, and everything it is run on
             walk.backend.close(frame.directory)
 
 
-def _run(backend: Backend[D], path: PathArg, recursive: bool, remove: bool) -> RemoveOutcome:  # noqa: FBT001
-    """Check the tree at ``path`` and, if ``remove`` is set, remove it."""
+def _run(
+    backend: Backend[D],
+    path: PathArg,
+    recursive: bool,  # noqa: FBT001
+    remove: bool,  # noqa: FBT001
+    *,
+    unsafe: bool = False,
+) -> RemoveOutcome:
+    """Check the tree at ``path`` and, if ``remove`` is set, remove it.
+
+    ``unsafe`` makes a regular file whose name only overridable unsafe rules
+    match count as junk.
+    """
     shown = os.fsdecode(os.fspath(path))
     # Find and open the target; every refusal here happens before anything in
     # the tree has been looked at, let alone changed.
@@ -2030,7 +2046,7 @@ def _run(backend: Backend[D], path: PathArg, recursive: bool, remove: bool) -> R
     try:
         parent_meta, root_meta, location = _open_target(backend, shown, parent_path, parent, name)
         place = _Place(location, parent_meta.device, parent_meta.inode, parent_path)
-        walk = _Walk(backend, shown, recursive, place, backend.effective_uid())
+        walk = _Walk(backend, shown, recursive, place, backend.effective_uid(), unsafe=unsafe)
         # Phase 1: the target itself must be removable from its parent, and
         # then the whole tree is checked. The flags come first: a parent marked
         # immutable is reported as such, in the words of the Rust crate,
@@ -2055,7 +2071,12 @@ def _run(backend: Backend[D], path: PathArg, recursive: bool, remove: bool) -> R
         backend.close(parent)
 
 
-def remove_empty_dir(path: PathArg, recursive: bool = False) -> RemoveOutcome:  # noqa: FBT001, FBT002
+def remove_empty_dir(
+    path: PathArg,
+    recursive: bool = False,  # noqa: FBT001, FBT002
+    *,
+    unsafe: bool = False,
+) -> RemoveOutcome:
     """Remove the directory at ``path`` if it holds nothing but junk files.
 
     Without ``recursive``, the directory may hold only junk files and junk
@@ -2070,12 +2091,23 @@ def remove_empty_dir(path: PathArg, recursive: bool = False) -> RemoveOutcome:  
     junk; ``path`` itself must be a directory, not a link, and may be
     neither an unsafe directory nor inside one.
 
+    With ``unsafe``, a regular file whose name only overridable unsafe rules
+    match counts as junk (see :func:`~junk_cleaner.is_junk_name`); a folder
+    never does, so an unsafe folder (``.Trashes``) still refuses the
+    removal.
+
     Nothing that is not junk is ever removed. A tree that does not change is
     removed all or nothing; see the module documentation for the guarantees.
+    The removal stops at the first failure that its check could not foresee:
+    a tree that cannot be removed whole need not be emptied further, and one
+    that changes under a removal is best left alone at once (the owner's
+    decision 5 of 2nd December 2026; ``clean_dir`` carries on instead).
 
     Args:
         path: The directory to remove.
         recursive: Whether to descend into subdirectories.
+        unsafe: Whether overridable unsafe files count as junk (keyword
+            only).
 
     Returns:
         The counts of the directories and files removed.
@@ -2090,11 +2122,22 @@ def remove_empty_dir(path: PathArg, recursive: bool = False) -> RemoveOutcome:  
         IncompleteRemovalError: Removal began and stopped; only junk was
             removed, and ``__cause__`` says why it stopped.
     """
-    return _run(_default_backend(), path, recursive, remove=True)
+    return _run(_default_backend(), path, recursive, remove=True, unsafe=unsafe)
 
 
-def check_removable(path: PathArg, recursive: bool = False) -> RemoveOutcome:  # noqa: FBT001, FBT002
+def check_removable(
+    path: PathArg,
+    recursive: bool = False,  # noqa: FBT001, FBT002
+    *,
+    unsafe: bool = False,
+) -> RemoveOutcome:
     """Check whether :func:`remove_empty_dir` would remove ``path``, changing nothing.
+
+    Args:
+        path: The directory to check.
+        recursive: Whether to descend into subdirectories.
+        unsafe: Whether overridable unsafe files count as junk (keyword
+            only).
 
     Returns:
         What would be removed.
@@ -2102,4 +2145,4 @@ def check_removable(path: PathArg, recursive: bool = False) -> RemoveOutcome:  #
     Raises:
         As :func:`remove_empty_dir`, except never IncompleteRemovalError.
     """
-    return _run(_default_backend(), path, recursive, remove=False)
+    return _run(_default_backend(), path, recursive, remove=False, unsafe=unsafe)

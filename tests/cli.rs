@@ -805,3 +805,149 @@ fn access_control_lists_are_refused_before_anything_is_removed() {
         assert!(root.join("b.temp").exists(), "{rule}: nothing removed");
     }
 }
+
+/// The words of the note of the extension "bak", which the explanations
+/// quote.
+const BAK_NOTE: &str = "Backup copy made by AutoCAD, Chromium browsers, SQL Server, Act!, VEGAS, Terraria and many others; often the only copy of a previous version or of a whole database.";
+
+/// The words of the note of the pattern ".#*", which refuses a name that it
+/// matches even with --unsafe.
+const EMACS_LOCK_NOTE: &str = "Emacs lock (usually a symbolic link) marking a file as being edited; removing it lets two sessions overwrite each other's changes.";
+
+/// is-junk-file --unsafe: a backup, which only an overridable rule matches,
+/// is junk with the option alone, and --explain says why in its words; a
+/// name that a rule that is not overridable also matches stays not junk.
+#[test]
+fn unsafe_makes_overridable_files_junk() {
+    let (_guard, root) = fresh();
+    let backup = root.join("report.bak");
+    fs::write(&backup, b"").expect("create a backup");
+    program("is-junk-file")
+        .arg("--explain")
+        .arg(&backup)
+        .assert()
+        .code(1)
+        .stdout(format!(
+            "false\nextension \"bak\", backup, not safe to delete: {BAK_NOTE}\n"
+        ));
+    program("is-junk-file")
+        .arg("--unsafe")
+        .arg("--explain")
+        .arg(&backup)
+        .assert()
+        .code(0)
+        .stdout(format!(
+            "true\nextension \"bak\", backup, not safe to delete, but overridable, so --unsafe counts it as junk: {BAK_NOTE}\n"
+        ));
+    // Fail closed: an Emacs lock is not overridable, whatever else matches.
+    let lock = root.join(".#report.bak");
+    fs::write(&lock, b"").expect("create a lock");
+    program("is-junk-file")
+        .arg("--unsafe")
+        .arg("--explain")
+        .arg(&lock)
+        .assert()
+        .code(1)
+        .stdout(format!(
+            "false\npattern \".#*\", lock, not safe to delete: {EMACS_LOCK_NOTE}\n"
+        ));
+    // A .tmp file stays not junk: its rule is not overridable.
+    let tmp = root.join("~WRD0001.tmp");
+    fs::write(&tmp, b"").expect("create a temporary file");
+    program("is-junk-file")
+        .arg("--unsafe")
+        .arg(&tmp)
+        .assert()
+        .code(1)
+        .stdout("false\n");
+}
+
+/// remove-empty-dir --unsafe: a folder holding backups is refused without
+/// the option, in the words of the rule, and removed with it; a name that a
+/// rule that is not overridable matches stops it even with the option, and
+/// so does an unsafe folder.
+#[test]
+fn unsafe_removes_overridable_files_and_never_folders() {
+    let (_guard, root) = fresh();
+    fs::write(root.join("report.bak"), b"").expect("create a backup");
+    fs::write(root.join("notes.txt~"), b"").expect("create an editor's backup");
+    let shown = root.join("notes.txt~");
+    program("remove-empty-dir")
+        .arg(&root)
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(format!(
+            "remove-empty-dir: not removed: found non-junk entry '{}': pattern \"*.*~\" lists it as backup, but not as safe to delete: Editor backup of a file's previous version (NAME~, written by Vim, Emacs, gedit and Kate); it may be the only copy of that version.\n",
+            shown.display()
+        ));
+    program("remove-empty-dir")
+        .arg("--unsafe")
+        .arg("--dry-run")
+        .arg(&root)
+        .assert()
+        .code(0)
+        .stdout("would remove 1 directory, 2 files\n");
+    program("remove-empty-dir")
+        .arg("--unsafe")
+        .arg(&root)
+        .assert()
+        .code(0)
+        .stdout("removed 1 directory, 2 files\n");
+    assert!(!root.exists());
+
+    // Fail closed: the Emacs lock stops the removal, with --unsafe.
+    let (_guard, root) = fresh();
+    fs::write(root.join("report.bak"), b"").expect("create a backup");
+    fs::write(root.join(".#report.bak"), b"").expect("create a lock");
+    let shown = root.join(".#report.bak");
+    program("remove-empty-dir")
+        .arg("--unsafe")
+        .arg(&root)
+        .assert()
+        .code(1)
+        .stderr(format!(
+            "remove-empty-dir: not removed: found non-junk entry '{}': pattern \".#*\" lists it as lock, but not as safe to delete: {EMACS_LOCK_NOTE}\n",
+            shown.display()
+        ));
+    assert!(root.join("report.bak").exists(), "nothing removed");
+
+    // Folders never: a volume's Trash stops the removal, with --unsafe.
+    let (_guard, root) = fresh();
+    fs::create_dir(root.join(".Trashes")).expect("create a Trash");
+    program("remove-empty-dir")
+        .arg("--unsafe")
+        .arg("--recursive")
+        .arg(&root)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "directory name \".Trashes\" lists it as os-metadata, but not as safe to delete",
+        ));
+    assert!(root.join(".Trashes").exists());
+}
+
+/// Both programs document --unsafe in -h and in --help, and say that it
+/// never makes a folder junk, nor a name that another unsafe rule matches.
+#[test]
+fn help_documents_unsafe() {
+    for name in ["is-junk-file", "remove-empty-dir"] {
+        program(name).arg("-h").assert().code(0).stdout(
+            predicate::str::is_match(
+                r"\n      --unsafe +Count overridable unsafe files \(\*\.bak, NAME~\) as junk\n",
+            )
+            .expect("a pattern"),
+        );
+        program(name).arg("--help").assert().code(0).stdout(
+            predicate::str::contains("Also count as junk a file whose name only overridable")
+                .and(predicate::str::contains("overridable also matches")),
+        );
+    }
+    program("remove-empty-dir")
+        .arg("--help")
+        .assert()
+        .code(0)
+        .stdout(predicate::str::contains(
+            "unsafe folder (.Trashes, snapshots, version stores)",
+        ));
+}

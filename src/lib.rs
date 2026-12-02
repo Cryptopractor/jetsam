@@ -34,27 +34,42 @@
 //! matches an unsafe rule is never junk.
 //!
 //! ```
-//! use jetsam::{classify_name, is_junk_name, NameVerdict};
+//! use jetsam::{classify_name, is_junk_name, NameVerdict, Options};
 //!
-//! assert!(is_junk_name("setup.exe.crdownload"));
+//! let options = Options::new();
+//! assert!(is_junk_name("setup.exe.crdownload", &options));
 //! // After a crash, a .tmp file can be the only copy of a Word document.
-//! assert!(!is_junk_name("~WRD0001.tmp"));
-//! assert!(is_junk_name("Thumbs.db"));
+//! assert!(!is_junk_name("~WRD0001.tmp", &options));
+//! assert!(is_junk_name("Thumbs.db", &options));
 //! // Lock files are listed, but never safe: Cargo.lock is not junk.
 //! assert!(matches!(classify_name("Cargo.lock"), NameVerdict::Unsafe(_)));
+//! // A backup is not safe either, but it is overridable: the unsafe
+//! // option, and nothing else, counts it as junk.
+//! assert!(!is_junk_name("report.bak", &options));
+//! assert!(is_junk_name("report.bak", &options.allow_unsafe(true)));
 //! ```
+//!
+//! # Options
+//!
+//! Every function that takes options takes one [`Options`], built with
+//! methods: [`recursive`](Options::recursive) (descend into subfolders) and
+//! [`allow_unsafe`](Options::allow_unsafe) (count as junk the files that
+//! only overridable unsafe rules match: temporary and backup copies that a
+//! person may decide not to need; never a folder). Both are off by
+//! default.
 //!
 //! # Files and trees
 //!
 //! [`is_junk_file`] asks the question of a file on disk, where only a regular
 //! file can be junk and symbolic links are never followed; [`classify`] says
-//! why. [`remove_empty_dir`] removes a directory, or with `recursive` a whole
-//! tree, when everything in it is junk, and [`check_removable`] reports what
-//! it would remove without changing anything:
+//! why. [`remove_empty_dir`] removes a directory, or with
+//! [`recursive`](Options::recursive) a whole tree, when everything in it is
+//! junk, and [`check_removable`] reports what it would remove without
+//! changing anything:
 //!
 //! ```
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! use jetsam::{JetsamError, NonJunkReason};
+//! use jetsam::{JetsamError, NonJunkReason, Options};
 //!
 //! let scratch = tempfile::tempdir()?;
 //! let tree = scratch.path().join("Holiday");
@@ -63,14 +78,15 @@
 //! std::fs::write(tree.join("raw").join("Thumbs.db"), b"")?;
 //!
 //! // Without recursion the subdirectory blocks the removal; nothing is removed.
-//! let refused = jetsam::remove_empty_dir(&tree, false).unwrap_err();
+//! let refused = jetsam::remove_empty_dir(&tree, &Options::new()).unwrap_err();
 //! assert!(matches!(
 //!     refused,
 //!     JetsamError::ContainsNonJunk { reason: NonJunkReason::Subdirectory, .. }
 //! ));
 //!
-//! assert_eq!(jetsam::check_removable(&tree, true)?.to_string(), "2 directories, 2 files");
-//! jetsam::remove_empty_dir(&tree, true)?;
+//! let recursive = Options::new().recursive(true);
+//! assert_eq!(jetsam::check_removable(&tree, &recursive)?.to_string(), "2 directories, 2 files");
+//! jetsam::remove_empty_dir(&tree, &recursive)?;
 //! assert!(!tree.exists());
 //! # Ok(())
 //! # }
@@ -99,6 +115,7 @@ pub mod data;
 mod error;
 mod is_junk;
 mod matching;
+mod options;
 mod remove_empty;
 
 /// The schema of the data files, shared with the build script; compiled
@@ -111,4 +128,5 @@ pub use is_junk::{
     FileKind, NameVerdict, classify, classify_directory_name, classify_name, is_junk_file,
     is_junk_name,
 };
+pub use options::Options;
 pub use remove_empty::{RemoveOutcome, check_removable, remove_empty_dir};

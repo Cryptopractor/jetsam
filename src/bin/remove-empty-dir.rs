@@ -23,8 +23,9 @@
  * along with this program.  If not, see https://www.gnu.org/licenses/.
  * ************************************************************************* */
 
-//! `remove-empty-dir [-r] [-n] PATH`: removes the directory if it holds
-//! nothing but junk. Exits with 0 when it was removed (or, with
+//! `remove-empty-dir [-r] [-n] [--unsafe] PATH`: removes the directory if
+//! it holds nothing but junk (with `--unsafe`, overridable unsafe files
+//! count as junk). Exits with 0 when it was removed (or, with
 //! `--dry-run`, would be), 1 when it holds something that is not junk
 //! (nothing is removed), 2 on any other error (nothing is removed), and 3
 //! when a removal began and stopped part-way (only junk was removed).
@@ -38,6 +39,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{ArgAction, Parser};
+use jetsam::Options;
 use jetsam::cli::{self, Grouping, exit};
 
 /// The name of the program, which every message on standard error begins
@@ -73,6 +75,10 @@ contents of files are never read. These are junk:
     without --recursive: only a symbolic link, a special file or a mount
     point inside it stops the removal. Named as PATH itself, such a folder
     is judged entry by entry like any other.
+  - With --unsafe, a file whose name only overridable unsafe rules match:
+    a temporary or backup copy (*.bak, NAME~), whose loss is that of the
+    copy alone. A name that any other unsafe rule also matches still stops
+    the removal, and so does every unsafe folder.
 
 Anything else stops the removal, and then nothing is removed: a file that is
 not junk; without --recursive, any other subdirectory, even an empty one; a
@@ -132,6 +138,18 @@ answer and the exit status that the removal would give, unless the
 tree changes in between or the system refuses something that could
 not be foreseen.";
 
+/// What `-h` says of `--unsafe`.
+const UNSAFE_HELP: &str = "Count overridable unsafe files (*.bak, NAME~) as junk";
+
+/// What `--help` says of `--unsafe`.
+const UNSAFE_LONG_HELP: &str = "\
+Also count as junk a file whose name only overridable unsafe rules
+match: a temporary or backup copy (*.bak, NAME~), whose loss is that
+of the copy alone. A name that any unsafe rule that is not
+overridable also matches still stops the removal, and so does every
+unsafe folder (.Trashes, snapshots, version stores), whatever this
+option says.";
+
 /// The arguments of `remove-empty-dir`. The help texts are the constants
 /// [`ABOUT`], [`LONG_ABOUT`] and [`EXIT_STATUS`] rather than this comment,
 /// so that they can be laid out exactly.
@@ -160,6 +178,12 @@ struct Arguments {
     #[arg(short = 'n', long, help = DRY_RUN_HELP, long_help = DRY_RUN_LONG_HELP)]
     dry_run: bool,
 
+    /// Count overridable unsafe files as junk (see [`UNSAFE_HELP`] and
+    /// [`UNSAFE_LONG_HELP`]). `unsafe` is a reserved word of Rust, hence the
+    /// name of the field.
+    #[arg(long = "unsafe", help = UNSAFE_HELP, long_help = UNSAFE_LONG_HELP)]
+    allow_unsafe: bool,
+
     /// Print the version, licence and warranty disclaimer, and exit.
     #[arg(short = 'v', long = "version", action = ArgAction::Version)]
     version: Option<bool>,
@@ -172,11 +196,14 @@ fn main() -> ExitCode {
     let arguments = Arguments::parse();
     // Counts are printed with the grouping of the locale, in its codeset.
     let grouping = Grouping::from_environment();
+    let options = Options::new()
+        .recursive(arguments.recursive)
+        .allow_unsafe(arguments.allow_unsafe);
     // A dry run is exactly the removal's first phase, which changes nothing.
     let result = if arguments.dry_run {
-        jetsam::check_removable(&arguments.path, arguments.recursive)
+        jetsam::check_removable(&arguments.path, &options)
     } else {
-        jetsam::remove_empty_dir(&arguments.path, arguments.recursive)
+        jetsam::remove_empty_dir(&arguments.path, &options)
     };
     match result {
         Ok(removed) => {

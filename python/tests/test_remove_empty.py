@@ -59,6 +59,7 @@ from junk_cleaner import (
     NotAFileError,
     PathNotFoundError,
     RemoveOutcome,
+    RuleKind,
     _is_junk,
     _remove_empty,
     check_removable,
@@ -3085,3 +3086,68 @@ def test_links_and_junk_directories(backend: Any, tmp_path: Path) -> None:
     with pytest.raises(ContainsNonJunkError) as link:
         _run(backend, named, True, remove=True)
     assert link.value.kind is FileKind.SYMLINK
+
+
+# --- The unsafe option ---------------------------------------------------------------
+
+
+def test_the_unsafe_option_removes_overridable_files_only(backend: Any, tmp_path: Path) -> None:
+    """Overridable files go with the option alone; anything else unsafe still refuses.
+
+    As the Rust crate's scenario ``unsafe_option``, against every backend: a
+    tree whose unsafe files are all overridable is refused without the
+    option and removed with it, in both phases; a name that a rule that is
+    not overridable also matches refuses the tree with it, naming that rule;
+    an unsafe folder refuses it whatever the option says, recursive or not.
+    """
+    spec = ["report.bak", "notes.txt~", "deep/", "deep/old.bak", ".DS_Store"]
+    root = tree(tmp_path / "a", spec)
+    with pytest.raises(ContainsNonJunkError) as refused:
+        _run(backend, root, True, remove=True)
+    assert refused.value.path == str(root / "deep" / "old.bak")
+    assert refused.value.rule is not None
+    assert refused.value.rule.key == "bak"
+    assert (root / "report.bak").exists()
+    assert counts(_run(backend, root, True, remove=False, unsafe=True)) == (2, 4)
+    assert (root / "report.bak").exists(), "a check removes nothing"
+    assert counts(_run(backend, root, True, remove=True, unsafe=True)) == (2, 4)
+    assert not root.exists()
+    # Fail closed: an Emacs lock is not overridable, whatever else matches.
+    root = tree(tmp_path / "b", ["report.bak", ".#report.bak"])
+    with pytest.raises(ContainsNonJunkError) as locked:
+        _run(backend, root, False, remove=True, unsafe=True)
+    assert locked.value.path == str(root / ".#report.bak")
+    assert locked.value.reason is NonJunkReason.UNSAFE
+    assert locked.value.rule is not None
+    assert locked.value.rule.key == ".#*"
+    assert (root / "report.bak").exists()
+    # Folders never: an unsafe folder refuses the tree with the option, in
+    # any spelling, recursive or not.
+    for index, (recursive, folder) in enumerate(
+        [(False, ".Trashes/"), (True, ".Trashes/"), (False, ".trash/"), (True, ".trash/")]
+    ):
+        root = tree(tmp_path / f"c{index}", ["report.bak", folder])
+        with pytest.raises(ContainsNonJunkError) as folders:
+            _run(backend, root, recursive, remove=True, unsafe=True)
+        assert folders.value.reason is NonJunkReason.UNSAFE
+        assert folders.value.rule is not None
+        assert folders.value.rule.kind is RuleKind.DIRECTORY
+        assert (root / "report.bak").exists()
+    # Without recursion an ordinary subfolder still refuses the tree.
+    root = tree(tmp_path / "d", ["report.bak", "sub/"])
+    with pytest.raises(ContainsNonJunkError) as flat:
+        _run(backend, root, False, remove=True, unsafe=True)
+    assert flat.value.reason is NonJunkReason.SUBDIRECTORY
+
+
+def test_the_public_functions_take_the_unsafe_option(tmp_path: Path) -> None:
+    """The public functions take unsafe by keyword alone, and recursive as before."""
+    root = tree(tmp_path, ["report.bak", "sub/", "sub/x.bak"])
+    with pytest.raises(ContainsNonJunkError):
+        check_removable(root, True)
+    assert counts(check_removable(root, True, unsafe=True)) == (2, 2)
+    assert counts(check_removable(root, recursive=True, unsafe=True)) == (2, 2)
+    with pytest.raises(TypeError):
+        check_removable(root, True, True)  # type: ignore[call-arg]
+    assert counts(remove_empty_dir(root, True, unsafe=True)) == (2, 2)
+    assert not root.exists()

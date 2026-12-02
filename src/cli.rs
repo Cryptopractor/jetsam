@@ -56,8 +56,9 @@
 use std::error::Error as _;
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::path::Path;
 
-use crate::{JetsamError, NameVerdict, RemoveOutcome};
+use crate::{JetsamError, NameVerdict, Options, RemoveOutcome};
 
 /// The version line and licence, as `-v` and `--version` print them after
 /// the name of the program.
@@ -878,20 +879,38 @@ pub fn render_error(error: &JetsamError, grouping: Grouping) -> String {
     text
 }
 
-/// Explains a verdict of [`classify`](crate::classify) in one line: the
-/// rule that decided it, its category, what the verdict means, and the
-/// rule's note.
+/// Classifies the file at `path` as [`classify`](crate::classify) does,
+/// under `options`: the verdict that [`is_junk_file`](crate::is_junk_file)
+/// answers with, which `is-junk-file` prints and explains (with
+/// `--unsafe`, a file that only overridable unsafe rules match is junk).
+///
+/// # Errors
+///
+/// As [`classify`](crate::classify).
+pub fn classify(path: &Path, options: &Options) -> crate::Result<NameVerdict> {
+    crate::is_junk::classify_with(path, *options)
+}
+
+/// Explains a verdict of [`classify`] in one line: the rule that decided
+/// it, its category, what the verdict means, and the rule's note.
 ///
 /// A companion or a describer that is kept is explained by the condition
 /// that would make it junk, not by a claim about what lies beside it: the
 /// verdict is also given, failing closed, when what lies beside it could
-/// not be examined.
+/// not be examined. A file that the unsafe option makes junk is explained
+/// as such: its rule is not safe, but overridable.
 #[must_use]
 pub fn explain(verdict: NameVerdict) -> String {
     // The verdict, not the rule alone, decides the wording: a companion's
     // rule is safe, yet a companion whose file is still there is kept.
     let (rule, meaning) = match verdict {
         NameVerdict::Unlisted => return "no rule matches this name".to_owned(),
+        // Junk by an unsafe rule: only the unsafe option makes it so, and
+        // only for a rule that is overridable.
+        NameVerdict::Junk(rule) if !rule.safe => (
+            rule,
+            "not safe to delete, but overridable, so --unsafe counts it as junk",
+        ),
         NameVerdict::Junk(rule) => (rule, "safe to delete"),
         NameVerdict::Unsafe(rule) => (rule, "not safe to delete"),
         NameVerdict::Companion(rule) => (
@@ -1526,6 +1545,15 @@ mod tests {
         assert!(
             gone.starts_with("file name \".DS_Store\", os-metadata, safe to delete: "),
             "{gone}"
+        );
+        // A file that the unsafe option makes junk says so.
+        let backup = classify_name("x.bak").rule().expect("a rule");
+        assert_eq!(
+            explain(NameVerdict::Junk(backup)),
+            format!(
+                "extension \"bak\", backup, not safe to delete, but overridable, so --unsafe counts it as junk: {}",
+                backup.note.expect("a note")
+            )
         );
         let companion = classify_name("._photo.jpg").rule().expect("a rule");
         let kept = explain(NameVerdict::Companion(companion));
