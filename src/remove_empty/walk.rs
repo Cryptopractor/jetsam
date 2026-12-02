@@ -724,6 +724,16 @@ impl<B: Backend> Walk<'_, B> {
         outcome: &mut RemoveOutcome,
     ) -> Result<()> {
         let frame = chain.frame;
+        // A file on the list of reboot operations of Windows is never junk,
+        // whatever its name or age, in a junk folder too: its verdict is
+        // that, before any its name would give (as classify's), so that a
+        // listed file is refused for that reason whatever its name.
+        if self.held_for_restart(frame, name, meta) {
+            return Err(JetsamError::ContainsNonJunk {
+                path: self.shown(relative),
+                reason: NonJunkReason::PendingReboot,
+            });
+        }
         // The file's age, from the status just read through its folder's
         // handle: a rule that judges by age (.tmp) is judged by it here, in
         // each phase, as the name is.
@@ -739,11 +749,7 @@ impl<B: Backend> Walk<'_, B> {
                 NameVerdict::Companion(rule) if phase == Phase::Remove => {
                     self.accompanied(frame, name, rule, meta, relative)?
                 }
-                NameVerdict::Junk(_) | NameVerdict::Describer(_) | NameVerdict::Companion(_) => {
-                    None
-                }
-                NameVerdict::Unsafe(rule) => Some(NonJunkReason::Unsafe(rule)),
-                NameVerdict::Unlisted => Some(NonJunkReason::Unlisted),
+                verdict => verdict.refusal(),
             };
             if let Some(reason) = reason {
                 return Err(JetsamError::ContainsNonJunk {
@@ -751,14 +757,6 @@ impl<B: Backend> Walk<'_, B> {
                     reason,
                 });
             }
-        }
-        // A file on the list of reboot operations of Windows is never junk,
-        // whatever its name or age, in a junk folder too.
-        if self.held_for_restart(frame, name, meta) {
-            return Err(JetsamError::ContainsNonJunk {
-                path: self.shown(relative),
-                reason: NonJunkReason::PendingReboot,
-            });
         }
         if phase == Phase::Check {
             // Predict the refusals that flags, sticky directories and access

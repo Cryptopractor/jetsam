@@ -122,7 +122,9 @@ const EXPLAIN_LONG_HELP: &str = "\
 Explain the verdict: print, on a second line, the rule that decided
 it, its category, what the verdict means (safe to delete, not safe
 to delete, or kept until a condition is met) and the note of the
-rule, which says why.";
+rule, which says why. A file that Windows lists to rename or delete
+at its next restart is kept until then, whatever its name: the line
+says so.";
 
 /// What `-h` says of `--unsafe`.
 const UNSAFE_HELP: &str = "Count overridable unsafe files (*.bak, NAME~) as junk";

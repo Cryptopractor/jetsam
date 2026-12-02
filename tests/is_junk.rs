@@ -541,3 +541,22 @@ fn the_macos_metadata_is_protected_on_macos_alone() {
         ));
     }
 }
+
+/// Decision 15, as amended: a judgement of a file on disk reads the
+/// system's list of files to rename or delete at the next restart (on
+/// Windows, from the registry; elsewhere there is none) and gives a listed
+/// file a verdict of its own. A file just made, which no installer has
+/// listed, is judged by its name, and the verdict on it and the answer of
+/// `is_junk_file` agree; a name alone never gives the verdict of the list.
+#[test]
+fn files_on_disk_are_judged_with_the_list_of_reboot_operations() {
+    let dir = scratch();
+    for (name, junk) in [("report.temp", true), ("script.py", false)] {
+        let path = touch(dir.path(), name);
+        let verdict = classify(&path).expect("a regular file");
+        assert_ne!(verdict, NameVerdict::PendingReboot, "{name}");
+        assert_eq!(verdict.is_junk(), junk, "{name}");
+        assert_eq!(is_junk_file(&path, &Options::new()), junk, "{name}");
+        assert_ne!(jetsam::classify_name(name), NameVerdict::PendingReboot);
+    }
+}

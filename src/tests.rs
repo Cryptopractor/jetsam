@@ -48,9 +48,10 @@ use serde::Deserialize;
 use crate::data::Platform;
 use crate::error::{JetsamError, NonJunkReason};
 use crate::is_junk::{
-    AgeBy, Judge, NameVerdict, classify_aged, classify_directory_bytes, classify_with,
+    AgeBy, Judge, NameVerdict, classify_aged, classify_directory_bytes, classify_listed,
 };
 use crate::options::Options;
+use crate::pending::Pending;
 
 /// The `[meta]` table of the conformance file.
 #[derive(Debug, Deserialize)]
@@ -155,6 +156,10 @@ struct FileCase {
     /// empty).
     #[serde(default)]
     contents: BTreeMap<String, String>,
+    /// The entries that the injected list of reboot operations names (see
+    /// `crate::pending`), as Windows lists them; none when absent.
+    #[serde(default)]
+    listed: Vec<String>,
     /// The file to classify.
     file: String,
     /// The expected verdict.
@@ -178,6 +183,10 @@ struct TreeCase {
     /// The bytes of some of the files, in hexadecimal.
     #[serde(default)]
     contents: BTreeMap<String, String>,
+    /// The entries that the injected list of reboot operations names (see
+    /// `crate::pending`), as Windows lists them; none when absent.
+    #[serde(default)]
+    listed: Vec<String>,
     /// Whether the removal is recursive.
     recursive: bool,
     /// "removed" or "contains-non-junk".
@@ -209,6 +218,10 @@ struct CleanCase {
     /// The bytes of some of the files, in hexadecimal.
     #[serde(default)]
     contents: BTreeMap<String, String>,
+    /// The entries that the injected list of reboot operations names (see
+    /// `crate::pending`), as Windows lists them; none when absent.
+    #[serde(default)]
+    listed: Vec<String>,
     /// Whether the cleaning is recursive.
     recursive: bool,
     /// "cleaned" or "contains-non-junk" (the target refused).
@@ -260,6 +273,7 @@ const fn verdict_name(verdict: NameVerdict) -> &'static str {
         NameVerdict::Companion(_) => "companion",
         NameVerdict::Describer(_) => "describer",
         NameVerdict::Unlisted => "unlisted",
+        NameVerdict::PendingReboot => "pending-reboot",
     }
 }
 
@@ -332,6 +346,27 @@ fn build(root: &Path, entries: &[String], contents: &BTreeMap<String, String>, a
                 .expect("set the modification time");
         }
     }
+}
+
+/// The list of reboot operations that names the entries `listed` of the
+/// tree at `root`, as the system would (on Windows by their NT paths, `\??\`
+/// before each; elsewhere, where no system has the list, by their paths),
+/// each examined and resolved as `crate::pending::prepare` does.
+fn listing(root: &Path, listed: &[String]) -> Pending {
+    let prefix = if cfg!(windows) { r"\??\" } else { "" };
+    let paths: Vec<Vec<u16>> = listed
+        .iter()
+        .map(|entry| {
+            let path = root.join(Path::new(entry));
+            prefix
+                .encode_utf16()
+                .chain(path.to_string_lossy().encode_utf16())
+                .collect()
+        })
+        .collect();
+    Pending::resolved(&paths, crate::remove_empty::identity_at, |path| {
+        fs::canonicalize(path).ok()
+    })
 }
 
 /// A path inside `root` in the vocabulary of the conformance file: its
@@ -441,9 +476,10 @@ fn files_classify_as_specified() {
                 &case.contents,
                 case.under.age(),
             );
-            let actual = classify_with(
+            let actual = classify_listed(
                 &guard.path().join(&case.file),
                 case.under.judge(host, false),
+                &listing(guard.path(), &case.listed),
             )
             .map_or_else(
                 |error| format!("error {error}"),
@@ -470,7 +506,12 @@ fn run_tree_case(case: &TreeCase, host: Option<Platform>) -> Option<String> {
         &case.contents,
         case.under.age(),
     );
-    let result = crate::remove_empty::remove(&root, case.under.judge(host, case.recursive), true);
+    let result = crate::remove_empty::remove_listed(
+        &root,
+        case.under.judge(host, case.recursive),
+        true,
+        listing(&root, &case.listed),
+    );
     let actual = match &result {
         Ok(outcome) => format!(
             "removed {} {}",
@@ -577,12 +618,22 @@ fn run_clean_case(case: &CleanCase, host: Option<Platform>) -> Option<String> {
             case.reason.as_deref().expect("reason")
         ),
     };
-    let checked = render(&crate::remove_empty::clean(&root, judge, false));
+    let checked = render(&crate::remove_empty::clean_listed(
+        &root,
+        judge,
+        false,
+        listing(&root, &case.listed),
+    ));
     let untouched = case
         .entries
         .iter()
         .all(|entry| root.join(Path::new(entry.trim_end_matches('/'))).exists());
-    let cleaned = render(&crate::remove_empty::clean(&root, judge, true));
+    let cleaned = render(&crate::remove_empty::clean_listed(
+        &root,
+        judge,
+        true,
+        listing(&root, &case.listed),
+    ));
     // What was removed is gone; everything else, every folder included,
     // is where it was.
     let removed = case.removed.clone().unwrap_or_default();

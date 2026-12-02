@@ -159,12 +159,18 @@ use std::time::{Duration, SystemTime};
 use crate::age;
 use crate::appledouble::{self, Fork};
 use crate::data::{self, Platform, Rule};
-use crate::error::{JetsamError, Result};
+use crate::error::{JetsamError, NonJunkReason, Result};
 use crate::matching::{extension, glob_matches, glob_matches_ignoring_ascii_case};
 use crate::options::Options;
+use crate::pending::Pending;
 
-/// The verdict on a name.
+/// The verdict on a name, or on a file on disk.
+///
+/// `#[non_exhaustive]` since 0.4.0, which added
+/// [`PendingReboot`](NameVerdict::PendingReboot): a match on it needs an
+/// arm for the verdicts a later release may add.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum NameVerdict {
     /// The name matches a rule marked safe: a regular file (or, for a
     /// directory rule, a directory) with this name is junk. From a
@@ -197,6 +203,17 @@ pub enum NameVerdict {
     Describer(&'static Rule),
     /// The name matches no rule.
     Unlisted,
+    /// The file is named in the system's list of files to rename or delete
+    /// at the next restart (Windows' `PendingFileRenameOperations`, where
+    /// installers stage the files that they could not replace while they
+    /// were in use): it is kept whatever its name or its age, and is never
+    /// junk (the owner's decision 15 of 2nd December 2026, as amended).
+    /// Only the judgement of a file on disk gives it ([`classify`],
+    /// [`is_junk_file`], a removal and a cleaning), never a name alone,
+    /// which cannot know the list; only on Windows, the one system that
+    /// has it. Where it cannot be told whether a file is listed (neither
+    /// its identity nor its final path can be had), it is taken to be.
+    PendingReboot,
 }
 
 impl NameVerdict {
@@ -222,6 +239,18 @@ impl NameVerdict {
         }
     }
 
+    /// Why a file of this verdict refuses a removal, if it does: a junk
+    /// file, a companion and a describer do not (whatever they describe is
+    /// in the tree, and must pass the removal's check itself).
+    pub(crate) const fn refusal(self) -> Option<NonJunkReason> {
+        match self {
+            Self::Junk(_) | Self::Describer(_) | Self::Companion(_) => None,
+            Self::Unsafe(rule) => Some(NonJunkReason::Unsafe(rule)),
+            Self::Unlisted => Some(NonJunkReason::Unlisted),
+            Self::PendingReboot => Some(NonJunkReason::PendingReboot),
+        }
+    }
+
     /// Whether the verdict is junk.
     #[must_use]
     pub const fn is_junk(self) -> bool {
@@ -236,7 +265,7 @@ impl NameVerdict {
             | Self::Unsafe(rule)
             | Self::Companion(rule)
             | Self::Describer(rule) => Some(rule),
-            Self::Unlisted => None,
+            Self::Unlisted | Self::PendingReboot => None,
         }
     }
 }
@@ -768,6 +797,13 @@ pub(crate) fn disposable_by_name(
 /// on every platform: off macOS only its content, which a name does not
 /// have, can make it junk beside a file that stays ([`Rule::fork_check`]).
 ///
+/// A name alone cannot know the list of files that Windows renames or
+/// deletes at its next restart, which keeps any file it names (the owner's
+/// decision 15): this never answers
+/// [`PendingReboot`](NameVerdict::PendingReboot), and a file whose name is
+/// junk may yet be kept for that reason. Only the judgement of a file on
+/// disk ([`classify`], [`is_junk_file`]) consults the list.
+///
 /// ```
 /// use jetsam::{classify_name, NameVerdict};
 ///
@@ -833,6 +869,11 @@ pub fn classify_directory_name(name: impl AsRef<OsStr>) -> NameVerdict {
 /// unsafe rule that is not overridable also matches is not, and an exact
 /// file name decides alone. The option `recursive` means nothing to a name
 /// and is ignored.
+///
+/// A name alone cannot know the list of files that Windows renames or
+/// deletes at its next restart, which keeps any file it names (the owner's
+/// decision 15): a name that is junk here may name a file that
+/// [`is_junk_file`] keeps for that reason.
 ///
 /// ```
 /// use jetsam::{is_junk_name, Options};
@@ -943,19 +984,29 @@ pub(crate) struct Neighbour {
 /// the folder, or any entry still in it, cannot be read: callers then keep
 /// whatever they were settling, which is the safe outcome.
 fn listing(dir: &Path) -> Option<Vec<Neighbour>> {
+    listing_held(dir, &Pending::none())
+}
+
+/// [`listing`], each regular file on the list of reboot operations
+/// `pending` marked kept (see [`Neighbour::kept`]): a describer stays
+/// beside it.
+fn listing_held(dir: &Path, pending: &Pending) -> Option<Vec<Neighbour>> {
     // DirEntry::metadata never follows a symbolic link.
     let entries = fs::read_dir(dir)
         .ok()?
         .map(|entry| entry.map(|entry| (entry.file_name(), entry.metadata())));
-    collect_listing(entries)
+    collect_listing(entries, |name| held_for_restart(pending, &dir.join(name)))
 }
 
 /// Gathers the stored names, kinds and times of the entries of a listing,
 /// each given as its name and the result of reading its metadata: `None`
 /// if the listing, or the metadata of an entry still there, cannot be
-/// read; an entry gone since the folder was read no longer counts.
+/// read; an entry gone since the folder was read no longer counts. A
+/// regular file for which `held` answers `true` (on the list of reboot
+/// operations) is kept.
 fn collect_listing(
     entries: impl Iterator<Item = io::Result<(OsString, io::Result<fs::Metadata>)>>,
+    held: impl Fn(&OsStr) -> bool,
 ) -> Option<Vec<Neighbour>> {
     let mut listed = Vec::new();
     for entry in entries {
@@ -965,12 +1016,13 @@ fn collect_listing(
             Err(cause) if cause.kind() == io::ErrorKind::NotFound => continue,
             Err(_) => return None,
         };
+        let kind = FileKind::of(&metadata);
         listed.push(Neighbour {
+            kept: kind == FileKind::RegularFile && held(&name),
             name: name.as_encoded_bytes().to_vec(),
-            kind: FileKind::of(&metadata),
+            kind,
             newest: age::of_metadata(&metadata),
             modified: metadata.modified().ok(),
-            kept: false,
         });
     }
     Some(listed)
@@ -1045,8 +1097,13 @@ pub(crate) fn describer_released(
 /// gone, or is a junk regular file, a junk directory, or a describer.
 /// Anything else that is there keeps the companion, which would otherwise
 /// lose that thing's metadata.
-fn resolve_companion(path: &Path, rule: &'static Rule, judge: Judge) -> NameVerdict {
-    resolve_companion_with(path, rule, judge, |own| fs::symlink_metadata(own))
+fn resolve_companion(
+    path: &Path,
+    rule: &'static Rule,
+    judge: Judge,
+    pending: &Pending,
+) -> NameVerdict {
+    resolve_companion_with(path, rule, judge, pending, |own| fs::symlink_metadata(own))
 }
 
 /// [`resolve_companion`], reading the status of the accompanied file with
@@ -1057,6 +1114,7 @@ fn resolve_companion_with(
     path: &Path,
     rule: &'static Rule,
     judge: Judge,
+    pending: &Pending,
     lstat: impl Fn(&Path) -> io::Result<fs::Metadata>,
 ) -> NameVerdict {
     let kept = NameVerdict::Companion(rule);
@@ -1081,7 +1139,9 @@ fn resolve_companion_with(
         // Present but unreadable: the companion is kept, as nothing can be
         // known about the file it describes.
         Err(_) => return kept,
-        Ok(metadata) => accompanied_disposable(&own, target, FileKind::of(&metadata), judge),
+        Ok(metadata) => {
+            accompanied_disposable(&own, target, FileKind::of(&metadata), judge, pending)
+        }
     };
     // The file found must be stored under exactly the name the companion
     // implies: on a case-insensitive volume "._desktop.ini" finds
@@ -1103,13 +1163,21 @@ fn resolve_companion_with(
 /// Whether the file that a companion accompanies, found at `own` under the
 /// name `target` and of kind `kind`, lets the companion go, as `judge`
 /// judges: a regular file only if it is junk itself (its own companion or
-/// describer settled in turn, its age judged where it decides), a folder
-/// only if it is a junk or a describer folder, whose metadata is no more
-/// worth keeping than the folder; anything else (a link, a reparse point, a
-/// special file) never.
-fn accompanied_disposable(own: &Path, target: &[u8], kind: FileKind, judge: Judge) -> bool {
+/// describer settled in turn, its age judged where it decides, and not on
+/// the list of reboot operations `pending`), a folder only if it is a junk
+/// or a describer folder, whose metadata is no more worth keeping than the
+/// folder; anything else (a link, a reparse point, a special file) never.
+fn accompanied_disposable(
+    own: &Path,
+    target: &[u8],
+    kind: FileKind,
+    judge: Judge,
+    pending: &Pending,
+) -> bool {
     match kind {
-        FileKind::RegularFile => classify_with(own, judge).is_ok_and(NameVerdict::is_junk),
+        FileKind::RegularFile => {
+            classify_listed(own, judge, pending).is_ok_and(NameVerdict::is_junk)
+        }
         FileKind::Directory => disposable_by_name(target, FileKind::Directory, None, judge),
         _ => false,
     }
@@ -1122,8 +1190,13 @@ fn accompanied_disposable(own: &Path, target: &[u8], kind: FileKind, judge: Judg
 /// [`describer_released`]). Anything else keeps the describer, whose
 /// metadata (Finder comments, resource forks, extended attributes) may
 /// exist nowhere else.
-fn resolve_describer(path: &Path, rule: &'static Rule, judge: Judge) -> NameVerdict {
-    resolve_describer_with(path, rule, judge, listing)
+fn resolve_describer(
+    path: &Path,
+    rule: &'static Rule,
+    judge: Judge,
+    pending: &Pending,
+) -> NameVerdict {
+    resolve_describer_with(path, rule, judge, |dir| listing_held(dir, pending))
 }
 
 /// [`resolve_describer`], listing the folder with `list` (the tests pass a
@@ -1171,6 +1244,17 @@ fn judged_name(path: &Path) -> Option<OsString> {
 /// settles a companion by looking beside it for the file it accompanies,
 /// and a describer by listing its folder.
 ///
+/// On Windows, a file named in the system's list of files to rename or
+/// delete at the next restart (`PendingFileRenameOperations`) is
+/// [`PendingReboot`](NameVerdict::PendingReboot), whatever its name or its
+/// age gives, and so is one of which it cannot be told (neither its
+/// identity nor its final path can be had: it fails closed); the companion
+/// of such a file, and a describer beside it, are kept. The list is read
+/// once for each call. A list that cannot be read makes the age of a file
+/// that a rule judges by its age the time since the newest of its
+/// modification, change and creation times, rather than since its last
+/// modification (the owner's decision 15).
+///
 /// The classification takes no options: it reports the verdict of the
 /// rules alone, and the rule that decided it, which says whether it is
 /// [`overridable`](Rule::overridable). [`is_junk_file`] applies the
@@ -1184,27 +1268,57 @@ fn judged_name(path: &Path) -> Option<OsString> {
 /// - [`JetsamError::Io`] if the file system cannot be asked, for example for
 ///   lack of permission.
 pub fn classify(path: impl AsRef<Path>) -> Result<NameVerdict> {
-    // The list of reboot operations decides how ages are reckoned (see
-    // crate::pending); whether the file is on it, is_junk_file asks.
-    let (_, age_by) = crate::remove_empty::pending_here();
-    classify_with(path.as_ref(), Judge::here(Options::new()).reckoning(age_by))
+    classify_here(path.as_ref(), Options::new())
 }
 
-/// Classifies the file at `path` as [`classify`] does, as `judge` judges: a
-/// name that the unsafe option makes junk is junk (see [`classify_aged`]),
-/// a file old enough by a rule that judges age is junk, a `.DS_Store` or a
-/// `._NAME` off macOS is junk, and companions and describers are settled by
-/// the same judge, so that an overridable file beside a describer counts as
-/// junk there too. What [`is_junk_file`] answers, and what `is-junk-file
-/// --unsafe` explains.
+/// Classifies the file at `path` as [`classify`] does, under `options`,
+/// with the list of reboot operations of this system, read once (see
+/// `crate::pending`): a file on it is
+/// [`PendingReboot`](NameVerdict::PendingReboot), and a list that cannot
+/// be read makes ages be reckoned from the newest of a file's times. What
+/// [`classify`], [`is_junk_file`] and `is-junk-file` answer.
 ///
 /// # Errors
 ///
 /// As [`classify`].
+pub(crate) fn classify_here(path: &Path, options: Options) -> Result<NameVerdict> {
+    let (pending, age_by) = crate::remove_empty::pending_here();
+    classify_listed(path, Judge::here(options).reckoning(age_by), &pending)
+}
+
+/// [`classify_listed`] with an empty list of reboot operations: the
+/// tests' judgement of a file by its name, its age and what lies beside it
+/// alone.
+///
+/// # Errors
+///
+/// As [`classify`].
+#[cfg(test)]
 pub(crate) fn classify_with(path: &Path, judge: Judge) -> Result<NameVerdict> {
+    classify_listed(path, judge, &Pending::none())
+}
+
+/// Classifies the file at `path` as [`classify`] does, as `judge` judges,
+/// with the list of reboot operations `pending`: a regular file on it is
+/// [`PendingReboot`](NameVerdict::PendingReboot), whatever verdict its name
+/// and age would give, and so is one of which it cannot be told (see
+/// `Pending::holds`); a companion of such a file, and a describer beside
+/// one, are kept. Otherwise a name that the unsafe option makes junk is
+/// junk (see [`classify_aged`]), a file old enough by a rule that judges
+/// age is junk, a `.DS_Store` or a `._NAME` off macOS is junk, and
+/// companions and describers are settled by the same judge and list, so
+/// that an overridable file beside a describer counts as junk there too.
+/// What [`is_junk_file`] answers, and what `is-junk-file --unsafe`
+/// explains.
+///
+/// # Errors
+///
+/// As [`classify`].
+pub(crate) fn classify_listed(path: &Path, judge: Judge, pending: &Pending) -> Result<NameVerdict> {
     // symlink_metadata is lstat: the link itself, never its target.
     let metadata = fs::symlink_metadata(path).map_err(|cause| lstat_error(path, cause))?;
     match FileKind::of(&metadata) {
+        FileKind::RegularFile if held_for_restart(pending, path) => Ok(NameVerdict::PendingReboot),
         FileKind::RegularFile => {
             // On Windows the stored name may be unknowable (see
             // judged_name). Elsewhere a regular file always has a last
@@ -1214,7 +1328,7 @@ pub(crate) fn classify_with(path: &Path, judge: Judge) -> Result<NameVerdict> {
             #[cfg(not(windows))]
             let name = Some(path.file_name().unwrap_or_default().to_owned());
             let age = judge.age_of(metadata.modified().ok(), age::of_metadata(&metadata));
-            Ok(classify_stored(path, name.as_deref(), judge, age))
+            Ok(classify_stored(path, name.as_deref(), judge, age, pending))
         }
         kind => Err(JetsamError::NotAFile {
             path: path.to_path_buf(),
@@ -1232,6 +1346,7 @@ fn classify_stored(
     name: Option<&OsStr>,
     judge: Judge,
     age: Option<Duration>,
+    pending: &Pending,
 ) -> NameVerdict {
     let Some(name) = name else {
         return NameVerdict::Unlisted;
@@ -1239,8 +1354,8 @@ fn classify_stored(
     // Settling looks beside the file under the name it is judged by.
     let path = path.with_file_name(name);
     match classify_aged(name.as_encoded_bytes(), judge, age) {
-        NameVerdict::Companion(rule) => resolve_companion(&path, rule, judge),
-        NameVerdict::Describer(rule) => resolve_describer(&path, rule, judge),
+        NameVerdict::Companion(rule) => resolve_companion(&path, rule, judge, pending),
+        NameVerdict::Describer(rule) => resolve_describer(&path, rule, judge, pending),
         verdict => verdict,
     }
 }
@@ -1281,16 +1396,14 @@ fn classify_stored(
 /// ```
 #[must_use]
 pub fn is_junk_file(path: impl AsRef<Path>, options: &Options) -> bool {
-    let path = path.as_ref();
-    let (pending, age_by) = crate::remove_empty::pending_here();
-    classify_with(path, Judge::here(*options).reckoning(age_by)).is_ok_and(NameVerdict::is_junk)
-        && !held_for_restart(&pending, path)
+    classify_here(path.as_ref(), *options).is_ok_and(NameVerdict::is_junk)
 }
 
 /// Whether the file at `path` is on the list of reboot operations of
 /// Windows `pending` (see `crate::pending`): by its identity, or by its
-/// final path. Never, where the list is empty, and nothing is then read.
-fn held_for_restart(pending: &crate::pending::Pending, path: &Path) -> bool {
+/// final path; taken to be where neither can be had (it fails closed).
+/// Never, where the list is empty, and nothing is then read.
+fn held_for_restart(pending: &Pending, path: &Path) -> bool {
     !pending.is_empty()
         && pending.holds(
             crate::remove_empty::identity_at(path).unwrap_or(crate::pending::UNKNOWN),
@@ -1766,18 +1879,18 @@ mod tests {
         fs::write(&file, b"").expect("create a file");
         let identity = crate::remove_empty::identity_at(&file).expect("its identity");
         let marker = [vec![u16::from(b'x')]];
-        let by_identity = crate::pending::Pending::of(&marker, |_| Some(identity));
+        let by_identity = Pending::of(&marker, |_| Some(identity));
         assert!(held_for_restart(&by_identity, &file));
         let canonical: Vec<u16> = fs::canonicalize(&file)
             .expect("its final path")
             .to_string_lossy()
             .encode_utf16()
             .collect();
-        let by_path = crate::pending::Pending::of(&[canonical], |_| None);
+        let by_path = Pending::of(&[canonical], |_| None);
         assert!(held_for_restart(&by_path, &file));
-        let elsewhere_listed = crate::pending::Pending::of(&marker, |_| None);
+        let elsewhere_listed = Pending::of(&marker, |_| None);
         assert!(!held_for_restart(&elsewhere_listed, &file));
-        assert!(!held_for_restart(&crate::pending::Pending::none(), &file));
+        assert!(!held_for_restart(&Pending::none(), &file));
         // A file of which neither the identity nor the final path can be
         // had cannot be told from a listed one: taken to be listed (it fails
         // closed).
@@ -1786,6 +1899,128 @@ mod tests {
         // refused; a bare name is looked for in the current folder.
         assert!(read_file(Path::new("/"), 0, 4).is_err());
         assert!(read_file(Path::new("no-such-file.jetsam"), 0, 4).is_err());
+    }
+
+    /// The list of reboot operations that names the files `names` of the
+    /// folder `dir`, as the system would (by their paths), each examined and
+    /// resolved as `crate::pending::prepare` does.
+    fn listing_of(dir: &Path, names: &[&str]) -> Pending {
+        let paths: Vec<Vec<u16>> = names
+            .iter()
+            .map(|name| dir.join(name).to_string_lossy().encode_utf16().collect())
+            .collect();
+        Pending::resolved(&paths, crate::remove_empty::identity_at, |path| {
+            fs::canonicalize(path).ok()
+        })
+    }
+
+    /// A file on the list of reboot operations is
+    /// [`NameVerdict::PendingReboot`], whatever its name or its age gives
+    /// (the owner's decision 15, as amended): an old `.tmp`, a name that no
+    /// rule matches, an unsafe name even with the unsafe option. The
+    /// companion of a listed junk file stays a companion, and a describer
+    /// beside one stays; not listed, the same files are judged by their
+    /// names, on every platform.
+    #[test]
+    fn listed_files_are_pending_a_restart() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let folder = dir.path();
+        fs::create_dir(folder.join("d")).expect("create a folder");
+        for name in [
+            "report.tmp",
+            "notes.txt",
+            "report.bak",
+            "a.temp",
+            "._a.temp",
+            "d/.DS_Store",
+            "d/b.temp",
+        ] {
+            fs::write(folder.join(name), b"").expect("create a file");
+        }
+        // Judged long after the files were made, so that the .tmp is old.
+        let later = |options| Judge {
+            now: SystemTime::now() + hours(2_000),
+            ..mac(options)
+        };
+        let plain = later(Options::new());
+        let allowing = later(Options::new().allow_unsafe(true));
+        let none = Pending::none();
+        let judged = |name: &str, judge: Judge, pending: &Pending| {
+            classify_listed(&folder.join(name), judge, pending).expect("a regular file")
+        };
+        // Not listed: the names decide.
+        assert!(judged("report.tmp", plain, &none).is_junk());
+        assert_eq!(judged("notes.txt", plain, &none), NameVerdict::Unlisted);
+        assert!(matches!(
+            judged("report.bak", plain, &none),
+            NameVerdict::Unsafe(_)
+        ));
+        assert!(judged("report.bak", allowing, &none).is_junk());
+        assert!(judged("._a.temp", plain, &none).is_junk());
+        assert!(judged("d/.DS_Store", plain, &none).is_junk());
+        // Listed: pending a restart, whatever the name, the age or the
+        // options give.
+        let listed = listing_of(folder, &["report.tmp", "notes.txt", "report.bak", "a.temp"]);
+        for name in ["report.tmp", "notes.txt", "report.bak", "a.temp"] {
+            for judge in [plain, allowing, elsewhere(Options::new())] {
+                assert_eq!(
+                    judged(name, judge, &listed),
+                    NameVerdict::PendingReboot,
+                    "{name}"
+                );
+            }
+        }
+        // The companion of a listed junk file stays: its file does.
+        assert!(matches!(
+            judged("._a.temp", plain, &listed),
+            NameVerdict::Companion(_)
+        ));
+        // A describer beside a listed junk file stays: it describes it.
+        let beside = listing_of(&folder.join("d"), &["b.temp"]);
+        assert!(matches!(
+            judged("d/.DS_Store", plain, &beside),
+            NameVerdict::Describer(_)
+        ));
+        assert_eq!(
+            judged("d/b.temp", plain, &beside),
+            NameVerdict::PendingReboot
+        );
+        // A folder is not judged by the list: it is no regular file.
+        assert!(matches!(
+            classify_listed(&folder.join("d"), plain, &beside),
+            Err(JetsamError::NotAFile { .. })
+        ));
+    }
+
+    /// The verdict of a listed file is never junk and has no rule, and each
+    /// verdict refuses a removal for its own reason, or does not.
+    #[test]
+    fn verdicts_refuse_removals_for_their_reasons() {
+        assert!(!NameVerdict::PendingReboot.is_junk());
+        assert_eq!(NameVerdict::PendingReboot.rule(), None);
+        assert_eq!(
+            NameVerdict::PendingReboot.refusal(),
+            Some(NonJunkReason::PendingReboot)
+        );
+        assert_eq!(
+            NameVerdict::Unlisted.refusal(),
+            Some(NonJunkReason::Unlisted)
+        );
+        let unsafe_rule = classify_name("Cargo.lock")
+            .rule()
+            .expect("Cargo.lock is unsafe");
+        assert_eq!(
+            NameVerdict::Unsafe(unsafe_rule).refusal(),
+            Some(NonJunkReason::Unsafe(unsafe_rule))
+        );
+        for verdict in [
+            classify_name("a.temp"),
+            classify_name("._a.temp"),
+            classify_bytes(b".DS_Store", Some(Platform::MacOs)),
+        ] {
+            assert!(verdict.rule().is_some());
+            assert_eq!(verdict.refusal(), None, "{verdict:?}");
+        }
     }
 
     /// A file's age is that of its last modification (the owner's decision
@@ -1959,15 +2194,21 @@ mod tests {
             OsString::from("gone"),
             Err(io::Error::from(io::ErrorKind::NotFound)),
         );
-        assert_eq!(collect_listing([Ok(gone)].into_iter()), Some(Vec::new()));
+        assert_eq!(
+            collect_listing([Ok(gone)].into_iter(), |_| false),
+            Some(Vec::new())
+        );
         let unreadable = (
             OsString::from("x"),
             Err(io::Error::from(io::ErrorKind::PermissionDenied)),
         );
-        assert_eq!(collect_listing([Ok(unreadable)].into_iter()), None);
+        assert_eq!(
+            collect_listing([Ok(unreadable)].into_iter(), |_| false),
+            None
+        );
         let failed: io::Result<(OsString, io::Result<fs::Metadata>)> =
             Err(io::Error::from(io::ErrorKind::PermissionDenied));
-        assert_eq!(collect_listing([failed].into_iter()), None);
+        assert_eq!(collect_listing([failed].into_iter(), |_| false), None);
         let metadata = fs::symlink_metadata(".");
         let newest = metadata.as_ref().ok().and_then(age::of_metadata);
         let modified = metadata
@@ -1976,7 +2217,7 @@ mod tests {
             .and_then(|found| found.modified().ok());
         let here = (OsString::from("here"), metadata);
         assert_eq!(
-            collect_listing([Ok(here)].into_iter()),
+            collect_listing([Ok(here)].into_iter(), |_| false),
             Some(vec![Neighbour {
                 name: b"here".to_vec(),
                 kind: FileKind::Directory,
@@ -2035,40 +2276,46 @@ mod tests {
             &junk,
             b"a.temp",
             FileKind::RegularFile,
-            mac(plain)
+            mac(plain),
+            &Pending::none()
         ));
         assert!(!accompanied_disposable(
             &kept,
             b"notes.txt",
             FileKind::RegularFile,
-            mac(plain)
+            mac(plain),
+            &Pending::none()
         ));
         // An overridable file lets its companion go with the option alone.
         assert!(!accompanied_disposable(
             &backup,
             b"notes.bak",
             FileKind::RegularFile,
-            mac(plain)
+            mac(plain),
+            &Pending::none()
         ));
         assert!(accompanied_disposable(
             &backup,
             b"notes.bak",
             FileKind::RegularFile,
-            mac(plain.allow_unsafe(true))
+            mac(plain.allow_unsafe(true)),
+            &Pending::none()
         ));
         let folder = Path::new("d/__pycache__");
         assert!(accompanied_disposable(
             folder,
             b"__pycache__",
             FileKind::Directory,
-            mac(plain)
+            mac(plain),
+            &Pending::none()
         ));
         let photos = Path::new("d/Photos");
         assert!(!accompanied_disposable(
             photos,
             b"Photos",
             FileKind::Directory,
-            mac(plain)
+            mac(plain),
+            &Pending::none()
         ));
         for kind in [
             FileKind::Symlink,
@@ -2080,7 +2327,7 @@ mod tests {
             FileKind::Other,
         ] {
             assert!(
-                !accompanied_disposable(&junk, b"a.temp", kind, mac(plain)),
+                !accompanied_disposable(&junk, b"a.temp", kind, mac(plain), &Pending::none()),
                 "{kind:?}"
             );
         }
@@ -2106,10 +2353,19 @@ mod tests {
         let path = Path::new("d/a.temp");
         let plain = Options::new();
         assert_eq!(
-            classify_stored(path, None, mac(plain), None),
+            classify_stored(path, None, mac(plain), None, &Pending::none()),
             NameVerdict::Unlisted
         );
-        assert!(classify_stored(path, Some(OsStr::new("a.temp")), mac(plain), None).is_junk());
+        assert!(
+            classify_stored(
+                path,
+                Some(OsStr::new("a.temp")),
+                mac(plain),
+                None,
+                &Pending::none()
+            )
+            .is_junk()
+        );
     }
 
     /// A companion whose file is there but cannot be examined is kept.
@@ -2123,6 +2379,7 @@ mod tests {
             Path::new("d/._photo.jpg"),
             rule,
             mac(Options::new()),
+            &Pending::none(),
             |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
         );
         assert_eq!(verdict, NameVerdict::Companion(rule));

@@ -746,6 +746,47 @@ fn modified_and_listed<B: Backend + Copy>(backend: B) {
         );
         assert!(root.join("a.temp").exists());
     }
+    // The list decides before the name does, as in the classification: a
+    // listed file whose name is unsafe, or matches no rule, is refused for
+    // the list, not for its name; not listed, for its name.
+    for (name, unlisted) in [("report.bak", "unsafe"), ("notes.txt", "unlisted")] {
+        let (_guard, root) = tree(&[name]);
+        let alone = walk::run_listed(&backend, &root, judge, false, Pending::none());
+        assert!(
+            matches!(
+                (&alone, unlisted),
+                (
+                    Err(JetsamError::ContainsNonJunk {
+                        reason: NonJunkReason::Unsafe(_),
+                        ..
+                    }),
+                    "unsafe"
+                ) | (
+                    Err(JetsamError::ContainsNonJunk {
+                        reason: NonJunkReason::Unlisted,
+                        ..
+                    }),
+                    "unlisted"
+                )
+            ),
+            "{alone:?}"
+        );
+        let pending = listing(&backend, &root.join(name));
+        for remove in [false, true] {
+            let refused = walk::run_listed(&backend, &root, judge, remove, pending.clone());
+            assert!(
+                matches!(
+                    &refused,
+                    Err(JetsamError::ContainsNonJunk {
+                        reason: NonJunkReason::PendingReboot,
+                        ..
+                    })
+                ),
+                "{name}: {refused:?}"
+            );
+        }
+        assert!(root.join(name).exists());
+    }
 }
 /// The list of reboot operations naming `file` as the system would: on
 /// Windows by its NT path (`\??\` before it), elsewhere (where no system

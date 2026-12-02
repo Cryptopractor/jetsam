@@ -916,7 +916,7 @@ pub fn render_error(error: &JetsamError, grouping: Grouping) -> String {
 ///
 /// As [`classify`](crate::classify).
 pub fn classify(path: &Path, options: &Options) -> crate::Result<NameVerdict> {
-    crate::is_junk::classify_with(path, crate::is_junk::Judge::here(*options))
+    crate::is_junk::classify_here(path, *options)
 }
 
 /// A number of hours in words, in days and hours, each unit with the
@@ -950,6 +950,10 @@ pub fn hours_in_words(hours: u64) -> String {
 /// The explanation is that of the platform the program runs on: off macOS,
 /// a `.DS_Store` or a `._NAME` is junk because only macOS reads it, and the
 /// explanation says so (see [`explain_for`]).
+///
+/// A file in the system's list of files to rename or delete at the next
+/// restart ([`PendingReboot`](NameVerdict::PendingReboot)) has no rule: it
+/// is explained as kept until then, in the words of the removal's reason.
 #[must_use]
 pub fn explain(verdict: NameVerdict) -> String {
     explain_for(verdict, Platform::current())
@@ -977,6 +981,13 @@ pub fn explain_for(verdict: NameVerdict, host: Option<Platform>) -> String {
         };
     let (rule, meaning): (_, String) = match verdict {
         NameVerdict::Unlisted => return "no rule matches this name".to_owned(),
+        // The same words as the removal's reason, which no rule decides.
+        NameVerdict::PendingReboot => {
+            return format!(
+                "kept until the next restart: {}",
+                crate::NonJunkReason::PendingReboot
+            );
+        }
         // A companion read off macOS (decision 14): junk because its file is
         // gone or junk, or because it holds no resource fork with content.
         NameVerdict::Junk(rule)
@@ -1653,6 +1664,11 @@ mod tests {
     #[test]
     fn verdicts_are_explained() {
         assert_eq!(explain(NameVerdict::Unlisted), "no rule matches this name");
+        // A file in the list of reboot operations: no rule, the reason's words.
+        assert_eq!(
+            explain(NameVerdict::PendingReboot),
+            "kept until the next restart: it is named in the system's list of files to rename or delete at the next restart"
+        );
         let junk = explain(classify_name("a.temp"));
         assert!(
             junk.starts_with("extension \"temp\", temp, safe to delete: "),
