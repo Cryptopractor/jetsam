@@ -936,6 +936,16 @@ def clean_root(
     )
 
 
+def with_device(_op: str, _name: str, meta: Meta) -> Meta:
+    """Give every status a device, as the Rust tests' ``on_another_device`` does.
+
+    So that a backend that reports none (the path-based one on Windows) can
+    tell the injected root of the system from the tree's: the machine's own
+    roots are never consulted by these tests.
+    """
+    return meta if meta.device is not None else dataclasses.replace(meta, device=1)
+
+
 def identity_of(backend: Any, root: Path) -> tuple[int | None, int | None]:
     """The identity of the folder ``root``, as ``backend`` sees it, opened."""
     directory = backend.open_dir(str(root))
@@ -956,7 +966,7 @@ def test_roots_of_file_systems_are_cleaned_but_the_systems(backend: Any, tmp_pat
     ``roots``.
     """
     root = tree(tmp_path / "a", ["a.temp", "keep.txt", "sub/", "sub/b.temp"])
-    cleaned = clean_root(backend, root, NOT_THIS_TREE)
+    cleaned = clean_root(Faulty(backend, meta_hook=with_device), root, NOT_THIS_TREE)
     assert files(root, cleaned) == ["a.temp", "sub/b.temp"]
     assert (root / "keep.txt").exists()
     assert (root / "sub").is_dir()
@@ -975,8 +985,9 @@ def test_roots_of_file_systems_are_cleaned_but_the_systems(backend: Any, tmp_pat
     # cleaning, having removed nothing, naming the root.
     root = tree(tmp_path / "c", ["a.temp", "b.temp"])
 
-    def lying(op: str, _name: str, meta: Meta) -> Meta:
-        """Report the root, by its path, as a file."""
+    def lying(op: str, name: str, meta: Meta) -> Meta:
+        """Report the root, by its path, as a file (every status with a device)."""
+        meta = with_device(op, name, meta)
         if op == "stat_path":
             return dataclasses.replace(meta, kind=FileKind.REGULAR_FILE)
         return meta
@@ -1026,7 +1037,7 @@ def test_folders_moved_out_of_roots_are_never_cleaned_again(unpinned: Any, tmp_p
         return None
 
     with pytest.raises(IncompleteCleanError) as failure:
-        clean_root(Faulty(unpinned, relocating), root, NOT_THIS_TREE)
+        clean_root(Faulty(unpinned, relocating, with_device), root, NOT_THIS_TREE)
     assert files(root, failure.value.cleaned) == ["a/x.temp", "b/z.temp"]
     (only,) = failure.value.failures
     assert isinstance(only, JunkCleanerIOError)
@@ -1111,3 +1122,17 @@ def test_companions_that_cannot_be_read_are_kept_and_reported(backend: Any, tmp_
         return None
 
     assert clean(Faulty(backend, vanished), root, host=None) == CleanOutcome()
+
+
+def test_roots_of_the_system_that_cannot_be_examined_have_no_identity(tmp_path: Path) -> None:
+    """A root of the system that the backend cannot examine is kept with an unknown identity.
+
+    On every platform, whatever its roots are (``/``, or the drive of
+    Windows): :func:`_is_system_root` then takes any root on an unknown
+    device for the system's (it fails closed).
+    """
+    del tmp_path
+    unreadable = Faulty(PathBackend(), lambda op, _name: denied() if op == "stat_path" else None)
+    roots = _system_roots(unreadable)
+    assert roots == [_SystemRoot(_root_key(path), None, None) for path in _system_root_paths()]
+    assert roots, "every platform has a root of its system"

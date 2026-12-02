@@ -1781,14 +1781,25 @@ class _Walk(Generic[D]):
         The list of reboot operations of Windows (see
         :mod:`junk_cleaner._pending`): by its identity, or by its final path,
         the path at which its folder lies now, as the system reads it back
-        from the folder's handle, joined with its name (asked only where the
-        list names anything). As the Rust crate's ``held_for_restart``.
+        from the folder's handle, joined with its name, or, by a backend that
+        reads no path back (the path-based one), the canonical path of the
+        path at which the walk found it (asked only where the list names
+        anything); where neither identity nor path can be had, it is taken to
+        be listed, and kept (it fails closed). As the Rust crate's
+        ``held_for_restart``.
         """
 
         def final_path() -> str | None:
-            """The path at which the file lies now, through its folder's handle."""
+            """The path at which the file lies now: through its folder, or made canonical."""
             folder = self.backend.path_of(frame.directory)
-            return None if folder is None else os.path.join(folder, name)
+            if folder is not None:
+                return os.path.join(folder, name)
+            try:
+                return os.path.realpath(
+                    self._shown(os.path.join(frame.relative, name)), strict=True
+                )
+            except (OSError, ValueError):
+                return None
 
         return self.pending.holds((meta.device, meta.inode), final_path)
 

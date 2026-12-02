@@ -3562,10 +3562,14 @@ def test_ages_are_modifications_and_listed_files_stay(backend: Any, tmp_path: Pa
 
 
 def test_listed_files_are_found_by_their_final_paths(backend: Any, tmp_path: Path) -> None:
-    """A file on the list found by its final path, read back from its folder's handle.
+    """A file on the list found by its final path, its identity unknown, on every backend.
 
-    The list's spelling of it, its identity not examined (the examination
-    fails): refused by a removal. As the Rust crate's ``listed_by_path``.
+    The final path read back from its folder's handle, or, by a backend that
+    reads none (the path-based one), made canonical; the list's spelling of
+    it in upper case, its examination failing, and the statuses of the walk
+    giving no identity (as the path-based backend on Windows gives none):
+    refused by a removal all the same. As the Rust crate's
+    ``listed_by_path``.
     """
     root = tree(tmp_path, ["a.temp"])
     directory = backend.open_dir(str(root))
@@ -3574,13 +3578,48 @@ def test_listed_files_are_found_by_their_final_paths(backend: Any, tmp_path: Pat
     finally:
         backend.close(directory)
     if folder is None:
-        return
+        folder = os.path.realpath(root)
     listed = os.path.join(folder, "a.temp").upper()
-    unexamined = Faulty(
-        backend, lambda op, name: denied() if (op, name) == ("stat_path", listed) else None
+
+    def no_identity(_op: str, _name: str, meta: Meta) -> Meta:
+        """A status that gives no identity."""
+        return dataclasses.replace(meta, inode=None)
+
+    blind = Faulty(
+        backend,
+        lambda op, name: denied() if (op, name) == ("stat_path", listed) else None,
+        no_identity,
     )
     with pytest.raises(ContainsNonJunkError) as refused:
-        _run(unexamined, root, False, remove=False, reboot=[listed])
+        _run(blind, root, False, remove=False, reboot=[listed])
+    assert refused.value.reason is NonJunkReason.PENDING_REBOOT
+
+
+def test_files_whose_listing_cannot_be_told_are_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Where neither the identity nor the final path of a file can be had, it is taken to be listed.
+
+    Through the path-based backend, which reads no path back from a folder,
+    its statuses made to give no identity, and the canonical path of the
+    file failing: with a list that names anything, the file is refused as
+    listed (it fails closed), as the Rust crate's ``holds``.
+    """
+    root = tree(tmp_path, ["a.temp"])
+
+    def no_identity(_op: str, _name: str, meta: Meta) -> Meta:
+        """A status that gives no identity."""
+        return dataclasses.replace(meta, inode=None)
+
+    def unresolvable(path: Any, *, strict: bool = False) -> str:
+        """No final path can be had."""
+        del path, strict
+        raise OSError(errno.EIO, "unresolvable")
+
+    blind = Faulty(PathBackend(), meta_hook=no_identity)
+    monkeypatch.setattr(os.path, "realpath", unresolvable)
+    with pytest.raises(ContainsNonJunkError) as refused:
+        _run(blind, root, False, remove=False, reboot=["C:\\elsewhere.tmp"])
     assert refused.value.reason is NonJunkReason.PENDING_REBOOT
 
 

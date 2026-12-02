@@ -1613,8 +1613,8 @@ def test_files_on_the_reboot_list_are_found(
 ) -> None:
     """A file on the list of reboot operations is found by its identity, or by its final path.
 
-    Not where the list is empty, nor where neither matches; a file that
-    cannot be examined is compared by its path alone. The reading of a
+    Not where the list is empty, nor where neither matches; a file whose
+    identity and final path cannot be had is taken to be listed. The reading of a
     companion by path refuses a path without a name, and looks for a bare
     name in the current folder. As the Rust crate's
     ``files_on_the_reboot_list_are_found``.
@@ -1631,9 +1631,10 @@ def test_files_on_the_reboot_list_are_found(
     elsewhere_listed = _pending._Pending.of(["x"], lambda _path: None)
     assert not _remove_empty._held_for_restart(elsewhere_listed, file)
     assert not _remove_empty._held_for_restart(_pending._NO_PENDING, file)
-    # A file that cannot be examined is compared by its path alone.
+    # A file of which neither the identity nor the final path can be had
+    # cannot be told from a listed one: taken to be listed (it fails closed).
     assert _remove_empty._identity_at(tmp_path / "missing") == _pending.UNKNOWN
-    assert not _remove_empty._held_for_restart(by_identity, tmp_path / "missing")
+    assert _remove_empty._held_for_restart(by_identity, tmp_path / "missing")
     # The reading of a companion by path.
     with pytest.raises(OSError):  # noqa: PT011 - no name to read
         _is_junk._read_file(b"/", 0, 4)
@@ -1645,3 +1646,16 @@ def test_files_on_the_reboot_list_are_found(
     (tmp_path / "a.temp").write_bytes(b"")
     assert is_junk_file(tmp_path / "a.temp")
     assert classify(tmp_path / "a.temp").is_junk
+
+
+def test_only_regular_files_are_read_as_companions(tmp_path: Path) -> None:
+    """The one test of every reading of a companion refuses what is no regular file.
+
+    In the words of the Rust crate's, on every platform: a folder's status
+    is refused, a regular file's is not.
+    """
+    with pytest.raises(OSError, match=_is_junk.NOT_REGULAR):
+        _is_junk._regular(os.stat(tmp_path), "folder")
+    file = tmp_path / "f"
+    file.write_bytes(b"")
+    _is_junk._regular(os.stat(file), "f")
