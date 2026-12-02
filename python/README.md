@@ -5,9 +5,10 @@ contain nothing else — without ever deleting anything that is not junk.**
 
 `junk-cleaner` is the Python half of the jetsam project (Python 3.11 or
 later, no dependencies). It shares one canonical, reviewed data source of
-junk extensions, file names, folder names and name patterns with the Rust
-crate `jetsam`, and both pass the same conformance tests, so they give the
-same answers, down to which offending entry a refused removal names first.
+junk extensions, file names, folder names and name patterns for files and
+for folders with the Rust crate `jetsam`, and both pass the same
+conformance tests, so they give the same answers, down to which offending
+entry a refused removal names first.
 
 ## Installation
 
@@ -33,6 +34,7 @@ is_junk_file("~WRD0001.tmp")  # False: a .tmp file can be the only copy of a doc
 classify_name("Cargo.lock").verdict  # Verdict.UNSAFE: listed, but never junk
 classify_name("Cargo.lock").rule.note  # why: Cargo.lock, yarn.lock... are source files
 classify_directory_name("@eaDir").verdict  # Verdict.DESCRIBER: junk once it describes nothing
+classify_directory_name(".trash").rule.key  # ".Trash": an unsafe folder, in any ASCII case
 classify("USB/._holiday.jpg").verdict  # Verdict.COMPANION while holiday.jpg is there
 classify("Photos/.DS_Store").verdict  # Verdict.DESCRIBER while a photo is beside it
 
@@ -51,10 +53,10 @@ else:
 | `is_junk_file(path)` | Is it an existing regular file with a junk name? Any failure answers `False`. |
 | `classify(path)` | The same, with the verdict and the rule, raising for paths that do not exist or are not regular files. |
 | `classify_name(name)`, `is_junk_name(name)` | Decide a file name alone, without touching the file system. |
-| `classify_directory_name(name)` | Decide a folder name alone. |
+| `classify_directory_name(name)` | Decide a folder name alone, exactly as a removal judges every folder. |
 | `remove_empty_dir(path, recursive=False)` | Remove a directory, or a tree, that holds nothing but junk. |
 | `check_removable(path, recursive=False)` | What `remove_empty_dir` would remove; changes nothing at all (it opens, reads and closes). |
-| `extensions()`, `filenames()`, `directories()`, `patterns()`, `find_extension()`, `find_filename()`, `find_directory()` | The rules themselves. |
+| `extensions()`, `filenames()`, `directories()`, `patterns()`, `directory_patterns()`, `find_extension()`, `find_filename()`, `find_directory()` | The rules themselves (`find_directory` is the exact look-up alone). |
 
 ## How a name is decided
 
@@ -71,22 +73,33 @@ else:
   `.DS_Store` of the Finder (comments, for example), the `.AppleDouble`
   folder of Netatalk and the `@eaDir` folder of a Synology NAS. It is junk
   only once nothing it describes is left beside it.
-- A **folder** is compared with the exact folder names: `@eaDir` and
+- A **folder** is compared with the folder names and the folder patterns,
+  by one judgement wherever it is met: as the folder to remove, above it,
+  or inside the tree. An exact folder name decides alone: `@eaDir` and
   `.AppleDouble` are removed whole, whatever they hold, once nothing beside
-  them needs them; `.Trashes`, `.Spotlight-V100`, `.fseventsd` and `.vol`
-  are listed as unsafe and stop any removal that meets them, and a folder
-  inside one of them is never removed.
+  them needs them. Otherwise an unsafe folder name in any ASCII case
+  decides (`.trash` is the unsafe `.Trash`, and of `$Recycle.Bin` and
+  `$RECYCLE.BIN` the first in the data decides for `$recycle.bin`), then
+  an unsafe folder pattern in any ASCII case (`.Trash-*`, the Trash of every
+  user of a Linux desktop on a removable volume). `.Trashes`,
+  `.Spotlight-V100`, `.fseventsd` and `.vol`, among others, are listed as
+  unsafe and stop any removal that meets them under any ASCII spelling of
+  their names, with or without `recursive`, and a folder inside one of them
+  is never removed. Safe folder names match their exact spelling alone,
+  and only the ASCII letters fold.
 - **Forms never cross**: a symbolic link, a pipe or a device is never junk,
   a folder named `.DS_Store` is not the junk file, and a file named `@eaDir`
   is not the junk folder.
 
 The data holds 247 extensions (63 safe), 36 file names (19 safe), 67 folder
-names (20 safe) and 30 patterns (12 safe). A rule is safe only if deleting a
-match can neither destroy data that exists nowhere else nor stop a program
-from working, under **every** common meaning of the name: `Cargo.lock`,
-SQLite `-wal` files, logs, backups, game saves and `.tmp` files (which Word,
-KeePass and others can leave as the only copy of a document) are therefore
-never junk.
+names (20 safe), 30 patterns (12 safe) and 1 folder pattern (folder patterns
+are never safe: removing folders whole by pattern is a separate decision of
+the project owner, and the data is refused if one is). A rule is safe only
+if deleting a match can neither destroy data that exists nowhere else nor
+stop a program from working, under **every** common meaning of the name:
+`Cargo.lock`, SQLite `-wal` files, logs, backups, game saves and `.tmp`
+files (which Word, KeePass and others can leave as the only copy of a
+document) are therefore never junk.
 
 ## What it promises
 
@@ -146,6 +159,13 @@ never junk.
   to be the parent's, never on the path as typed. On Windows the path given
   is read as Win32 reads it, unless it is verbatim (`\\?\`) or in the form
   of the NT namespace (`\??\`).
+- A folder listed as unsafe (a Trash, a recycle bin, a snapshot or version
+  store) is never removed, nor anything inside it: it is refused under any
+  ASCII spelling of its name (`.trashes` for `.Trashes`) wherever the
+  removal meets it, and as the folder to remove also by its identity,
+  which catches spellings that ASCII case cannot (a long s on a volume that
+  folds Unicode case, an 8.3 short name on Windows). Inside a junk folder
+  everything is junk, whatever it is called.
 - Without `recursive`, any ordinary subdirectory, even an empty one, blocks
   the removal; junk folders are removed whole either way.
 - A removal that is interrupted part-way (the tree changed, another

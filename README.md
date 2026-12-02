@@ -200,6 +200,10 @@ $ remove-empty-dir -r Volume
 remove-empty-dir: not removed: found non-junk entry 'Volume/.Trashes': directory name ".Trashes" lists it as os-metadata, but not as safe to delete: Per-volume Trash folder of macOS; it holds files that people have moved to the Trash and may still restore.
 $ remove-empty-dir Volume/.Trashes/501
 remove-empty-dir: not removed: found non-junk entry 'Volume/.Trashes/501': it lies inside a directory listed as not safe to delete (directory name ".Trashes"): Per-volume Trash folder of macOS; it holds files that people have moved to the Trash and may still restore.
+$ remove-empty-dir -r base                        # base/.trash holds a .DS_Store
+remove-empty-dir: not removed: found non-junk entry 'base/.trash': directory name ".Trash" lists it as os-metadata, but not as safe to delete: Trash folder of macOS (~/.Trash) and of Linux desktops at a volume root; it holds trashed files.
+$ remove-empty-dir -r USB                         # the Trash of user 1001 on a stick
+remove-empty-dir: not removed: found non-junk entry 'USB/.Trash-1001': directory pattern ".Trash-*" lists it as os-metadata, but not as safe to delete: Per-user Trash of Linux desktops on a removable or secondary volume, named .Trash-<user number> ($topdir/.Trash-$uid); it holds trashed files that may still be restored.
 ```
 
 | Exit status | `is-junk-file`                                         | `remove-empty-dir`                                                     |
@@ -223,10 +227,10 @@ panic status, 101.
 | `is_junk_file(path) -> bool`                                 | `is_junk_file(path) -> bool`                                | The brief's question; any failure answers `false`. |
 | `classify(path) -> Result<NameVerdict>`                      | `classify(path) -> NameVerdict`                             | The same, telling "not found", "not a regular file" and I/O errors apart, with the deciding rule; companions and describers settled by looking beside them. |
 | `classify_name(name)`, `is_junk_name(name)`                  | `classify_name(name)`, `is_junk_name(name)`                 | Decide a file name alone, without touching the file system. |
-| `classify_directory_name(name)`                              | `classify_directory_name(name)`                             | Decide a folder name alone (junk, describer, unsafe or unlisted). |
+| `classify_directory_name(name)`                              | `classify_directory_name(name)`                             | Decide a folder name alone (junk, describer, unsafe or unlisted), exactly as a removal judges every folder. |
 | `remove_empty_dir(path, recursive) -> Result<RemoveOutcome>` | `remove_empty_dir(path, recursive=False) -> RemoveOutcome`  | Remove a tree of junk. |
 | `check_removable(path, recursive)`                           | `check_removable(path, recursive=False)`                    | What `remove_empty_dir` would remove; changes nothing at all (it opens, reads and closes). |
-| `data::{extensions, filenames, directories, patterns}`, `data::{find_extension, find_filename, find_directory}` | the same functions at the top level | The rules themselves (`Rule`: kind, key, category, safe, companion, describer, note). |
+| `data::{extensions, filenames, directories, patterns, directory_patterns}`, `data::{find_extension, find_filename, find_directory}` | the same functions at the top level | The rules themselves (`Rule`: kind, key, category, safe, companion, describer, note). `find_directory` is the exact look-up alone. |
 
 A verdict is `Junk`, `Unsafe`, `Companion`, `Describer` or `Unlisted` (Rust:
 the `NameVerdict` enum, each with its rule; Python: `NameVerdict.verdict`
@@ -255,15 +259,16 @@ docstrings carry the same, with examples that run as tests.
 
 ## How a name is decided
 
-There are four kinds of rule, and a name is only ever compared with the
+There are five kinds of rule, and a name is only ever compared with the
 rules of its own form:
 
-| Kind        | Matches                                     | Comparison                                   | Examples |
-|-------------|---------------------------------------------|----------------------------------------------|----------|
-| file name   | the whole name of a **regular file**        | exact, case-sensitive                        | `.DS_Store`, `Thumbs.db`, `Desktop.ini` |
-| pattern     | the whole name of a **regular file**        | `*` stands for any run of characters         | `~$*`, `*.!ut`, `._*` (companion) |
-| extension   | the text after the last dot of a **regular file**'s name | case-insensitive, ASCII letters only | `temp`, `crdownload`, `lock` |
-| directory   | the whole name of a **directory**           | exact, case-sensitive                        | `@eaDir`, `__pycache__`, `.Trashes` |
+| Kind              | Matches                                     | Comparison                                   | Examples |
+|-------------------|---------------------------------------------|----------------------------------------------|----------|
+| file name         | the whole name of a **regular file**        | exact, case-sensitive                        | `.DS_Store`, `Thumbs.db`, `Desktop.ini` |
+| pattern           | the whole name of a **regular file**        | `*` stands for any run of characters         | `~$*`, `*.!ut`, `._*` (companion) |
+| extension         | the text after the last dot of a **regular file**'s name | case-insensitive, ASCII letters only | `temp`, `crdownload`, `lock` |
+| directory         | the whole name of a **directory**           | exact, case-sensitive; an unsafe folder name also without regard to ASCII case | `@eaDir`, `__pycache__`, `.Trashes` |
+| directory pattern | the whole name of a **directory**           | `*` stands for any run of characters, without regard to ASCII case; never safe | `.Trash-*` |
 
 **A regular file** is compared as the bytes the operating system stores, so
 names that are not valid UTF-8 are classified too:
@@ -282,7 +287,35 @@ names that are not valid UTF-8 are classified too:
    when it has no dot, when its only dot is its first character
    (`.profile`), or when it ends with a dot.
 
-**A directory** is compared with the exact directory names only.
+**A directory** is compared with the directory names and the directory
+patterns only, and an unsafe folder name also without regard to ASCII case.
+The same judgement serves wherever a folder is judged — the folder a
+removal is asked to remove, every folder above it, every folder met inside
+the tree, and `classify_directory_name`:
+
+1. an exact **directory name** decides alone, safe or not;
+2. otherwise an **unsafe** directory name that equals the folder's name
+   without regard to ASCII case decides: `.trash` is the unsafe `.Trash`,
+   and `.TRASHES` the unsafe `.Trashes`. Of two unsafe names that are equal
+   so, the first in the data decides (`$recycle.bin` is `$Recycle.Bin`,
+   which comes before `$RECYCLE.BIN`);
+3. otherwise the first unsafe **directory pattern** that matches the name
+   without regard to ASCII case decides: `.Trash-1001` and `.trash-1234`
+   match `.Trash-*`, the Trash of every user of a Linux desktop on a
+   removable volume;
+4. otherwise the folder is unlisted.
+
+So when the case of a folder's name leaves any doubt, a removal always
+refuses and never removes: a case-insensitive volume, the default on macOS
+and Windows, opens `.Trashes` when asked for `.trashes`. Safe folder names
+— junk and describer folders — match their exact name alone, so
+`.appledouble` is not the `.AppleDouble` folder and is never removed whole
+as junk; the build refuses data in which a safe folder name equals an unsafe
+one, or is matched by an unsafe directory pattern, without regard to ASCII
+case. Only the ASCII letters `A` to `Z` fold (see
+[Known limitations](#known-limitations)). There is no directory pattern
+that is safe: removing folders whole by the shape of their names is a
+decision the project owner has not taken, and the schema refuses one.
 
 **A companion** is a file whose name is a companion pattern's prefix
 followed by the name of another file: the AppleDouble file `._holiday.jpg`
@@ -327,10 +360,11 @@ their note, so that every refusal can explain itself.
 
 | Rules            | Total | Safe | Not safe |
 |------------------|------:|-----:|---------:|
-| Extensions       | 247   | 63   | 184      |
-| File names       | 36    | 19   | 17       |
-| Directory names  | 67    | 20   | 47       |
-| Patterns         | 30    | 12   | 18       |
+| Extensions         | 247   | 63   | 184      |
+| File names         | 36    | 19   | 17       |
+| Directory names    | 67    | 20   | 47       |
+| Patterns           | 30    | 12   | 18       |
+| Directory patterns | 1     | 0    | 1        |
 
 The safe ones:
 
@@ -376,7 +410,10 @@ their source), `obj` (also 3D models), `meta` (Unity), the Vim swap
 extensions `swo` to `swa` and `kate-swp`, and `icloud` (deleting a
 placeholder deletes the document from iCloud); the folders `.Trashes`,
 `$RECYCLE.BIN`, `.Trash`, `lost+found`, `.DocumentRevisions-V100`,
-`.snapshot`, `Windows.old` and `.ipynb_checkpoints`; and the patterns
+`.snapshot`, `Windows.old` and `.ipynb_checkpoints`, each in any ASCII case
+of its name; the folder pattern `.Trash-*` (the Trash of each user of a
+Linux desktop on a removable volume, beside the exact names `.Trash-0` and
+`.Trash-1000`); and the patterns
 `~$*` and `.~lock.*` (office lock files), `#*#` and `*.*~` (editor
 backups), `.goutputstream-*` (an interrupted save of GLib), `._sync_*.db*`
 (the sync journal of ownCloud and Nextcloud) and `.__afs*`.
@@ -390,13 +427,16 @@ backups), `.goutputstream-*` (an interrupted save of GLib), `._sync_*.db*`
      describe is in the same folder, where it must itself pass the check
      or the whole removal is refused;
    - a junk or describer folder (`@eaDir`, `__pycache__`), which is entered
-     and removed whole, whatever its entries are called, with or without
-     `--recursive`;
+     and removed whole, whatever its entries are called (a folder named like
+     an unsafe one inside `__pycache__` goes with it, by decision of the
+     project owner), with or without `--recursive`;
    - with `--recursive`, any other folder, which is entered and judged entry
      by entry; without it, such a folder is refused.
 
    Anything else is refused: a file that is not junk, a folder listed as
-   unsafe (`.Trashes`), a symbolic link or junction, a special file, a
+   unsafe (`.Trashes`) in any ASCII case of its name (`.trashes`) or
+   matched by a directory pattern (`.Trash-1001`), refused as unsafe with
+   or without `--recursive`, a symbolic link or junction, a special file, a
    mount point (another device, or on Linux another mount of the same
    device, a bind mount), and on Windows a folder that carries named data
    streams (`folder:notes`), which are not entries and may hold data that is
@@ -451,11 +491,19 @@ backups), `.goutputstream-*` (an interrupted save of GLib), `._sync_*.db*`
    is never emptied where it went, and one that leaves its place or is
    replaced stops the removal.
 
-The target itself is refused if it is a folder listed as unsafe in **any
-spelling** — case-insensitive volumes open `.Trashes` for `.trashes`, and
-for `.Trashes` written with a long s; Windows resolves 8.3 short names — by
-comparing its name without regard to case and its identity with the
-directory each unsafe rule names, or if it lies **inside** such a folder. A
+A folder listed as unsafe is refused **wherever it is met** — inside the
+tree, as the target itself, or above the target, which is then refused as
+lying **inside** it — in **any ASCII spelling** of its name, because every
+folder is judged by the one judgement of
+[How a name is decided](#how-a-name-is-decided): case-insensitive volumes
+open `.Trashes` for `.trashes`, so `base/.trash` stops a recursive removal
+of `base` as `.Trash` does, and `base/.Trash-1001` stops it by the pattern
+`.Trash-*`. The target alone is also compared **by its identity** with the
+directory that each unsafe folder name names exactly, which catches what no
+comparison of names can foresee: `.Trashes` written with a long s, which a
+volume that folds Unicode case opens as `.Trashes`, and the 8.3 short names
+of Windows (`TRASHE~1`). A folder met inside a tree, or above the target,
+is judged by its name alone (see [Known limitations](#known-limitations)). A
 junk or describer folder named as the target is judged entry by entry, like
 any other: `.AppleDouble` describes the files beside it, which may still
 exist. Whether the target lies inside an unsafe folder is decided where its
@@ -655,6 +703,15 @@ but two, **by decision of the project owner**:
   (those files are not junk). Adding `__MACOSX` as an unsafe folder rule
   would change this.
 
+The standards also deal with folders named `.trash`, into which whatever
+would be deleted is moved instead, renamed `<name>.<YYYYMMDDTHHMMSS>`, so
+that it may still be restored. Since 0.3.1 jetsam refuses such a folder
+wherever it meets one, as the unsafe `.Trash` in another case, so a
+recursive removal of a project never takes its `.trash` folder with it
+(0.3.0 refused one named as the target, but removed one met inside a tree
+that held nothing but junk). By decision of the project owner it has no
+rule of its own: the refusal quotes the note of `.Trash`.
+
 ## Architecture
 
 ### Repository layout
@@ -722,28 +779,41 @@ The data is validated twice, by two independent implementations of one
 schema, and both must accept it: the Rust build fails on any defect, naming
 the entry, and the Python package refuses to import. The conformance file
 then holds both implementations to the same observable behaviour: 82 file
-names, 14 folder names, 19 files beside their neighbours and 33 whole trees.
+names, 25 folder names, 19 files beside their neighbours and 43 whole trees.
 
 ## The data, and how to contribute to it
 
-The data files use **schema version 3**, which fails closed: every key is
+The data files use **schema version 4**, which fails closed: every key is
 required except `note`, unknown keys are errors, `safe` has no default, and
-an entry marked `safe = false` must say why in its `note`.
+an entry marked `safe = false` must say why in its `note`. Both libraries
+refuse a file of any other version, those of 0.3.0 (version 3) and before
+included, rather than misread it.
 
 - `data/extensions.toml` — `[[entry]]` tables with `ext`, `category`,
   `safe` and `note`;
 - `data/filenames.toml` — exact file names (`[[entry]]`, keyed by `name`)
   and exact folder names (`[[directory]]`, keyed by `name`), each with the
-  required `describer`; and patterns (`[[pattern]]`, keyed by `glob`, with
-  the required `companion`).
+  required `describer`; patterns for file names (`[[pattern]]`, keyed by
+  `glob`, with the required `companion`); and, since version 4, patterns
+  for folder names (`[[directory-pattern]]`, keyed by `glob`, with
+  `category`, `safe` and `note` and no flag), which must be unsafe
+  (`safe = false`, and so with a `note`): a safe one would remove the
+  folders it matches whole, by pattern, which is a separate decision for
+  the project owner, so both libraries refuse it.
 
 Categories are `temp`, `backup`, `cache`, `lock`, `crash`, `os-metadata`,
 `download` and `build-artifact`. Extensions are lower-case ASCII (`a-z`,
-`0-9`, `-`, `_`); patterns use only `*`, need at least two other characters,
-and reserve `?`, `[` and `]`; a companion pattern is a prefix followed by a
-single final `*`. Across the tables, the build refuses a companion or a
-describer that is not safe, and a safe exact file name that an unsafe
-pattern or extension also matches.
+`0-9`, `-`, `_`); patterns of both kinds use only `*`, need at least two
+other characters, and reserve `?`, `[` and `]`; a companion pattern is a
+prefix followed by a single final `*`. An unsafe folder name, and every
+folder pattern, match without regard to ASCII case (see
+[How a name is decided](#how-a-name-is-decided)); of two unsafe folder names
+that differ only in case, the first in the file decides. Across the tables,
+the build refuses a companion or a describer that is not safe; a safe exact
+file name that an unsafe pattern or extension also matches; and a safe
+exact folder name that an unsafe folder name equals, or an unsafe folder
+pattern matches, without regard to ASCII case (it would make junk of one
+spelling of a folder that is unsafe in every other).
 
 To add or change a rule:
 
@@ -755,13 +825,15 @@ To add or change a rule:
    which rebuilds `data/extensions.toml` from the notes and refuses to
    overwrite a change made by hand that the notes do not hold (`--check`
    reports whether the data is exactly what the notes produce). For a file
-   name, folder name or pattern, edit `data/filenames.toml`. Give each entry
+   name, folder name, pattern or folder pattern, edit `data/filenames.toml`.
+   Give each entry
    a one-line note naming the program behind it and, if it is unsafe, the
    reason; add a conformance case if it changes how names are decided.
 3. Run `scripts/sync-data`, which validates the data with the Rust build
    script before copying anything into the Python package, validates it
-   again there, never rewrites `Cargo.lock`, and keeps every copy it
-   replaces in `.trash`.
+   again there, reports how many rules of each kind the package accepts,
+   never rewrites `Cargo.lock`, and keeps every copy it replaces in
+   `.trash`.
 4. Run `make check`.
 
 The research behind the 247 extensions — the meanings found, the evidence
@@ -797,7 +869,7 @@ Python package with its tools: `python3 -m pip install -e 'python[dev]'`.
 |----------------------------|--------------|
 | `make check`               | every gate below, in this order: `toolchain`, `check-data`, `fmt-check`, `lint`, `test`, `coverage`, `doc`, `msrv`, `publish-check`; what a release must pass |
 | `make toolchain`           | fails unless cargo is Rust 1.100 (current stable) or later |
-| `make test`                | both test suites (Rust: 248 tests on macOS; Python: 955 on macOS, 90 more that run only on Windows, 1 only on Linux, and 1 that macOS file systems cannot hold) |
+| `make test`                | both test suites (Rust: 261 tests on macOS, 1 of which runs only there; Python: 1,136 on macOS, 1 of which runs only there, 90 more that run only on Windows, 1 only on Linux, and 1 that macOS file systems cannot hold) |
 | `make coverage`            | coverage of both, each with a floor: Rust fails if any line is run by no test; Python fails below 100% of statements and branches |
 | `make lint`                | Clippy (pedantic, warnings as errors, with and without the `cli` feature), ruff, mypy (strict) |
 | `make fmt` / `fmt-check`   | rustfmt and ruff format |
@@ -893,6 +965,52 @@ another, and each major release on its own — and the pipeline tests each
 one, the minimum supported Rust included.
 
 ## Changes
+
+### 0.3.1 (unreleased)
+
+An unsafe folder in another spelling was removed with its parent. 0.3.0
+refused a folder named as the target if its name was that of an unsafe
+folder rule in any ASCII case (`.trash` for `.Trash`), but compared a
+folder met inside a tree with the rules exactly, so `remove-empty-dir -r
+base`, with `base/.trash` holding only a `.DS_Store`, removed both (status
+0, "removed 2 directories, 1 file"); on a Mac's own volume, which ignores
+case, `base/.trash` is the very folder `base/.Trash`. Nothing that was not
+junk was ever removed, but the protection of unsafe folders themselves
+failed. Decided by the project owner on 2nd December 2026:
+
+- **One judgement of folder names**, in both libraries, wherever a folder
+  is judged: the target, every folder above it, every folder met inside a
+  tree, and `classify_directory_name`. An exact folder rule decides alone;
+  otherwise an unsafe folder name equal to the folder's without regard to
+  ASCII case (the first in the data of two that are equal so:
+  `$recycle.bin` is `$Recycle.Bin`); otherwise an unsafe folder pattern
+  that matches it so; otherwise it is unlisted. So `.trash`, `.TRASHES` and
+  `$recycle.bin` stop a removal wherever they are met, with or without
+  `--recursive`, and `classify_directory_name(".trashes")` answers `Unsafe`
+  with the rule `.Trashes` (0.3.0 answered `Unlisted`). Junk and describer
+  folders still match their exact names alone; the target is still also
+  compared by its identity.
+- **Data schema 4: patterns for folder names**, `[[directory-pattern]]`,
+  of the syntax of the patterns for file names, matched without regard to
+  ASCII case, and never safe: both libraries refuse a safe one (removing
+  folders whole by pattern is a separate decision for the owner). The first
+  is `.Trash-*`, the Trash of every user of a Linux desktop on a removable
+  volume (`.Trash-1001` and `.trash-1234` are refused; the exact rules
+  `.Trash-0` and `.Trash-1000` keep their own notes). The data of schema 3
+  is refused. New API: `RuleKind::DirectoryPattern` (Python
+  `RuleKind.DIRECTORY_PATTERN`; conformance word `directory-pattern`) and
+  `data::directory_patterns()` (Python `directory_patterns()`).
+- **The data is checked across its folder rules**: both libraries refuse
+  a safe folder name that an unsafe folder name equals, or an unsafe folder
+  pattern matches, without regard to ASCII case.
+- **Unchanged, by decision:** a junk or describer folder is still removed
+  whole, whatever its entries are called, unsafe folders inside it
+  included; `.trash` has no rule of its own, and is refused as `.Trash`.
+- `remove-empty-dir --help` says that unsafe folders are refused in any
+  ASCII case; `sync-data` 2.1.0 reports the folder patterns too, each count
+  with the noun it needs; the conformance file (schema 4) gains 11 folder
+  names and 10 trees, and both libraries gain tests of every place where a
+  folder is judged, a Mac's own volume included.
 
 ### 0.3.0 (1st December 2026)
 
@@ -1010,16 +1128,30 @@ at its own acceptance criteria. Each departure, and why:
   (`chattr +i`) is invisible to `stat`, so a removal meeting it stops with
   `Incomplete` rather than being refused up front; so does any other
   refusal that cannot be seen beforehand.
-- **Unicode case folding on Linux.** Whether the target lies inside an
-  unsafe folder is decided on the path read back from the opened parent,
-  whose names are compared with the unsafe ones without regard to ASCII
-  case. On Linux that path keeps the spelling used to open each folder, so
-  on a case-folding file system (ext4 or f2fs with casefolding, or a CIFS
-  mount of a server that folds case) a spelling that folds to an unsafe
-  name only through Unicode (`.Traſh-1000`, with a long s) is not seen as
-  that folder (found plausible by the final review, and not tried, having
-  no such file system at hand). The target itself is compared by identity,
-  and is refused under any spelling.
+- **Only ASCII case is folded.** A folder's name is compared with the
+  unsafe folder names, and with the folder patterns, without regard to
+  ASCII case — the letters `A` to `Z` alone — wherever a folder is judged:
+  the target, every folder above it, and every folder met inside a tree.
+  No other case is folded, and no Unicode normalisation is made. A volume
+  that folds case more widely (APFS and HFS+ on a Mac, NTFS, ext4 or f2fs
+  with casefolding, a CIFS mount of a server that folds case) opens an
+  unsafe folder under spellings that only Unicode folds to its name
+  (`.Traſhes` or `.Traſh-1000`, with a long s), and a folder stored under
+  such a spelling is not seen as unsafe by its name: met inside a tree, it
+  is judged as an ordinary folder (entered and judged entry by entry by a
+  recursive removal, so it still stops at anything in it that is not
+  junk), and above the target it does not make the target lie inside an
+  unsafe folder. On Linux the path read back from the opened parent keeps
+  the spelling used to open each folder, so a folder above the target
+  opened under such a spelling is missed the same way (found plausible by
+  the final review, and not tried, having no such file system at hand).
+  The target itself is also compared by identity with the folder that each
+  unsafe folder name names exactly, and is refused under any spelling; the
+  folders inside a tree are not, as comparing every folder walked with
+  every unsafe name by identity would cost a look-up of each of the 47
+  unsafe names in every folder walked. A folder pattern names no folder,
+  so a folder that only a pattern makes unsafe (`.Trash-1001`) is matched
+  by its name alone, even as the target.
 - **Mount IDs on Linux.** Both libraries read the mount ID of every folder
   (from `statx` on Linux 5.8 and later, and from `/proc/self/fdinfo` where
   `statx` does not give it); where neither is available (a kernel before

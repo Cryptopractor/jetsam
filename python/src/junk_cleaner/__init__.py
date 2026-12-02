@@ -112,7 +112,7 @@ from .exceptions import (
 )
 
 #: The version of the package, the same as the Rust crate's (sync-data checks).
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 #: The public interface; everything else is private and may change.
 #: NotADirectoryError is public too, imported by name; it is not listed here
