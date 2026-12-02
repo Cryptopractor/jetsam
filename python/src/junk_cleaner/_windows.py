@@ -615,12 +615,13 @@ from __future__ import annotations
 
 import _thread
 import errno
+import ntpath
 import queue
 import struct
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Final, Literal, NewType, Protocol, TypeVar
 
@@ -635,6 +636,7 @@ from ._backend import (
     READ_ONLY,
     SHARE_DENIED,
     UNANSWERED,
+    UNREAD,
     WAITED,
     WRITE_PROTECTED,
     BeingDeletedError,
@@ -708,7 +710,7 @@ _FILE_OPEN_REPARSE_POINT: Final = 0x0020_0000
 _LISTED: Final = _FILE_DIRECTORY_FILE | _FILE_SYNCHRONOUS_IO_NONALERT
 #: The options with which a file's content is read: not a directory, with
 #: synchronous I/O.
-_READ: Final = _FILE_NON_DIRECTORY_FILE | _FILE_SYNCHRONOUS_IO_NONALERT
+_READ: Final = _FILE_NON_DIRECTORY_FILE | _FILE_SYNCHRONOUS_IO_NONALERT | _FILE_COMPLETE_IF_OPLOCKED
 #: The options of the check's last open of a file on a classic volume (see
 #: :meth:`WindowsBackend._lingering`): not a directory, never followed, and
 #: completing at once on an oplock.
@@ -787,6 +789,14 @@ _ERROR_INVALID_LEVEL: Final = 124
 _ERROR_FILENAME_EXCED_RANGE: Final = 206
 #: ``ERROR_MORE_DATA``: more streams than the buffer holds.
 _ERROR_MORE_DATA: Final = 234
+#: ``ERROR_OPERATION_ABORTED``: a synchronous call that ``CancelSynchronousIo`` ended
+#: (a reading that waited on another program's opportunistic lock).
+_ERROR_OPERATION_ABORTED: Final = 995
+#: Where Windows keeps its list of operations pending at the next restart: the key
+#: under ``HKEY_LOCAL_MACHINE``, the value, and its type (``REG_MULTI_SZ``).
+_SESSION_MANAGER: Final = r"SYSTEM\CurrentControlSet\Control\Session Manager"
+_PENDING_OPERATIONS: Final = "PendingFileRenameOperations"
+_REG_MULTI_SZ: Final = 7
 
 #: The codes with which a file system says that it does not know an
 #: information class or a flag: the cue to fall back to an older one.
@@ -1062,17 +1072,19 @@ def _deletion_check(failure: _SystemError, name: str) -> OSError | None:
     return RefusalError(number, reason, name)
 
 
-def _retrying(share: int, open_: Callable[[], Handle], pause: Callable[[float], None]) -> Handle:
-    """Open through ``open_``, retrying an open that shares no deletion while the entry is held.
+def _retrying(options: int, open_: Callable[[], Handle], pause: Callable[[float], None]) -> Handle:
+    """Open through ``open_``, retrying an open that completes at once on an oplock while held.
 
-    After a sharing or a lock violation, an open whose ``share`` leaves out
-    deletion (the check's, the deletion's, a folder's pin, the check's last
-    look) is tried again, up to :data:`_HELD_OPEN_RETRIES` more times, each
-    after ``pause`` has waited :data:`_HELD_OPEN_PAUSE` seconds (about 100
-    milliseconds in all); then the refusal stands (the last
-    :class:`_SystemError` is raised). Any other outcome, and every outcome
-    of an open that shares everything, is returned or raised at once. As
-    the Rust crate's ``windows_info::retrying``.
+    After a sharing or a lock violation, an open whose ``options`` carry
+    ``FILE_COMPLETE_IF_OPLOCKED`` (every open that shares no deletion: the
+    check's, the deletion's, a folder's pin, the check's last look; and the
+    reading of a companion's content, which shares everything) is tried
+    again, up to :data:`_HELD_OPEN_RETRIES` more times, each after ``pause``
+    has waited :data:`_HELD_OPEN_PAUSE` seconds (about 100 milliseconds in
+    all); then the refusal stands (the last :class:`_SystemError` is
+    raised). Any other outcome, and every outcome of an open that would wait
+    on an oplock (one for attributes alone, which never does), is returned
+    or raised at once. As the Rust crate's ``windows_info::retrying``.
 
     Why: with ``FILE_COMPLETE_IF_OPLOCKED``, an open that breaks the
     opportunistic lock of a program that holds the entry fails at once with
@@ -1081,7 +1093,7 @@ def _retrying(share: int, open_: Callable[[], Handle], pause: Callable[[float], 
     ``pause`` is the thread's sleep, a parameter so that the tests do not
     sleep.
     """
-    retries = 0 if share & _FILE_SHARE_DELETE else _HELD_OPEN_RETRIES
+    retries = _HELD_OPEN_RETRIES if options & _FILE_COMPLETE_IF_OPLOCKED else 0
     for _attempt in range(retries):
         try:
             return open_()
@@ -1090,6 +1102,53 @@ def _retrying(share: int, open_: Callable[[], Handle], pause: Callable[[float], 
                 raise
         pause(_HELD_OPEN_PAUSE)
     return open_()
+
+
+def _reboot_list(query: Callable[[], tuple[object, int]]) -> list[str] | None:
+    """The strings of ``PendingFileRenameOperations``, from what ``query`` answers.
+
+    ``query`` reads the value (``winreg.QueryValueEx`` of the key
+    :data:`_SESSION_MANAGER`): its data and its type. A key or value that is
+    absent (:class:`FileNotFoundError`) is an empty list; any other failure,
+    or a value that is not a ``REG_MULTI_SZ`` of strings, is a list that
+    cannot be read (None), on which every age of the call is reckoned from
+    the newest of a file's times (the owner's decision 15 of 2nd December
+    2026: it fails closed). As the Rust crate's.
+    """
+    try:
+        data, kind = query()
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
+    if kind != _REG_MULTI_SZ or not isinstance(data, list):
+        return None
+    strings = [value for value in data if isinstance(value, str)]
+    return strings if len(strings) == len(data) else None
+
+
+def _windows_roots(windows_directory: Callable[[], str], environ: Mapping[str, str]) -> list[str]:
+    r"""The roots of the system on Windows, as the system reports them.
+
+    The root of the drive of the folder of Windows (``windows_directory``:
+    ``GetSystemWindowsDirectoryW``, ``C:\Windows`` making ``C:\``), if it
+    can be had, and that of the drive that the variable ``SystemDrive``
+    names, if it is set: never a letter written here. A cleaning refuses
+    them (see :mod:`junk_cleaner._clean_dir`). As the Rust crate's
+    ``system_roots``.
+    """
+    roots: list[str] = []
+    try:
+        folder = windows_directory()
+    except OSError:
+        folder = ""
+    drive = ntpath.splitdrive(folder)[0]
+    if drive:
+        roots.append(drive + "\\")
+    named = environ.get("SystemDrive")
+    if named:
+        roots.append(named + "\\")
+    return roots
 
 
 def _classic(remote: bool, attributes: bytes | None) -> bool:  # noqa: FBT001 - a decision on two facts
@@ -1210,6 +1269,17 @@ def _basic_newest(raw: bytes) -> int | None:
     return _newest([_file_time(created), _file_time(written), _file_time(changed)])
 
 
+def _basic_modified(raw: bytes) -> int | None:
+    """The last write time of a ``FILE_BASIC_INFO``, in nanoseconds since the Unix epoch.
+
+    The time from which a file's age is reckoned (the owner's decision 15 of
+    2nd December 2026); None where the file system keeps none. As the Rust
+    crate's ``windows_info::basic_modified``.
+    """
+    _created, _accessed, written, _changed, _attributes = _BASIC.unpack(raw)
+    return _file_time(written)
+
+
 @dataclass(frozen=True, slots=True)
 class _Examined:
     """What the backend reads of an open object."""
@@ -1224,6 +1294,8 @@ class _Examined:
     """Its file identifier on that volume."""
     newest: int | None = None
     """The newest of its creation, last write and change times (see :func:`_basic_newest`)."""
+    modified: int | None = None
+    """Its last write time (see :func:`_basic_modified`)."""
 
 
 def _entry_meta(examined: _Examined) -> Meta:
@@ -1246,6 +1318,7 @@ def _entry_meta(examined: _Examined) -> Meta:
         immutable=examined.kind in (FileKind.REGULAR_FILE, FileKind.DIRECTORY)
         and bool(examined.attributes & _FILE_ATTRIBUTE_READONLY),
         newest=examined.newest,
+        modified=examined.modified,
     )
 
 
@@ -1269,6 +1342,7 @@ def _directory_meta(examined: _Examined) -> Meta:
         sticky=meta.sticky,
         immutable=False,
         newest=meta.newest,
+        modified=meta.modified,
     )
 
 
@@ -1432,6 +1506,9 @@ class _Native(Protocol):
         whether anything was cancelled is of no consequence, and no failure
         is raised (see :class:`_Waiter`).
         """
+
+    def windows_directory(self) -> str:
+        """``GetSystemWindowsDirectoryW``: the folder of Windows (the system's, not a session's)."""
 
     def close(self, handle: int) -> None:
         """``CloseHandle``."""
@@ -1890,9 +1967,22 @@ class _Waiter:
 #: dispositions of the removals; the check makes no call that could wait.
 _WAITERS: list[_Waiter] = []
 _WAITERS_LOCK: Final = _thread.RLock()
+#: The waiter that makes the readings of a companion's content (see
+#: :meth:`WindowsBackend.read_at`), which may wait on another program's oplock as a
+#: disposition may, and its lock: a waiter of its own, as the Rust crate's ``READER``.
+#: A reading changes nothing, so the check uses it too.
+_READERS: list[_Waiter] = []
+_READERS_LOCK: Final = _thread.RLock()
 
 
-def _with_waiter(call: _Call, limits: _Limits, cancel: Callable[[int], None]) -> bool:
+def _with_waiter(
+    call: _Call,
+    limits: _Limits,
+    cancel: Callable[[int], None],
+    *,
+    waiters: list[_Waiter] = _WAITERS,
+    lock: _Lockable = _WAITERS_LOCK,
+) -> bool:
     """Make ``call`` through the waiter of the process, starting one if there is none.
 
     A waiter with which the walk left a call is never used again (see
@@ -1905,9 +1995,9 @@ def _with_waiter(call: _Call, limits: _Limits, cancel: Callable[[int], None]) ->
 
     def through_the_waiter() -> bool:
         """Make the call through the waiter, retiring it if the call was left."""
-        if not _WAITERS:
-            _WAITERS.append(_Waiter())
-        waiter = _WAITERS[0]
+        if not waiters:
+            waiters.append(_Waiter())
+        waiter = waiters[0]
         call.hand_over = waiter._calls.put
         try:
             return waiter.run(call, limits, cancel)
@@ -1916,9 +2006,9 @@ def _with_waiter(call: _Call, limits: _Limits, cancel: Callable[[int], None]) ->
                 call.left = True
                 waiter.retired = True
             if waiter.retired:
-                _WAITERS.clear()
+                waiters.clear()
 
-    return _holding(_WAITERS_LOCK, through_the_waiter)
+    return _holding(lock, through_the_waiter)
 
 
 # --- The backend ------------------------------------------------------------------
@@ -2016,26 +2106,25 @@ class WindowsBackend:
             return serial, int.from_bytes(file_id, "little")
         return self._index(handle, shown)
 
-    def _size(self, handle: int, shown: str) -> int:
+    def _size_of(self, handle: int) -> int:
         """The size in bytes of the file of ``handle``, as ``GetFileInformationByHandle`` gives it.
 
-        As the Rust standard library's ``metadata().len()`` reads it.
+        As the Rust standard library's ``metadata().len()`` reads it. Raises
+        the system's :class:`_SystemError`: it runs on the readers' thread.
         """
-        try:
-            raw = self._native.query_classic(handle)
-        except _SystemError as failure:
-            raise _os_error(failure, shown) from None
+        raw = self._native.query_classic(handle)
         _attributes, _serial, high, low, _links, _index_high, _index_low = _BY_HANDLE.unpack(raw)
         size: int = (high << 32) | low
         return size
 
-    def _read(self, handle: int, offset: int, length: int, shown: str) -> bytes:
+    def _read_through(self, handle: int, offset: int, length: int) -> bytes:
         """Up to ``length`` bytes of the file of ``handle`` from ``offset``, fewer where it ends.
 
         Each read is repeated until the bytes asked for are read or the file
         ends: a read of nothing, or ``ERROR_HANDLE_EOF``, which a positioned
         read past the end of a file answers (the Rust standard library's
-        ``seek_read`` reads it as the end too).
+        ``seek_read`` reads it as the end too). Raises the system's
+        :class:`_SystemError`: it runs on the readers' thread.
         """
         chunks: list[bytes] = []
         at, wanted = offset, length
@@ -2044,7 +2133,7 @@ class WindowsBackend:
                 chunk = self._native.read(handle, at, wanted)
             except _SystemError as failure:
                 if failure.code != _ERROR_HANDLE_EOF:
-                    raise _os_error(failure, shown) from None
+                    raise
                 chunk = b""
             if not chunk:
                 break
@@ -2073,7 +2162,9 @@ class WindowsBackend:
         kind, attributes = self._kind_of(handle, shown)
         device, inode = self._identity(handle, shown)
         basic = self._query(handle, _FILE_BASIC_INFO, _BASIC.size, shown)
-        return _Examined(kind, attributes, device, inode, _basic_newest(basic))
+        return _Examined(
+            kind, attributes, device, inode, _basic_newest(basic), _basic_modified(basic)
+        )
 
     def _pending(self, handle: int, shown: str) -> bool:
         """Whether the object of ``handle`` is marked for deletion, or has no name left.
@@ -2273,15 +2364,10 @@ class WindowsBackend:
         holds the entry (see :func:`_retrying`). Raises the last
         :class:`_SystemError`, which each caller reads in its own way.
         """
+        opened = options | _FILE_OPEN_REPARSE_POINT | _FILE_COMPLETE_IF_OPLOCKED
         return _retrying(
-            _SHARE_KEEP,
-            lambda: self._native.open_at(
-                directory,
-                name,
-                _DELETE_ACCESS,
-                _SHARE_KEEP,
-                options | _FILE_OPEN_REPARSE_POINT | _FILE_COMPLETE_IF_OPLOCKED,
-            ),
+            opened,
+            lambda: self._native.open_at(directory, name, _DELETE_ACCESS, _SHARE_KEEP, opened),
             self._pause,
         )
 
@@ -2407,11 +2493,10 @@ class WindowsBackend:
             raise ValueError("embedded null character in path")
         os_path = _os_path(path)
         try:
+            pinned = _LISTED | _FILE_COMPLETE_IF_OPLOCKED
             handle = _retrying(
-                _SHARE_KEEP,
-                lambda: self._native.open_path(
-                    os_path, _DIRECTORY_ACCESS, _SHARE_KEEP, _LISTED | _FILE_COMPLETE_IF_OPLOCKED
-                ),
+                pinned,
+                lambda: self._native.open_path(os_path, _DIRECTORY_ACCESS, _SHARE_KEEP, pinned),
                 self._pause,
             )
         except _SystemError as failure:
@@ -2444,14 +2529,11 @@ class WindowsBackend:
         """
         checked = _single_name(name)
         try:
+            pinned = _LISTED | _FILE_OPEN_REPARSE_POINT | _FILE_COMPLETE_IF_OPLOCKED
             handle = _retrying(
-                _SHARE_KEEP,
+                pinned,
                 lambda: self._native.open_at(
-                    directory,
-                    checked,
-                    _DIRECTORY_ACCESS,
-                    _SHARE_KEEP,
-                    _LISTED | _FILE_OPEN_REPARSE_POINT | _FILE_COMPLETE_IF_OPLOCKED,
+                    directory, checked, _DIRECTORY_ACCESS, _SHARE_KEEP, pinned
                 ),
                 self._pause,
             )
@@ -2484,21 +2566,89 @@ class WindowsBackend:
         Opened relative to the folder's handle, never following a reparse
         point, a plain file alone, synchronous, sharing everything; on a
         remote volume it must be the object the listing gave for the name.
-        The identity and the times come from the same handle, and the size
-        from ``GetFileInformationByHandle``, as the Rust crate's ``read_at``
-        reads them.
+        An open for the data can break another program's opportunistic lock,
+        so it completes at once on one, and is tried again briefly while
+        that program holds the file (see :func:`_retrying`); the reading
+        itself, the size from ``GetFileInformationByHandle`` and the bytes,
+        is made on the readers' waiter, and cancelled within the limits of a
+        deletion (the owner's decision of 1st December 2026): a reading
+        cancelled so is refused as :data:`~junk_cleaner._backend.WAITED`, and
+        one that its cancellation does not end as
+        :data:`~junk_cleaner._backend.UNREAD`; the file is then kept. The
+        identity and the times come from the same handle, as the Rust
+        crate's ``read_at`` reads them.
         """
-        handle = self._open(directory, _single_name(name), _READING_ACCESS, _SHARE_ALL, _READ, name)
+        checked = _single_name(name)
+        opened = _READ | _FILE_OPEN_REPARSE_POINT
         try:
+            handle = _retrying(
+                opened,
+                lambda: self._native.open_at(
+                    directory, checked, _READING_ACCESS, _SHARE_ALL, opened
+                ),
+                self._pause,
+            )
+        except _SystemError as failure:
+            raise _os_error(failure, name) from None
+        # Held from the next instruction on: the holder is built inside the
+        # block, since an interrupt may arrive as its construction begins.
+        held: _Held | None = None
+        try:
+            held = _Held(handle, self._native.close)
             self._verify_listed(directory, name, handle)
             examined = self._examine(handle, name)
             if examined.kind is not FileKind.REGULAR_FILE:
                 raise _not_plain(FileKind.REGULAR_FILE, examined.kind, name)
-            size = self._size(handle, name)
-            data = self._read(handle, offset, length, name)
+            data, size = self._read_bounded(held, offset, length, name, remote=directory.remote)
         finally:
-            self._native.close(handle)
+            # As for a deletion (see _delete): closed here unless a reading
+            # under way through it was left to the readers' thread, which
+            # closes it once that reading is over.
+            if (
+                held is None
+                or held.call is None
+                or held.call.hand_over is None
+                or (held.call.over and not held.call.left)
+            ):
+                self._native.close(handle)
+            else:
+                held.call.hand_over(held)
         return Excerpt(data, size, examined.device, examined.inode, examined.newest)
+
+    def _read_bounded(
+        self, held: _Held, offset: int, length: int, shown: str, *, remote: bool
+    ) -> tuple[bytes, int]:
+        """The size of the file of ``held``, and up to ``length`` bytes of it from ``offset``.
+
+        Read on the readers' waiter (see :meth:`read_at`), within the limits
+        of the volume (``remote`` or not).
+        """
+        native = self._native
+        read: list[tuple[bytes, int]] = []
+
+        def call() -> _SystemError | None:
+            """The reading itself, its failure returned rather than raised."""
+            try:
+                size = self._size_of(held.handle)
+                data = self._read_through(held.handle, offset, length)
+            except _SystemError as failure:
+                return failure
+            read.append((data, size))
+            return None
+
+        made = _Call(call, held)
+        held.call = made
+        limits = self._remote_limits if remote else self._limits
+        if not _with_waiter(made, limits, native.cancel, waiters=_READERS, lock=_READERS_LOCK):
+            raise RefusalError(errno.ETIMEDOUT, UNREAD, shown)
+        if made.raised is not None:
+            raise made.raised
+        failure = made.answer
+        if failure is not None:
+            if failure.code == _ERROR_OPERATION_ABORTED or failure.status == _STATUS_CANCELLED:
+                raise RefusalError(errno.EBUSY, WAITED, shown)
+            raise _os_error(failure, shown)
+        return read[0]
 
     def stat_dir(self, directory: _Directory) -> Meta:
         """Read the metadata of an open directory: the very one its handle holds."""
@@ -2705,7 +2855,7 @@ class WindowsBackend:
         """
         try:
             handle = _retrying(
-                _SHARE_NONE,
+                _PROBED,
                 lambda: self._native.open_at(
                     directory,
                     name,
@@ -3076,6 +3226,36 @@ if sys.platform == "win32":  # pragma: windows only
             finally:
                 if opened.value:
                     self._close_handle(opened.value)
+
+        def windows_directory(self) -> str:
+            """``GetSystemWindowsDirectoryW``: the folder of Windows, the system's own."""
+            function = _windows_directory_function()
+            size = 512
+            while True:
+                buffer = ctypes.create_unicode_buffer(size)
+                length = int(function(buffer, size))
+                if length == 0:
+                    raise self._last_failure()
+                if length < size:
+                    return ctypes.wstring_at(ctypes.addressof(buffer), length)
+                # Too small: the length returned is the size needed, with the NUL.
+                size = length
+
+    @functools.cache
+    def _windows_directory_function() -> Callable[..., int]:
+        """``GetSystemWindowsDirectoryW`` of a private instance of kernel32, bound once."""
+        function = ctypes.WinDLL("kernel32", use_last_error=True).GetSystemWindowsDirectoryW
+        function.argtypes = (ctypes.c_wchar_p, ctypes.c_uint32)
+        function.restype = ctypes.c_uint32
+        return function
+
+    def _query_pending() -> tuple[object, int]:
+        """``winreg.QueryValueEx`` of ``PendingFileRenameOperations``: its data and its type."""
+        import winreg  # noqa: PLC0415 - a module of Windows alone
+
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _SESSION_MANAGER) as key:
+            data, kind = winreg.QueryValueEx(key, _PENDING_OPERATIONS)
+        return data, kind
 
     @functools.cache
     def native() -> _Native:

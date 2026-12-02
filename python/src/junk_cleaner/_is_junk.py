@@ -97,14 +97,21 @@ the age after which a file it matches is junk
 is junk with the unsafe option
 (:attr:`~junk_cleaner.Rule.overridable_after_hours`): the extension ``tmp``
 alone, 720 hours (30 days) and 48 (2 days), by the owner's decision 9 of
-2nd December 2026. A file's age is the time since the **newest** of its
-modification time, its status-change time (POSIX ``ctime``; on Windows,
-where ``os.stat`` gives no change time, the creation time that
-``st_ctime`` holds up to Python 3.14) and its creation (birth) time where
-the system records it; never its access time, which reading a file (a
-backup, an indexer, a virus scanner) changes. A time in the future makes a
-file young, and so does a file of which no time is known: the judgement
-fails closed. A name that several unsafe rules match is junk only if every
+2nd December 2026. A file's age is the time since its **last
+modification** (the owner's decision 15 of 2nd December 2026): copying
+tools keep the modification time, so a copied old ``.tmp`` is old, and a
+file still being written is young, however long ago it was created. Its
+creation and change times are not used, nor its access time, which reading
+a file (a backup, an indexer, a virus scanner) changes. A time in the future
+makes a file young, and so does a file of which no time is known: the
+judgement fails closed. On Windows a file on the system's list of
+operations pending at the next restart (``PendingFileRenameOperations``,
+see :mod:`junk_cleaner._pending`) is never junk, whatever its name or age; where that
+list cannot be read, every age of that call is reckoned from the **newest**
+of the modification time, the status-change time (POSIX ``ctime``; on
+Windows the creation time that ``st_ctime`` holds up to Python 3.14) and
+the creation (birth) time where the system records it, as before decision
+15 (it fails closed). A name that several unsafe rules match is junk only if every
 one of them lets it go, each by its own condition (overridable with the
 option, or old enough). Only the functions that look at a file on disk know
 an age; to the judgement of a name alone such a file is unsafe. The current
@@ -151,7 +158,7 @@ import stat
 import sys
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import AnyStr, Final, TypeAlias
 
 from ._appledouble import BLANK_FORK, HEAD_LIMIT, ForkKind, examine, is_blank
@@ -166,6 +173,7 @@ from ._data import (
     patterns,
 )
 from ._matching import extension, glob_matches, glob_matches_ignoring_ascii_case
+from ._pending import AgeBy
 from .exceptions import JunkCleanerIOError, NotAFileError, PathNotFoundError
 
 #: A path as the os module accepts it.
@@ -428,6 +436,15 @@ def _newest_of_status(status: os.stat_result) -> int | None:
     return _newest([status.st_mtime_ns, status.st_ctime_ns, _birth_ns(status)])
 
 
+def _modified_of_status(status: os.stat_result) -> int:
+    """The time from which the age of the object of ``status`` is reckoned: its modification time.
+
+    In nanoseconds since the Unix epoch (the owner's decision 15 of 2nd
+    December 2026; see the module docs). As the Rust crate's.
+    """
+    return status.st_mtime_ns
+
+
 def _age(newest: int | None, now: int) -> int | None:
     """The age, in nanoseconds, at ``now`` of a file whose newest time is ``newest``.
 
@@ -513,28 +530,13 @@ def _fork_is_empty(read: Callable[[int, int], tuple[bytes, int]]) -> bool:
 #: The refusal of an object read as a companion that is not a regular file (the
 #: same words as the Rust crate's).
 NOT_REGULAR: Final = "it is not a regular file"
-#: The refusal of a path whose file, once opened, is not the object the path
-#: names: a link, followed where the system cannot be told not to (Windows),
-#: or another file put in its place.
-_NOT_NAMED: Final = "it is not the file that its path names"
-
-#: How a companion is opened to be read by path: never following a link where
-#: the system can be told so (``O_NOFOLLOW``, POSIX), never waiting on a pipe
-#: put in its place (``O_NONBLOCK``, POSIX), and in binary mode (``O_BINARY``,
-#: Windows); Python opens every descriptor non-inheritable (PEP 446).
-_READ_FLAGS: Final[int] = (
-    os.O_RDONLY
-    | getattr(os, "O_NOFOLLOW", 0)
-    | getattr(os, "O_NONBLOCK", 0)
-    | getattr(os, "O_BINARY", 0)
-)
 
 
 def _regular(status: os.stat_result, name: str | bytes) -> None:
     """Refuse an open object whose status ``status`` is not that of a regular file.
 
-    The one test of every reading of a companion (by path, and through each
-    backend), in the words of the Rust crate's.
+    The one test of every reading of a companion through a descriptor, in
+    the words of the Rust crate's.
     """
     if not stat.S_ISREG(status.st_mode):
         raise OSError(None, NOT_REGULAR, os.fsdecode(name))
@@ -559,31 +561,22 @@ def _read_span(descriptor: int, offset: int, length: int) -> bytes:
     return b"".join(chunks)
 
 
-def _read_file(
-    path: bytes, offset: int, length: int, flags: int = _READ_FLAGS
-) -> tuple[bytes, int]:
+def _read_file(path: bytes, offset: int, length: int) -> tuple[bytes, int]:
     """Read up to ``length`` bytes of the regular file at ``path`` from ``offset``, and its size.
 
     The reading of a companion by :func:`classify`, which works through
-    paths, as the Rust crate's ``read_file``: never following a link (and on
-    POSIX never waiting on a pipe put in its place). What opens must be a
-    regular file, and the very object that ``path`` names, read again
-    without following it once the file is open: where the system follows a
-    link that it cannot be told not to follow (Windows, where ``os.open``
-    takes no ``FILE_FLAG_OPEN_REPARSE_POINT``), the link and the file it
-    leads to differ, and the reading is refused. ``flags`` are the tests'
-    to change. Raises :class:`OSError` on any failure.
+    paths: through the backend of the platform, its folder opened by path
+    and the file read relative to it, never following a link (on POSIX
+    never waiting on a pipe put in its place; on Windows through the engine,
+    whose reading another program's opportunistic lock holds only within
+    the limits of a deletion's wait). As the Rust crate's ``read_file``,
+    which reads through ``remove_empty::read_beside``. Raises
+    :class:`OSError` on any failure.
     """
-    descriptor = os.open(_os_path(path), flags)
-    try:
-        status = os.fstat(descriptor)
-        _regular(status, path)
-        named = os.lstat(_os_path(path))
-        if (named.st_dev, named.st_ino) != (status.st_dev, status.st_ino):
-            raise OSError(None, _NOT_NAMED, os.fsdecode(path))
-        return _read_span(descriptor, offset, length), status.st_size
-    finally:
-        os.close(descriptor)
+    # Imported here: the removal imports this module.
+    from ._remove_empty import _read_beside  # noqa: PLC0415
+
+    return _read_beside(path, offset, length)
 
 
 def _fork_read_is_empty(path: bytes) -> bool:
@@ -619,6 +612,10 @@ class _Judge:
     """
     now: int
     """The current time, in nanoseconds since the Unix epoch, from which ages are reckoned."""
+    age_by: AgeBy = "modified"
+    """Which time a file's age is reckoned from: its modification time, or, where
+    Windows' list of pending reboot operations cannot be read, the newest of its times
+    (see :mod:`junk_cleaner._pending`)."""
 
     @classmethod
     def here(cls, *, unsafe: bool = False) -> _Judge:
@@ -630,9 +627,27 @@ class _Judge:
         """
         return cls(unsafe=unsafe, host=_host(), now=time.time_ns())
 
-    def age_of(self, newest: int | None) -> int | None:
-        """The age, now, of a file whose newest time is ``newest`` (see :func:`_age`)."""
-        return _age(newest, self.now)
+    def reckoning(self, age_by: AgeBy) -> _Judge:
+        """The same judgement, its ages reckoned by ``age_by`` where that is the newest time.
+
+        An unreadable list of reboot operations makes ages fall back to the
+        newest of a file's times; the fallback only ever makes files
+        younger, so a judge is never moved back. As the Rust crate's
+        ``Judge::reckoning``.
+        """
+        return replace(self, age_by="newest") if age_by == "newest" else self
+
+    def age_of(self, time: int | None) -> int | None:
+        """The age, now, of a file whose age is reckoned from ``time`` (see :func:`_age`)."""
+        return _age(time, self.now)
+
+    def age_from(self, modified: int | None, newest: int | None) -> int | None:
+        """The age, now, of a file of the modification time ``modified`` and newest time ``newest``.
+
+        Reckoned from ``modified``, or from ``newest`` where the judge says
+        so (see :attr:`age_by`).
+        """
+        return _age(newest if self.age_by == "newest" else modified, self.now)
 
 
 def _of_rule(rule: Rule, host: Platform | None) -> NameVerdict:
@@ -977,6 +992,14 @@ class _Neighbour:
     """Its kind, read without following links."""
     newest: int | None
     """The newest of its modification, change and creation times (nanoseconds), where known."""
+    modified: int | None = None
+    """Its modification time (nanoseconds), where known: what its age is reckoned from."""
+    kept: bool = False
+    """Whether it stays whatever its name: a file on the list of reboot operations of Windows.
+
+    The cleaning looks for it (see :mod:`junk_cleaner._pending`); a
+    describer is then kept beside it, as the Rust crate's ``Neighbour``.
+    """
 
 
 def _listing(folder: bytes) -> list[_Neighbour] | None:
@@ -998,7 +1021,9 @@ def _listing(folder: bytes) -> list[_Neighbour] | None:
             continue  # Gone since the folder was read: it no longer counts.
         except OSError:
             return None
-        entries.append(_Neighbour(name, _kind_of(status), _newest_of_status(status)))
+        entries.append(
+            _Neighbour(name, _kind_of(status), _newest_of_status(status), status.st_mtime_ns)
+        )
     return entries
 
 
@@ -1034,9 +1059,10 @@ def _describer_released(
 
     def disposable(entry: _Neighbour) -> bool:
         """Whether one neighbour may go, as far as the describer is concerned."""
-        if folders_stay and entry.kind is FileKind.DIRECTORY:
+        if entry.kept or (folders_stay and entry.kind is FileKind.DIRECTORY):
             return False
-        return _disposable_by_name(entry.name, entry.kind, judge.age_of(entry.newest), judge)
+        age = judge.age_from(entry.modified, entry.newest)
+        return _disposable_by_name(entry.name, entry.kind, age, judge)
 
     for entry in entries:
         if entry.name == own:
@@ -1165,7 +1191,13 @@ def classify(path: PathArg) -> NameVerdict:
         JunkCleanerIOError: The file system cannot be asked, for example for
             lack of permission.
     """
-    return _classify(path, _Judge.here())
+    # Imported here: the removal imports this module. The list of reboot
+    # operations decides how ages are reckoned; whether the file is on it,
+    # is_junk_file asks.
+    from ._remove_empty import _pending_here  # noqa: PLC0415
+
+    _pending, age_by = _pending_here()
+    return _classify(path, _Judge.here().reckoning(age_by))
 
 
 def _classify(path: PathArg, judge: _Judge) -> NameVerdict:
@@ -1200,7 +1232,8 @@ def _classify(path: PathArg, judge: _Judge) -> NameVerdict:
     # Settling looks beside the file under the name it is judged by; the
     # file itself is judged with its age, from the status just read.
     judged = os.path.join(os.path.dirname(raw), name)
-    verdict = _classify_aged(name, judge, judge.age_of(_newest_of_status(status)))
+    age = judge.age_from(status.st_mtime_ns, _newest_of_status(status))
+    verdict = _classify_aged(name, judge, age)
     if verdict.verdict is Verdict.COMPANION and verdict.rule is not None:
         return _resolve_companion(judged, verdict.rule, judge)
     if verdict.verdict is Verdict.DESCRIBER and verdict.rule is not None:
@@ -1236,7 +1269,20 @@ def is_junk_file(path: PathArg, *, unsafe: bool = False) -> bool:
     owner's decision 14 of 2nd December 2026: Samba keeps the resource forks
     of a Linux server's files in such files).
 
+    The file's age is the time since its last modification. On Windows a
+    file that the system's list of operations pending at the next restart
+    names (``PendingFileRenameOperations``) is never junk, whatever its name
+    or age; where that list cannot be read, ages are reckoned from the
+    newest of the modification, change and creation times (the owner's
+    decision 15 of 2nd December 2026). :func:`classify` reports the verdict
+    of the rules, without that list.
+
     The name is judged as given; on a case-insensitive volume, give it as
     the volume stores it (from a directory listing, for example).
     """
-    return _is_junk(path, _Judge.here(unsafe=unsafe))
+    # Imported here: the removal imports this module.
+    from ._remove_empty import _held_for_restart, _pending_here  # noqa: PLC0415
+
+    pending, age_by = _pending_here()
+    judge = _Judge.here(unsafe=unsafe).reckoning(age_by)
+    return _is_junk(path, judge) and not _held_for_restart(pending, path)

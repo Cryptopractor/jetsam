@@ -1325,16 +1325,12 @@ def test_companions_are_read_by_path_as_regular_files(
     assert _is_junk._read_file(raw, 0, 0) == (b"", 10)
     with pytest.raises(OSError):  # noqa: PT011 - a folder: not opened, or no regular file
         _is_junk._read_file(os.fsencode(tmp_path), 0, 4)
-    device = os.fsencode("\\\\.\\NUL" if sys.platform == "win32" else os.devnull)
-    with pytest.raises(OSError, match=_is_junk.NOT_REGULAR):
-        _is_junk._read_file(device, 0, 4)
-    other = tmp_path / "other"
-    other.write_bytes(b"")
-    elsewhere_status = os.lstat(other)
-    monkeypatch.setattr(os, "lstat", lambda _path: elsewhere_status)
-    with pytest.raises(OSError, match="not the file that its path names"):
-        _is_junk._read_file(raw, 0, 4)
-    monkeypatch.undo()
+    if POSIX:
+        with pytest.raises(OSError, match=_is_junk.NOT_REGULAR):
+            _is_junk._read_file(os.fsencode(os.devnull), 0, 4)
+    # A bare name lies in the current directory.
+    monkeypatch.chdir(tmp_path)
+    assert _is_junk._read_file(b"f", 0, 3) == (b"012", 10)
     assert not _is_junk._fork_read_is_empty(os.fsencode(tmp_path / "missing"))
 
 
@@ -1346,8 +1342,6 @@ def test_links_and_pipes_are_never_read_as_companions(tmp_path: Path) -> None:
     link.symlink_to(tmp_path / "f")
     with pytest.raises(OSError):  # noqa: PT011 - ELOOP, or the like, by platform
         _is_junk._read_file(os.fsencode(link), 0, 4)
-    with pytest.raises(OSError, match="not the file that its path names"):
-        _is_junk._read_file(os.fsencode(link), 0, 4, flags=os.O_RDONLY)
     pipe = tmp_path / "pipe"
     make_fifo(pipe)
     with pytest.raises(OSError, match=_is_junk.NOT_REGULAR):
@@ -1552,8 +1546,8 @@ def test_describers_are_released_by_their_whole_folder() -> None:
     companion = neighbour(b"._notes.txt", FileKind.REGULAR_FILE, None)
     junk_folder = neighbour(b"__pycache__", FileKind.DIRECTORY, None)
     folder = neighbour(b"Photos", FileKind.DIRECTORY, None)
-    old_tmp = neighbour(b"x.tmp", FileKind.REGULAR_FILE, judge.now - hours(721))
-    young_tmp = neighbour(b"y.tmp", FileKind.REGULAR_FILE, judge.now)
+    old_tmp = neighbour(b"x.tmp", FileKind.REGULAR_FILE, judge.now, judge.now - hours(721))
+    young_tmp = neighbour(b"y.tmp", FileKind.REGULAR_FILE, judge.now, judge.now)
     assert released([store])
     assert released([store, junk, orphan, own, junk_folder, old_tmp])
     assert not released([store, kept])
@@ -1566,3 +1560,88 @@ def test_describers_are_released_by_their_whole_folder() -> None:
     # A companion whose name names no file (the bare prefix) keeps it.
     bare = neighbour(b"._", FileKind.REGULAR_FILE, None)
     assert not released([store, bare])
+    # Old by its modification time, new by its change time: old (decision
+    # 15), unless the reboot list cannot be read, when the newest time
+    # decides, and it is young.
+    judge = dataclasses.replace(mac(), age_by="newest")
+    assert not released([store, old_tmp])
+
+
+# --- Decision 15: the age by the modification time, and Windows' reboot list -------------
+
+
+def test_ages_are_reckoned_from_the_last_modification() -> None:
+    """A file's age is that of its last modification; the newest of its times where the list fails.
+
+    Where the list of reboot operations of Windows cannot be read, the
+    newest of the times decides (it fails closed), and a judge is never
+    moved back; a modification in the future is young, and none known
+    too. As the Rust crate's ``ages_are_reckoned_from_the_last_modification``.
+    """
+    judge = mac()
+    old = judge.now - hours(1_000)
+    assert judge.age_from(old, judge.now) == hours(1_000)
+    fallen_back = judge.reckoning("newest")
+    assert fallen_back.age_from(old, judge.now) == 0
+    assert fallen_back.reckoning("modified").age_by == "newest"
+    assert judge.reckoning("modified") is judge
+    assert judge.age_from(judge.now + hours(1), None) is None
+    assert judge.age_from(None, old) is None
+    assert judge.age_of(None) is None
+
+
+def test_copies_keep_their_age(tmp_path: Path) -> None:
+    """A file last modified long ago is old, though it was created and changed just now.
+
+    A copy keeps its modification time: judged on disk, its age is that of
+    its modification alone, unless the list of reboot operations cannot be
+    read. As the Rust crate's ``copies_keep_their_age``.
+    """
+    copy = tmp_path / "report.tmp"
+    copy.write_bytes(b"")
+    long_ago = time.time() - 721 * 3_600
+    os.utime(copy, (long_ago, long_ago))
+    status = os.lstat(copy)
+    assert _is_junk._modified_of_status(status) == status.st_mtime_ns
+    judge = _is_junk._Judge.here()
+    assert _is_junk._classify(copy, judge).is_junk
+    assert not _is_junk._classify(copy, judge.reckoning("newest")).is_junk
+
+
+def test_files_on_the_reboot_list_are_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file on the list of reboot operations is found by its identity, or by its final path.
+
+    Not where the list is empty, nor where neither matches; a file that
+    cannot be examined is compared by its path alone. The reading of a
+    companion by path refuses a path without a name, and looks for a bare
+    name in the current folder. As the Rust crate's
+    ``files_on_the_reboot_list_are_found``.
+    """
+    from junk_cleaner import _pending, _remove_empty  # noqa: PLC0415
+
+    file = tmp_path / "nsa1.tmp"
+    file.write_bytes(b"")
+    identity = _remove_empty._identity_at(file)
+    by_identity = _pending._Pending.of(["x"], lambda _path: identity)
+    assert _remove_empty._held_for_restart(by_identity, file)
+    by_path = _pending._Pending.of([os.path.realpath(file)], lambda _path: None)
+    assert _remove_empty._held_for_restart(by_path, file)
+    elsewhere_listed = _pending._Pending.of(["x"], lambda _path: None)
+    assert not _remove_empty._held_for_restart(elsewhere_listed, file)
+    assert not _remove_empty._held_for_restart(_pending._NO_PENDING, file)
+    # A file that cannot be examined is compared by its path alone.
+    assert _remove_empty._identity_at(tmp_path / "missing") == _pending.UNKNOWN
+    assert not _remove_empty._held_for_restart(by_identity, tmp_path / "missing")
+    # The reading of a companion by path.
+    with pytest.raises(OSError):  # noqa: PT011 - no name to read
+        _is_junk._read_file(b"/", 0, 4)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(OSError):  # noqa: PT011 - not there
+        _is_junk._read_file(b"no-such-file.jetsam", 0, 4)
+    # The public functions: no list off Windows, so a junk file is junk.
+    assert is_junk_file(file.with_name("a.temp")) is False
+    (tmp_path / "a.temp").write_bytes(b"")
+    assert is_junk_file(tmp_path / "a.temp")
+    assert classify(tmp_path / "a.temp").is_junk

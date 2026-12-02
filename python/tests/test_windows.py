@@ -96,6 +96,7 @@ from junk_cleaner._backend import (
     READ_ONLY,
     SHARE_DENIED,
     UNANSWERED,
+    UNREAD,
     WAITED,
     WRITE_PROTECTED,
     BeingDeletedError,
@@ -632,6 +633,8 @@ class Model:
         self.hook: Hook = lambda _method, _arguments: None
         self.inert = False
         """Whether dispositions are accepted and then not carried out."""
+        self.windows_folder = "C:\\Windows"
+        """What GetSystemWindowsDirectoryW answers."""
         self.known("/model", self.root)
 
     # --- Building the model --------------------------------------------------
@@ -900,6 +903,9 @@ class Model:
         self.hook("read", (handle, offset, size))
         node = self._node(handle)
         assert self.modes[handle][0] & _windows._FILE_READ_DATA, "read through a handle that may"
+        if node.oplock is not None:
+            # A reading breaks a write-caching oplock, and waits for it.
+            self._wait(node)
         if offset >= len(node.content):
             raise _SystemError(ERROR_HANDLE_EOF, "Reached the end of the file.", 0xC000_0011)
         return node.content[offset : offset + size]
@@ -1004,6 +1010,11 @@ class Model:
         if node.oplock == "late":
             node.pending = True
         raise _SystemError(995, "The I/O operation has been aborted.", _windows._STATUS_CANCELLED)
+
+    def windows_directory(self) -> str:
+        """GetSystemWindowsDirectoryW."""
+        self.hook("windows_directory", ())
+        return self.windows_folder
 
     def cancel(self, thread: int) -> None:
         """CancelSynchronousIo: end the wait of ``thread`` on an oplock, if it waits on one."""
@@ -1631,7 +1642,13 @@ def test_opens_for_deletion_wait_briefly_for_their_holders() -> None:
     ``retrying``.
     """
     assert (_windows._HELD_OPEN_RETRIES, _windows._HELD_OPEN_PAUSE) == (5, 0.020)
-    for share in (_windows._SHARE_KEEP, _windows._SHARE_NONE):
+    # The options of an open that completes at once on an oplock: every open
+    # that shares no deletion, and the reading of a companion's content.
+    for share in (
+        _windows._LISTED | _windows._FILE_COMPLETE_IF_OPLOCKED,
+        _windows._PROBED,
+        _windows._READ,
+    ):
         for code in (ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION):
             attempts: list[int] = []
             pauses: list[float] = []
@@ -1654,14 +1671,14 @@ def test_opens_for_deletion_wait_briefly_for_their_holders() -> None:
         raise _SystemError(code, "held")
 
     with pytest.raises(_SystemError) as kept:
-        _windows._retrying(_windows._SHARE_KEEP, keeps, pauses.append)
+        _windows._retrying(_windows._PROBED, keeps, pauses.append)
     assert kept.value.code == ERROR_SHARING_VIOLATION
     assert len(attempts) == 6
     assert sum(pauses) == pytest.approx(0.1)
     for share, code in [
-        (_windows._SHARE_KEEP, ERROR_ACCESS_DENIED),
-        (_windows._SHARE_ALL, ERROR_SHARING_VIOLATION),
-        (_windows._SHARE_ALL, ERROR_LOCK_VIOLATION),
+        (_windows._PROBED, ERROR_ACCESS_DENIED),
+        (0, ERROR_SHARING_VIOLATION),
+        (0, ERROR_LOCK_VIOLATION),
     ]:
         attempts = []
 
@@ -3312,6 +3329,11 @@ class Proxy:
         """CancelSynchronousIo, on the thread of that native identifier."""
         self.hook("cancel", (thread,))
         self.inner.cancel(thread)
+
+    def windows_directory(self) -> str:
+        """GetSystemWindowsDirectoryW."""
+        self.hook("windows_directory", ())
+        return self.inner.windows_directory()  # type: ignore[no-any-return]
 
     def close(self, handle: int) -> None:
         """CloseHandle."""
@@ -6270,3 +6292,193 @@ def test_classic_deletions_by_age_look_at_the_name_afterwards() -> None:
     backend.unlink_aged(parent, "b.tmp", judged, judged.newest)
     assert backend.list(parent) == []
     backend.close(parent)
+
+
+# --- Readings bounded, the reboot list and the roots of the system -------------------
+
+
+def test_readings_held_by_an_oplock_are_cancelled(model: Model) -> None:
+    """A reading that another program's oplock holds is cancelled within the limits, and refused.
+
+    The open of a reading completes at once on an oplock, and is tried
+    again while another program holds the file, as every open of the engine
+    that does (the owner's decision of 1st December 2026); the reading
+    itself is made on the readers' waiter, cancelled after the limits, and
+    refused as held by another program (``WAITED``): the file is then kept.
+    No handle is left open. As the Rust crate's ``read_settled``.
+    """
+    backend = WindowsBackend(model, limits=QUICK)
+    held = model.file(model.root, "._f")
+    held.content = appledouble_file(None)
+    held.oplock = "held"
+    with no_leaks(model):
+        parent = opened(backend)
+        with pytest.raises(RefusalError) as refused:
+            backend.read_at(parent, "._f", 0, 26)
+        assert (refused.value.errno, refused.value.strerror) == (errno.EBUSY, WAITED)
+        assert model.cancelled, "the reading was cancelled"
+        held.oplock = None
+        assert backend.read_at(parent, "._f", 0, 4).data == appledouble_file(None)[:4]
+        backend.close(parent)
+    # Held by another program twice, then let go of: tried again, and read.
+    attempts: list[int] = []
+
+    def held_twice(method: str, arguments: tuple[Any, ...]) -> None:
+        """Refuse the reading's open twice with a sharing violation."""
+        if method == "open_at" and arguments[1] == "._f" and len(attempts) < 2:
+            attempts.append(1)
+            raise _SystemError(ERROR_SHARING_VIOLATION, "held", _windows._STATUS_SHARING_VIOLATION)
+
+    pauses: list[float] = []
+    patient = WindowsBackend(model, pause=pauses.append, limits=QUICK)
+    with no_leaks(model):
+        parent = opened(patient)
+        model.hook = held_twice
+        assert patient.read_at(parent, "._f", 0, 4).size == len(appledouble_file(None))
+        model.hook = lambda _method, _arguments: None
+        patient.close(parent)
+    assert pauses == [0.020, 0.020]
+
+
+def test_readings_that_no_cancellation_ends_are_abandoned() -> None:
+    """A reading that no cancellation ends is abandoned, refused as unread, its handle handed over.
+
+    The readers' waiter is retired; once the system answers, its thread
+    closes the handle, and nothing leaks.
+    """
+    model = Model()
+    backend = WindowsBackend(model, limits=SOON)
+    stuck = model.file(model.root, "._f")
+    stuck.content = appledouble_file(None)
+    stuck.oplock = "stuck"
+    parent = opened(backend)
+    before = dict(model.handles)
+    with pytest.raises(RefusalError) as unread:
+        backend.read_at(parent, "._f", 0, 26)
+    assert (unread.value.errno, unread.value.strerror) == (errno.ETIMEDOUT, UNREAD)
+    assert not _windows._READERS, "the readers' waiter that abandoned a reading is retired"
+    assert len(model.handles) == len(before) + 1, "the thread holds the reading's handle"
+    model.release.set()
+    deadline = time.perf_counter() + 5
+    while len(model.handles) > len(before) and time.perf_counter() < deadline:
+        time.sleep(0.001)
+    assert model.handles == before, "the thread closed the handle it was given"
+    backend.close(parent)
+
+
+def test_readings_whose_call_raises_raise() -> None:
+    """Whatever the reading raises on the waiter's thread, but the system's failure, is raised."""
+    model = Model()
+    backend = WindowsBackend(model, limits=QUICK)
+    model.file(model.root, "._f").content = b"x"
+
+    def broken(method: str, _arguments: tuple[Any, ...]) -> None:
+        """Raise an error that is no failure of the system."""
+        if method == "read":
+            raise ValueError("broken")
+
+    with no_leaks(model):
+        parent = opened(backend)
+        model.hook = broken
+        with pytest.raises(ValueError, match="broken"):
+            backend.read_at(parent, "._f", 0, 1)
+        model.hook = lambda _method, _arguments: None
+        backend.close(parent)
+
+
+def test_the_reboot_list_is_read_from_the_registry() -> None:
+    """``PendingFileRenameOperations``: absent, an empty list; unreadable, None; read, its strings.
+
+    A value of another type, or a list that holds anything but strings, is
+    unreadable (the ages of the call then fall back to the newest of the
+    times: the owner's decision 15).
+    """
+
+    def absent() -> tuple[object, int]:
+        """A key or value that is not there."""
+        raise FileNotFoundError(2, "absent")
+
+    def denied() -> tuple[object, int]:
+        """A key that may not be read."""
+        raise PermissionError(13, "denied")
+
+    multi = _windows._REG_MULTI_SZ
+    assert _windows._reboot_list(absent) == []
+    assert _windows._reboot_list(denied) is None
+    assert _windows._reboot_list(lambda: ("text", 1)) is None
+    assert _windows._reboot_list(lambda: ("text", multi)) is None
+    assert _windows._reboot_list(lambda: (["a", 7], multi)) is None
+    values = ["\\??\\C:\\a.tmp", "", "!\\??\\C:\\b", "\\??\\C:\\b.new"]
+    assert _windows._reboot_list(lambda: (values, multi)) == values
+    assert (_windows._SESSION_MANAGER, _windows._PENDING_OPERATIONS) == (
+        "SYSTEM\\CurrentControlSet\\Control\\Session Manager",
+        "PendingFileRenameOperations",
+    )
+
+
+def test_the_roots_of_the_system_on_windows(model: Model) -> None:
+    """The drive of the folder of Windows, and of SystemDrive; never a letter written in here."""
+    assert _windows._windows_roots(model.windows_directory, {"SystemDrive": "D:"}) == [
+        "C:\\",
+        "D:\\",
+    ]
+    model.windows_folder = "E:\\WINNT"
+    assert _windows._windows_roots(model.windows_directory, {}) == ["E:\\"]
+
+    def failing() -> str:
+        """A folder of Windows that cannot be had."""
+        raise OSError(5, "denied")
+
+    assert _windows._windows_roots(failing, {"SystemDrive": "C:"}) == ["C:\\"]
+    assert _windows._windows_roots(lambda: "", {}) == []
+
+
+@windows_only
+def test_the_roots_of_the_system_on_the_real_system() -> None:
+    """The real system names the drive of Windows, as SystemDrive does; its reboot list is read."""
+    roots = _windows._windows_roots(real_system().windows_directory, os.environ)
+    assert os.environ["SYSTEMDRIVE"] + "\\" in roots
+    # Read through the registry: absent, or a list of strings; never refused
+    # to the account that runs the tests (defined on Windows alone).
+    if sys.platform == "win32":
+        assert _windows._reboot_list(_windows._query_pending) is not None
+
+
+@windows_only
+def test_oplocks_never_stall_the_reading_of_a_companion(tmp_path: Path) -> None:
+    """An oplock another program never lets go of on a ._NAME holds neither reading nor cleaning.
+
+    The owner's decision of 1st December 2026, for the reading of decision
+    14: the reading fails (or the deletion that follows it is refused), the
+    companion is kept, and the cleaning reports it, all within the bound.
+    As the Rust crate's test of the same name.
+    """
+    root = tree(tmp_path, ["photo.jpg"])
+    companion = root / "._photo.jpg"
+    companion.write_bytes(appledouble_file(None))
+    with oplock_held(companion, GENERIC_READ, OPLOCK_READ | OPLOCK_WRITE | OPLOCK_HANDLE):
+        backend = real_backend()
+
+        def read() -> object:
+            """Read the head of the companion through the engine."""
+            parent = backend.open_dir(str(root))
+            try:
+                return backend.read_at(parent, "._photo.jpg", 0, 26)
+            finally:
+                backend.close(parent)
+
+        result, _took = bounded(read)
+        assert isinstance(result, Excerpt) or (
+            isinstance(result, RefusalError) and result.strerror == WAITED
+        ), result
+        cleaned, _took = bounded(
+            functools.partial(
+                _clean, backend, root, recursive=False, unsafe=False, remove=True, host=None
+            )
+        )
+        assert isinstance(cleaned, IncompleteCleanError), cleaned
+        assert cleaned.cleaned.removed == ()
+        (failure,) = cleaned.failures
+        assert isinstance(failure, JunkCleanerIOError)
+        assert (failure.filename, failure.strerror) == (str(companion), WAITED)
+    assert companion.exists()

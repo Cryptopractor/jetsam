@@ -78,6 +78,7 @@ from junk_cleaner._backend import (
     HeldOpenError,
     Meta,
 )
+from junk_cleaner._clean_dir import CleanOutcome, _clean
 from junk_cleaner._remove_empty import (
     MAX_RELISTS,
     FdBackend,
@@ -113,6 +114,7 @@ def _run(
     unsafe: bool = False,
     host: Platform | None = Platform.MACOS,
     now: int | None = None,
+    reboot: Any = _remove_empty._Running.PLATFORM,
 ) -> RemoveOutcome:
     """Remove (or check) the tree at ``path`` through ``backend``, judged as on macOS by default.
 
@@ -123,9 +125,13 @@ def _run(
     they test it on every platform, as the Rust crate's helper ``run`` does
     with ``mac(...)``. A test of another platform's judgement gives
     ``host=None``. ``now`` sets the clock against which ages are reckoned
-    (the clock's own by default).
+    (the clock's own by default), and ``reboot`` Windows' list of pending
+    reboot operations, as its strings (the system's own by default; None, a
+    list that cannot be read).
     """
-    return _remove_empty._run(backend, path, recursive, remove, unsafe=unsafe, host=host, now=now)
+    return _remove_empty._run(
+        backend, path, recursive, remove, unsafe=unsafe, host=host, now=now, reboot=reboot
+    )
 
 
 #: The words of the refusal of a folder that left its place, or was
@@ -3337,7 +3343,7 @@ def test_tmp_files_young_again_stop_the_removal(backend: Any, tmp_path: Path) ->
     def renew(op: str, name: str, meta: Meta) -> Meta:
         """Make b.tmp young again once the removal has deleted something."""
         if op == "stat_at" and name == "b.tmp" and unlinked:
-            return dataclasses.replace(meta, newest=now + 1)
+            return dataclasses.replace(meta, newest=now + 1, modified=now + 1)
         return meta
 
     faulty = Faulty(backend, count, renew)
@@ -3475,3 +3481,171 @@ def test_companions_are_read_again_before_they_go(
             _run(Faulty(backend, arrival), root, False, remove=True, host=host)
         assert kept.value.reason is NonJunkReason.ACCOMPANIES
         assert (root / "._photo.jpg").exists()
+
+
+# --- Decision 15 and roots in the removal ----------------------------------------------
+
+
+def test_roots_are_resolved_as_roots(tmp_path: Path) -> None:
+    """A root of a file system resolves to its canonical path, which a removal refuses."""
+    assert _remove_empty._resolve_target(os.path.abspath(os.sep)) == _remove_empty._canonical(
+        os.path.abspath(os.sep)
+    )
+    assert _remove_empty._resolve_target(str(tmp_path / "t")) == (str(tmp_path), "t")
+    with pytest.raises(JunkCleanerIOError) as refused:
+        _remove_empty._resolve(os.path.abspath(os.sep))
+    assert refused.value.strerror == "the root of a file system cannot be removed"
+
+
+def test_the_reboot_list_is_read_once_per_call(tmp_path: Path) -> None:
+    """The strings of a call's list: the system's, read now, or those given; None, unreadable.
+
+    Off Windows there is no list: the public functions reckon ages from the
+    modification time, and find no file on it.
+    """
+    assert _remove_empty._reboot_values(None) is None
+    assert _remove_empty._reboot_values(("a", "b")) == ["a", "b"]
+    if sys.platform != "win32":
+        assert _remove_empty._reboot_values(_remove_empty._Running.PLATFORM) == []
+        assert _remove_empty._system_reboot_list() == []
+        pending, age_by = _remove_empty._pending_here()
+        assert (bool(pending), age_by) == (False, "modified")
+    # The identity of a path, through the backend of the platform: unknown
+    # where it cannot be examined.
+    present = tmp_path / "present.tmp"
+    present.write_bytes(b"")
+    status = os.stat(present)
+    if sys.platform != "win32":
+        assert _remove_empty._identity_at(present) == (status.st_dev, status.st_ino)
+    assert _remove_empty._identity_at(tmp_path / "missing") == (None, None)
+
+
+def test_ages_are_modifications_and_listed_files_stay(backend: Any, tmp_path: Path) -> None:
+    """Ages by the modification time, the fallback, and the reboot list, removing and cleaning.
+
+    A .tmp last modified long ago (staged through the metadata hook, its
+    other times just now) is old, unless the list of reboot operations
+    cannot be read, when the newest of its times decides; a file on that
+    list (here given by its path, examined to its identity) is never junk:
+    the removal refuses it, in both phases, and the cleaning keeps it. As
+    the Rust crate's ``modified_and_listed``.
+    """
+    long_ago = time.time_ns() - 1_000 * 3_600 * 1_000_000_000
+
+    def aged(op: str, name: str, meta: Meta) -> Meta:
+        """Make b.tmp's modification time a thousand hours old."""
+        if op == "stat_at" and name == "b.tmp":
+            return dataclasses.replace(meta, modified=long_ago)
+        return meta
+
+    root = tree(tmp_path / "aged", ["b.tmp"])
+    with pytest.raises(ContainsNonJunkError) as refused:
+        _run(Faulty(backend, meta_hook=aged), root, False, remove=False, reboot=None)
+    assert refused.value.rule is not None
+    assert refused.value.rule.key == "tmp"
+    assert counts(_run(Faulty(backend, meta_hook=aged), root, False, remove=False, reboot=[])) == (
+        1,
+        1,
+    )
+    for index, remove in enumerate((False, True)):
+        root = tree(tmp_path / f"listed{index}", ["a.temp"])
+        listed = [str(root / "a.temp")]
+        with pytest.raises(ContainsNonJunkError) as held:
+            _run(backend, root, False, remove=remove, reboot=listed)
+        assert (held.value.path, held.value.reason) == (
+            str(root / "a.temp"),
+            NonJunkReason.PENDING_REBOOT,
+        )
+        cleaned = _clean(backend, root, recursive=True, unsafe=False, remove=remove, reboot=listed)
+        assert cleaned == CleanOutcome()
+        assert (root / "a.temp").exists()
+
+
+def test_listed_files_are_found_by_their_final_paths(backend: Any, tmp_path: Path) -> None:
+    """A file on the list found by its final path, read back from its folder's handle.
+
+    The list's spelling of it, its identity not examined (the examination
+    fails): refused by a removal. As the Rust crate's ``listed_by_path``.
+    """
+    root = tree(tmp_path, ["a.temp"])
+    directory = backend.open_dir(str(root))
+    try:
+        folder = backend.path_of(directory)
+    finally:
+        backend.close(directory)
+    if folder is None:
+        return
+    listed = os.path.join(folder, "a.temp").upper()
+    unexamined = Faulty(
+        backend, lambda op, name: denied() if (op, name) == ("stat_path", listed) else None
+    )
+    with pytest.raises(ContainsNonJunkError) as refused:
+        _run(unexamined, root, False, remove=False, reboot=[listed])
+    assert refused.value.reason is NonJunkReason.PENDING_REBOOT
+
+
+def test_files_on_the_reboot_list_refuse_a_removal(backend: Any, tmp_path: Path) -> None:
+    """A junk file that Windows' list of pending reboot operations names refuses the removal.
+
+    In both phases, inside a junk folder too ("whatever its name"), with a
+    reason of its own; the list is injected, as the platform and the clock
+    are, each path as written (examined to its identity, which every
+    backend reports; the NT form is examined verbatim, which names nothing
+    on POSIX), with the "!" of replace-existing.
+    """
+    root = tree(tmp_path, ["a.temp", "__pycache__/", "__pycache__/x.pyc"])
+    for listed, name in [
+        (root / "a.temp", "a.temp"),
+        (root / "__pycache__" / "x.pyc", os.path.join("__pycache__", "x.pyc")),
+    ]:
+        for remove in (False, True):
+            with pytest.raises(ContainsNonJunkError) as refused:
+                _run(backend, root, False, remove=remove, reboot=[f"!{listed}"])
+            assert refused.value.reason is NonJunkReason.PENDING_REBOOT
+            assert refused.value.path == os.path.join(root, name)
+            assert str(refused.value).endswith(
+                "it is named in the system's list of files to rename or delete at the next restart"
+            )
+    assert sorted(os.listdir(root)) == ["__pycache__", "a.temp"]
+    assert counts(_run(backend, root, False, remove=True, reboot=[])) == (2, 2)
+
+
+def test_tmp_ages_fall_back_where_the_reboot_list_is_unreadable(
+    backend: Any, tmp_path: Path
+) -> None:
+    """A .tmp old by its modification time is removed; where the list is unreadable, it is young."""
+    root = tree(tmp_path, ["old.tmp"])
+    long_ago = time.time() - 721 * 3_600
+    os.utime(root / "old.tmp", (long_ago, long_ago))
+    with pytest.raises(ContainsNonJunkError):
+        _run(backend, root, False, remove=False, reboot=None)
+    assert counts(_run(backend, root, False, remove=True, reboot=[])) == (1, 1)
+
+
+def test_readings_of_companions_tell_failures_apart(backend: Any, tmp_path: Path) -> None:
+    """The walk's reading of a companion: certain, changed or gone (False), or a failure, raised.
+
+    As the Rust crate's ``Walk::read_fork``; ``_fork_is_empty_at`` keeps the
+    companion on any failure.
+    """
+    root = tree(tmp_path, [])
+    (root / "._f").write_bytes(appledouble_file(None))
+    directory = backend.open_dir(str(root))
+    try:
+        own = backend.stat_at(directory, "._f")
+        walk = _remove_empty._Walk(backend, str(root), False, place=None)  # type: ignore[arg-type]
+        frame = _remove_empty._Frame(directory, own, "", "", [])
+        assert walk._read_fork(frame, "._f", own)
+        changed = dataclasses.replace(own, newest=(own.newest or 0) + 1)
+        assert not walk._read_fork(frame, "._f", changed)
+        failing = Faulty(
+            backend, lambda op, _name: OSError(errno.EIO, "unreadable") if op == "read" else None
+        )
+        broken = _remove_empty._Walk(failing, str(root), False, place=None)  # type: ignore[arg-type]
+        with pytest.raises(OSError, match="unreadable"):
+            broken._read_fork(frame, "._f", own)
+        assert not broken._fork_is_empty_at(frame, "._f", own)
+        (root / "._f").unlink()
+        assert not walk._read_fork(frame, "._f", own)
+    finally:
+        backend.close(directory)
