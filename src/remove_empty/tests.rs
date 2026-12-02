@@ -8502,15 +8502,23 @@ mod system_folders {
     #[test]
     fn the_real_folders_of_unix_are_refused() {
         let usr = Path::new("/usr");
+        // On a system whose /bin is /usr/bin (the merged /usr of Debian,
+        // Ubuntu and Fedora), /usr/bin is that folder by its identity, and
+        // the refusal names /bin, the first listed folder that it is; /usr
+        // itself is named only as /usr.
+        let bin = Path::new("/bin");
         let options = Options::new();
         for target in [usr.to_path_buf(), usr.join("bin")] {
+            let aliased = target.as_path() != usr;
+            let cleaning = crate::check_clean(&target, &options);
             assert!(
-                refused_for(&crate::check_clean(&target, &options), usr),
-                "{target:?}"
+                refused_for(&cleaning, usr) || (aliased && refused_for(&cleaning, bin)),
+                "{target:?}: {cleaning:?}"
             );
+            let removal = crate::check_removable(&target, &options);
             assert!(
-                refused_for(&crate::check_removable(&target, &options), usr),
-                "{target:?}"
+                refused_for(&removal, usr) || (aliased && refused_for(&removal, bin)),
+                "{target:?}: {removal:?}"
             );
         }
         let here = Protected::here();

@@ -243,8 +243,12 @@ def test_folders_are_seen_as_they_are(tmp_path: Path) -> None:
     seen = Protected.seen([str(root / "missing"), str(sys_folder)], [], examining)
     key = key_of(os.path.realpath(sys_folder), windows=WINDOWS)
     assert seen == Protected((Guarded(str(sys_folder), key, None, None),))
-    assert Protected.seen(["nul\0inside"], [], lambda _path: (1, 2)).folders[0].key == key_of(
-        "nul\0inside", windows=WINDOWS
+    # A name that no path can resolve (it holds a NUL) is kept by its path as
+    # given; an absolute one, since Windows would put the current folder
+    # before a relative one.
+    odd = os.path.join(str(tmp_path), "nul\0inside")
+    assert Protected.seen([odd], [], lambda _path: (1, 2)).folders[0].key == key_of(
+        odd, windows=WINDOWS
     )
 
 
@@ -401,8 +405,16 @@ def test_paths_are_compared_by_their_keys() -> None:
 def test_the_real_folders_of_unix_are_refused() -> None:  # pragma: not windows
     """``/usr`` and a folder inside it are refused by both checks; a folder in ``/tmp`` is not."""
     for target in ("/usr", "/usr/bin"):
-        refused(functools.partial(check_clean, target), "/usr")
-        refused(functools.partial(check_removable, target), "/usr")
+        # On a system whose /bin is /usr/bin (the merged /usr of Debian, Ubuntu
+        # and Fedora), /usr/bin is that folder by its identity, and the refusal
+        # names /bin, the first listed folder that it is; /usr itself is named
+        # only as /usr.
+        names = {"/usr"} if target == "/usr" else {"/usr", "/bin"}
+        for check in (check_clean, check_removable):
+            with pytest.raises(JunkCleanerIOError) as caught:
+                check(target)
+            assert caught.value.errno == errno.EINVAL
+            assert caught.value.strerror in {folder_words(name) for name in names}
     assert any(folder.shown == "/usr" for folder in Protected.here().folders)
     with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
         check_clean(temporary)
