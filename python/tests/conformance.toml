@@ -2320,3 +2320,73 @@ recursive = false
 expect = "cleaned"
 removed = ["game.iso.bc!"]
 unsafe = true
+
+# --- Added on the hostile review of 0.4.0: Vim's persistent-undo files --------
+#
+# With :set undofile, Vim keeps the undo history of NAME in .NAME.un~ beside
+# it ('undodir' at its default "."), and that history exists nowhere else.
+# By the owner's decision of 2nd December 2026 on the hostile review of
+# 0.4.0, the pattern *.un~ is unsafe and not overridable. The overridable
+# editor backup *.*~ matches such a name too, but a name is junk with the
+# unsafe option only if every unsafe rule that matches it is overridable (it
+# fails closed), so the undo file stays refused, named by *.un~, while a
+# backup NAME.EXT~ is still junk with the option.
+
+[[name]]
+name = ".notes.txt.un~"
+verdict = "unsafe"
+rule = "pattern"
+key = "*.un~"
+
+# Fail closed: *.un~ is not overridable, though *.*~ is.
+[[name]]
+name = ".notes.txt.un~"
+verdict = "unsafe"
+rule = "pattern"
+key = "*.un~"
+unsafe = true
+
+# The undo file of a name without an extension.
+[[name]]
+name = ".Makefile.un~"
+verdict = "unsafe"
+rule = "pattern"
+key = "*.un~"
+unsafe = true
+
+[[name]]
+name = "notes.txt~"
+verdict = "unsafe"
+rule = "pattern"
+key = "*.*~"
+
+[[name]]
+name = "notes.txt~"
+verdict = "junk"
+rule = "pattern"
+key = "*.*~"
+unsafe = true
+
+[[tree]]
+description = "With the unsafe option an undo file of Vim still blocks a removal, although an editor's backup beside it does not."
+entries = [".notes.txt.un~", "notes.txt~"]
+recursive = false
+expect = "contains-non-junk"
+entry = ".notes.txt.un~"
+reason = "unsafe"
+unsafe = true
+
+[[clean]]
+description = "Without the unsafe option a cleaning keeps both an undo file of Vim and an editor's backup."
+entries = [".notes.txt.un~", "draft.txt~"]
+recursive = false
+expect = "cleaned"
+removed = []
+
+[[clean]]
+description = "With the unsafe option a cleaning removes an editor's backup, but keeps an undo file of Vim beside it."
+entries = [".notes.txt.un~", "draft.txt~"]
+recursive = false
+expect = "cleaned"
+removed = ["draft.txt~"]
+unsafe = true

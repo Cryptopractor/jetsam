@@ -574,6 +574,17 @@ note = "Second Vim swap file of a buffer; it holds unsaved edits for crash recov
 # evidence: https://vimhelp.org/recover.txt.html ; https://raw.githubusercontent.com/vim/vim/master/src/memline.c ; https://www.file-extensions.org/extension/swo
 # overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 203): Vim's second swap file: unsaved edits kept for crash recovery; no second use is documented.
 
+[[pattern]]
+glob = "*.un~"
+category = "temp"
+safe = false
+overridable = false
+companion = false
+note = "Vim persistent-undo file (.NAME.un~ beside NAME, written with :set undofile): the undo history of NAME, not a backup copy; deleting it loses the whole undo history of the file, which exists nowhere else."
+# review: added on 2nd December 2026 by the owner's decision of that day on the hostile review of 0.4.0 (.agent/notes/0.4.0-review.md, the minor finding "*.*~ matches Vim's persistent-undo files .NAME.un~"): the overridable *.*~ took Vim's undo files for editor backups, so the unsafe option deleted them; this rule refuses them, and since a name is junk with the option only if every unsafe rule that matches it is overridable, .NAME.un~ stays refused although *.*~ matches it too; not safe.
+# evidence: https://vimhelp.org/options.txt.html#%27undofile%27 ; https://vimhelp.org/options.txt.html#%27undodir%27 ('undodir' is "." by default, the directory of the file, where the undo file of file.txt is .file.txt.un~) ; https://vimhelp.org/undo.txt.html#undo-persistence (one undo file for each edited file, holding its undo tree; Vim never deletes undo files itself)
+# overridable: false by the owner's decision of 2nd December 2026 on the hostile review of 0.4.0: undo history, not a copy of the file nor of an earlier version of it; deleting it loses every undo state of the file, which exists nowhere else.
+
 # --- Candidates of the hostile review of 30th November 2026 --------------------
 #
 # Proposed by researchers who searched every common meaning of each name,
