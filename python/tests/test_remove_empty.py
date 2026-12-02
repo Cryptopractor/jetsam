@@ -216,6 +216,16 @@ if sys.platform == "win32":
 ELSEWHERE = 2**63
 
 
+def LATER() -> int:  # noqa: N802 - named as the constants it stands beside
+    """Eleven minutes from now, in nanoseconds since the Unix epoch.
+
+    Every file made just before has then passed the quiet period of a
+    ``._NAME`` read for its content (ten minutes: the owner's decision on
+    finding A2 of the hostile review of 0.4.0), so that the reading decides.
+    """
+    return time.time_ns() + 660 * 10**9
+
+
 @pytest.fixture(params=BACKENDS, ids=lambda backend: type(backend).__name__)
 def backend(request: pytest.FixtureRequest) -> Any:
     """Each backend in turn, each as it is and claiming the other way of keeping folders."""
@@ -990,28 +1000,23 @@ def test_devices_are_recognised(backend: Any) -> None:
 def test_unwritable_subdirectories(tmp_path: Path) -> None:
     """A subdirectory this process may not modify.
 
-    The descriptor backend asks the kernel beforehand (faccessat) and refuses
-    up front, naming the subdirectory; the path backend asks only on macOS
-    (whether each entry may be deleted) and refuses up front there, naming
-    the entry, and elsewhere stops part-way.
+    Both backends ask the kernel beforehand (``faccessat`` through the
+    descriptor, ``access`` by path) and refuse up front, naming the
+    subdirectory, with nothing removed.
     """
     root = tree(tmp_path, ["a.temp", "sub/", "sub/b.temp"])
     (root / "sub").chmod(0o555)
     try:
         with pytest.raises(JunkCleanerIOError) as fd:
             _run(FdBackend(), root, True, remove=True)
-        with pytest.raises(JunkCleanerError) as portable:
+        with pytest.raises(JunkCleanerIOError) as portable:
             _run(PathBackend(), root, True, remove=True)
     finally:
         (root / "sub").chmod(0o755)
-    assert fd.value.filename == str(root / "sub")
-    assert fd.value.errno == errno.EACCES
-    if sys.platform == "darwin":
-        assert isinstance(portable.value, JunkCleanerIOError)
-        assert portable.value.filename == str(root / "sub" / "b.temp")
-        assert (root / "a.temp").exists(), "nothing removed"
-    else:
-        assert isinstance(portable.value, IncompleteRemovalError)
+    for refused in (fd.value, portable.value):
+        assert refused.filename == str(root / "sub")
+        assert refused.errno == errno.EACCES
+    assert (root / "a.temp").exists(), "nothing removed"
     assert (root / "sub" / "b.temp").exists()
 
 
@@ -3510,7 +3515,7 @@ def test_companions_are_read_again_before_they_go(
 
     if goes:
         with pytest.raises(IncompleteRemovalError) as stopped:
-            _run(Faulty(backend, arrival), root, False, remove=True, host=host)
+            _run(Faulty(backend, arrival), root, False, remove=True, host=host, now=LATER())
         assert counts(stopped.value.removed) == (0, 1)
         cause = stopped.value.__cause__
         assert isinstance(cause, ContainsNonJunkError)
@@ -3518,7 +3523,7 @@ def test_companions_are_read_again_before_they_go(
         assert not (root / "._photo.jpg").exists()
     else:
         with pytest.raises(ContainsNonJunkError) as kept:
-            _run(Faulty(backend, arrival), root, False, remove=True, host=host)
+            _run(Faulty(backend, arrival), root, False, remove=True, host=host, now=LATER())
         assert kept.value.reason is NonJunkReason.ACCOMPANIES
         assert (root / "._photo.jpg").exists()
 

@@ -68,8 +68,9 @@ CANONICAL = HERE.parents[1] / "data" / "conformance.toml"
 CONFORMANCE: dict[str, Any] = tomllib.loads((HERE / "conformance.toml").read_text("utf-8"))
 #: The platforms of the file's vocabulary, as the judgement takes them.
 HOSTS: dict[str, Platform | None] = {"macos": Platform.MACOS, "other": None}
-#: Nanoseconds in an hour.
+#: Nanoseconds in an hour, and in a minute.
 HOUR = 3_600 * 1_000_000_000
+MINUTE = 60 * 1_000_000_000
 
 
 def cases(kind: str) -> list[Any]:
@@ -87,8 +88,15 @@ def cases(kind: str) -> list[Any]:
 
 
 def judge(case: dict[str, Any], host: Platform | None) -> _Judge:
-    """The judgement of ``case`` on ``host``, with the clock of now."""
-    return _Judge(unsafe=case.get("unsafe", False), host=host, now=time.time_ns())
+    """The judgement of ``case`` on ``host``, with the clock of now.
+
+    Or as many whole minutes later as the case's ``minutes-later`` says:
+    every time of every file, its change and creation times included, is
+    then that much older (a ``._NAME`` read for its content goes only once
+    the newest of its times is more than ten minutes old: its quiet period).
+    """
+    later = case.get("minutes-later", 0) * MINUTE
+    return _Judge(unsafe=case.get("unsafe", False), host=host, now=time.time_ns() + later)
 
 
 def build(root: Path, entries: list[str], contents: dict[str, str], age_hours: int = 0) -> None:
@@ -175,7 +183,7 @@ def test_meta() -> None:
 
 def test_the_vocabulary_of_the_judgement_is_shared() -> None:
     """Every case names only the keys, platforms and words both runners know."""
-    known = {"platform", "unsafe", "age-hours"}
+    known = {"platform", "unsafe", "age-hours", "minutes-later"}
     shapes = {
         "name": {"name", "verdict", "rule", "key"},
         "dirname": {"name", "verdict", "rule", "key"},
@@ -191,6 +199,7 @@ def test_the_vocabulary_of_the_judgement_is_shared() -> None:
             assert case.get("platform", "macos") in HOSTS
             assert isinstance(case.get("unsafe", False), bool)
             assert isinstance(case.get("age-hours", 0), int)
+            assert isinstance(case.get("minutes-later", 0), int)
             # The listed entries are entries of the case's tree.
             assert set(case.get("listed", [])) <= set(case.get("entries", [])), (kind, case)
 

@@ -91,6 +91,16 @@ def elsewhere(*, unsafe: bool = False) -> _is_junk._Judge:
     return _is_junk._Judge(unsafe=unsafe, host=None, now=time.time_ns())
 
 
+def settled(*, unsafe: bool = False) -> _is_junk._Judge:
+    """The judgement on every other platform, eleven minutes from now.
+
+    Every file made just before has passed the quiet period of a ``._NAME``
+    read for its content (ten minutes: the owner's decision on finding A2 of
+    the hostile review of 0.4.0), so that the reading decides.
+    """
+    return _is_junk._Judge(unsafe=unsafe, host=None, now=time.time_ns() + 660 * 10**9)
+
+
 def name_mac(name: str | bytes) -> NameVerdict:
     """The verdict on a file name alone, as on macOS, where companions and describers are kept."""
     return _is_junk._classify_bytes(os.fsencode(name), Platform.MACOS)
@@ -1272,15 +1282,18 @@ def test_companions_are_read_off_macos(tmp_path: Path) -> None:
         (b"not AppleDouble", False),
     ]:
         companion.write_bytes(content)
-        off = _is_junk._classify(companion, elsewhere())
+        # Within its quiet period it stays, whatever it holds.
+        assert _is_junk._classify(companion, elsewhere()).verdict is Verdict.COMPANION
+        off = _is_junk._classify(companion, settled())
         assert off.is_junk is junk, content
         assert off.rule is not None
         assert off.rule.key == "._*"
         assert off.verdict is (Verdict.JUNK if junk else Verdict.COMPANION)
-        assert _is_junk._is_junk(companion, elsewhere()) is junk
+        assert _is_junk._is_junk(companion, settled()) is junk
         assert _is_junk._classify(companion, mac()).verdict is Verdict.COMPANION
-        # The public functions judge for the platform they run on.
-        assert is_junk_file(companion) is (junk and not MAC)
+        # The public functions judge for the platform they run on, now: a
+        # companion just written is within its quiet period.
+        assert is_junk_file(companion) is False
     # Orphaned: junk everywhere, never read.
     companion.write_bytes(b"anything")
     (tmp_path / "photo.jpg").unlink()
@@ -1296,10 +1309,10 @@ def test_unreadable_companions_are_kept(tmp_path: Path) -> None:
     companion.write_bytes(appledouble_file(None))
     companion.chmod(0)
     try:
-        assert _is_junk._classify(companion, elsewhere()).verdict is Verdict.COMPANION
+        assert _is_junk._classify(companion, settled()).verdict is Verdict.COMPANION
     finally:
         companion.chmod(0o644)
-    assert _is_junk._classify(companion, elsewhere()).verdict is Verdict.JUNK
+    assert _is_junk._classify(companion, settled()).verdict is Verdict.JUNK
 
 
 def test_forks_are_read_with_certainty() -> None:
@@ -1356,10 +1369,20 @@ def test_companions_are_read_by_path_as_regular_files(
     path = tmp_path / "f"
     path.write_bytes(b"0123456789")
     raw = os.fsencode(path)
-    assert _is_junk._read_file(raw, 2, 4) == (b"2345", 10)
-    assert _is_junk._read_file(raw, 8, 100) == (b"89", 10)
-    assert _is_junk._read_file(raw, 50, 4) == (b"", 10)
-    assert _is_junk._read_file(raw, 0, 0) == (b"", 10)
+
+    def read(path: bytes, offset: int, length: int) -> tuple[bytes, int]:
+        """The bytes and the size that the reader gives."""
+        excerpt = _is_junk._read_file(path, offset, length)
+        return excerpt.data, excerpt.size
+
+    assert read(raw, 2, 4) == (b"2345", 10)
+    assert read(raw, 8, 100) == (b"89", 10)
+    assert read(raw, 50, 4) == (b"", 10)
+    assert read(raw, 0, 0) == (b"", 10)
+    status = os.lstat(raw)
+    excerpt = _is_junk._read_file(raw, 0, 1)
+    if POSIX:
+        assert (excerpt.device, excerpt.inode) == (status.st_dev, status.st_ino)
     with pytest.raises(OSError):  # noqa: PT011 - a folder: not opened, or no regular file
         _is_junk._read_file(os.fsencode(tmp_path), 0, 4)
     if POSIX:
@@ -1367,8 +1390,10 @@ def test_companions_are_read_by_path_as_regular_files(
             _is_junk._read_file(os.fsencode(os.devnull), 0, 4)
     # A bare name lies in the current directory.
     monkeypatch.chdir(tmp_path)
-    assert _is_junk._read_file(b"f", 0, 3) == (b"012", 10)
-    assert not _is_junk._fork_read_is_empty(os.fsencode(tmp_path / "missing"))
+    assert read(b"f", 0, 3) == (b"012", 10)
+    missing = _is_junk._Examined(0, None, None)
+    judge = _is_junk._Judge(unsafe=False, host=None, now=time.time_ns())
+    assert not _is_junk._content_releases(os.fsencode(tmp_path / "missing"), missing, judge)
 
 
 @pytest.mark.skipif(not POSIX, reason="needs POSIX links and pipes")

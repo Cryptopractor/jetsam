@@ -189,14 +189,16 @@ pub fn remove_empty_dir(path: impl AsRef<Path>, options: &Options) -> Result<Rem
     remove(path.as_ref(), Judge::here(*options), true)
 }
 
-/// Reads up to `len` bytes of the regular file at `path` from `offset`, with
-/// the file's size, through the backend of this platform: its folder
-/// opened by path, and the file relative to it, never following a link (on
-/// Unix never waiting on a pipe put in its place; on Windows through the
-/// engine, whose reading another program's oplock holds only within the
-/// limits of a deletion's wait). The reading of a companion by
-/// [`classify`](crate::classify), which works through paths.
-pub(crate) fn read_beside(path: &Path, offset: u64, len: usize) -> io::Result<(Vec<u8>, u64)> {
+/// Reads up to `len` bytes of the regular file at `path` from `offset`,
+/// through the backend of this platform: its folder opened by path, and the
+/// file relative to it, never following a link (on Unix never waiting on a
+/// pipe put in its place; on Windows through the engine, whose reading
+/// another program's oplock holds only within the limits of a deletion's
+/// wait), with what that reading's own descriptor or handle says of the
+/// file (its size, identity and newest time), to which the caller binds the
+/// reading. The reading of a companion by [`classify`](crate::classify),
+/// which works through paths.
+pub(crate) fn read_beside(path: &Path, offset: u64, len: usize) -> io::Result<backend::Excerpt> {
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -206,8 +208,7 @@ pub(crate) fn read_beside(path: &Path, offset: u64, len: usize) -> io::Result<(V
     };
     let backend = DefaultBackend::default();
     let dir = backend::Backend::open_dir(&backend, folder)?;
-    let excerpt = backend::Backend::read_at(&backend, &dir, name, offset, len)?;
-    Ok((excerpt.bytes, excerpt.size))
+    backend::Backend::read_at(&backend, &dir, name, offset, len)
 }
 
 /// The list of reboot operations of this system, read once, through the
@@ -262,7 +263,14 @@ pub(crate) fn clean_listed(
     remove: bool,
     pending: crate::pending::Pending,
 ) -> Result<crate::CleanOutcome> {
-    clean::run_listed(&DefaultBackend::default(), path, judge, remove, pending)
+    clean::run_listed(
+        &DefaultBackend::default(),
+        path,
+        judge,
+        remove,
+        pending,
+        &mut |_| {},
+    )
 }
 
 /// Cleans the directory at `path` (or, unless `remove`, checks what a
@@ -271,7 +279,22 @@ pub(crate) fn clean_listed(
 /// [`check_clean`](crate::check_clean), which reuses the machinery of the
 /// removal (see the private module `clean`).
 pub(crate) fn clean(path: &Path, judge: Judge, remove: bool) -> Result<crate::CleanOutcome> {
-    clean::run(&DefaultBackend::default(), path, judge, remove)
+    clean_reporting(path, judge, remove, &mut |_| {})
+}
+
+/// [`clean`], telling `report` of each file as it is removed (or, in the
+/// check, found removable), at once: the path given joined with the file's
+/// path within the tree. The hook through which `clean-dir` prints each
+/// removal as it happens, so that an interrupted cleaning has shown what it
+/// removed (a minor finding of the hostile review of 0.4.0); not part of
+/// the public interface.
+pub(crate) fn clean_reporting(
+    path: &Path,
+    judge: Judge,
+    remove: bool,
+    report: &mut dyn FnMut(&Path),
+) -> Result<crate::CleanOutcome> {
+    clean::run(&DefaultBackend::default(), path, judge, remove, report)
 }
 
 /// Checks whether [`remove_empty_dir`] would remove the directory at

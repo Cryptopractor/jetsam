@@ -71,6 +71,14 @@
 #              times). On a [[name]] case it is the age of the name's file;
 #              absent there, the name has no age, and a rule of age (.tmp)
 #              cannot let it go.
+#   minutes-later  the runner judges the case this many whole minutes later
+#              than now: every time of every file, its change and creation
+#              times included, is then that much older. Off macOS a ._NAME
+#              judged by its content goes only once the newest of its times
+#              is more than 10 minutes old (its quiet period: the owner's
+#              decision of 2nd December 2026 on finding A2 of the hostile
+#              review of 0.4.0), which the files a runner has just made are
+#              not; absent, the case is judged now.
 #
 # and a case of files on disk ([[file]], [[tree]], [[clean]]) may give the
 # bytes of some of its files:
@@ -1540,6 +1548,7 @@ contents = { "._photo.jpg" = """\
 file = "._photo.jpg"
 verdict = "junk"
 platform = "other"
+minutes-later = 11
 
 [[file]]
 description = "On macOS, a ._NAME beside a file that stays is kept, whatever it holds."
@@ -1570,6 +1579,7 @@ contents = { "._photo.jpg" = """\
 file = "._photo.jpg"
 verdict = "junk"
 platform = "other"
+minutes-later = 11
 
 [[file]]
 description = "A ._NAME holding a resource fork with content beside a file that stays is kept on every platform."
@@ -1658,6 +1668,189 @@ contents = { "._photo.jpg" = """\
 recursive = false
 expect = "cleaned"
 removed = []
+
+# Added after the hostile review of 0.4.0 (findings A2, C1 and L1, and the
+# leftover of Samba's wiping of a blank fork).
+#
+# A2: off macOS a ._NAME judged by its content goes only once the newest of
+# its times is more than 10 minutes old; the files just made are not.
+#
+# C1: a name that the companion pattern ._* matches goes only if the
+# companion is released as well (its file gone or junk; off macOS, its
+# content read with certainty and its quiet period passed), whatever its own
+# name's unsafe rules allow: a .tmp old enough, an overridable rule with the
+# unsafe option. Its own rules are judged first: one that refuses it keeps it.
+#
+# L1: the companion of a file on the list of reboot operations of Windows is
+# kept, on every platform, whatever it holds: it is never read.
+
+[[file]]
+description = "Off macOS, a ._NAME without a resource fork beside a file that stays is kept within its quiet period."
+entries = ["._photo.jpg", "photo.jpg"]
+contents = { "._photo.jpg" = """\
+00051607000200004d6163204f53205820202020202020200001000000090000\
+0026000000200000000000000000000000000000000000000000000000000000\
+000000000000""" }
+file = "._photo.jpg"
+verdict = "companion"
+platform = "other"
+
+[[file]]
+description = "Off macOS, Samba's leftover of a wiped blank fork (an empty fork, then the placeholder) is junk beside a file that stays."
+entries = ["._photo.jpg", "photo.jpg"]
+contents = { "._photo.jpg" = """\
+00051607000200004d6163204f53205820202020202020200002000000090000\
+0032000000200000000200000052000000000000000000000000000000000000\
+0000000000000000000000000000000000000000010000000100000000000000\
+001e54686973207265736f7572636520666f726b20696e74656e74696f6e616c\
+6c79206c65667420626c616e6b20202000000000000000000000000000000000\
+0000000000000000000000000000000000000000000000000000000000000000\
+0000000000000000000000000000000000000000000000000000000000000000\
+0000000000000000000000000000000000000000000000000000000000000000\
+0000000000000000000000000000000000000000000000000000000000000000\
+0000000000000000000000000000000000000000000000000000000000000000\
+0000000000000000000000000000000000000000010000000100000000000000\
+001e0000000000000000001c001effff""" }
+file = "._photo.jpg"
+verdict = "junk"
+platform = "other"
+minutes-later = 11
+
+[[file]]
+description = "With the unsafe option, a ._Makefile~ that an overridable rule matches beside an unlisted Makefile~ is a companion, and is kept."
+entries = ["._Makefile~", "Makefile~"]
+file = "._Makefile~"
+verdict = "companion"
+unsafe = true
+
+[[file]]
+description = "With the unsafe option, a ._site.bak beside a folder site.bak that stays is a companion, and is kept."
+entries = ["._site.bak", "site.bak/", "site.bak/notes.txt"]
+file = "._site.bak"
+verdict = "companion"
+unsafe = true
+
+[[file]]
+description = "With the unsafe option, a ._.bak beside a .bak that stays is a companion, and is kept."
+entries = ["._.bak", ".bak"]
+file = "._.bak"
+verdict = "companion"
+unsafe = true
+
+[[file]]
+description = "With the unsafe option, an orphaned ._.bak is junk."
+entries = ["._.bak"]
+file = "._.bak"
+verdict = "junk"
+unsafe = true
+
+[[file]]
+description = "Without the unsafe option, an orphaned ._.bak is refused by its own rule."
+entries = ["._.bak"]
+file = "._.bak"
+verdict = "unsafe"
+
+[[file]]
+description = "With the unsafe option, a ._.#notes.bak beside an Emacs lock that stays is a companion, and is kept."
+entries = ["._.#notes.bak", ".#notes.bak"]
+file = "._.#notes.bak"
+verdict = "companion"
+unsafe = true
+
+[[file]]
+description = "An old ._report.tmp beside a folder report.tmp that stays is a companion, and is kept."
+entries = ["._report.tmp", "report.tmp/", "report.tmp/notes.txt"]
+file = "._report.tmp"
+verdict = "companion"
+age-hours = 721
+
+[[file]]
+description = "Off macOS, an old ._report.tmp without a resource fork beside a folder that stays goes once its quiet period has passed."
+entries = ["._report.tmp", "report.tmp/", "report.tmp/notes.txt"]
+contents = { "._report.tmp" = """\
+00051607000200004d6163204f53205820202020202020200001000000090000\
+0026000000200000000000000000000000000000000000000000000000000000\
+000000000000""" }
+file = "._report.tmp"
+verdict = "junk"
+age-hours = 721
+platform = "other"
+minutes-later = 11
+
+[[file]]
+description = "An old ._report.tmp beside an old report.tmp is junk: both let it go."
+entries = ["._report.tmp", "report.tmp"]
+file = "._report.tmp"
+verdict = "junk"
+age-hours = 721
+
+[[file]]
+description = "A young ._x.tmp whose file is gone is refused by its own rule, until it is old enough."
+entries = ["._x.tmp"]
+file = "._x.tmp"
+verdict = "unsafe"
+
+[[file]]
+description = "An old ._x.tmp whose file is gone is junk."
+entries = ["._x.tmp"]
+file = "._x.tmp"
+verdict = "junk"
+age-hours = 721
+
+[[file]]
+description = "Off macOS, the companion of a file on the list of reboot operations is kept, whatever it holds."
+entries = ["._a.temp", "a.temp"]
+contents = { "._a.temp" = """\
+00051607000200004d6163204f53205820202020202020200001000000090000\
+0026000000200000000000000000000000000000000000000000000000000000\
+000000000000""" }
+listed = ["a.temp"]
+file = "._a.temp"
+verdict = "companion"
+platform = "other"
+minutes-later = 11
+
+[[clean]]
+description = "Off macOS, a ._NAME without a resource fork beside a file that stays is kept by a cleaning within its quiet period."
+entries = ["._photo.jpg", "photo.jpg"]
+contents = { "._photo.jpg" = """\
+00051607000200004d6163204f53205820202020202020200001000000090000\
+0026000000200000000000000000000000000000000000000000000000000000\
+000000000000""" }
+recursive = false
+expect = "cleaned"
+removed = []
+platform = "other"
+
+[[clean]]
+description = "With the unsafe option, a cleaning keeps a ._Makefile~ beside an unlisted Makefile~, and removes a copy."
+entries = ["._Makefile~", "Makefile~", "draft.txt~"]
+recursive = false
+expect = "cleaned"
+removed = ["draft.txt~"]
+unsafe = true
+
+[[clean]]
+description = "A cleaning keeps an old ._report.tmp beside a folder report.tmp that stays."
+entries = ["._report.tmp", "report.tmp/", "report.tmp/notes.txt"]
+recursive = false
+expect = "cleaned"
+removed = []
+age-hours = 721
+
+[[clean]]
+description = "Off macOS, a cleaning keeps the companion of a file on the list of reboot operations, whatever it holds."
+entries = ["._a.temp", "a.temp"]
+contents = { "._a.temp" = """\
+00051607000200004d6163204f53205820202020202020200001000000090000\
+0026000000200000000000000000000000000000000000000000000000000000\
+000000000000""" }
+listed = ["a.temp"]
+recursive = false
+expect = "cleaned"
+removed = []
+platform = "other"
+minutes-later = 11
 
 [[tree]]
 description = "Off macOS, a tree of a .DS_Store and a ._NAME without a fork beside a junk file is removed; on macOS too."
@@ -1909,6 +2102,7 @@ recursive = false
 expect = "cleaned"
 removed = ["._photo.jpg"]
 platform = "other"
+minutes-later = 11
 
 [[clean]]
 description = "On macOS a ._NAME beside a file that stays is kept, whatever it holds."

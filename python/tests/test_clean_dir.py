@@ -56,7 +56,7 @@ from junk_cleaner import (
     clean_dir,
 )
 from junk_cleaner._appledouble import BLANK_FORK
-from junk_cleaner._backend import MOVED, Meta
+from junk_cleaner._backend import MOVED_CLEANING, Meta
 from junk_cleaner._clean_dir import (
     _ROOT_CLEANED,
     _clean,
@@ -86,6 +86,18 @@ from test_remove_empty import (
 )
 
 POSIX = os.name == "posix"
+
+
+def settled() -> int:
+    """Eleven minutes from now, in nanoseconds since the Unix epoch.
+
+    Every file made just before has then passed the quiet period of a
+    ``._NAME`` read for its content (ten minutes: the owner's decision on
+    finding A2 of the hostile review of 0.4.0), so that the reading decides.
+    """
+    return time.time_ns() + 660 * 10**9
+
+
 #: The words of the refusal of a folder replaced between its status and its opening.
 REPLACED = "it was replaced while it was being examined"
 
@@ -329,8 +341,10 @@ def test_cleanings_judge_companions_and_describers(backend: Any, tmp_path: Path)
     ):
         root = tree(tmp_path / f"g{index}", ["photo.jpg"])
         (root / "._photo.jpg").write_bytes(content)
-        checked = clean(backend, root, remove=False, recursive=True, host=None)
-        cleaned = clean(backend, root, recursive=True, host=None)
+        # Within its quiet period it stays, whatever it holds.
+        assert clean(backend, root, remove=False, recursive=True, host=None) == CleanOutcome()
+        checked = clean(backend, root, remove=False, recursive=True, host=None, now=settled())
+        cleaned = clean(backend, root, recursive=True, host=None, now=settled())
         assert checked.removed == cleaned.removed
         assert len(files(root, cleaned)) == int(goes), content
         assert (root / "._photo.jpg").exists() is not goes
@@ -537,7 +551,7 @@ def test_moved_folders_are_never_cleaned_again(unpinned: Any, tmp_path: Path) ->
     assert len(failure.failures) == 1
     only = failure.failures[0]
     assert isinstance(only, JunkCleanerIOError)
-    assert (only.filename, only.strerror) == (str(root / "a"), MOVED)
+    assert (only.filename, only.strerror) == (str(root / "a"), MOVED_CLEANING)
     assert (away / "y.temp").exists(), "never cleaned where it went"
 
 
@@ -564,7 +578,7 @@ def test_parents_found_replaced_stop_the_cleaning(backend: Any, tmp_path: Path) 
         assert len(failure.failures) == 1
         only = failure.failures[0]
         assert isinstance(only, JunkCleanerIOError)
-        assert (only.filename, only.strerror) == (str(root.parent), MOVED)
+        assert (only.filename, only.strerror) == (str(root.parent), MOVED_CLEANING)
         assert (root / "sub" / "c.temp").exists()
 
 
@@ -650,21 +664,27 @@ def test_checks_of_cleanings_predict_refusals(backend: Any, tmp_path: Path) -> N
 def test_cleanings_judge_what_companions_accompany(backend: Any, tmp_path: Path) -> None:
     """Companions of folders, links, companions and describers.
 
-    A junk folder lets its companion go, an ordinary folder or a link keeps
-    it; a companion of a companion goes once that one would (the file it
-    accompanies gone, or, off macOS, holding no resource fork); a companion
-    of a describer goes with it; a failure to look keeps it, recorded.
+    A folder keeps its companion, a junk folder too, since every folder stays
+    in a cleaning (a minor finding of the hostile review of 0.4.0:
+    ``.___pycache__`` went beside a ``__pycache__`` that stayed), and so does
+    a link; a companion of a companion goes once that one would (the file it
+    accompanies gone, or, off macOS, holding no resource fork, its quiet
+    period passed); a companion of a describer goes with it; a failure to
+    look keeps it, recorded.
     """
     spec = ["__pycache__/", ".___pycache__", "sub/", "._sub", "._x", "._._x"]
     root = tree(tmp_path / "a", spec)
-    assert files(root, clean(backend, root)) == ["._._x", ".___pycache__", "._x"]
+    assert files(root, clean(backend, root)) == ["._._x", "._x"]
+    assert (root / ".___pycache__").exists()
+    assert (root / "._sub").exists()
     root = tree(tmp_path / "b", ["._link"])
     link_directory(root / "link", tmp_path)
     assert clean(backend, root) == CleanOutcome()
     # Off macOS: the companion of a companion that holds no fork.
     root = tree(tmp_path / "c", ["x", "._._x"])
     (root / "._x").write_bytes(appledouble_file(None))
-    assert files(root, clean(backend, root, host=None)) == ["._._x", "._x"]
+    assert clean(backend, root, remove=False, host=None) == CleanOutcome()
+    assert files(root, clean(backend, root, host=None, now=settled())) == ["._._x", "._x"]
     # A describer and its companion: both go, unless anything stays.
     for index, (names, removed) in enumerate(
         [([".DS_Store", "._.DS_Store"], 2), ([".DS_Store", "._.DS_Store", "keep.txt"], 0)]
@@ -684,20 +704,20 @@ def test_cleanings_judge_companions_by_stored_names(backend: Any, tmp_path: Path
 
     A look that finds it under the companion's own spelling while the
     folder stores it under another (as a volume that ignores case finds
-    ``@eaDir`` stored as ``@EaDir``) keeps the companion, though the name
-    looked for is a describer folder's, which would let it go. Staged
-    through the listing on every volume, so that this does not depend on
-    how the volume of the test treats case. As the Rust crate's
+    ``Thumbs.db`` stored as ``THUMBS.DB``) keeps the companion, though the
+    name looked for is a junk file's, which would let it go. Staged through
+    the listing on every volume, so that this does not depend on how the
+    volume of the test treats case. As the Rust crate's
     ``stored_under_another_spelling``.
     """
-    root = tree(tmp_path, ["@eaDir/", "._@eaDir"])
-    # Stored under the spelling looked for: the companion goes.
-    assert files(root, clean(backend, root, remove=False)) == ["._@eaDir"]
+    root = tree(tmp_path, ["Thumbs.db", "._Thumbs.db"])
+    # Stored under the spelling looked for: the companion goes with it.
+    assert files(root, clean(backend, root, remove=False)) == ["._Thumbs.db", "Thumbs.db"]
     # Stored under another: it stays, and so does everything else.
-    staged = Faulty(backend, list_hook=respelled("@eaDir", "@EaDir"))
+    staged = Faulty(backend, list_hook=respelled("Thumbs.db", "THUMBS.DB"))
     for remove in (False, True):
         assert clean(staged, root, remove=remove) == CleanOutcome()
-    assert left(root) == ["._@eaDir", "@eaDir/"]
+    assert left(root) == ["._Thumbs.db", "Thumbs.db"]
 
 
 @pytest.mark.parametrize(
@@ -1024,7 +1044,7 @@ def test_roots_of_file_systems_are_cleaned_but_the_systems(backend: Any, tmp_pat
     assert stopped.value.cleaned == CleanOutcome()
     (only,) = stopped.value.failures
     assert isinstance(only, JunkCleanerIOError)
-    assert (only.filename, only.strerror) == (str(root), MOVED)
+    assert (only.filename, only.strerror) == (str(root), MOVED_CLEANING)
     assert (root / "a.temp").exists()
     assert (root / "b.temp").exists()
 
@@ -1068,7 +1088,7 @@ def test_folders_moved_out_of_roots_are_never_cleaned_again(unpinned: Any, tmp_p
     assert files(root, failure.value.cleaned) == ["a/x.temp", "b/z.temp"]
     (only,) = failure.value.failures
     assert isinstance(only, JunkCleanerIOError)
-    assert (only.filename, only.strerror) == (str(root / "a"), MOVED)
+    assert (only.filename, only.strerror) == (str(root / "a"), MOVED_CLEANING)
     assert (away / "y.temp").exists(), "never cleaned where it went"
 
 
@@ -1136,7 +1156,7 @@ def test_companions_that_cannot_be_read_are_kept_and_reported(backend: Any, tmp_
         backend, lambda op, _name: OSError(errno.EIO, "unreadable") if op == "read" else None
     )
     with pytest.raises(IncompleteCleanError) as reported:
-        clean(failing, root, host=None)
+        clean(failing, root, host=None, now=settled())
     (only,) = reported.value.failures
     assert isinstance(only, JunkCleanerIOError)
     assert (only.filename, only.errno) == (str(root / "._photo.jpg"), errno.EIO)
@@ -1148,7 +1168,7 @@ def test_companions_that_cannot_be_read_are_kept_and_reported(backend: Any, tmp_
             (root / name).unlink()
         return None
 
-    assert clean(Faulty(backend, vanished), root, host=None) == CleanOutcome()
+    assert clean(Faulty(backend, vanished), root, host=None, now=settled()) == CleanOutcome()
 
 
 def test_roots_of_the_system_that_cannot_be_examined_have_no_identity(tmp_path: Path) -> None:

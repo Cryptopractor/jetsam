@@ -56,11 +56,20 @@ from ._is_junk import FileKind
 #: never was) the thing that was judged, so the removal stops. The same
 #: words as the Rust crate's.
 MOVED: Final = "it was moved or replaced while it was being removed"
+#: The message with which a cleaning reports a folder that is no longer the
+#: one it examined (moved out of its place, or something else put under its
+#: name): a cleaning never removes a folder, so the words of :data:`MOVED`,
+#: which say that it was being removed, would be wrong (a minor finding of
+#: the hostile review of 0.4.0). The same words as the Rust crate's
+#: ``MOVED_CLEANING``.
+MOVED_CLEANING: Final = "it was moved or replaced while it was being cleaned"
 #: The message of a file whose judgement rested on its age (data schema 5:
-#: ``.tmp``) that has changed since the removal examined it: its newest time
-#: is another, so it is young again, and stays. Only a backend that deletes
-#: through a handle to the object (Windows) can see it. The same words as
-#: the Rust crate's ``CHANGED``.
+#: ``.tmp``) or on its content (a ``._NAME`` read off macOS) that has changed
+#: since it was examined: one of its times is another, so it is young again,
+#: and stays. The Windows backend, which deletes through a handle, sees it
+#: there; every other backend in the look that the walk takes at the file
+#: immediately before its unlink (finding U1 of the hostile review of 0.4.0).
+#: The same words as the Rust crate's ``CHANGED``.
 CHANGED: Final = "it was changed while it was being removed, and is young again"
 
 # --- The reasons of the refusals ----------------------------------------------------

@@ -48,12 +48,21 @@ use crate::is_junk::FileKind;
 /// The Python package reports the same words.
 pub(crate) const MOVED: &str = "it was moved or replaced while it was being removed";
 
+/// The message with which a cleaning reports a folder that is no longer the
+/// one it examined (moved out of its place, or something else put under its
+/// name): a cleaning never removes a folder, so the words of [`MOVED`],
+/// which say that it was being removed, would be wrong (a minor finding of
+/// the hostile review of 0.4.0). The Python package reports the same words.
+pub(crate) const MOVED_CLEANING: &str = "it was moved or replaced while it was being cleaned";
+
 /// The message of the error that stops the deletion of a file whose
-/// judgement rested on its age (data schema 5: `.tmp`) when the file has
-/// changed since it was examined: its newest time is another, so it is
-/// young again, and stays. The Python package reports the same words. Only
-/// the Windows backend, which deletes through a handle, can see it.
-#[cfg(any(windows, test))]
+/// judgement rested on its age (data schema 5: `.tmp`) or on its content (a
+/// `._NAME` read off macOS) when the file has changed since it was
+/// examined: one of its times is another, so it is young again, and stays.
+/// The Python package reports the same words. The Windows backend, which
+/// deletes through a handle, sees it there; every other backend in the look
+/// that the walk takes at the file immediately before its unlink (finding
+/// U1 of the hostile review of 0.4.0; see `walk.rs`).
 pub(crate) const CHANGED: &str = "it was changed while it was being removed, and is young again";
 
 // --- The reasons of the refusals --------------------------------------------------
@@ -426,8 +435,11 @@ pub(crate) trait Backend {
     /// `newest`: the file must not have changed since. A backend that
     /// deletes through a handle to the object (Windows) reads the file's
     /// times through that very handle and refuses, with `CHANGED`, a file
-    /// whose newest time is another; every other backend examined the name
-    /// just before (the last instant of the README), which is this default.
+    /// whose newest time is another; for every other backend the walk took
+    /// the file's status again immediately before (its identity and its
+    /// times compared with those judged: see `walk.rs`), and the interval
+    /// between that look and the unlink is the remaining window that the
+    /// README states; this default unlinks.
     fn unlink_aged(
         &self,
         dir: &Self::Dir,
@@ -645,6 +657,7 @@ mod tests {
             WRITE_PROTECTED,
             SHARE_DENIED,
             MOVED,
+            MOVED_CLEANING,
             CHANGED,
         ];
         for (index, reason) in reasons.iter().enumerate() {

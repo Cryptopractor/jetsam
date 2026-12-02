@@ -80,10 +80,15 @@
 //!   is kept (the owner's decision 2).
 //! - Elsewhere, a regular file that the judgement calls junk: by its name
 //!   (and its age, where a rule judges age; with the unsafe option, an
-//!   overridable one); a **companion** (`._NAME`) once the file it
-//!   accompanies is gone or is junk itself, as in 0.3.1 (and off macOS, by
-//!   decision 14, a `._NAME` read with certainty as holding no resource
-//!   fork with content); a **describer** judged whole (decision 6): only
+//!   overridable one); a **companion** (`._NAME`, whatever its own name's
+//!   unsafe rules allow: finding C1 of the hostile review of 0.4.0) once the
+//!   file it accompanies is gone or is junk itself, as in 0.3.1, never once
+//!   it is a folder, since every folder stays in a cleaning (a `._@eaDir`
+//!   beside an `@eaDir` that stays is kept), nor beside a file on the list
+//!   of reboot operations of Windows, whatever it holds (finding L1); off
+//!   macOS, by decision 14, a `._NAME` whose quiet period of ten minutes has
+//!   passed and that is read with certainty as holding no resource fork
+//!   with content; a **describer** judged whole (decision 6): only
 //!   once every other entry of its folder is gone or junk and the folder
 //!   holds no other subfolder, since every subfolder stays and may be
 //!   described. A describer folder that is junk so is emptied of its files
@@ -92,7 +97,21 @@
 //! Within each folder, ordinary entries go first, then companions, then
 //! describers, as in a removal, so that a companion is judged after what
 //! it accompanies and a describer after everything else; each describer is
-//! judged on a fresh listing of its folder.
+//! judged on a fresh listing of its folder. The names of a folder are listed
+//! once for all its companions (finding Q1 of the hostile review of 0.4.0).
+//!
+//! # Each deletion
+//!
+//! Before a file is deleted, where the backend does not pin its folders,
+//! the whole chain of folders is looked at; only then is a `._NAME` that
+//! its content may release read; and then the file's status is taken again,
+//! immediately before its unlink, and compared with the status it was
+//! judged by (its identity, and, for a file judged by its age or its
+//! content, its times): anything else keeps it, and is reported (finding
+//! U1; see the private module `walk`, which states the interval that
+//! remains). Each file deleted is reported as it goes, to the hook that the
+//! caller gives (the programs print it at once, so that an interrupted
+//! cleaning has shown what it removed).
 //!
 //! # On failure
 //!
@@ -113,16 +132,18 @@
 //!
 //! The check (`check_clean`) walks the same way, removes nothing, and
 //! reports what would be removed and every failure that can be predicted
-//! (flags, sticky directories, access control lists and, on Windows, the
-//! refusals that the check of a removal predicts).
+//! (flags, sticky directories, a folder that this process may not write,
+//! reported as such before the system is asked about access control lists,
+//! and, on Windows, the refusals that the check of a removal predicts).
 
+use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::io;
 use std::iter;
 use std::path::{Path, PathBuf};
 
 use super::backend::{Backend, removal_blocker};
-use super::backend::{Identity, Meta, differ};
+use super::backend::{Identity, Meta, differ, same};
 use super::walk::{
     Frame, Opened, Phase, Place, Walk, blocked, crosses, deletion_denied, open_target,
     opening_error, resolve_target,
@@ -132,7 +153,7 @@ use crate::data::Rule;
 use crate::error::{JetsamError, Result};
 use crate::is_junk::{
     FileKind, Judge, NameVerdict, Neighbour, accompanied_name, classify_aged,
-    classify_directory_bytes, describer_released, disposable_by_name, fork_checked, junk_by_age,
+    classify_directory_bytes, describer_released, fork_checked, junk_by_age, quiet,
 };
 use crate::pending::Pending;
 
@@ -158,6 +179,32 @@ enum Step<D> {
     Stop,
 }
 
+/// What the judgement of a regular file decided, before its deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    /// It goes.
+    Goes,
+    /// It goes if reading it shows, with certainty, that it holds no
+    /// resource fork with content: a `._NAME` off macOS whose file stays,
+    /// read only once the chain of folders has been looked at.
+    Read,
+    /// It stays.
+    Stays,
+}
+
+/// What the file that a companion accompanies says of the companion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Accompanied {
+    /// Gone, or junk: the companion goes.
+    Released,
+    /// There, and staying: the companion stays, unless its content releases
+    /// it off macOS.
+    Stays,
+    /// On the list of reboot operations of Windows: the companion stays,
+    /// whatever it holds, and is never read (finding L1).
+    Listed,
+}
+
 /// Where a look at the chain of folders failed.
 enum Level {
     /// At the parent of the target.
@@ -166,8 +213,13 @@ enum Level {
     Folder(usize),
 }
 
+/// What a caller is told of each file as a cleaning removes it (or, in the
+/// check, finds that it would remove it): its path, the path given joined
+/// with its path within the tree.
+pub(crate) type Report<'r> = &'r mut dyn FnMut(&Path);
+
 /// One cleaning of one tree.
-struct Cleaning<'w, 'a, B: Backend> {
+struct Cleaning<'w, 'a, 'r, B: Backend> {
     /// The machinery of the removal, with the judge and the place of the
     /// parent.
     walk: &'w Walk<'a, B>,
@@ -178,12 +230,21 @@ struct Cleaning<'w, 'a, B: Backend> {
     outcome: CleanOutcome,
     /// Every failure, in the order met.
     failures: Vec<JetsamError>,
+    /// Told of each file as it is removed (or found removable).
+    report: Report<'r>,
 }
 
-impl<B: Backend> Cleaning<'_, '_, B> {
+impl<B: Backend> Cleaning<'_, '_, '_, B> {
     /// The judge of the cleaning.
     fn judge(&self) -> Judge {
         self.walk.judge
+    }
+
+    /// Records the file `shown` as removed (or, in the check, removable),
+    /// and tells the caller at once.
+    fn removed(&mut self, shown: PathBuf) {
+        (self.report)(&shown);
+        self.outcome.removed.push(shown);
     }
 
     /// Records a failure, and goes on.
@@ -278,63 +339,72 @@ impl<B: Backend> Cleaning<'_, '_, B> {
         let age = judge.age_of(meta.modified, meta.newest);
         // Inside a junk folder every file is junk; elsewhere the judgement
         // decides, companions and describers by what lies beside them.
-        let junk = frame.junk
-            || match classify_aged(bytes, judge, age) {
-                NameVerdict::Junk(_) => true,
+        let decision = if frame.junk {
+            Decision::Goes
+        } else {
+            match classify_aged(bytes, judge, age) {
+                NameVerdict::Junk(_) => Decision::Goes,
                 NameVerdict::Companion(rule) => {
-                    self.companion_goes(frame, name, rule, meta, relative)
+                    self.companion_decision(frame, name, rule, meta, relative)
                 }
-                NameVerdict::Describer(_) => self.describer_goes(frame, name, relative),
-                NameVerdict::Unsafe(_) | NameVerdict::Unlisted | NameVerdict::PendingReboot => {
-                    false
+                NameVerdict::Describer(_) if self.describer_goes(frame, name, relative) => {
+                    Decision::Goes
                 }
-            };
-        if !junk {
+                _ => Decision::Stays,
+            }
+        };
+        if decision == Decision::Stays {
             return Step::Next;
         }
         let shown = self.walk.shown(relative);
         if !self.remove {
-            // The check: the refusals that can be predicted, as the check
-            // of a removal predicts them for a file.
-            if let Some(reason) = removal_blocker(&frame.meta, meta, self.walk.euid) {
-                self.fail(blocked(shown, reason));
+            // The check reads what the cleaning would read, and predicts
+            // the refusals that can be predicted.
+            if decision == Decision::Read && !self.content_releases(frame, name, meta, relative) {
                 return Step::Next;
             }
-            if let Err(failure) =
-                deletion_denied(&shown, self.walk.backend.check_deletable(&frame.dir, name))
-            {
-                self.fail(failure);
-                return Step::Next;
-            }
-            if let Err(cause) = self.walk.backend.check_writable(&frame.dir) {
-                self.fail(JetsamError::Io {
-                    path: shown,
-                    source: cause,
-                });
-                return Step::Next;
-            }
-            self.outcome.removed.push(shown);
+            self.predict(frame, name, meta, shown);
             return Step::Next;
         }
         // Every folder from the parent of the target down must still be
-        // where the cleaning found it, unless the backend pins them.
+        // where the cleaning found it, unless the backend pins them, before
+        // anything of the file is read or deleted.
         if !self.walk.backend.pins_folders()
             && let Some(step) = self.left_its_place(parent, above, frame)
         {
             return step;
         }
+        if decision == Decision::Read && !self.content_releases(frame, name, meta, relative) {
+            return Step::Next;
+        }
         // A file judged by its age, or a companion judged by its content,
-        // is deleted only if it has not changed since (Backend::unlink_aged).
-        let bound =
-            !frame.junk && (junk_by_age(bytes, judge, age) || self.walk.read_companion(bytes));
+        // is deleted only if it has not changed since (Backend::unlink_aged,
+        // and the look just before the unlink); on a backend that does not
+        // pin its folders the file's status is taken again, immediately
+        // before its unlink (finding U1).
+        let bound = !frame.junk && (junk_by_age(bytes, judge, age) || decision == Decision::Read);
         let backend = self.walk.backend;
+        if !backend.pins_folders() {
+            match self.walk.unchanged(frame, name, meta, bound) {
+                Ok(true) => {}
+                // Removed by someone else meanwhile: nothing to report.
+                Ok(false) => return Step::Next,
+                Err(cause) => {
+                    self.fail(JetsamError::Io {
+                        path: shown,
+                        source: cause,
+                    });
+                    return Step::Next;
+                }
+            }
+        }
         let unlinked = if bound {
             backend.unlink_aged(&frame.dir, name, meta.identity(), meta.newest)
         } else {
             backend.unlink_at(&frame.dir, name, meta.identity())
         };
         match unlinked {
-            Ok(()) => self.outcome.removed.push(shown),
+            Ok(()) => self.removed(shown),
             // Removed by someone else meanwhile, or held by another program
             // and marked (Windows): not counted, nothing to report.
             Err(cause) if cause.kind() == io::ErrorKind::NotFound => {}
@@ -344,6 +414,34 @@ impl<B: Backend> Cleaning<'_, '_, B> {
             }),
         }
         Step::Next
+    }
+
+    /// The check of a file that the cleaning would remove: the refusals
+    /// that can be predicted, as the check of a removal predicts them for a
+    /// file (flags and sticky directories; a folder that this process may
+    /// not write, said as such, before the system is asked whether it
+    /// denies the deletion, so that a plain lack of permission is not
+    /// blamed on an access control list: a minor finding of the hostile
+    /// review of 0.4.0), or the file counted, and told.
+    fn predict(&mut self, frame: &Frame<B::Dir>, name: &OsStr, meta: &Meta, shown: PathBuf) {
+        if let Some(reason) = removal_blocker(&frame.meta, meta, self.walk.euid) {
+            self.fail(blocked(shown, reason));
+            return;
+        }
+        if let Err(cause) = self.walk.backend.check_writable(&frame.dir) {
+            self.fail(JetsamError::Io {
+                path: shown,
+                source: cause,
+            });
+            return;
+        }
+        if let Err(failure) =
+            deletion_denied(&shown, self.walk.backend.check_deletable(&frame.dir, name))
+        {
+            self.fail(failure);
+            return;
+        }
+        self.removed(shown);
     }
 
     /// What the walk does after an entry of the folder of `frame` turned
@@ -424,33 +522,55 @@ impl<B: Backend> Cleaning<'_, '_, B> {
         Ok(())
     }
 
-    /// Whether the companion `name` (of the rule `rule`, examined as
-    /// `own`) goes: once the file it accompanies is gone, or is junk itself
-    /// (judged as a file of its folder is, its own companion or describer
-    /// settled in turn), or is a junk or describer folder, stored under
-    /// exactly the name the companion implies; off macOS, by decision 14, a
-    /// companion that reading shows to hold no resource fork with content.
-    /// A failure to look, or to read it, keeps it, and is recorded.
-    fn companion_goes(
+    /// What becomes of the companion `name` (of the rule `rule`, examined
+    /// as `own`): it goes once the file it accompanies is gone, or is junk
+    /// itself (judged as a file of its folder is, its own companion or
+    /// describer settled in turn), stored under exactly the name the
+    /// companion implies; it stays beside a folder (every folder stays in a
+    /// cleaning) and beside a file on the list of reboot operations,
+    /// whatever it holds (finding L1); off macOS, by decision 14, beside a
+    /// file that stays it goes if its quiet period has passed and reading it
+    /// shows no resource fork with content (a [`Decision::Read`], which the
+    /// caller makes once the chain of folders is looked at). A failure to
+    /// look keeps it, and is recorded.
+    fn companion_decision(
         &mut self,
         frame: &Frame<B::Dir>,
         name: &OsStr,
         rule: &'static Rule,
         own: &Meta,
         relative: &Path,
-    ) -> bool {
+    ) -> Decision {
+        let judge = self.judge();
         match self.accompanied_released(frame, name, rule) {
-            Ok(true) => true,
-            Ok(false) if fork_checked(rule, self.judge().host) => {
-                match self.walk.read_fork(frame, name, own) {
-                    Ok(empty) => empty,
-                    // A reading that failed, or that another program held
-                    // beyond the limits (see Backend::read_at): kept, and
-                    // reported.
-                    Err(cause) => self.kept_failing(relative, cause),
-                }
+            Ok(Accompanied::Released) => Decision::Goes,
+            Ok(Accompanied::Stays)
+                if fork_checked(rule, judge.host) && quiet(judge, own.newest) =>
+            {
+                Decision::Read
             }
-            Ok(false) => false,
+            Ok(_) => Decision::Stays,
+            Err(cause) => {
+                self.kept_failing(relative, cause);
+                Decision::Stays
+            }
+        }
+    }
+
+    /// Whether reading the companion `name`, examined as `own`, shows with
+    /// certainty that it holds no resource fork with content (see
+    /// `Walk::read_fork`: the very file examined, unchanged). A reading
+    /// that failed, or that another program held beyond the limits (see
+    /// `Backend::read_at`), keeps it, and is reported.
+    fn content_releases(
+        &mut self,
+        frame: &Frame<B::Dir>,
+        name: &OsStr,
+        own: &Meta,
+        relative: &Path,
+    ) -> bool {
+        match self.walk.read_fork(frame, name, own) {
+            Ok(empty) => empty,
             Err(cause) => self.kept_failing(relative, cause),
         }
     }
@@ -466,44 +586,55 @@ impl<B: Backend> Cleaning<'_, '_, B> {
         false
     }
 
-    /// Whether what the companion `name` of the rule `rule` accompanies lets
-    /// it go: gone, or junk (see [`Self::companion_goes`]).
+    /// What the file that the companion `name` of the rule `rule`
+    /// accompanies says of it (see [`Accompanied`]): released if it is gone,
+    /// or a regular file that is junk, stored under exactly the name the
+    /// companion implies; listed if it is on the list of reboot operations;
+    /// staying otherwise, a folder included, since a cleaning removes no
+    /// folder (a `._@eaDir` beside an `@eaDir` that stays: a minor finding of
+    /// the hostile review of 0.4.0).
     fn accompanied_released(
         &mut self,
         frame: &Frame<B::Dir>,
         name: &OsStr,
         rule: &'static Rule,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Accompanied> {
         let backend = self.walk.backend;
         // classify only gives a Companion verdict to a name with a target.
         let target = accompanied_name(rule, name).unwrap_or_default();
         let meta = match backend.stat_at(&frame.dir, &target) {
             Ok(meta) => meta,
-            Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => {
+                return Ok(Accompanied::Released);
+            }
             Err(cause) => return Err(cause),
         };
-        // The file found must be stored under exactly that name: on a
-        // case-insensitive volume another spelling is another name.
-        let stored = backend
-            .list(&frame.dir)?
-            .iter()
-            .any(|listed| listed.as_encoded_bytes() == target.as_encoded_bytes());
-        if !stored {
-            return Ok(false);
+        if meta.kind != FileKind::RegularFile {
+            return Ok(Accompanied::Stays);
         }
-        Ok(match meta.kind {
-            FileKind::RegularFile => self.file_is_junk(frame, &target, &meta)?,
-            FileKind::Directory => {
-                disposable_by_name(target.as_encoded_bytes(), meta.kind, None, self.judge())
-            }
-            _ => false,
+        if self.walk.held_for_restart(frame, &target, &meta) {
+            return Ok(Accompanied::Listed);
+        }
+        // The file found must be stored under exactly that name: on a
+        // case-insensitive volume another spelling is another name. The
+        // folder's names are listed once for all its companions.
+        if !self.walk.stored(frame, &target)? {
+            return Ok(Accompanied::Stays);
+        }
+        Ok(if self.file_is_junk(frame, &target, &meta)? {
+            Accompanied::Released
+        } else {
+            Accompanied::Stays
         })
     }
 
     /// Whether the regular file `name` of the folder of `frame`, examined
     /// as `meta`, is junk as the cleaning judges it (for the companion that
     /// accompanies it): by its name and age, its own companion or describer
-    /// settled in turn.
+    /// settled in turn (a companion of it read off macOS only once its quiet
+    /// period has passed). Its caller, [`Self::accompanied_released`], has
+    /// made sure that it is not on the list of reboot operations (which
+    /// would keep it, and its companion).
     fn file_is_junk(
         &mut self,
         frame: &Frame<B::Dir>,
@@ -511,11 +642,6 @@ impl<B: Backend> Cleaning<'_, '_, B> {
         meta: &Meta,
     ) -> io::Result<bool> {
         let judge = self.judge();
-        // A file on the list of reboot operations of Windows stays, so it
-        // keeps its companion (see crate::pending).
-        if self.walk.held_for_restart(frame, name, meta) {
-            return Ok(false);
-        }
         Ok(
             match classify_aged(
                 name.as_encoded_bytes(),
@@ -524,9 +650,15 @@ impl<B: Backend> Cleaning<'_, '_, B> {
             ) {
                 NameVerdict::Junk(_) => true,
                 NameVerdict::Companion(rule) => {
-                    self.accompanied_released(frame, name, rule)?
-                        || (fork_checked(rule, judge.host)
-                            && self.walk.fork_is_empty(frame, name, meta))
+                    match self.accompanied_released(frame, name, rule)? {
+                        Accompanied::Released => true,
+                        Accompanied::Listed => false,
+                        Accompanied::Stays => {
+                            fork_checked(rule, judge.host)
+                                && quiet(judge, meta.newest)
+                                && self.walk.fork_is_empty(frame, name, meta)
+                        }
+                    }
                 }
                 NameVerdict::Describer(_) => describer_released(
                     name.as_encoded_bytes(),
@@ -678,6 +810,7 @@ impl<B: Backend> Cleaning<'_, '_, B> {
                 relists: 0,
                 junk,
                 gated: false,
+                names: RefCell::default(),
             })),
             Err(cause) => {
                 self.fail(JetsamError::Io {
@@ -709,12 +842,20 @@ pub(crate) fn run<B: Backend>(
     path: &Path,
     judge: Judge,
     remove: bool,
+    report: Report<'_>,
 ) -> Result<CleanOutcome> {
     // The list of reboot operations of this system, read once (see
     // crate::pending: one that cannot be read makes ages be reckoned by the
     // newest of a file's times).
     let (pending, age_by) = crate::pending::prepare(backend, crate::pending::read_here);
-    run_listed(backend, path, judge.reckoning(age_by), remove, pending)
+    run_listed(
+        backend,
+        path,
+        judge.reckoning(age_by),
+        remove,
+        pending,
+        report,
+    )
 }
 
 /// [`run`], with the list of reboot operations `pending` given (the tests
@@ -729,24 +870,69 @@ pub(crate) fn run_listed<B: Backend>(
     judge: Judge,
     remove: bool,
     pending: Pending,
+    report: Report<'_>,
 ) -> Result<CleanOutcome> {
     match resolve_target(path)? {
-        Ok(target) => run_below(backend, path, &target, judge, remove, pending),
+        Ok(target) => below(
+            backend,
+            path,
+            &target,
+            judge,
+            Listed {
+                pending,
+                systems: &seen(backend, &system_volumes()),
+            },
+            Cleaned { remove, report },
+        ),
         Err(root) => {
             // Each root of the system, by its spelling and by its identity
             // as this backend sees it (unknown if it cannot be examined).
-            let systems: Vec<SystemRoot> = system_roots()
-                .iter()
-                .map(|system| SystemRoot {
-                    key: root_key(system.as_os_str().as_encoded_bytes()),
-                    identity: backend
-                        .stat_path(system)
-                        .map_or(UNKNOWN, |meta| meta.identity()),
-                })
-                .collect();
-            run_root(backend, path, &root, judge, remove, &systems, pending)
+            let systems = seen(backend, &system_roots());
+            root_of(
+                backend,
+                path,
+                &root,
+                judge,
+                Listed {
+                    pending,
+                    systems: &systems,
+                },
+                Cleaned { remove, report },
+            )
         }
     }
+}
+
+/// The roots of the system `systems`, each with its key and its identity
+/// as `backend` sees it (unknown if it cannot be examined).
+fn seen<B: Backend>(backend: &B, systems: &[PathBuf]) -> Vec<SystemRoot> {
+    systems
+        .iter()
+        .map(|system| SystemRoot {
+            key: root_key(system.as_os_str().as_encoded_bytes()),
+            identity: backend
+                .stat_path(system)
+                .map_or(UNKNOWN, |meta| meta.identity()),
+        })
+        .collect()
+}
+
+/// What a cleaning keeps whatever its judgement says: the files of the list
+/// of reboot operations of Windows, and the roots of the system.
+pub(crate) struct Listed<'s> {
+    /// The list of reboot operations of Windows (see `crate::pending`).
+    pub(crate) pending: Pending,
+    /// The roots of the system, each with its identity.
+    pub(crate) systems: &'s [SystemRoot],
+}
+
+/// Whether a cleaning removes, and whom it tells of each file as it goes.
+pub(crate) struct Cleaned<'r> {
+    /// Whether files are removed (`clean_dir`) or only counted
+    /// (`check_clean`).
+    pub(crate) remove: bool,
+    /// Told of each file as it is removed (or found removable).
+    pub(crate) report: Report<'r>,
 }
 
 /// A root of the system, as a cleaning compares a root with it (see
@@ -765,8 +951,14 @@ const UNKNOWN: Identity = Identity {
     inode: None,
 };
 
-/// Cleans the directory `target` (named `path`), which has a parent, the
-/// files of `pending` kept.
+/// The message of the refusal of a target, below a parent, that is a root of
+/// the system under another path (see [`system_volumes`]).
+pub(crate) const SYSTEM_VOLUME_CLEANED: &str = "it is the root of the system, or of the volume that holds its data, under another path; clean a folder inside it instead";
+
+/// [`below`], judged with the list of reboot operations `pending`, and the
+/// roots of the system as this backend sees them, removing (or checking)
+/// as `remove` says and telling no one: what the tests ask.
+#[cfg(test)]
 pub(crate) fn run_below<B: Backend>(
     backend: &B,
     path: &Path,
@@ -775,6 +967,37 @@ pub(crate) fn run_below<B: Backend>(
     remove: bool,
     pending: Pending,
 ) -> Result<CleanOutcome> {
+    below(
+        backend,
+        path,
+        target,
+        judge,
+        Listed {
+            pending,
+            systems: &seen(backend, &system_volumes()),
+        },
+        Cleaned {
+            remove,
+            report: &mut |_| {},
+        },
+    )
+}
+
+/// Cleans the directory `target` (named `path`), which has a parent, the
+/// files of the list of reboot operations kept, as `cleaned` says (see
+/// [`Cleaned`]). A target that is one of the roots of the system of
+/// `listed` by its identity, whatever its path (a bind mount of `/` on
+/// Linux, the data volume of macOS at `/System/Volumes/Data`), is refused
+/// ([`SYSTEM_VOLUME_CLEANED`]; finding S1 of the hostile review of 0.4.0).
+pub(crate) fn below<B: Backend>(
+    backend: &B,
+    path: &Path,
+    target: &super::walk::Target,
+    judge: Judge,
+    listed: Listed<'_>,
+    cleaned: Cleaned<'_>,
+) -> Result<CleanOutcome> {
+    let Listed { pending, systems } = listed;
     // Refused as a removal refuses its target, but for a mount point: the
     // target is never removed, so the root of a mounted volume is cleaned.
     let Opened {
@@ -794,6 +1017,7 @@ pub(crate) fn run_below<B: Backend>(
             shown: target.parent.clone(),
         }),
         pending,
+        cleaning: true,
     };
     let io_error = |source: io::Error| JetsamError::Io {
         path: path.to_path_buf(),
@@ -810,20 +1034,41 @@ pub(crate) fn run_below<B: Backend>(
     if differ(root_meta.inode, opened.inode) {
         return Err(io_error(io::Error::other(REPLACED)));
     }
+    // A root of the system under another path: the very directory, by its
+    // identity, whatever the path that reached it.
+    if is_system_volume(opened.identity(), systems) {
+        return Err(io_error(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            SYSTEM_VOLUME_CLEANED,
+        )));
+    }
     clean_from(
         &walk,
         Some(&parent),
         root,
         opened,
         target.name.clone(),
-        remove,
+        cleaned,
     )
 }
 
-/// Cleans the root of a file system `root` (named `path`), which has no
-/// parent: opened directly, refused if it is a root of the system (one of
-/// `systems`; see "Roots" in the module docs), and walked with the root
-/// itself in the place of a parent, the files of `pending` kept.
+/// Whether the directory of identity `identity` is one of the roots of the
+/// system `systems`, by its identity alone: on the same device, with the
+/// same identity on it, both known (finding S1). A root of the system whose
+/// identity cannot be had matches nothing here: every target lies below
+/// one, and refusing them all would refuse every cleaning; the identity of
+/// `/` can always be had, and a data volume that cannot be examined is not
+/// there.
+pub(crate) fn is_system_volume(identity: Identity, systems: &[SystemRoot]) -> bool {
+    systems.iter().any(|system| {
+        same(identity.device, system.identity.device) && same(identity.inode, system.identity.inode)
+    })
+}
+
+/// [`root_of`], with the roots of the system `systems` and the list of
+/// reboot operations `pending`, removing (or checking) as `remove` says
+/// and telling no one: what the tests ask.
+#[cfg(test)]
 pub(crate) fn run_root<B: Backend>(
     backend: &B,
     path: &Path,
@@ -833,6 +1078,33 @@ pub(crate) fn run_root<B: Backend>(
     systems: &[SystemRoot],
     pending: Pending,
 ) -> Result<CleanOutcome> {
+    root_of(
+        backend,
+        path,
+        root,
+        judge,
+        Listed { pending, systems },
+        Cleaned {
+            remove,
+            report: &mut |_| {},
+        },
+    )
+}
+
+/// Cleans the root of a file system `root` (named `path`), which has no
+/// parent: opened directly, refused if it is a root of the system (one of
+/// the roots of `listed`; see "Roots" in the module docs), and walked with
+/// the root itself in the place of a parent, the files of the list of
+/// reboot operations of `listed` kept, as `cleaned` says.
+fn root_of<B: Backend>(
+    backend: &B,
+    path: &Path,
+    root: &Path,
+    judge: Judge,
+    listed: Listed<'_>,
+    cleaned: Cleaned<'_>,
+) -> Result<CleanOutcome> {
+    let Listed { pending, systems } = listed;
     let io_error = |source: io::Error| JetsamError::Io {
         path: path.to_path_buf(),
         source,
@@ -866,20 +1138,23 @@ pub(crate) fn run_root<B: Backend>(
             shown: path.to_path_buf(),
         }),
         pending,
+        cleaning: true,
     };
-    clean_from(&walk, None, dir, opened, std::ffi::OsString::new(), remove)
+    clean_from(&walk, None, dir, opened, std::ffi::OsString::new(), cleaned)
 }
 
 /// Lists the target `root`, opened as `opened`, and cleans the tree below
-/// it through `walk`, `parent` holding it (`None` for a root).
+/// it through `walk`, `parent` holding it (`None` for a root), as `cleaned`
+/// says.
 fn clean_from<B: Backend>(
     walk: &Walk<'_, B>,
     parent: Option<&B::Dir>,
     root: B::Dir,
     opened: Meta,
     name: std::ffi::OsString,
-    remove: bool,
+    cleaned: Cleaned<'_>,
 ) -> Result<CleanOutcome> {
+    let Cleaned { remove, report } = cleaned;
     let entries = walk
         .list_ordered(&root, Phase::Remove, false)
         .map_err(|source| JetsamError::Io {
@@ -891,6 +1166,7 @@ fn clean_from<B: Backend>(
         remove,
         outcome: CleanOutcome::default(),
         failures: Vec::new(),
+        report,
     };
     // The target is judged entry by entry, whatever its own name.
     cleaning.walk_tree(
@@ -905,6 +1181,7 @@ fn clean_from<B: Backend>(
             relists: 0,
             junk: false,
             gated: false,
+            names: RefCell::default(),
         },
     );
     let Cleaning {
@@ -928,6 +1205,26 @@ fn clean_from<B: Backend>(
 #[cfg(not(windows))]
 fn system_roots() -> Vec<PathBuf> {
     vec![PathBuf::from("/")]
+}
+
+/// The roots of the system that a target below a parent is compared with
+/// by its identity (finding S1 of the hostile review of 0.4.0: a Linux
+/// bind mount of `/`, or the data volume of macOS, which holds `/Users`,
+/// `/Library` and `/private/var` behind firmlinks, was cleaned as any
+/// folder): the roots of the system of [`system_roots`], and on macOS the
+/// root of the data volume, `/System/Volumes/Data`.
+#[cfg(target_os = "macos")]
+fn system_volumes() -> Vec<PathBuf> {
+    let mut volumes = system_roots();
+    volumes.push(PathBuf::from("/System/Volumes/Data"));
+    volumes
+}
+
+/// The roots of the system that a target below a parent is compared with
+/// by its identity (see the version of macOS): those of [`system_roots`].
+#[cfg(not(target_os = "macos"))]
+fn system_volumes() -> Vec<PathBuf> {
+    system_roots()
 }
 
 /// The roots of the system on Windows (see the other platforms' version).

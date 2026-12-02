@@ -225,10 +225,24 @@ impl Backend for PortableBackend {
         fs::remove_dir(dir.join(name))
     }
 
-    fn check_writable(&self, _dir: &PathBuf) -> io::Result<()> {
-        // The standard library has no portable way to ask; a refusal shows
-        // up when the removal is attempted.
-        Ok(())
+    fn check_writable(&self, dir: &PathBuf) -> io::Result<()> {
+        // On Unix the question can be asked by path, as the descriptor
+        // backend asks it through its handle: write and search permission
+        // on the folder. Elsewhere the standard library has no portable way
+        // to ask; a refusal shows up when the removal is attempted.
+        #[cfg(unix)]
+        {
+            use rustix::fs::Access;
+            Ok(rustix::fs::access(
+                dir.as_path(),
+                Access::WRITE_OK | Access::EXEC_OK,
+            )?)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dir;
+            Ok(())
+        }
     }
 
     fn check_deletable(&self, dir: &PathBuf, name: &OsStr) -> io::Result<()> {

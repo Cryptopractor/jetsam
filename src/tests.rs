@@ -91,6 +91,13 @@ struct Under {
     /// no age.
     #[serde(rename = "age-hours")]
     age_hours: Option<u64>,
+    /// How many whole minutes later than now the case is judged: every time
+    /// of every file, its change and creation times included, is then that
+    /// much older (a `._NAME` read for its content goes only once the
+    /// newest of its times is more than ten minutes old: its quiet period).
+    /// Absent: judged now.
+    #[serde(default, rename = "minutes-later")]
+    minutes_later: u64,
 }
 
 impl Under {
@@ -103,14 +110,15 @@ impl Under {
         }
     }
 
-    /// The judgement of the case on `host`, with its clock.
+    /// The judgement of the case on `host`, with its clock: now, or as many
+    /// minutes later as the case says.
     fn judge(&self, host: Option<Platform>, recursive: bool) -> Judge {
         Judge {
             options: Options::new()
                 .recursive(recursive)
                 .allow_unsafe(self.allow_unsafe),
             host,
-            now: SystemTime::now(),
+            now: SystemTime::now() + Duration::from_secs(self.minutes_later * 60),
             age_by: AgeBy::Modified,
         }
     }

@@ -6146,8 +6146,14 @@ def test_companions_are_read_through_the_model(model: Model) -> None:
     """
     root = build(model, ["photo.jpg", "b.jpg"])
     children = root.children or {}
+    # Written long ago (1st January 2020, as a FILETIME): the quiet period of
+    # a companion read for its content has passed (the owner's decision on
+    # finding A2 of the hostile review of 0.4.0).
+    long_ago = (132_223_104_000_000_000,) * 4
     model.file(root, "._photo.jpg").content = appledouble_file(None)
     model.file(root, "._b.jpg").content = appledouble_file(b"a real resource fork")
+    children["._photo.jpg"].times = long_ago
+    children["._b.jpg"].times = long_ago
     backend = WindowsBackend(model)
     with no_leaks(model):
         for host in (Platform.MACOS, None):
@@ -6166,6 +6172,7 @@ def test_companions_are_read_through_the_model(model: Model) -> None:
     model.root.children = {}
     root = build(model, [])
     model.file(root, "._photo.jpg").content = appledouble_file(None)
+    (root.children or {})["._photo.jpg"].times = long_ago
     arrived: list[int] = []
 
     def arrival(method: str, arguments: tuple[Any, ...]) -> None:

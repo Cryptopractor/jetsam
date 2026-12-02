@@ -99,6 +99,30 @@
 //! companion on every platform; an orphaned one is junk everywhere without
 //! being read.
 //!
+//! A `._NAME` judged by its content goes only once its **quiet period** has
+//! passed: the newest of its modification, change and creation times must be
+//! more than ten minutes old ([`QUIET_PERIOD`]; a time in the future is
+//! young), so that a fork that Samba, or a Mac through Samba, is still
+//! writing (Samba creates or truncates the file with an empty header and
+//! writes the fork afterwards through a descriptor it holds) is never caught
+//! between the header and the data (the owner's decision of 2nd December
+//! 2026 on finding A2 of the hostile review of 0.4.0). Not on macOS, where
+//! the content is never read, and not for an orphaned `._NAME`.
+//!
+//! # A companion's name and its own rules
+//!
+//! A name that the companion pattern `._*` matches is a companion first:
+//! whatever its own name's unsafe rules allow (a `._report.tmp` old enough
+//! by the rule of `.tmp`, a `._Makefile~` that an overridable rule matches,
+//! with the unsafe option), it goes only if the companion is released as
+//! well, its file gone or junk, or, off macOS, its content read with
+//! certainty and its quiet period passed: both must agree, and it fails
+//! closed (finding C1 of the hostile review of 0.4.0; [`classify_aged`]).
+//! Its own rules are judged first: a name that they refuse is unsafe,
+//! whatever lies beside it. And the companion of a file on the list of
+//! reboot operations of Windows stays, whatever it holds, on every
+//! platform: it is never read (finding L1).
+//!
 //! # Files judged by their age
 //!
 //! An unsafe rule that is not overridable may name the age after which a
@@ -148,7 +172,8 @@
 //! settles a companion by looking beside it for the file it accompanies,
 //! and a describer by listing its folder.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
@@ -163,6 +188,7 @@ use crate::error::{JetsamError, NonJunkReason, Result};
 use crate::matching::{extension, glob_matches, glob_matches_ignoring_ascii_case};
 use crate::options::Options;
 use crate::pending::Pending;
+use crate::remove_empty::backend::{Excerpt, Identity, MOVED};
 
 /// The verdict on a name, or on a file on disk.
 ///
@@ -317,11 +343,164 @@ pub(crate) fn fork_is_empty(
     })
 }
 
+/// How long a `._NAME` judged by its content must have been left alone
+/// before it goes: the newest of its modification, change and creation times
+/// must be more than this old (the owner's decision of 2nd December 2026 on
+/// finding A2 of the hostile review of 0.4.0: ten minutes). Samba creates or
+/// truncates a `._NAME` with an empty header and writes the fork afterwards,
+/// through a descriptor it holds, so a fresh one may be caught between the
+/// two; every write makes the file young again.
+pub(crate) const QUIET_PERIOD: Duration = Duration::from_secs(600);
+
+/// Whether a file whose newest time is `newest` has passed its quiet period
+/// ([`QUIET_PERIOD`]) at the time of `judge`: strictly older than it. A time
+/// in the future, or none known, is young (it fails closed).
+pub(crate) fn quiet(judge: Judge, newest: Option<SystemTime>) -> bool {
+    age::age(newest, judge.now).is_some_and(|age| age > QUIET_PERIOD)
+}
+
 /// Reads up to `len` bytes of the regular file at `path` from `offset`, with
-/// the file's size: the reading of a companion by [`classify`], through the
-/// backend of the platform (see `remove_empty::read_beside`).
-fn read_file(path: &Path, offset: u64, len: usize) -> io::Result<(Vec<u8>, u64)> {
+/// what the reading's own descriptor or handle says of the file (its size,
+/// identity and newest time): the reading of a companion by [`classify`],
+/// through the backend of the platform (see `remove_empty::read_beside`).
+fn read_file(path: &Path, offset: u64, len: usize) -> io::Result<Excerpt> {
     crate::remove_empty::read_beside(path, offset, len)
+}
+
+/// What the judgement of a file on disk read of it from its status: the
+/// newest of its modification, change and creation times, and its identity
+/// where the standard library gives it (its device and inode on Unix), to
+/// which a reading of its content is bound (see [`content_releases`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Examined {
+    /// The newest of its times, where known.
+    pub(crate) newest: Option<SystemTime>,
+    /// Its identity, where known: nothing is compared where it is not.
+    pub(crate) identity: Identity,
+}
+
+impl Examined {
+    /// What `metadata`, read without following links, says of a file.
+    pub(crate) fn of(metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            Identity {
+                device: Some(metadata.dev()),
+                inode: Some(u128::from(metadata.ino())),
+            }
+        };
+        // The standard library of other platforms gives no identity that
+        // is stable; the readings are then bound to each other alone.
+        #[cfg(not(unix))]
+        let identity = Identity {
+            device: None,
+            inode: None,
+        };
+        Self {
+            newest: age::of_metadata(metadata),
+            identity,
+        }
+    }
+}
+
+/// Whether the companion at `path`, examined as `own`, is released by its
+/// content, as `judge` judges off macOS (the owner's decision 14): its quiet
+/// period passed ([`quiet`]), and read with certainty as holding no resource
+/// fork with content ([`fork_is_empty`]), every reading through
+/// `read(path, offset, len)` bound to the very file examined: the first to
+/// `own` (its identity, where known) and itself quiet, the second to the
+/// first (its identity and its newest time), so that a file changed or
+/// replaced between the examination and the readings, or between the two
+/// readings, is kept (the minor finding of the hostile review of 0.4.0 that
+/// `classify` read a `._NAME` twice by its path, bound to nothing). Any
+/// failure keeps it.
+fn content_releases(
+    path: &Path,
+    own: &Examined,
+    judge: Judge,
+    read: impl Fn(&Path, u64, usize) -> io::Result<Excerpt>,
+) -> bool {
+    if !quiet(judge, own.newest) {
+        return false;
+    }
+    let mut first: Option<(Identity, Option<SystemTime>)> = None;
+    fork_is_empty(|offset, len| {
+        let excerpt = read(path, offset, len)?;
+        let (held_to, unchanged) = match first {
+            None => (own.identity, quiet(judge, excerpt.newest)),
+            Some((identity, newest)) => (identity, excerpt.newest == newest),
+        };
+        if excerpt.identity.differs(held_to) || !unchanged {
+            return Err(io::Error::other(MOVED));
+        }
+        first.get_or_insert((excerpt.identity, excerpt.newest));
+        Ok((excerpt.bytes, excerpt.size))
+    })
+    .unwrap_or(false)
+}
+
+/// The names that a folder stores, listed once for a judgement and kept for
+/// every companion that it settles there (finding Q1 of the hostile review
+/// of 0.4.0: each companion listed its whole folder again, and examined
+/// every entry of it, so that a folder of 8,000 pairs took minutes).
+#[derive(Debug, Default)]
+pub(crate) struct Stored {
+    /// The names, once listed.
+    names: RefCell<Option<HashSet<Vec<u8>>>>,
+}
+
+impl Stored {
+    /// Whether the folder `dir` stores an entry named exactly `name` (see
+    /// [`stored_names`]), listing it the first time it is asked; a folder
+    /// that cannot be listed stores nothing that can be relied on (false,
+    /// and it is asked again the next time).
+    fn holds(&self, dir: &Path, name: &[u8]) -> bool {
+        let mut names = self.names.borrow_mut();
+        if names.is_none() {
+            *names = stored_names(dir);
+        }
+        names.as_ref().is_some_and(|names| names.contains(name))
+    }
+}
+
+/// The names that the folder `dir` stores, as encoded bytes, read without
+/// examining any entry; `None` if it cannot be listed whole.
+///
+/// A case-insensitive volume finds `photo.JPG` when asked for `photo.jpg`;
+/// the rules compare names exactly, so a verdict must rest on the name the
+/// volume stores, never on the spelling that found it.
+fn stored_names(dir: &Path) -> Option<HashSet<Vec<u8>>> {
+    fs::read_dir(dir)
+        .ok()?
+        .map(|entry| entry.map(|entry| entry.file_name().as_encoded_bytes().to_vec()))
+        .collect::<io::Result<HashSet<_>>>()
+        .ok()
+}
+
+/// The verdict of the companion named `name`, of the companion rule `rule`,
+/// once it is released (its file gone or junk, or, off macOS, its content
+/// read): junk, by the unsafe rule that let its own name go where one
+/// matched it (a `.tmp` old enough, an overridable rule with the unsafe
+/// option: see [`classify_aged`]), as the verdict of such a name has always
+/// named it, or else by the companion rule.
+fn released(name: &[u8], rule: &'static Rule, host: Option<Platform>) -> NameVerdict {
+    match classify_bytes(name, host) {
+        NameVerdict::Unsafe(own) => NameVerdict::Junk(own),
+        _ => NameVerdict::Junk(rule),
+    }
+}
+
+/// The companion rule that makes the name `name` a companion, if one does:
+/// the first safe companion pattern of the data that matches it and names
+/// another file after its prefix (see [`companion_target`]).
+fn companion_rule(name: &[u8]) -> Option<&'static Rule> {
+    data::patterns().iter().find(|rule| {
+        rule.companion
+            && rule.safe
+            && glob_matches(rule.key.as_bytes(), name)
+            && companion_target(rule, name).is_some()
+    })
 }
 
 /// How names are judged: the options of the caller, and the platform the
@@ -674,11 +853,21 @@ fn refusing_rule(name: &[u8], judge: Judge, age: Option<Duration>) -> Option<&'s
 /// verdict; `recursive` means nothing to a file. Nothing lets a file go
 /// without the option or an age, so the verdict is then the
 /// classification's, rule for rule.
+///
+/// A name that its own rules let go, and that a companion pattern (`._*`)
+/// also matches, is a [`Companion`](NameVerdict::Companion) of that rule,
+/// not junk: it goes only if the companion is released as well (its file
+/// gone or junk; off macOS, its content read with certainty and its quiet
+/// period passed), whatever its own rules allow (finding C1 of the hostile
+/// review of 0.4.0: an old `._report.tmp`, or a `._Makefile~` with the
+/// unsafe option, went beside a file that stayed, and with it that file's
+/// tags, Finder information or resource fork).
 pub(crate) fn classify_aged(name: &[u8], judge: Judge, age: Option<Duration>) -> NameVerdict {
     match classify_bytes(name, judge.host) {
-        NameVerdict::Unsafe(rule) => {
-            refusing_rule(name, judge, age).map_or(NameVerdict::Junk(rule), NameVerdict::Unsafe)
-        }
+        NameVerdict::Unsafe(rule) => match refusing_rule(name, judge, age) {
+            Some(refusing) => NameVerdict::Unsafe(refusing),
+            None => companion_rule(name).map_or(NameVerdict::Junk(rule), NameVerdict::Companion),
+        },
         verdict => verdict,
     }
 }
@@ -690,12 +879,16 @@ pub(crate) fn classify_bytes_with(name: &[u8], judge: Judge) -> NameVerdict {
     classify_aged(name, judge, None)
 }
 
-/// Whether the verdict of the regular file named `name`, of age `age`,
-/// rests on its age: junk as `judge` judges it with its age, and not junk
-/// without. The removal then deletes it only if it has not changed since
-/// it was examined (see `Backend::unlink_aged`).
+/// Whether the release of the regular file named `name`, of age `age`,
+/// rests on its age: an unsafe name that its own rules let go, as `judge`
+/// judges, with its age and not without (a companion among them, which
+/// goes only if it is released as well: see [`classify_aged`]). The removal
+/// then deletes it only if it has not changed since it was examined (see
+/// `Backend::unlink_aged`).
 pub(crate) fn junk_by_age(name: &[u8], judge: Judge, age: Option<Duration>) -> bool {
-    classify_aged(name, judge, age).is_junk() && !classify_bytes_with(name, judge).is_junk()
+    matches!(classify_bytes(name, judge.host), NameVerdict::Unsafe(_))
+        && refusing_rule(name, judge, age).is_none()
+        && refusing_rule(name, judge, None).is_some()
 }
 
 /// Classifies a directory name given as the bytes the operating system
@@ -980,16 +1173,11 @@ pub(crate) struct Neighbour {
 }
 
 /// The entries of the folder `dir`, read without following symbolic links,
-/// as stored names (encoded bytes) with their kinds and times. `None` if
-/// the folder, or any entry still in it, cannot be read: callers then keep
-/// whatever they were settling, which is the safe outcome.
-fn listing(dir: &Path) -> Option<Vec<Neighbour>> {
-    listing_held(dir, &Pending::none())
-}
-
-/// [`listing`], each regular file on the list of reboot operations
-/// `pending` marked kept (see [`Neighbour::kept`]): a describer stays
-/// beside it.
+/// as stored names (encoded bytes) with their kinds and times, each regular
+/// file on the list of reboot operations `pending` marked kept (see
+/// [`Neighbour::kept`]): a describer stays beside it. `None` if the folder,
+/// or any entry still in it, cannot be read: callers then keep whatever
+/// they were settling, which is the safe outcome.
 fn listing_held(dir: &Path, pending: &Pending) -> Option<Vec<Neighbour>> {
     // DirEntry::metadata never follows a symbolic link.
     let entries = fs::read_dir(dir)
@@ -1028,15 +1216,6 @@ fn collect_listing(
     Some(listed)
 }
 
-/// Whether the folder `dir` stores an entry named exactly `name`.
-///
-/// A case-insensitive volume finds `photo.JPG` when asked for `photo.jpg`;
-/// the rules compare names exactly, so a verdict must rest on the name the
-/// volume stores, never on the spelling that found it.
-fn stored_exactly(dir: &Path, name: &[u8]) -> bool {
-    listing(dir).is_some_and(|entries| entries.iter().any(|entry| entry.name == name))
-}
-
 /// Whether the describer named `own` may go, judged whole (the rule of
 /// 0.3.1, and the owner's decision 6 of 2nd December 2026) against
 /// `entries`, every entry of its folder (itself among them), as `judge`
@@ -1044,9 +1223,11 @@ fn stored_exactly(dir: &Path, name: &[u8]) -> bool {
 ///
 /// Every other entry must be another describer, a junk regular file (an
 /// overridable one with the unsafe option, an old enough one where an age
-/// decides), a companion that accompanies this describer, nothing, or
+/// decides), a companion (as [`classify_aged`] judges it, with its own
+/// rules and its age) that accompanies this describer, nothing, or
 /// something itself disposable, or, unless `folders_stay`, a junk or
-/// describer folder. With `folders_stay` (a cleaning, which removes no
+/// describer folder; a file on the list of reboot operations of Windows,
+/// companion or not, keeps it. With `folders_stay` (a cleaning, which removes no
 /// folder), any other folder keeps the describer, whatever its name: it
 /// stays, and may be described. A link, a special file or anything else
 /// that is not junk keeps it. Used by [`classify`] and by `clean_dir`,
@@ -1076,34 +1257,70 @@ pub(crate) fn describer_released(
         if entry.name == own {
             return true;
         }
-        match (entry.kind, classify_bytes(&entry.name, judge.host)) {
+        let verdict = (entry.kind == FileKind::RegularFile && !entry.kept).then(|| {
+            classify_aged(
+                &entry.name,
+                judge,
+                judge.age_of(entry.modified, entry.newest),
+            )
+        });
+        match verdict {
             // A companion counts if what it accompanies is this describer,
             // is gone, or is itself disposable.
-            (FileKind::RegularFile, NameVerdict::Companion(companion)) => {
-                companion_target(companion, &entry.name).is_some_and(|target| {
+            Some(NameVerdict::Companion(companion)) => companion_target(companion, &entry.name)
+                .is_some_and(|target| {
                     target == own
                         || neighbours
                             .get(target)
                             .is_none_or(|&accompanied| disposable(accompanied))
-                })
-            }
+                }),
             _ => disposable(entry),
         }
     })
 }
 
-/// Resolves a companion verdict for the file at `path` by looking beside
-/// it, as `judge` judges: the companion is junk if the file it accompanies is
-/// gone, or is a junk regular file, a junk directory, or a describer.
+/// Resolves a companion verdict for the file at `path`, examined as `own`,
+/// by looking beside it, as `judge` judges, the names of its folder listed
+/// once into `stored`: the companion is junk if the file it accompanies is
+/// gone, or is a junk regular file, a junk directory, or a describer, or,
+/// off macOS, if its content releases it (see [`content_releases`]).
 /// Anything else that is there keeps the companion, which would otherwise
-/// lose that thing's metadata.
+/// lose that thing's metadata, and so does a file on the list of reboot
+/// operations `pending`, whatever the companion holds (finding L1).
 fn resolve_companion(
     path: &Path,
     rule: &'static Rule,
     judge: Judge,
     pending: &Pending,
+    own: &Examined,
+    stored: &Stored,
 ) -> NameVerdict {
-    resolve_companion_with(path, rule, judge, pending, |own| fs::symlink_metadata(own))
+    resolve_companion_with(
+        path,
+        rule,
+        Beside {
+            judge,
+            pending,
+            own,
+            stored,
+        },
+        |accompanied| fs::symlink_metadata(accompanied),
+    )
+}
+
+/// What the judgement of a companion by [`resolve_companion_with`] works
+/// with: the judge, the list of reboot operations, the companion as it was
+/// examined, and the names of its folder.
+#[derive(Clone, Copy)]
+struct Beside<'a> {
+    /// How names are judged.
+    judge: Judge,
+    /// The list of reboot operations of Windows.
+    pending: &'a Pending,
+    /// The companion, as it was examined.
+    own: &'a Examined,
+    /// The names of its folder, listed once.
+    stored: &'a Stored,
 }
 
 /// [`resolve_companion`], reading the status of the accompanied file with
@@ -1113,10 +1330,15 @@ fn resolve_companion(
 fn resolve_companion_with(
     path: &Path,
     rule: &'static Rule,
-    judge: Judge,
-    pending: &Pending,
+    beside: Beside<'_>,
     lstat: impl Fn(&Path) -> io::Result<fs::Metadata>,
 ) -> NameVerdict {
+    let Beside {
+        judge,
+        pending,
+        own: examined,
+        stored,
+    } = beside;
     let kept = NameVerdict::Companion(rule);
     // classify_bytes only returns Companion for a name with a valid target,
     // which accompanied_name finds the same way, so the target is always
@@ -1126,6 +1348,7 @@ fn resolve_companion_with(
     let own_name = accompanied_name(rule, name).unwrap_or_default();
     let target = own_name.as_encoded_bytes();
     let own = path.with_file_name(&own_name);
+    let goes = released(name.as_encoded_bytes(), rule, judge.host);
     let disposable = match lstat(&own) {
         // Gone: the companion describes nothing any more.
         Err(cause)
@@ -1134,28 +1357,39 @@ fn resolve_companion_with(
                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
             ) =>
         {
-            return NameVerdict::Junk(rule);
+            return goes;
         }
         // Present but unreadable: the companion is kept, as nothing can be
         // known about the file it describes.
         Err(_) => return kept,
-        Ok(metadata) => {
-            accompanied_disposable(&own, target, FileKind::of(&metadata), judge, pending)
+        // A file on the list of reboot operations stays, and so does its
+        // companion, whatever it holds: it is never read (finding L1).
+        Ok(metadata)
+            if FileKind::of(&metadata) == FileKind::RegularFile
+                && held_for_restart(pending, &own) =>
+        {
+            return kept;
         }
+        Ok(metadata) => accompanied_disposable(
+            &own,
+            target,
+            FileKind::of(&metadata),
+            judge,
+            pending,
+            stored,
+        ),
     };
     // The file found must be stored under exactly the name the companion
     // implies: on a case-insensitive volume "._desktop.ini" finds
     // "Desktop.ini", which the rules do not call junk.
-    if disposable && stored_exactly(folder_of(path), target) {
-        return NameVerdict::Junk(rule);
+    if disposable && stored.holds(folder_of(path), target) {
+        return goes;
     }
     // Off macOS a ._NAME beside a file that stays goes only if it holds no
-    // resource fork with content (decision 14); anything not certain, a
-    // failure to read included, keeps it.
-    if fork_checked(rule, judge.host)
-        && fork_is_empty(|offset, len| read_file(path, offset, len)).unwrap_or(false)
-    {
-        return NameVerdict::Junk(rule);
+    // resource fork with content (decision 14), once its quiet period has
+    // passed; anything not certain, a failure to read included, keeps it.
+    if fork_checked(rule, judge.host) && content_releases(path, examined, judge, read_file) {
+        return goes;
     }
     kept
 }
@@ -1163,20 +1397,22 @@ fn resolve_companion_with(
 /// Whether the file that a companion accompanies, found at `own` under the
 /// name `target` and of kind `kind`, lets the companion go, as `judge`
 /// judges: a regular file only if it is junk itself (its own companion or
-/// describer settled in turn, its age judged where it decides, and not on
-/// the list of reboot operations `pending`), a folder only if it is a junk
-/// or a describer folder, whose metadata is no more worth keeping than the
-/// folder; anything else (a link, a reparse point, a special file) never.
+/// describer settled in turn, with the names of the folder `stored`, its age
+/// judged where it decides, and not on the list of reboot operations
+/// `pending`), a folder only if it is a junk or a describer folder, whose
+/// metadata is no more worth keeping than the folder; anything else (a
+/// link, a reparse point, a special file) never.
 fn accompanied_disposable(
     own: &Path,
     target: &[u8],
     kind: FileKind,
     judge: Judge,
     pending: &Pending,
+    stored: &Stored,
 ) -> bool {
     match kind {
         FileKind::RegularFile => {
-            classify_listed(own, judge, pending).is_ok_and(NameVerdict::is_junk)
+            classify_in(own, judge, pending, stored).is_ok_and(NameVerdict::is_junk)
         }
         FileKind::Directory => disposable_by_name(target, FileKind::Directory, None, judge),
         _ => false,
@@ -1315,6 +1551,22 @@ pub(crate) fn classify_with(path: &Path, judge: Judge) -> Result<NameVerdict> {
 ///
 /// As [`classify`].
 pub(crate) fn classify_listed(path: &Path, judge: Judge, pending: &Pending) -> Result<NameVerdict> {
+    classify_in(path, judge, pending, &Stored::default())
+}
+
+/// [`classify_listed`], with the names of the file's folder listed once
+/// into `stored` for every companion that the judgement settles there (a
+/// companion of a companion included: finding Q1).
+///
+/// # Errors
+///
+/// As [`classify`].
+fn classify_in(
+    path: &Path,
+    judge: Judge,
+    pending: &Pending,
+    stored: &Stored,
+) -> Result<NameVerdict> {
     // symlink_metadata is lstat: the link itself, never its target.
     let metadata = fs::symlink_metadata(path).map_err(|cause| lstat_error(path, cause))?;
     match FileKind::of(&metadata) {
@@ -1328,7 +1580,18 @@ pub(crate) fn classify_listed(path: &Path, judge: Judge, pending: &Pending) -> R
             #[cfg(not(windows))]
             let name = Some(path.file_name().unwrap_or_default().to_owned());
             let age = judge.age_of(metadata.modified().ok(), age::of_metadata(&metadata));
-            Ok(classify_stored(path, name.as_deref(), judge, age, pending))
+            let examined = Examined::of(&metadata);
+            Ok(classify_stored(
+                path,
+                name.as_deref(),
+                Judged {
+                    judge,
+                    age,
+                    examined: &examined,
+                },
+                pending,
+                stored,
+            ))
         }
         kind => Err(JetsamError::NotAFile {
             path: path.to_path_buf(),
@@ -1337,24 +1600,44 @@ pub(crate) fn classify_listed(path: &Path, judge: Judge, pending: &Pending) -> R
     }
 }
 
+/// How a regular file on disk is judged by [`classify_stored`]: the judge,
+/// the file's age, and what its status said of it.
+#[derive(Clone, Copy)]
+struct Judged<'a> {
+    /// How names are judged.
+    judge: Judge,
+    /// The file's age, where known.
+    age: Option<Duration>,
+    /// What its status said of it, to which a reading is bound.
+    examined: &'a Examined,
+}
+
 /// Classifies the regular file at `path` by `name`, the name the file
-/// system stores for it, and `age`, its age, as `judge` judges, settling a
-/// companion or a describer by looking beside it under that name. `None`,
-/// a stored name that cannot be known, keeps the file (the safe outcome).
+/// system stores for it, as `judged` says (its age, and what its status said
+/// of it), settling a companion or a describer by looking beside it under
+/// that name, the names of its folder listed once into `stored`. `None`, a
+/// stored name that cannot be known, keeps the file (the safe outcome).
 fn classify_stored(
     path: &Path,
     name: Option<&OsStr>,
-    judge: Judge,
-    age: Option<Duration>,
+    judged: Judged<'_>,
     pending: &Pending,
+    stored: &Stored,
 ) -> NameVerdict {
+    let Judged {
+        judge,
+        age,
+        examined,
+    } = judged;
     let Some(name) = name else {
         return NameVerdict::Unlisted;
     };
     // Settling looks beside the file under the name it is judged by.
     let path = path.with_file_name(name);
     match classify_aged(name.as_encoded_bytes(), judge, age) {
-        NameVerdict::Companion(rule) => resolve_companion(&path, rule, judge, pending),
+        NameVerdict::Companion(rule) => {
+            resolve_companion(&path, rule, judge, pending, examined, stored)
+        }
         NameVerdict::Describer(rule) => resolve_describer(&path, rule, judge, pending),
         verdict => verdict,
     }
@@ -1444,6 +1727,327 @@ mod tests {
     /// A number of hours, as a duration.
     const fn hours(hours: u64) -> Duration {
         Duration::from_secs(hours * 3_600)
+    }
+
+    /// A file examined of which nothing is known: no time, no identity.
+    const fn unknown() -> Examined {
+        Examined {
+            newest: None,
+            identity: Identity::UNKNOWN,
+        }
+    }
+
+    /// The judgement on every other platform with `options`, eleven
+    /// minutes from now: every file made just before has passed the quiet
+    /// period of a `._NAME` read for its content ([`QUIET_PERIOD`]).
+    fn settled(options: Options) -> Judge {
+        Judge {
+            now: SystemTime::now() + Duration::from_secs(660),
+            ..elsewhere(options)
+        }
+    }
+
+    /// Creates the file `name` in `dir`, holding `content`, last modified
+    /// `age` ago.
+    fn made(dir: &Path, name: &str, content: &[u8], age: Duration) {
+        let path = dir.join(name);
+        fs::write(&path, content).expect("create a file");
+        let file = fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open the file");
+        file.set_modified(SystemTime::now() - age)
+            .expect("set its modification time");
+    }
+
+    /// A name that the companion pattern matches goes only if the companion
+    /// is released as well, whatever its own name's unsafe rules allow
+    /// (finding C1 of the hostile review of 0.4.0): an old `._report.tmp`
+    /// beside a young `report.tmp`, a `._Makefile~` with the unsafe option
+    /// beside an unlisted `Makefile~`, a `._site.bak` beside a folder that
+    /// stays, a `._.bak` and a `._.#notes.bak` beside files that stay; its
+    /// own rules are judged first (a young `._x.tmp` is unsafe, its file gone
+    /// or not); released, it is junk by the rule that let its name go.
+    #[test]
+    fn companions_go_only_when_released_whatever_their_rules_allow() {
+        let plain = Options::new();
+        let allowing = Options::new().allow_unsafe(true);
+        // By name and age.
+        for judge in [mac(allowing), elsewhere(allowing)] {
+            for name in [&b"._a.bak"[..], b"._Makefile~", b"._.bak", b"._.#notes.bak"] {
+                assert!(
+                    matches!(classify_aged(name, judge, None), NameVerdict::Companion(rule) if rule.key == "._*"),
+                    "{:?}",
+                    String::from_utf8_lossy(name)
+                );
+            }
+            assert!(matches!(
+                classify_aged(b"._x.tmp", judge, Some(hours(721))),
+                NameVerdict::Companion(_)
+            ));
+        }
+        assert!(matches!(
+            classify_aged(b"._a.bak", mac(plain), None),
+            NameVerdict::Unsafe(rule) if rule.key == "bak"
+        ));
+        assert!(matches!(
+            classify_aged(b"._x.tmp", mac(plain), Some(hours(1))),
+            NameVerdict::Unsafe(rule) if rule.key == "tmp"
+        ));
+        // The release of an old ._x.tmp rests on its age; a young one, or a
+        // name junk without its age, does not.
+        assert!(junk_by_age(b"._x.tmp", mac(plain), Some(hours(721))));
+        assert!(!junk_by_age(b"._x.tmp", mac(plain), Some(hours(1))));
+        assert!(!junk_by_age(b"._x.temp", mac(plain), Some(hours(721))));
+        // On disk.
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let folder = dir.path();
+        made(folder, "._report.tmp", b"", hours(721));
+        made(folder, "report.tmp", b"", Duration::ZERO);
+        made(folder, "._Makefile~", b"", Duration::ZERO);
+        made(folder, "Makefile~", b"", Duration::ZERO);
+        made(folder, "._site.bak", b"", Duration::ZERO);
+        fs::create_dir(folder.join("site.bak")).expect("create a folder");
+        made(folder, "._.bak", b"", Duration::ZERO);
+        made(folder, ".bak", b"", Duration::ZERO);
+        made(folder, "._.#notes.bak", b"", Duration::ZERO);
+        made(folder, ".#notes.bak", b"", Duration::ZERO);
+        made(folder, "._x.tmp", b"", Duration::ZERO);
+        let judged =
+            |name: &str, judge: Judge| classify_with(&folder.join(name), judge).expect("a file");
+        for judge in [mac(allowing), settled(allowing)] {
+            for name in [
+                "._report.tmp",
+                "._Makefile~",
+                "._site.bak",
+                "._.bak",
+                "._.#notes.bak",
+            ] {
+                assert!(
+                    matches!(judged(name, judge), NameVerdict::Companion(_)),
+                    "{name}"
+                );
+            }
+            // A young ._x.tmp whose file is gone: refused by its own rule.
+            assert!(matches!(
+                judged("._x.tmp", judge),
+                NameVerdict::Unsafe(rule) if rule.key == "tmp"
+            ));
+        }
+        // Released: junk by the rule that let its name go.
+        fs::remove_file(folder.join("report.tmp")).expect("remove the file");
+        fs::remove_file(folder.join(".bak")).expect("remove the file");
+        assert!(matches!(
+            judged("._report.tmp", mac(plain)),
+            NameVerdict::Junk(rule) if rule.key == "tmp"
+        ));
+        assert!(matches!(
+            judged("._.bak", mac(allowing)),
+            NameVerdict::Junk(rule) if rule.key == "bak"
+        ));
+        // Beside an old report.tmp, which goes itself, it goes too.
+        made(folder, "report.tmp", b"", hours(721));
+        assert!(judged("._report.tmp", mac(plain)).is_junk());
+        // Off macOS, beside a young report.tmp, its content releases it once
+        // its quiet period has passed (the reading binds nothing here: an
+        // empty file is no AppleDouble file, and stays).
+        made(folder, "report.tmp", b"", Duration::ZERO);
+        made(folder, "._report.tmp", &appledouble_file(None), hours(721));
+        assert!(matches!(
+            judged("._report.tmp", elsewhere(plain)),
+            NameVerdict::Companion(_)
+        ));
+        assert!(matches!(
+            judged("._report.tmp", settled(plain)),
+            NameVerdict::Junk(rule) if rule.key == "tmp"
+        ));
+    }
+
+    /// The companion of a file on the list of reboot operations of Windows
+    /// stays, whatever it holds, on every platform: it is never read
+    /// (finding L1 of the hostile review of 0.4.0); not listed, the same
+    /// companion goes off macOS once its quiet period has passed.
+    #[test]
+    fn companions_of_listed_files_are_kept_whatever_they_hold() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let folder = dir.path();
+        made(folder, "a.temp", b"", Duration::ZERO);
+        made(folder, "._a.temp", &appledouble_file(None), Duration::ZERO);
+        made(folder, "notes.txt", b"", Duration::ZERO);
+        made(
+            folder,
+            "._notes.txt",
+            &appledouble_file(None),
+            Duration::ZERO,
+        );
+        let listed = listing_of(folder, &["a.temp", "notes.txt"]);
+        for judge in [settled(Options::new()), mac(Options::new())] {
+            for name in ["._a.temp", "._notes.txt"] {
+                assert!(
+                    matches!(
+                        classify_listed(&folder.join(name), judge, &listed),
+                        Ok(NameVerdict::Companion(_))
+                    ),
+                    "{name}"
+                );
+            }
+        }
+        let none = Pending::none();
+        let settled_now = settled(Options::new());
+        assert!(
+            classify_listed(&folder.join("._notes.txt"), settled_now, &none)
+                .is_ok_and(NameVerdict::is_junk)
+        );
+    }
+
+    /// The quiet period: strictly more than ten minutes since the newest
+    /// time; a time in the future, or none, is young.
+    #[test]
+    fn quiet_periods_are_strict() {
+        let judge = elsewhere(Options::new());
+        assert!(!quiet(judge, None));
+        assert!(!quiet(judge, Some(judge.now + Duration::from_secs(1))));
+        assert!(!quiet(judge, Some(judge.now)));
+        assert!(!quiet(judge, Some(judge.now - QUIET_PERIOD)));
+        assert!(quiet(
+            judge,
+            Some(judge.now - QUIET_PERIOD - Duration::from_secs(1))
+        ));
+        assert_eq!(QUIET_PERIOD, Duration::from_secs(600));
+    }
+
+    /// The readings of a companion by `classify` are bound: the first to the
+    /// file examined (its identity) and itself quiet, the second to the
+    /// first (its identity and newest time); a companion that is not quiet
+    /// is never read.
+    #[test]
+    fn readings_of_companions_are_bound() {
+        let placeholder = appledouble_file(Some(&appledouble::BLANK_FORK));
+        let judge = elsewhere(Options::new());
+        let old = Some(judge.now - hours(1));
+        let examined = |device| Examined {
+            newest: old,
+            identity: Identity {
+                device,
+                inode: Some(7),
+            },
+        };
+        let path = Path::new("d/._photo.jpg");
+        // Each reading gives the identities and times that `seen` says.
+        let read = |seen: Vec<(Option<u64>, Option<SystemTime>)>| {
+            let calls = std::cell::Cell::new(0);
+            let file = placeholder.clone();
+            move |_: &Path, offset: u64, len: usize| -> io::Result<Excerpt> {
+                let (device, newest) = seen[calls.get()];
+                calls.set(calls.get() + 1);
+                let start = usize::try_from(offset).expect("small");
+                let end = (start + len).min(file.len());
+                Ok(Excerpt {
+                    bytes: file[start.min(end)..end].to_vec(),
+                    size: file.len() as u64,
+                    identity: Identity {
+                        device,
+                        inode: Some(7),
+                    },
+                    newest,
+                })
+            }
+        };
+        let same = vec![(Some(1), old), (Some(1), old)];
+        assert!(content_releases(
+            path,
+            &examined(Some(1)),
+            judge,
+            read(same.clone())
+        ));
+        // Where the examination knows no device, the readings bind each
+        // other alone.
+        assert!(content_releases(path, &examined(None), judge, read(same)));
+        // Another file read first, or second.
+        assert!(!content_releases(
+            path,
+            &examined(Some(1)),
+            judge,
+            read(vec![(Some(2), old), (Some(2), old)])
+        ));
+        assert!(!content_releases(
+            path,
+            &examined(Some(1)),
+            judge,
+            read(vec![(Some(1), old), (Some(2), old)])
+        ));
+        // Changed between the two readings, or young at the first.
+        let later = Some(judge.now - Duration::from_secs(700));
+        assert!(!content_releases(
+            path,
+            &examined(Some(1)),
+            judge,
+            read(vec![(Some(1), old), (Some(1), later)])
+        ));
+        assert!(!content_releases(
+            path,
+            &examined(Some(1)),
+            judge,
+            read(vec![(Some(1), Some(judge.now)), (Some(1), old)])
+        ));
+        // Not quiet when examined: never read.
+        let young = Examined {
+            newest: Some(judge.now),
+            ..examined(Some(1))
+        };
+        assert!(!content_releases(
+            path,
+            &young,
+            judge,
+            |_, _, _| -> io::Result<Excerpt> {
+                panic!("a companion within its quiet period is read")
+            }
+        ));
+    }
+
+    /// A describer judges the companions beside it as their own rules and
+    /// ages judge them: an old `._x.tmp` whose file is gone lets it go, a
+    /// young one does not; a listed companion keeps it.
+    #[test]
+    fn describers_judge_companions_with_their_ages() {
+        let judge = mac(Options::new());
+        let entry = |name: &str, modified: Option<SystemTime>, kept: bool| Neighbour {
+            name: name.as_bytes().to_vec(),
+            kind: FileKind::RegularFile,
+            newest: modified,
+            modified,
+            kept,
+        };
+        let store = entry(".DS_Store", None, false);
+        let old = Some(judge.now - hours(721));
+        let young = Some(judge.now);
+        let released = |companion: Neighbour| {
+            describer_released(b".DS_Store", &[store.clone(), companion], judge, true)
+        };
+        assert!(released(entry("._x.tmp", old, false)));
+        assert!(!released(entry("._x.tmp", young, false)));
+        assert!(!released(entry("._gone", old, true)));
+        assert!(released(entry("._gone", old, false)));
+    }
+
+    /// The names of a folder are listed once for a judgement: a name made
+    /// afterwards is not seen by it, and a folder that cannot be listed
+    /// holds nothing, and is asked again.
+    #[test]
+    fn folders_are_listed_once_for_a_judgement() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        made(dir.path(), "a", b"", Duration::ZERO);
+        let stored = Stored::default();
+        assert!(stored.holds(dir.path(), b"a"));
+        made(dir.path(), "b", b"", Duration::ZERO);
+        assert!(!stored.holds(dir.path(), b"b"));
+        assert!(Stored::default().holds(dir.path(), b"b"));
+        let missing = dir.path().join("missing");
+        let unlisted = Stored::default();
+        assert!(!unlisted.holds(&missing, b"a"));
+        fs::create_dir(&missing).expect("create the folder");
+        made(&missing, "a", b"", Duration::ZERO);
+        assert!(unlisted.holds(&missing, b"a"));
     }
 
     /// An exact name outranks patterns and extensions; a matching unsafe
@@ -2277,14 +2881,16 @@ mod tests {
             b"a.temp",
             FileKind::RegularFile,
             mac(plain),
-            &Pending::none()
+            &Pending::none(),
+            &Stored::default()
         ));
         assert!(!accompanied_disposable(
             &kept,
             b"notes.txt",
             FileKind::RegularFile,
             mac(plain),
-            &Pending::none()
+            &Pending::none(),
+            &Stored::default()
         ));
         // An overridable file lets its companion go with the option alone.
         assert!(!accompanied_disposable(
@@ -2292,14 +2898,16 @@ mod tests {
             b"notes.bak",
             FileKind::RegularFile,
             mac(plain),
-            &Pending::none()
+            &Pending::none(),
+            &Stored::default()
         ));
         assert!(accompanied_disposable(
             &backup,
             b"notes.bak",
             FileKind::RegularFile,
             mac(plain.allow_unsafe(true)),
-            &Pending::none()
+            &Pending::none(),
+            &Stored::default()
         ));
         let folder = Path::new("d/__pycache__");
         assert!(accompanied_disposable(
@@ -2307,7 +2915,8 @@ mod tests {
             b"__pycache__",
             FileKind::Directory,
             mac(plain),
-            &Pending::none()
+            &Pending::none(),
+            &Stored::default()
         ));
         let photos = Path::new("d/Photos");
         assert!(!accompanied_disposable(
@@ -2315,7 +2924,8 @@ mod tests {
             b"Photos",
             FileKind::Directory,
             mac(plain),
-            &Pending::none()
+            &Pending::none(),
+            &Stored::default()
         ));
         for kind in [
             FileKind::Symlink,
@@ -2327,7 +2937,14 @@ mod tests {
             FileKind::Other,
         ] {
             assert!(
-                !accompanied_disposable(&junk, b"a.temp", kind, mac(plain), &Pending::none()),
+                !accompanied_disposable(
+                    &junk,
+                    b"a.temp",
+                    kind,
+                    mac(plain),
+                    &Pending::none(),
+                    &Stored::default()
+                ),
                 "{kind:?}"
             );
         }
@@ -2352,17 +2969,26 @@ mod tests {
     fn files_of_unknowable_names_are_kept() {
         let path = Path::new("d/a.temp");
         let plain = Options::new();
+        let examined = Examined {
+            newest: None,
+            identity: Identity::UNKNOWN,
+        };
+        let judged = Judged {
+            judge: mac(plain),
+            age: None,
+            examined: &examined,
+        };
         assert_eq!(
-            classify_stored(path, None, mac(plain), None, &Pending::none()),
+            classify_stored(path, None, judged, &Pending::none(), &Stored::default()),
             NameVerdict::Unlisted
         );
         assert!(
             classify_stored(
                 path,
                 Some(OsStr::new("a.temp")),
-                mac(plain),
-                None,
-                &Pending::none()
+                judged,
+                &Pending::none(),
+                &Stored::default()
             )
             .is_junk()
         );
@@ -2392,8 +3018,12 @@ mod tests {
             let found = resolve_companion_with(
                 &companion,
                 rule,
-                mac(Options::new()),
-                &Pending::none(),
+                Beside {
+                    judge: mac(Options::new()),
+                    pending: &Pending::none(),
+                    own: &unknown(),
+                    stored: &Stored::default(),
+                },
                 |_| fs::symlink_metadata(&folder),
             );
             assert_eq!(found, verdict, "stored as {stored}");
@@ -2410,8 +3040,12 @@ mod tests {
         let verdict = resolve_companion_with(
             Path::new("d/._photo.jpg"),
             rule,
-            mac(Options::new()),
-            &Pending::none(),
+            Beside {
+                judge: mac(Options::new()),
+                pending: &Pending::none(),
+                own: &unknown(),
+                stored: &Stored::default(),
+            },
             |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
         );
         assert_eq!(verdict, NameVerdict::Companion(rule));
@@ -2486,7 +3120,10 @@ mod tests {
             (b"not AppleDouble".to_vec(), false),
         ] {
             fs::write(&companion, &content).expect("write the companion");
-            let off = classify_with(&companion, elsewhere(Options::new())).expect("classified");
+            // Within its quiet period it stays, whatever it holds.
+            let young = classify_with(&companion, elsewhere(Options::new())).expect("classified");
+            assert!(matches!(young, NameVerdict::Companion(_)), "{young:?}");
+            let off = classify_with(&companion, settled(Options::new())).expect("classified");
             assert_eq!(off.is_junk(), junk, "{content:?}");
             assert!(!off.is_junk() || matches!(off, NameVerdict::Junk(rule) if rule.key == "._*"));
             let on = classify_with(&companion, mac(Options::new())).expect("classified");

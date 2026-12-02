@@ -160,9 +160,13 @@
 //! describers, and makes sure of each group as it goes:
 //!
 //! - just before a companion is unlinked, its `NAME` is looked for again;
-//!   if it is there and is not junk (it arrived after the check), the
-//!   companion stays and the removal stops
-//!   ([`NonJunkReason::Accompanies`]). The file found is judged by the name
+//!   if it is there and is not junk (it arrived after the check), or is on
+//!   the list of reboot operations of Windows, the companion stays and the
+//!   removal stops ([`NonJunkReason::Accompanies`]), unless, off macOS, its
+//!   quiet period has passed and reading it shows, with certainty, that it
+//!   holds no resource fork with content (never for a listed file: finding
+//!   L1 of the hostile review of 0.4.0). The folder's names are listed once
+//!   for all its companions (finding Q1). The file found is judged by the name
 //!   the folder stores, never by the spelling that the companion implies: a
 //!   case-insensitive volume finds `THUMBS.DB` for `._Thumbs.db`, which the
 //!   rules do not call junk, so a file found under another spelling keeps
@@ -180,6 +184,30 @@
 //!
 //! What remains is the instant between the last look and the removal
 //! itself, which no program can close on a live file system.
+//!
+//! # The look at each file before its unlink
+//!
+//! In the removal, every directory from the parent of the target down is
+//! looked at (see above) before anything of a file is read or deleted, so
+//! that the content of a `._NAME` is read only in a folder still in its
+//! place. Then, on a backend that does not pin its folders (Unix, and the
+//! path-based backend), the file's status is taken again immediately before
+//! its unlink, relative to its folder's handle and without following
+//! anything, and compared with the status it was judged by: what holds the
+//! name must still be a regular file of the same identity (device and
+//! inode), and, for a file judged by its age (`.tmp`) or by its content (a
+//! `._NAME` read off macOS), its modification time and the newest of its
+//! times must be the same; anything else keeps the file, and the removal
+//! stops with [`MOVED`] or `CHANGED` (finding U1 of the hostile review of
+//! 0.4.0: a rename race deleted a young `.tmp` in 29 of 200 trials). What
+//! remains is the interval between that look (`fstatat`) and the unlink
+//! (`unlinkat`), two consecutive system calls on the same folder's
+//! descriptor: Unix has no call that unlinks a name only if it still names
+//! a given file, so a process that can write to the folder and renames
+//! another file over the name in that interval has that file unlinked in
+//! its place. A backend that pins its folders (Windows) binds each deletion
+//! to the very file through a handle instead (`Backend::unlink_at` and
+//! `Backend::unlink_aged`).
 //!
 //! # Junk directories
 //!
@@ -210,6 +238,8 @@
 //! within each of its three groups.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
@@ -218,7 +248,8 @@ use std::path::{Component, Path, PathBuf};
 
 use super::RemoveOutcome;
 use super::backend::{
-    Backend, DENIED, Identity, MOVED, Meta, differ, refusal, removal_blocker, same,
+    Backend, CHANGED, DENIED, Identity, MOVED, MOVED_CLEANING, Meta, differ, refusal,
+    removal_blocker, same,
 };
 use crate::data::Platform;
 use crate::data::{self, Rule};
@@ -226,7 +257,7 @@ use crate::error::{JetsamError, NonJunkReason, Result};
 use crate::is_junk::{
     FileKind, Judge, NameVerdict, accompanied_name, classify_aged, classify_bytes,
     classify_directory_bytes, disposable_by_name, fork_checked, fork_is_empty, junk_by_age,
-    lstat_error, unsafe_directory_rule,
+    lstat_error, quiet, unsafe_directory_rule,
 };
 use crate::pending::Pending;
 
@@ -551,6 +582,11 @@ pub(super) struct Frame<D> {
     /// Whether the removal has made sure, by listing the directory again,
     /// that only describers are left in it (see the module docs).
     pub(super) gated: bool,
+    /// The names the directory stores, listed once, the first time a
+    /// companion of it needs them (see [`Walk::stored`]), and forgotten
+    /// whenever the directory is listed again (finding Q1 of the hostile
+    /// review of 0.4.0: each companion listed its whole folder again).
+    pub(super) names: RefCell<Option<HashSet<Vec<u8>>>>,
 }
 
 /// Which phase a walk performs.
@@ -596,6 +632,10 @@ pub(super) struct Walk<'a, B: Backend> {
     /// The files that Windows renames or deletes at its next start, which
     /// are never junk (see `crate::pending`); empty elsewhere.
     pub(super) pending: Pending,
+    /// Whether this walk is a cleaning's, which removes no folder, and so
+    /// reports a folder that left its place in words of its own
+    /// ([`MOVED_CLEANING`]).
+    pub(super) cleaning: bool,
 }
 
 impl<B: Backend> Walk<'_, B> {
@@ -618,6 +658,62 @@ impl<B: Backend> Walk<'_, B> {
                 .map(|folder| folder.join(name))
                 .or_else(|| fs::canonicalize(self.shown(&frame.relative.join(name))).ok())
         })
+    }
+
+    /// Whether the directory of `frame` stores an entry named exactly
+    /// `name`: from its names, listed through the backend the first time a
+    /// companion of it asks, and kept for every other (see [`Frame::names`]).
+    /// A case-insensitive volume finds `photo.JPG` when asked for
+    /// `photo.jpg`, and the rules compare names exactly, so a verdict must
+    /// rest on the name the folder stores, never on the spelling that found
+    /// it. A failure to list is returned, and asked again the next time.
+    pub(super) fn stored(&self, frame: &Frame<B::Dir>, name: &OsStr) -> io::Result<bool> {
+        let mut names = frame.names.borrow_mut();
+        if names.is_none() {
+            *names = Some(
+                self.backend
+                    .list(&frame.dir)?
+                    .iter()
+                    .map(|listed| listed.as_encoded_bytes().to_vec())
+                    .collect(),
+            );
+        }
+        Ok(names
+            .as_ref()
+            .is_some_and(|names| names.contains(name.as_encoded_bytes())))
+    }
+
+    /// Takes the status of the regular file `name` of the folder of `frame`
+    /// again, immediately before its unlink, and compares it with `meta`, the
+    /// status it was judged by (finding U1 of the hostile review of 0.4.0;
+    /// see the module docs): what holds the name must be a regular file of
+    /// the same identity, and, where its judgement rested on its times
+    /// (`bound`: its age, or its content), with the same modification time
+    /// and the same newest time. `Ok(true)` if so; `Ok(false)` if nothing
+    /// holds the name any more (it is gone, and nothing is deleted); an
+    /// error to report, the file kept, otherwise ([`MOVED`] for another
+    /// object, `CHANGED` for a time that changed, or the failure to look).
+    /// Asked only where the backend does not pin its folders, whose
+    /// deletions it binds to the object itself.
+    pub(super) fn unchanged(
+        &self,
+        frame: &Frame<B::Dir>,
+        name: &OsStr,
+        meta: &Meta,
+        bound: bool,
+    ) -> io::Result<bool> {
+        let now = match self.backend.stat_at(&frame.dir, name) {
+            Ok(now) => now,
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(cause) => return Err(cause),
+        };
+        if now.kind != FileKind::RegularFile || now.identity().differs(meta.identity()) {
+            return Err(io::Error::other(MOVED));
+        }
+        if bound && (now.modified != meta.modified || now.newest != meta.newest) {
+            return Err(io::Error::other(CHANGED));
+        }
+        Ok(true)
     }
 
     /// The path to show for an entry of the tree.
@@ -738,6 +834,14 @@ impl<B: Backend> Walk<'_, B> {
         // handle: a rule that judges by age (.tmp) is judged by it here, in
         // each phase, as the name is.
         let age = self.judge.age_of(meta.modified, meta.newest);
+        // Every directory from the parent of the target down to the file's
+        // own must still be where the removal found it before anything of
+        // the file is read or deleted: looked at here, unless the backend
+        // pins its folders, so that none of them can have moved (see the
+        // module docs).
+        if phase == Phase::Remove && !self.backend.pins_folders() {
+            self.require_in_place(chain.parent, chain.frames())?;
+        }
         // Inside a junk directory every file is junk; elsewhere the name
         // decides (an overridable one too, with the unsafe option; one old
         // enough, where a rule judges by age), and companions and
@@ -771,22 +875,29 @@ impl<B: Backend> Walk<'_, B> {
             outcome.files_removed += 1;
             return Ok(());
         }
-        // Every directory from the parent of the target down to the file's
-        // own must still be where the removal found it as the file goes:
-        // looked at here, just before the deletion, unless the backend pins
-        // its folders, so that none of them can have moved (see the module
-        // docs).
-        if !self.backend.pins_folders() {
-            self.require_in_place(chain.parent, chain.frames())?;
-        }
         // The file must still be the one just examined: a backend that can
         // bind its deletion to an object (Windows) refuses any other, and,
         // where the verdict rested on the file's age or on its content (a
         // companion read off macOS), one that has changed since (its newest
-        // time is another: it stays).
+        // time is another: it stays); on any other backend its status is
+        // taken again, immediately before the unlink, and compared (finding
+        // U1; see the module docs).
         let bound = !frame.junk
             && (junk_by_age(name.as_encoded_bytes(), self.judge, age)
-                || self.read_companion(name.as_encoded_bytes()));
+                || self.read_companion(name.as_encoded_bytes(), age));
+        if !self.backend.pins_folders() {
+            match self.unchanged(frame, name, meta, bound) {
+                Ok(true) => {}
+                // Removed by someone else meanwhile: nothing to do.
+                Ok(false) => return Ok(()),
+                Err(source) => {
+                    return Err(JetsamError::Io {
+                        path: self.shown(relative),
+                        source,
+                    });
+                }
+            }
+        }
         let unlinked = if bound {
             self.backend
                 .unlink_aged(&frame.dir, name, meta.identity(), meta.newest)
@@ -845,34 +956,38 @@ impl<B: Backend> Walk<'_, B> {
             Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(cause) => return Err(io_error(cause)),
         };
-        let stored = self
-            .backend
-            .list(&frame.dir)
-            .map_err(io_error)?
-            .iter()
-            .any(|listed| listed.as_encoded_bytes() == target.as_encoded_bytes());
-        // A companion of a companion counts with the files that will go;
-        // anything else must be disposable by its own name (an overridable
-        // file with the unsafe option).
+        let kept = Some(NonJunkReason::Accompanies(rule));
+        // A file on the list of reboot operations of Windows stays, and so
+        // does its companion, whatever it holds: it is never read (finding
+        // L1 of the hostile review of 0.4.0).
+        if meta.kind == FileKind::RegularFile && self.held_for_restart(frame, &target, &meta) {
+            return Ok(kept);
+        }
+        // The names of the folder, listed once for all its companions.
+        let stored = self.stored(frame, &target).map_err(io_error)?;
+        // A companion of a companion counts with the files that will go
+        // (as its own rules and its age judge it: an old ._x.tmp is a
+        // companion too); anything else must be disposable by its own name
+        // (an overridable file with the unsafe option).
         let bytes = target.as_encoded_bytes();
+        let age = self.judge.age_of(meta.modified, meta.newest);
         let disposable = stored
-            && (disposable_by_name(
-                bytes,
-                meta.kind,
-                self.judge.age_of(meta.modified, meta.newest),
-                self.judge,
-            ) || (meta.kind == FileKind::RegularFile
-                && matches!(
-                    classify_bytes(bytes, self.judge.host),
-                    NameVerdict::Companion(_)
-                )));
+            && (disposable_by_name(bytes, meta.kind, age, self.judge)
+                || (meta.kind == FileKind::RegularFile
+                    && matches!(
+                        classify_aged(bytes, self.judge, age),
+                        NameVerdict::Companion(_)
+                    )));
         // Off macOS a ._NAME beside a file that stays goes only if it holds
-        // no resource fork with content (decision 14), read now, through a
-        // descriptor or handle opened relative to its folder; the file read
-        // must be the one examined, unchanged, or it is kept.
+        // no resource fork with content (decision 14), once its quiet period
+        // has passed, read now, through a descriptor or handle opened
+        // relative to its folder; the file read must be the one examined,
+        // unchanged, or it is kept.
         let released = disposable
-            || (fork_checked(rule, self.judge.host) && self.fork_is_empty(frame, name, own));
-        Ok((!released).then_some(NonJunkReason::Accompanies(rule)))
+            || (fork_checked(rule, self.judge.host)
+                && quiet(self.judge, own.newest)
+                && self.fork_is_empty(frame, name, own));
+        Ok(if released { None } else { kept })
     }
 
     /// Whether the companion `name`, of the directory of `frame`, examined
@@ -913,22 +1028,32 @@ impl<B: Backend> Walk<'_, B> {
         }
     }
 
-    /// Whether the regular file `name` is a companion that the judgement
-    /// reads (see [`fork_checked`]), so that its deletion is bound to the
-    /// file as it was read (`Backend::unlink_aged`).
-    pub(super) fn read_companion(&self, name: &[u8]) -> bool {
+    /// Whether the regular file `name`, of age `age`, is a companion that
+    /// the judgement reads (see [`fork_checked`]), as its own rules and its
+    /// age judge it (an old `._x.tmp` is one: see [`classify_aged`]), so
+    /// that its deletion is bound to the file as it was read
+    /// (`Backend::unlink_aged`, and the look before the unlink).
+    pub(super) fn read_companion(&self, name: &[u8], age: Option<std::time::Duration>) -> bool {
         matches!(
-            classify_bytes(name, self.judge.host),
+            classify_aged(name, self.judge, age),
             NameVerdict::Companion(rule) if fork_checked(rule, self.judge.host)
         )
     }
 
+    /// The words with which this walk reports a folder that has left its
+    /// place: [`MOVED`] for a removal, [`MOVED_CLEANING`] for a cleaning,
+    /// which removes no folder.
+    pub(super) const fn moved_words(&self) -> &'static str {
+        if self.cleaning { MOVED_CLEANING } else { MOVED }
+    }
+
     /// The error that stops the removal when the directory at `relative` in
-    /// the tree has left its place, or something else holds its name.
+    /// the tree has left its place, or something else holds its name (in a
+    /// cleaning's own words: see [`Self::moved_words`]).
     pub(super) fn moved(&self, relative: &Path) -> JetsamError {
         JetsamError::Io {
             path: self.shown(relative),
-            source: io::Error::other(MOVED),
+            source: io::Error::other(self.moved_words()),
         }
     }
 
@@ -1025,7 +1150,7 @@ impl<B: Backend> Walk<'_, B> {
     fn place_holds(&self, place: &Place) -> Result<()> {
         let moved = || JetsamError::Io {
             path: place.shown.clone(),
-            source: io::Error::other(MOVED),
+            source: io::Error::other(self.moved_words()),
         };
         match self.backend.stat_path(&place.path) {
             Ok(now)
@@ -1114,6 +1239,7 @@ impl<B: Backend> Walk<'_, B> {
         frame.relists += 1;
         frame.entries = entries;
         frame.next = 0;
+        frame.names = RefCell::default();
         Ok(())
     }
 
@@ -1208,6 +1334,7 @@ impl<B: Backend> Walk<'_, B> {
             relists: 0,
             junk,
             gated: false,
+            names: RefCell::default(),
         }))
     }
 
@@ -1356,6 +1483,7 @@ impl<B: Backend> Walk<'_, B> {
                     })?;
                 frame.next = 0;
                 frame.relists += 1;
+                frame.names = RefCell::default();
                 // Newcomers may include describers, which must wait for a
                 // fresh look once the rest is dealt with.
                 frame.gated = false;
@@ -1404,6 +1532,7 @@ impl<B: Backend> Walk<'_, B> {
             relists: 0,
             junk: false,
             gated: false,
+            names: RefCell::default(),
         }];
         // Each turn takes the deepest open directory and either deals with
         // its next entry or, when it has none left, removes it. An explicit
@@ -1713,6 +1842,7 @@ pub(crate) fn run_listed<B: Backend>(
             shown: target.parent.clone(),
         }),
         pending,
+        cleaning: false,
     };
 
     // Phase 1: the target itself must be removable from its parent, and

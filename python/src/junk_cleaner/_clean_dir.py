@@ -79,9 +79,14 @@ What is removed:
   kept (the owner's decision 2).
 - Elsewhere, a regular file that the judgement calls junk: by its name (and
   its age, where a rule judges age; with the unsafe option, an overridable
-  one); a **companion** (``._NAME``) once the file it accompanies is gone or
-  is junk itself, as in 0.3.1 (and off macOS, by decision 14, a ``._NAME``
-  read with certainty as holding no resource fork with content); a
+  one); a **companion** (``._NAME``, whatever its own name's unsafe rules
+  allow: finding C1 of the hostile review of 0.4.0) once the file it
+  accompanies is gone or is junk itself, as in 0.3.1, never once it is a
+  folder, since every folder stays in a cleaning (a ``._@eaDir`` beside an
+  ``@eaDir`` that stays is kept), nor beside a file on the list of reboot
+  operations of Windows, whatever it holds (finding L1); off macOS, by
+  decision 14, a ``._NAME`` whose quiet period of ten minutes has passed and
+  that is read with certainty as holding no resource fork with content; a
   **describer** judged whole (decision 6): only once every other entry of
   its folder is gone or junk and the folder holds no other subfolder, since
   every subfolder stays and may be described. A describer folder that is
@@ -91,7 +96,19 @@ What is removed:
 Within each folder, ordinary entries go first, then companions, then
 describers, as in a removal, so that a companion is judged after what it
 accompanies and a describer after everything else; each describer is
-judged on a fresh listing of its folder.
+judged on a fresh listing of its folder. The names of a folder are listed
+once for all its companions (finding Q1 of the hostile review of 0.4.0).
+
+Each deletion: before a file is deleted, where the backend does not pin its
+folders, the whole chain of folders is looked at; only then is a ``._NAME``
+that its content may release read; and then the file's status is taken
+again, immediately before its unlink, and compared with the status it was
+judged by (its identity, and, for a file judged by its age or its content,
+its times): anything else keeps it, and is reported (finding U1; see
+:mod:`junk_cleaner._remove_empty`, which states the interval that remains).
+A target below a parent that is a root of the system by its identity,
+whatever its path (a bind mount of ``/`` on Linux; the data volume of macOS,
+``/System/Volumes/Data``), is refused (finding S1).
 
 On failure: a cleaning carries on (decision 3). Every deletion is a single
 unlink, so a file is removed or untouched; a file that cannot be removed is
@@ -108,8 +125,9 @@ removal, which stops at its first unforeseen failure (decision 5).
 
 The check (:func:`check_clean`) walks the same way, removes nothing, and
 reports what would be removed and every failure that can be predicted
-(flags, sticky directories, access control lists and, on Windows, the
-refusals that the check of a removal predicts).
+(flags, sticky directories, a folder that this process may not write,
+reported as such before the system is asked about access control lists,
+and, on Windows, the refusals that the check of a removal predicts).
 """
 
 from __future__ import annotations
@@ -132,15 +150,14 @@ from ._is_junk import (
     _classify_directory_bytes,
     _companion_target,
     _describer_released,
-    _disposable_by_name,
     _fork_checked,
     _Judge,
     _junk_by_age,
     _Neighbour,
+    _quiet,
 )
 from ._pending import _Pending, _prepare
 from ._remove_empty import (
-    _MOVED,
     _REPLACED,
     _blocked,
     _crosses,
@@ -165,6 +182,39 @@ from .exceptions import (
     JunkCleanerIOError,
     PathNotFoundError,
 )
+
+#: The refusal of a target, below a parent, that is a root of the system under
+#: another path (finding S1; the same words as the Rust crate's).
+_SYSTEM_VOLUME_CLEANED: Final = (
+    "it is the root of the system, or of the volume that holds its data, under another path; "
+    "clean a folder inside it instead"
+)
+
+
+class _Decision(enum.Enum):
+    """What the judgement of a regular file decided, before its deletion (the Rust crate's)."""
+
+    GOES = enum.auto()
+    """It goes."""
+    READ = enum.auto()
+    """It goes if reading it shows no resource fork with content (a ``._NAME`` off macOS).
+
+    Read only once the chain of folders has been looked at.
+    """
+    STAYS = enum.auto()
+    """It stays."""
+
+
+class _Accompanied(enum.Enum):
+    """What the file that a companion accompanies says of the companion (the Rust crate's)."""
+
+    RELEASED = enum.auto()
+    """Gone, or junk: the companion goes."""
+    STAYS = enum.auto()
+    """There, and staying: the companion stays, unless its content releases it off macOS."""
+    LISTED = enum.auto()
+    """On the list of reboot operations: it stays, whatever it holds, and is never read (L1)."""
+
 
 #: The refusal of the root of the system as the directory to clean (the same
 #: words as the Rust crate's; see "Roots" in the module docs).
@@ -330,7 +380,7 @@ class _Cleaning(Generic[D]):
         # followed, kept.
         return None
 
-    def _file(  # noqa: PLR0913, PLR0917 - the state of one step of the walk
+    def _file(  # noqa: PLR0911, PLR0913, PLR0917 - the state of one step of the walk
         self,
         parent: D | None,
         above: list[_Frame[D]],
@@ -349,56 +399,56 @@ class _Cleaning(Generic[D]):
         # judged (as classify). Inside a junk folder every other file is
         # junk; elsewhere the judgement decides, companions and describers by
         # what lies beside them.
-        if self.walk._held_for_restart(frame, name, meta) or not (
-            frame.junk or self._judged_junk(frame, name, meta, relative, age)
-        ):
+        if self.walk._held_for_restart(frame, name, meta):
+            return None
+        decision = _Decision.GOES if frame.junk else self._judged(frame, name, meta, relative, age)
+        if decision is _Decision.STAYS:
             return None
         shown = self.walk._shown(relative)
         if not self.remove:
+            # The check reads what the cleaning would read.
+            if decision is _Decision.READ and not self._content_releases(
+                frame, name, meta, relative
+            ):
+                return None
             self._predict(frame, name, meta, shown)
             return None
         # Every folder from the parent of the target down must still be
-        # where the cleaning found it, unless the backend pins them.
+        # where the cleaning found it, unless the backend pins them, before
+        # anything of the file is read or deleted.
         if not self._backend.pins_folders():
             step = self._left_its_place(parent, above, frame)
             if step is not None:
                 return step
-        # A file judged by its age, or a companion judged by its content, is
-        # deleted only if it has not changed since (Backend.unlink_aged).
-        bound = not frame.junk and (
-            _junk_by_age(encoded, judge, age) or self.walk._read_companion(encoded)
-        )
-        try:
-            if bound:
-                self._backend.unlink_aged(frame.directory, name, meta, meta.newest)
-            else:
-                self._backend.unlink_at(frame.directory, name, meta)
-        except FileNotFoundError:
-            # Removed by someone else meanwhile, or held by another program
-            # and marked (Windows): not counted, nothing to report.
+        if decision is _Decision.READ and not self._content_releases(frame, name, meta, relative):
             return None
+        # A file judged by its age, or a companion judged by its content, is
+        # deleted only if it has not changed since (Backend.unlink_aged, and
+        # the look just before the unlink: finding U1).
+        bound = not frame.junk and (_junk_by_age(encoded, judge, age) or decision is _Decision.READ)
+        try:
+            if self.walk._unlinked(frame, name, meta, bound=bound):
+                self.removed.append(shown)
         except OSError as error:
             self._fail(_io_error(shown, error))
-            return None
-        self.removed.append(shown)
         return None
 
-    def _judged_junk(
+    def _judged(
         self, frame: _Frame[D], name: str, meta: Meta, relative: str, age: int | None
-    ) -> bool:
-        """Whether the regular file ``name`` is junk as the judgement calls it, outside junk.
+    ) -> _Decision:
+        """What the judgement decides of the regular file ``name``, outside junk.
 
         By its name and age; a companion by what it accompanies (and its
-        content, off macOS); a describer judged whole.
+        content, off macOS, read later); a describer judged whole.
         """
         verdict = _classify_aged(os.fsencode(name), self._judge, age)
         if verdict.verdict is Verdict.JUNK:
-            return True
+            return _Decision.GOES
         if verdict.verdict is Verdict.COMPANION and verdict.rule is not None:
-            return self._companion_goes(frame, name, verdict.rule, meta, relative)
-        if verdict.verdict is Verdict.DESCRIBER:
-            return self._describer_goes(frame, name, relative)
-        return False
+            return self._companion_decision(frame, name, verdict.rule, meta, relative)
+        if verdict.verdict is Verdict.DESCRIBER and self._describer_goes(frame, name, relative):
+            return _Decision.GOES
+        return _Decision.STAYS
 
     def _predict(self, frame: _Frame[D], name: str, meta: Meta, shown: str) -> None:
         """Count a junk file for the check, or record the refusal of its deletion that is foreseen.
@@ -411,15 +461,19 @@ class _Cleaning(Generic[D]):
         if reason is not None:
             self._fail(_blocked(shown, reason))
             return
-        try:
-            _deletion_denied(self._backend, shown, frame.directory, name)
-        except JunkCleanerIOError as failure:
-            self._fail(failure)
-            return
+        # A folder that this process may not write is said as such, before
+        # the system is asked whether it denies the deletion, so that a plain
+        # lack of permission is not blamed on an access control list (a minor
+        # finding of the hostile review of 0.4.0).
         try:
             self._backend.check_writable(frame.directory)
         except OSError as error:
             self._fail(_io_error(shown, error))
+            return
+        try:
+            _deletion_denied(self._backend, shown, frame.directory, name)
+        except JunkCleanerIOError as failure:
+            self._fail(failure)
             return
         self.removed.append(shown)
 
@@ -471,40 +525,70 @@ class _Cleaning(Generic[D]):
                 self._fail(failure)
                 return _Abandon(level)
             if not in_place:
-                self._fail(JunkCleanerIOError(None, _MOVED, self.walk._shown(folder.relative)))
+                self._fail(
+                    JunkCleanerIOError(None, self.walk._moved, self.walk._shown(folder.relative))
+                )
                 return _Abandon(level)
             container = folder.directory
         return None
 
     # --- Companions and describers ------------------------------------------------------
 
-    def _companion_goes(
+    def _companion_decision(
         self, frame: _Frame[D], name: str, rule: Rule, own: Meta, relative: str
-    ) -> bool:
-        """Whether the companion ``name`` (of the rule ``rule``, examined as ``own``) goes.
+    ) -> _Decision:
+        """What becomes of the companion ``name`` (of the rule ``rule``, examined as ``own``).
 
-        Once the file it accompanies is gone, or is junk itself (judged as a
-        file of its folder is, its own companion or describer settled in
-        turn), or is a junk or describer folder, stored under exactly the
-        name the companion implies; off macOS, by decision 14, a companion
-        that reading shows to hold no resource fork with content. A failure
-        to look, or to read it, keeps it, and is recorded (the Rust crate's
-        ``kept_failing``).
+        It goes once the file it accompanies is gone, or is junk itself
+        (judged as a file of its folder is, its own companion or describer
+        settled in turn), stored under exactly the name the companion
+        implies; it stays beside a folder (every folder stays in a cleaning)
+        and beside a file on the list of reboot operations, whatever it
+        holds (finding L1); off macOS, by decision 14, beside a file that
+        stays it goes if its quiet period has passed and reading it shows no
+        resource fork with content (a read decision, which the caller makes
+        once the chain of folders is looked at). A failure to look keeps it,
+        and is recorded (the Rust crate's ``companion_decision``).
+        """
+        judge = self._judge
+        try:
+            accompanied = self._accompanied_released(frame, name, rule)
+        except OSError as error:
+            self._fail(_io_error(self.walk._shown(relative), error))
+            return _Decision.STAYS
+        if accompanied is _Accompanied.RELEASED:
+            return _Decision.GOES
+        if (
+            accompanied is _Accompanied.STAYS
+            and _fork_checked(rule, judge.host)
+            and _quiet(judge, own.newest)
+        ):
+            return _Decision.READ
+        return _Decision.STAYS
+
+    def _content_releases(self, frame: _Frame[D], name: str, own: Meta, relative: str) -> bool:
+        """Whether reading the companion ``name``, examined as ``own``, shows no resource fork.
+
+        With certainty, the very file examined, unchanged (see
+        :meth:`~junk_cleaner._remove_empty._Walk._read_fork`). A reading
+        that failed, or that another program held beyond the limits (see
+        ``Backend.read_at``), keeps it, and is reported.
         """
         try:
-            if self._accompanied_released(frame, name, rule):
-                return True
-            # A reading that failed, or that another program held beyond the
-            # limits (see Backend.read_at): kept, and reported.
-            return _fork_checked(rule, self._judge.host) and self.walk._read_fork(frame, name, own)
+            return self.walk._read_fork(frame, name, own)
         except OSError as error:
             self._fail(_io_error(self.walk._shown(relative), error))
             return False
 
-    def _accompanied_released(self, frame: _Frame[D], name: str, rule: Rule) -> bool:
-        """Whether what the companion ``name`` of the rule ``rule`` accompanies lets it go.
+    def _accompanied_released(self, frame: _Frame[D], name: str, rule: Rule) -> _Accompanied:
+        """What the file that the companion ``name`` of the rule ``rule`` accompanies says of it.
 
-        Gone, or junk (see :meth:`_companion_goes`). Raises
+        Released if it is gone, or a regular file that is junk, stored under
+        exactly the name the companion implies (the folder's names listed
+        once for all its companions); listed if it is on the list of reboot
+        operations; staying otherwise, a folder included, since a cleaning
+        removes no folder (a ``._@eaDir`` beside an ``@eaDir`` that stays: a
+        minor finding of the hostile review of 0.4.0). Raises
         :class:`OSError` where it cannot be looked at.
         """
         # _classify_aged gives a Companion verdict only to a name with a
@@ -514,36 +598,42 @@ class _Cleaning(Generic[D]):
         try:
             meta = self._backend.stat_at(frame.directory, accompanied)
         except FileNotFoundError:
-            return True
+            return _Accompanied.RELEASED
+        if meta.kind is not FileKind.REGULAR_FILE:
+            return _Accompanied.STAYS
+        if self.walk._held_for_restart(frame, accompanied, meta):
+            return _Accompanied.LISTED
         # The file found must be stored under exactly that name: on a
         # case-insensitive volume another spelling is another name.
-        if accompanied not in self._backend.list(frame.directory):
-            return False
-        if meta.kind is FileKind.REGULAR_FILE:
-            return self._file_is_junk(frame, accompanied, meta)
-        if meta.kind is FileKind.DIRECTORY:
-            return _disposable_by_name(target, meta.kind, None, self._judge)
-        return False
+        if not self.walk._stored(frame, accompanied) or not self._file_is_junk(
+            frame, accompanied, meta
+        ):
+            return _Accompanied.STAYS
+        return _Accompanied.RELEASED
 
     def _file_is_junk(self, frame: _Frame[D], name: str, meta: Meta) -> bool:
         """Whether the regular file ``name`` of the folder of ``frame`` is junk to the cleaning.
 
         For the companion that accompanies it: by its name and age (examined
-        as ``meta``), its own companion or describer settled in turn. Raises
-        :class:`OSError` where something cannot be looked at.
+        as ``meta``), its own companion or describer settled in turn (a
+        companion of it read off macOS only once its quiet period has
+        passed). Raises :class:`OSError` where something cannot be looked
+        at. Its caller, :meth:`_accompanied_released`, has made sure that it
+        is not on the list of reboot operations (which would keep it, and its
+        companion).
         """
         judge = self._judge
-        # A file on the list of reboot operations of Windows stays, so it
-        # keeps its companion (see junk_cleaner._pending).
-        if self.walk._held_for_restart(frame, name, meta):
-            return False
         encoded = os.fsencode(name)
         verdict = _classify_aged(encoded, judge, judge.age_from(meta.modified, meta.newest))
         if verdict.verdict is Verdict.JUNK:
             return True
         if verdict.verdict is Verdict.COMPANION and verdict.rule is not None:
-            return self._accompanied_released(frame, name, verdict.rule) or (
+            accompanied = self._accompanied_released(frame, name, verdict.rule)
+            if accompanied is not _Accompanied.STAYS:
+                return accompanied is _Accompanied.RELEASED
+            return (
                 _fork_checked(verdict.rule, judge.host)
+                and _quiet(judge, meta.newest)
                 and self.walk._fork_is_empty_at(frame, name, meta)
             )
         if verdict.verdict is Verdict.DESCRIBER:
@@ -774,14 +864,28 @@ else:  # pragma: not windows
         return ["/"]
 
 
-def _system_roots(backend: Backend[D]) -> list[_SystemRoot]:
+def _system_volume_paths(platform: str = sys.platform) -> list[str]:
+    """The roots of the system that a target below a parent is compared with by its identity.
+
+    Those of :func:`_system_root_paths`, and on macOS the root of the data
+    volume, ``/System/Volumes/Data``, which holds ``/Users``, ``/Library``
+    and ``/private/var`` behind firmlinks (finding S1 of the hostile review
+    of 0.4.0: it, and a Linux bind mount of ``/``, were cleaned as any
+    folder). As the Rust crate's ``system_volumes``.
+    """
+    data = ["/System/Volumes/Data"] if platform == "darwin" else []
+    return [*_system_root_paths(), *data]
+
+
+def _system_roots(backend: Backend[D], paths: Sequence[str] | None = None) -> list[_SystemRoot]:
     """The roots of the system, each with its key and its identity as ``backend`` sees it.
 
-    The identity is unknown where the root cannot be examined, which
+    Those of ``paths`` (by default :func:`_system_root_paths`). The identity
+    is unknown where the root cannot be examined, which
     :func:`_is_system_root` takes for the system's (it fails closed).
     """
     roots: list[_SystemRoot] = []
-    for path in _system_root_paths():
+    for path in _system_root_paths() if paths is None else paths:
         try:
             meta = backend.stat_path(path)
         except (OSError, ValueError):
@@ -827,7 +931,14 @@ def _clean_root(  # noqa: PLR0913 - a root, how it is judged, and the roots of t
         # before each deletion, as a parent would be.
         place = _Place(root, opened.device, opened.inode, shown)
         walk = _Walk(
-            backend, shown, recursive, place, backend.effective_uid(), judge=judge, pending=pending
+            backend,
+            shown,
+            recursive,
+            place,
+            backend.effective_uid(),
+            judge=judge,
+            pending=pending,
+            cleaning=True,
         )
         cleaning = _Cleaning(walk, remove)
         try:
@@ -848,15 +959,22 @@ def _outcome(cleaning: _Cleaning[D]) -> CleanOutcome:
     return outcome
 
 
-def _open_root(walk: _Walk[D], parent: D, name: str, examined: Meta) -> _Frame[D]:
+def _open_root(
+    walk: _Walk[D],
+    parent: D,
+    name: str,
+    examined: Meta,
+    volumes: Sequence[_SystemRoot] = (),
+) -> _Frame[D]:
     """Open the directory to clean, never following a link, and return its frame.
 
     The directory opened must be the one ``examined`` (a directory put in
     its place in between is refused, not judged by a name that is not its
-    own); it is listed in the order of the walk. Unlike a removal's, it may
-    be the root of a mounted volume. The directory is closed on anything
-    raised before its frame is returned, an interrupt included; from then on
-    the caller holds it.
+    own), and none of the roots of the system ``volumes`` by its identity
+    (finding S1); it is listed in the order of the walk. Unlike a removal's,
+    it may be the root of a mounted volume. The directory is closed on
+    anything raised before its frame is returned, an interrupt included;
+    from then on the caller holds it.
     """
     backend, shown = walk.backend, walk.display
     try:
@@ -866,13 +984,19 @@ def _open_root(walk: _Walk[D], parent: D, name: str, examined: Meta) -> _Frame[D
     except OSError as error:
         raise _opening_error(shown, error) from error
     try:
-        return _root_frame(walk, root, name, examined)
+        return _root_frame(walk, root, name, examined, volumes)
     except BaseException:
         backend.close(root)
         raise
 
 
-def _root_frame(walk: _Walk[D], root: D, name: str, examined: Meta) -> _Frame[D]:
+def _root_frame(
+    walk: _Walk[D],
+    root: D,
+    name: str,
+    examined: Meta,
+    volumes: Sequence[_SystemRoot] = (),
+) -> _Frame[D]:
     """The frame of the directory to clean, just opened as ``root`` (see :func:`_open_root`)."""
     shown = walk.display
     try:
@@ -881,12 +1005,38 @@ def _root_frame(walk: _Walk[D], root: D, name: str, examined: Meta) -> _Frame[D]
         raise _io_error(shown, error) from error
     if _differ(examined.inode, opened.inode):
         raise JunkCleanerIOError(None, _REPLACED, shown)
+    # A root of the system under another path: the very directory, by its
+    # identity, whatever the path that reached it (finding S1).
+    if _is_system_volume((opened.device, opened.inode), volumes):
+        raise JunkCleanerIOError(errno.EINVAL, _SYSTEM_VOLUME_CLEANED, shown)
     try:
         entries = walk._list_ordered(root, _Phase.REMOVE, junk=False)
     except OSError as error:
         raise _io_error(shown, error) from error
     # The target is judged entry by entry, whatever its own name.
     return _Frame(root, opened, name, "", entries)
+
+
+def _is_system_volume(
+    identity: tuple[int | None, int | None], systems: Sequence[_SystemRoot]
+) -> bool:
+    """Whether the directory of ``identity`` is one of the roots of the system ``systems``.
+
+    By its identity alone: on the same device, with the same identity on
+    it, both known (finding S1 of the hostile review of 0.4.0). A root of
+    the system whose identity cannot be had matches nothing here: every
+    target lies below one, and refusing them all would refuse every
+    cleaning; the identity of ``/`` can always be had, and a data volume
+    that cannot be examined is not there. As the Rust crate's
+    ``is_system_volume``.
+    """
+    device, inode = identity
+    return any(
+        device is not None
+        and inode is not None
+        and (device, inode) == (system.device, system.inode)
+        for system in systems
+    )
 
 
 def _clean(  # noqa: PLR0913 - a tree, whether it is cleaned, and how it is judged
@@ -900,6 +1050,7 @@ def _clean(  # noqa: PLR0913 - a tree, whether it is cleaned, and how it is judg
     now: int | None = None,
     reboot: Sequence[str] | _Running | None = _Running.PLATFORM,
     systems: Sequence[_SystemRoot] | None = None,
+    volumes: Sequence[_SystemRoot] | None = None,
 ) -> CleanOutcome:
     """Clean the directory at ``path`` (or, unless ``remove``, check what a cleaning would remove).
 
@@ -910,16 +1061,19 @@ def _clean(  # noqa: PLR0913 - a tree, whether it is cleaned, and how it is judg
     (nanoseconds since the Unix epoch) the time against which the ages of
     files are reckoned (by default the clock's, read once). ``reboot`` is
     Windows' list of operations pending at the next restart (see
-    :mod:`junk_cleaner._pending`), read once, through ``backend``, and ``systems`` the
+    :mod:`junk_cleaner._pending`), read once, through ``backend``, ``systems`` the
     roots of the system (by default the system's own; see
-    :func:`_system_roots`). As the Rust crate's ``clean::run``.
+    :func:`_system_roots`), and ``volumes`` those that a target below a
+    parent is compared with by its identity (by default those of
+    :func:`_system_volume_paths`). As the Rust crate's ``clean::run``.
 
     Raises:
         PathNotFoundError: Nothing exists at ``path``.
         NotADirectoryError: ``path`` is not a directory.
         ContainsNonJunkError: The target is, or lies inside, an unsafe folder;
             nothing was removed.
-        JunkCleanerIOError: The target is the root of the system, or could
+        JunkCleanerIOError: The target is the root of the system (by its path,
+            or, below a parent, by its identity), or could
             not be opened or listed; nothing was removed.
         IncompleteCleanError: The cleaning met failures, and went on; it
             holds what was removed (or would be) and every failure.
@@ -963,10 +1117,19 @@ def _clean(  # noqa: PLR0913 - a tree, whether it is cleaned, and how it is judg
         )
         place = _Place(location, parent_meta.device, parent_meta.inode, parent_path)
         walk = _Walk(
-            backend, shown, recursive, place, backend.effective_uid(), judge=judge, pending=pending
+            backend,
+            shown,
+            recursive,
+            place,
+            backend.effective_uid(),
+            judge=judge,
+            pending=pending,
+            cleaning=True,
         )
         cleaning = _Cleaning(walk, remove)
-        root = _open_root(walk, parent, name, root_meta)
+        if volumes is None:
+            volumes = _system_roots(backend, _system_volume_paths())
+        root = _open_root(walk, parent, name, root_meta, volumes)
         try:
             cleaning.walk_tree(parent, root)
         finally:
@@ -1038,7 +1201,8 @@ def clean_dir(path: PathArg, *, recursive: bool = False, unsafe: bool = False) -
             one is not one).
         ContainsNonJunkError: The target is, or lies inside, a folder listed
             as unsafe; nothing was removed.
-        JunkCleanerIOError: The target is the root of the system, or could
+        JunkCleanerIOError: The target is the root of the system (by its path,
+            or, below a parent, by its identity), or could
             not be opened or listed; nothing was removed.
         IncompleteCleanError: The cleaning met failures, and went on.
     """
