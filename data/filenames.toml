@@ -1478,3 +1478,11 @@ safe = false
 note = "Per-user Trash of Linux desktops on a removable or secondary volume, named .Trash-<user number> ($topdir/.Trash-$uid); it holds trashed files that may still be restored."
 # review: added on 2nd December 2026 by decision of the project owner, so that the Trash of every user is refused, not only those of users 0 and 1000; not safe.
 # evidence: https://specifications.freedesktop.org/trash/latest/
+
+[[directory-pattern]]
+glob = "*.inprogress"
+category = "backup"
+safe = false
+note = "Time Machine backup in progress on an APFS backup disk, a folder <datestamp>.inprogress at the root of the backup volume into which the backup being made is copied; deleting anything from it damages that backup."
+# review: added on 2nd December 2026 by the owner's decision 12 of that day (.agent/notes/0.4.0-design.md): on an HFS+ backup disk the folder lies inside Backups.backupdb, which is refused already, but on an APFS one it lies at the root of the volume, where no rule protected it, so a recursive cleaning would have deleted the junk copies inside a backup being made; not safe, and matched in any ASCII case, as every folder pattern is.
+# evidence: https://eclecticlight.co/2021/03/17/time-machine-to-apfs-backing-up/ (Copying source: ... to destination: /Volumes/[backup volname]/[datestamp].inprogress) ; https://eclecticlight.co/2021/03/04/time-machine-to-apfs-evolution/ (the local snapshot is copied to an .inprogress folder on the backup volume)

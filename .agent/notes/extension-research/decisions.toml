@@ -690,8 +690,8 @@ evidence = "https://www.file-extensions.org/extension/temporaryitems ; https://s
 
 [[decision]]
 ext = "inprogress"
-review = "note corrected on 2nd December 2026: it now leads with the file meaning that the rule matches; the Time Machine meaning is a folder."
-note = "Apache Spark event log of an application that did not end normally (APPID.inprogress), the only record of its history; also the name of Time Machine's in-progress backup folder, which an extension rule cannot match."
+review = "note corrected on 2nd December 2026: it now leads with the file meaning that the rule matches; the Time Machine meaning is a folder, which the folder pattern *.inprogress protects since the owner's decision 12 of that day."
+note = "Apache Spark event log of an application that did not end normally (APPID.inprogress), the only record of its history; also the name of Time Machine's in-progress backup folder, which an extension rule cannot match and the folder pattern *.inprogress protects."
 evidence = "https://issues.apache.org/jira/browse/SPARK-17119 ; https://eclecticlight.co/2021/03/17/time-machine-to-apfs-backing-up/ ; https://fileinfo.com/extension/inprogress ; https://www.file-extensions.org/extension/inprogress"
 
 [[decision]]
