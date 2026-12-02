@@ -390,7 +390,7 @@ as such, never blamed on an access control list.
 |-------------|--------------------------------------------------------|------------------------------------------------------------------------|-------------|
 | 0           | the file is junk                                       | removed (with `--dry-run`: would be removed)                           | cleaned, with no failure (with `--dry-run`: none foreseen) |
 | 1           | the file is not junk                                   | refused: the tree holds something that is not junk; nothing removed    | refused: `PATH` is, or lies inside, a folder listed as unsafe; nothing removed |
-| 2           | not found, not a regular file, I/O error, usage error  | not found, not a directory, I/O or permission error (a refusal the check predicts included), usage error; nothing removed | not found, not a directory, the root of the system (under any path: a bind mount of `/`, and macOS's data volume), `PATH` cannot be opened or listed, usage error; nothing removed |
+| 2           | not found, not a regular file, I/O error, usage error  | not found, not a directory, a folder of the operating system or of installed software (`/usr`, `C:\Program Files`), one inside it, or a tree that holds one, I/O or permission error (a refusal the check predicts included), usage error; nothing removed | not found, not a directory, the root of the system (under any path: a bind mount of `/`, and macOS's data volume), a folder of the operating system or of installed software or one inside it, `PATH` cannot be opened or listed, usage error; nothing removed |
 | 3           | —                                                      | the removal began and stopped part-way; only junk was removed          | the cleaning met failures and carried on: each is printed, and only junk was removed (with `--dry-run`: failures foreseen) |
 
 The status is always that of what the program did. If the answer cannot be
@@ -1193,6 +1193,51 @@ before 0.4.0. A cleaning inside such a folder works; a removal is refused
 only because its parent cannot be written (`I/O error on 'p': Permission
 denied (os error 13)`).
 
+**The folders of the operating system and of installed software** are
+refused as targets, and so is every folder inside one, by a removal and by
+a cleaning alike (the owner's decision S2 of 2nd December 2026: refusing
+only the root of the system left `clean-dir -r C:\Windows`, `clean-dir -r
+"C:\Program Files"` and `clean-dir -r /usr` accepted, where the default
+rules would delete the `desktop.ini` files that give system folders their
+appearance, old `.tmp` files and the contents of programs' `__pycache__`
+folders):
+
+- **on Windows**, the folder of Windows as the system reports it
+  (`GetSystemWindowsDirectoryW`) and as the variables `SystemRoot` and
+  `windir` give it; `Program Files`, `Program Files (x86)` and
+  `ProgramData` as the variables `ProgramFiles`, `ProgramFiles(x86)`,
+  `ProgramW6432`, `ProgramData` and `ALLUSERSPROFILE` give them; and those
+  four by their standard names on the system's drive (the drive of the
+  folder of Windows, else of `SystemRoot` or `windir`, else `SystemDrive`,
+  else `C:`): the union of all of them;
+- **on macOS**, `/System`, `/Library`, `/usr`, `/bin`, `/sbin`, `/private`,
+  `/Applications` and `/opt` (MacPorts lives in `/opt/local`, as programs
+  do in `Program Files` on Windows), except the users' temporary folders
+  inside `/private`: `/private/tmp`, `/private/var/tmp` and
+  `/private/var/folders`, and so `/tmp`, `/var/tmp` and `$TMPDIR`, which
+  lead there, stay cleanable;
+- **on Linux**, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib32`, `/lib64`,
+  `/libx32`, `/etc`, `/boot`, `/opt`, `/var`, `/proc`, `/sys`, `/dev` and
+  `/run`, those that exist;
+- on any other platform, none.
+
+Home folders, other drives and mounted volumes stay cleanable. The target
+is compared with these folders by **identity** (the device and the
+identity on it, which a link, a firmlink, a bind mount or a `subst` drive
+does not change) and by **canonical path**: the target itself, and then
+every folder above it, from the path at which its opened parent really lies
+(above), each examined by its path. The first of them that is an excepted
+folder lets the target be; the first that is one of the folders refuses
+it, naming that folder, with exit status 2: `it is a folder of the
+operating system or of installed software (/usr), or lies inside one; clean
+or remove a folder of your own instead`. A folder above the target that
+cannot be examined refuses it too (`a folder above it cannot be examined,
+so it cannot be shown to lie outside the folders of the operating system
+and of installed software`): it fails closed. A walk never enters a folder
+with the identity of one of them: a removal that meets one stops, in the
+same words, before anything is removed, and a cleaning passes it by, as it
+passes an unsafe folder.
+
 The invariant is that **nothing that is not junk is ever removed** — even if
 the tree changes during the removal. On Unix every operation is made
 relative to an open directory handle and never follows a symbolic link
@@ -1282,7 +1327,10 @@ it, made canonical and judged by its own name, path and identity as any
 target, and the link stays; `link` alone is refused as a link, and a link
 that leads nowhere is not found. It is refused: a
 folder listed as unsafe, in any ASCII spelling of its name or by a folder
-pattern, or by its identity, and a folder inside one. A junk or describer
+pattern, or by its identity, and a folder inside one; and a folder of the
+operating system or of installed software, or a folder inside one (exit
+status 2; see
+[How a removal works](#how-a-removal-works-and-what-it-guarantees)). A junk or describer
 folder named as the target is judged entry by entry, like any other
 folder: `clean-dir __pycache__` removes only the files in it whose own
 names are junk. **Roots**,
@@ -1321,7 +1369,10 @@ junk files are removed; **no folder is entered**, junk folders included.
   never entered (not refused: the cleaning goes on beside them), unless
   they lie inside a junk folder (below);
 - folders on another device or mount, which are never crossed into;
-- symbolic links and junctions, which are never followed.
+- symbolic links and junctions, which are never followed;
+- a folder with the identity of a folder of the operating system or of
+  installed software (see
+  [How a removal works](#how-a-removal-works-and-what-it-guarantees)).
 
 What is removed:
 
@@ -1922,6 +1973,19 @@ this before upgrading.
   `is_junk_file` answers `false`, `classify` `PendingReboot`, a removal
   that meets one stops, and a cleaning keeps it.
 
+**Refused now, which 0.3.x accepted:** the folders of the operating system
+and of installed software, and every folder inside one, as the target of a
+removal or a cleaning (the owner's decision S2 of 2nd December 2026; the
+lists are in [How a removal works](#how-a-removal-works-and-what-it-guarantees)):
+`C:\Windows`, `C:\Program Files`, `C:\Program Files (x86)` and
+`C:\ProgramData` (as Windows and its environment name them), `/usr`,
+`/opt`, `/Library`, `/Applications` and `/private` on macOS (but for the
+users' temporary folders), `/usr`, `/etc`, `/var` and the rest on Linux. 0.3.x
+refused only `/` and the root of the drive of Windows, and only for a
+cleaning; `clean-dir -r /usr` would have deleted old `.tmp` files and the
+contents of programs' `__pycache__` folders. The refusal is an I/O error
+(exit status 2), as the root's; a walk never enters such a folder either.
+
 **With the unsafe option** (`--unsafe`, `Options::allow_unsafe`,
 `unsafe=True`) **more goes**: the files that the 37 overridable rules alone
 match (backups, editor and swap copies, the configuration copies of
@@ -2328,6 +2392,15 @@ at its own acceptance criteria. Each departure, and why:
   unlinked, which was judged junk, deleted where it went. On Windows the
   folders being worked in, and the entry being deleted, are pinned. A
   cleaning has the same instant, file by file.
+- **The folders of the system are those listed** in
+  [How a removal works](#how-a-removal-works-and-what-it-guarantees), and
+  no others: software installed elsewhere (`/home/linuxbrew`,
+  `~/Applications`, `%LOCALAPPDATA%\Programs`, a `Program Files` on another
+  drive than the system's) is cleaned and removed as any folder of one's
+  own, and on platforms other than Windows, macOS and Linux no folder is
+  refused but the root of the system. A folder met inside a walk is
+  recognised by its identity alone, which the path-based backend reads on
+  Unix only.
 - **Files judged by what they hold, or by their age.** A `.tmp` judged
   old, or a `._NAME` read off macOS and found without a resource fork, is
   deleted only if it has not changed since: on Unix its identity and times

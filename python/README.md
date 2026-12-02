@@ -223,6 +223,28 @@ saves are never junk, backups are junk only with `unsafe=True`, and a
   link stays. A target whose parent may be searched but not read is reached
   by opening that parent for search alone (`O_SEARCH` on macOS, `O_PATH` on
   Linux).
+- **The folders of the operating system and of installed software are
+  refused** as targets of `remove_empty_dir` and `clean_dir`, and so is
+  every folder inside one (the owner's decision S2 of 2nd December 2026):
+  on Windows the folder of Windows (as `GetSystemWindowsDirectoryW`,
+  `SystemRoot` and `windir` give it), `Program Files`, `Program Files
+  (x86)` and `ProgramData` (as `ProgramFiles`, `ProgramFiles(x86)`,
+  `ProgramW6432`, `ProgramData` and `ALLUSERSPROFILE` give them, and by
+  their standard names on the system's drive); on macOS `/System`,
+  `/Library`, `/usr`, `/bin`, `/sbin`, `/private`, `/Applications` and
+  `/opt`, except `/private/tmp`, `/private/var/tmp` and
+  `/private/var/folders` (and so `/tmp`, `/var/tmp` and `$TMPDIR`); on
+  Linux `/usr`, `/bin`, `/sbin`, `/lib`, `/lib32`, `/lib64`, `/libx32`,
+  `/etc`, `/boot`, `/opt`, `/var`, `/proc`, `/sys`, `/dev` and `/run`.
+  Home folders, other drives and mounted volumes stay cleanable. The target
+  and every folder above it are compared with them by identity (which a
+  link, a firmlink, a bind mount or a `subst` drive does not change) and by
+  canonical path; the refusal is a `JunkCleanerIOError` (`EINVAL`): "it is
+  a folder of the operating system or of installed software (/usr), or lies
+  inside one; clean or remove a folder of your own instead". A folder above
+  the target that cannot be examined refuses it too: it fails closed. A
+  walk never enters a folder with the identity of one of them: a removal
+  that meets one stops, in the same words, and a cleaning passes it by.
 - On Windows it works through directory handles, through ctypes (no
   dependency): every entry is opened by its exact name relative to its
   folder's handle, never following a junction, a symbolic link or any other
@@ -306,7 +328,9 @@ junk file whose deletion failed counts as junk, and stays, reported) and
 the folder holds no subfolder; `.AppleDouble` and `@eaDir` are emptied, and
 kept, only so. The companion of a folder stays, as every folder does. The
 root of the system is refused, under any path that leads to it (a bind
-mount of `/`), and so is macOS's data volume, `/System/Volumes/Data`. A
+mount of `/`), and so is macOS's data volume, `/System/Volumes/Data`, and
+a folder of the operating system or of installed software, or one inside
+it (above); a folder with the identity of one of those is never entered. A
 file that cannot be removed, a folder that cannot be entered, and one that
 moves while it is cleaned ("it was moved or replaced while it was being
 cleaned") are passed by, and the cleaning carries on; it ends by raising
@@ -385,6 +409,14 @@ before upgrading.
   `is_junk_file` answers `False`, `classify` `Verdict.PENDING_REBOOT`, a
   removal that meets one stops, and a cleaning keeps it.
 
+**Refused now, which 0.3.x accepted:** the folders of the operating system
+and of installed software, and every folder inside one, as the target of
+`remove_empty_dir`, `check_removable`, `clean_dir` and `check_clean` (the
+owner's decision S2 of 2nd December 2026; the lists are under
+[What it promises](#what-it-promises)). 0.3.x refused only `/` and the root
+of the drive of Windows, and only for a cleaning. The refusal is a
+`JunkCleanerIOError` (`EINVAL`), as the root's.
+
 **With the unsafe option** (`--unsafe`, `Options::allow_unsafe`,
 `unsafe=True`) **more goes**: the files that the 37 overridable rules alone
 match (backups, editor and swap copies, the configuration copies of
@@ -438,6 +470,13 @@ report.
   with `errno` `ENAMETOOLONG` and the words "its path is longer than macOS
   can report (MAXPATHLEN: 1,024 bytes, the terminating NUL included)",
   never as a full disk.
+- **The folders of the system are those listed** under
+  [What it promises](#what-it-promises), and no others: software installed
+  elsewhere (`/home/linuxbrew`, `~/Applications`,
+  `%LOCALAPPDATA%\Programs`, a `Program Files` on another drive than the
+  system's) is cleaned and removed as any folder of one's own, and on
+  platforms other than Windows, macOS and Linux no folder is refused but
+  the root of the system.
 - **Another system's Windows disk.** Only the running system's list of
   reboot operations is known, so cleaning a Windows disk from elsewhere
   (Linux, macOS, WSL, another installation of Windows) can delete an
