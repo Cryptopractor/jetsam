@@ -60,8 +60,8 @@ Only a regular file can be junk. A symbolic link is never followed, and is
 never junk whatever its name; a directory, a link or a device is an error
 (status 2), as is a path that does not exist or cannot be examined.
 
-Junk is decided by name alone, from the canonical data of jetsam; the
-contents of the file are never read:
+Junk is decided by name, from the canonical data of jetsam; the contents of
+a file are read in one case alone, a ._NAME off macOS (below):
 
   1. A name listed exactly decides alone: Thumbs.db and desktop.ini are
      junk, .VolumeIcon.icns is not.
@@ -76,15 +76,18 @@ contents of the file are never read:
      and *.crdownload, for example.
   4. A name that matches no rule is not junk.
 
-Two kinds of junk depend on what lies beside the file, on macOS; on every
-other platform, where only a Mac would read them, both are plain junk:
+Two kinds of junk depend on what lies beside the file:
 
   - A companion, ._NAME, which macOS writes beside NAME to hold its extended
-    attributes and resource fork, is junk only once NAME is gone or is junk
-    itself.
+    attributes and resource fork, is junk once NAME is gone or is junk
+    itself. On macOS it is not junk otherwise. On every other platform it
+    is junk beside a NAME that stays too, if it holds no resource fork with
+    content: none, an empty one, or the blank one that macOS writes. A
+    ._NAME that cannot be read with certainty is not junk.
   - A describer, .DS_Store, which holds metadata about the other entries of
-    its folder (Finder comments, for example), is junk only once everything
-    else in its folder is gone or is junk.
+    its folder (Finder comments, for example), is junk on macOS only once
+    everything else in its folder is gone or is junk; on every other
+    platform, where only a Mac would read it, it is plain junk.
 
 When what lies beside such a file cannot be examined, it is not junk.
 

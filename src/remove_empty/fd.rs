@@ -42,7 +42,7 @@ use std::time::SystemTime;
 
 use rustix::fs::{Access, AtFlags, FileType, Mode, OFlags, Stat};
 
-use super::backend::{Backend, Identity, Meta};
+use super::backend::{Backend, Excerpt, Identity, Meta};
 use crate::age;
 use crate::is_junk::FileKind;
 
@@ -116,6 +116,13 @@ fn meta_of(stat: &Stat) -> Meta {
         immutable: immutable(stat),
         newest: newest(stat),
     }
+}
+
+/// The size in bytes of the open file `file`.
+fn size_of(file: &OwnedFd) -> io::Result<u64> {
+    // A size is never negative; a conversion that fails would be a broken
+    // kernel, and is reported as an error rather than read as a size.
+    u64::try_from(rustix::fs::fstat(file)?.st_size).map_err(io::Error::other)
 }
 
 /// The newest of the modification, status-change and (on Apple systems,
@@ -389,6 +396,40 @@ impl Backend for FdBackend {
 
     fn check_deletable(&self, dir: &OwnedFd, name: &OsStr) -> io::Result<()> {
         deletable(dir, name)
+    }
+
+    fn read_at(&self, dir: &OwnedFd, name: &OsStr, offset: u64, len: usize) -> io::Result<Excerpt> {
+        // Relative to the folder's descriptor, never following a link, and
+        // never waiting on a pipe put in the file's place (O_NONBLOCK): what
+        // opens must then be a regular file, which fstat tells.
+        let file = rustix::fs::openat(
+            dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let meta = meta_of(&rustix::fs::fstat(&file)?);
+        if meta.kind != FileKind::RegularFile {
+            return Err(io::Error::other("it is not a regular file"));
+        }
+        let mut bytes = vec![0; len];
+        let mut filled = 0;
+        // pread until the bytes asked for are read or the file ends.
+        while filled < len {
+            let at = offset.saturating_add(filled as u64);
+            let count = rustix::io::pread(&file, &mut bytes[filled..], at)?;
+            if count == 0 {
+                break;
+            }
+            filled += count;
+        }
+        bytes.truncate(filled);
+        Ok(Excerpt {
+            bytes,
+            size: size_of(&file)?,
+            identity: meta.identity(),
+            newest: meta.newest,
+        })
     }
 
     fn effective_uid(&self) -> Option<u32> {

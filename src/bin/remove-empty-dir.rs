@@ -58,8 +58,9 @@ Remove the directory PATH if it holds nothing but junk or, with --recursive,
 the whole tree below it if every directory in it holds nothing but junk.
 Nothing that is not junk is ever removed.
 
-Junk is decided by name alone, from the canonical data of jetsam; the
-contents of files are never read. These are junk:
+Junk is decided by name, from the canonical data of jetsam; the contents of
+a file are read in one case alone, a ._NAME off macOS (below). These are
+junk:
 
   - A regular file whose exact name is listed as safe to delete (Thumbs.db,
     desktop.ini), or whose name matches a safe pattern or a safe extension
@@ -75,8 +76,10 @@ contents of files are never read. These are junk:
     attributes and resource fork, and a describer, .DS_Store, which holds
     metadata about the other entries of its folder. On macOS both are
     removed with their folder, which goes only if everything else in it
-    goes too; on every other platform, where only a Mac would read them,
-    they are plain junk.
+    goes too. On every other platform, where only a Mac would read them, a
+    .DS_Store is plain junk, and a ._NAME goes with its NAME, or alone if
+    it holds no resource fork with content (none, an empty one, or the
+    blank one that macOS writes).
   - A junk folder, .AppleDouble or @eaDir, met inside the tree. It is
     removed whole, with everything in it whatever the names, with or
     without --recursive: only a symbolic link, a special file or a mount

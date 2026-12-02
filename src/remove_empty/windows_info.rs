@@ -80,6 +80,9 @@ pub(crate) const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
 /// `FILE_READ_ATTRIBUTES`: the right to read an object's attributes, which
 /// a folder's `FILE_LIST_DIRECTORY` grants for its entries.
 pub(crate) const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+/// `FILE_READ_DATA`: the right to read a file's content (with which a
+/// companion `._NAME` is read off macOS: the owner's decision 14).
+pub(crate) const FILE_READ_DATA: u32 = 0x0000_0001;
 /// `DELETE`: the right to delete (or rename) an object, which a folder's
 /// `FILE_DELETE_CHILD` grants for its entries.
 pub(crate) const DELETE: u32 = 0x0001_0000;
@@ -98,6 +101,9 @@ pub(crate) const EXAMINING_ACCESS: u32 = FILE_READ_ATTRIBUTES;
 /// The access with which an entry is deleted, and with which the check asks
 /// whether it could be: exactly what `DeleteFileW` asks.
 pub(crate) const DELETING_ACCESS: u32 = DELETE | FILE_READ_ATTRIBUTES;
+/// The access with which a file's content is read: its data and its
+/// attributes, and synchronisation, which a synchronous read needs.
+pub(crate) const READING_ACCESS: u32 = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 
 // --- Sharing (winnt.h) ----------------------------------------------------------
 

@@ -86,6 +86,19 @@
 //! ([`Platform::current`]), so that the judgement of every platform is
 //! tested on every platform.
 //!
+//! # Reading a companion off macOS
+//!
+//! A companion rule that names a platform may also say how its companion is
+//! read elsewhere ([`Rule::fork_check`]): off macOS a `._NAME` beside a file
+//! that stays, which decision 7 alone would make plain junk, is kept unless
+//! reading it as an `AppleDouble` file shows, with certainty, that it holds
+//! no resource fork with content (the owner's decision 14 of 2nd December
+//! 2026: Samba's `vfs_fruit` keeps the resource forks of a Linux server's
+//! files in `._NAME` files; see the private module `appledouble`). The name
+//! alone cannot be read, so to the judgement of a name such a file is a
+//! companion on every platform; an orphaned one is junk everywhere without
+//! being read.
+//!
 //! # Files judged by their age
 //!
 //! An unsafe rule that is not overridable may name the age after which a
@@ -139,11 +152,12 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use crate::age;
+use crate::appledouble::{self, Fork};
 use crate::data::{self, Platform, Rule};
 use crate::error::{JetsamError, Result};
 use crate::matching::{extension, glob_matches, glob_matches_ignoring_ascii_case};
@@ -193,7 +207,10 @@ impl NameVerdict {
     const fn of_rule(rule: &'static Rule, host: Option<Platform>) -> Self {
         if !rule.safe {
             Self::Unsafe(rule)
-        } else if !protected_here(rule, host) {
+        } else if !protected_here(rule, host) && rule.fork_check.is_none() {
+            // A companion that is read where its protection does not apply
+            // (decision 14) stays a companion by name: only its content,
+            // which a name does not have, can make it junk.
             Self::Junk(rule)
         } else if rule.companion {
             Self::Companion(rule)
@@ -236,6 +253,69 @@ const fn protected_here(rule: &Rule, host: Option<Platform>) -> bool {
         (None, _) | (Some(Platform::MacOs), Some(Platform::MacOs)) => true,
         (Some(_), _) => false,
     }
+}
+
+/// Whether a companion of `rule` is read before it is kept, as a judgement
+/// for `host` makes it: where the rule's protection does not apply and the
+/// rule says how (`fork-check`; the owner's decision 14 of 2nd December
+/// 2026), a companion beside a file that stays is kept only if it holds a
+/// resource fork with content (see [`fork_is_empty`]).
+pub(crate) const fn fork_checked(rule: &Rule, host: Option<Platform>) -> bool {
+    rule.companion && rule.fork_check.is_some() && !protected_here(rule, host)
+}
+
+/// Whether a companion `._NAME`, whose content `read` gives, holds no
+/// resource fork with content, read with certainty (the owner's decision
+/// 14): `read(offset, len)` returns up to `len` bytes from `offset`, and
+/// the file's size. The head of the file is read first, and, where its
+/// resource fork is exactly as long as the placeholder that macOS writes,
+/// those bytes too, every one compared (see the private module
+/// `appledouble`). `false` for anything that is not certain; an error of
+/// the reading is returned, and the caller keeps the companion.
+pub(crate) fn fork_is_empty(
+    mut read: impl FnMut(u64, usize) -> io::Result<(Vec<u8>, u64)>,
+) -> io::Result<bool> {
+    let (head, size) = read(0, appledouble::HEAD_LIMIT)?;
+    Ok(match appledouble::examine(&head, size) {
+        Fork::Empty => true,
+        Fork::Kept => false,
+        Fork::Placeholder { offset } => {
+            let (bytes, now) = read(offset, appledouble::BLANK_FORK.len())?;
+            // The same file, of the same size, holding the placeholder.
+            now == size && appledouble::is_blank(&bytes)
+        }
+    })
+}
+
+/// Reads up to `len` bytes of the regular file at `path` from `offset`, never
+/// following a link (and on Unix never waiting on a pipe put in its place),
+/// and returns them with the file's size: the reading of a companion by
+/// [`classify`], which works through paths.
+fn read_file(path: &Path, offset: u64, len: usize) -> io::Result<(Vec<u8>, u64)> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        options.custom_flags(flags.bits().cast_signed());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        /// `FILE_FLAG_OPEN_REPARSE_POINT`: the link itself, never its target.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if FileKind::of(&metadata) != FileKind::RegularFile {
+        return Err(io::Error::other("it is not a regular file"));
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    file.take(len as u64).read_to_end(&mut bytes)?;
+    Ok((bytes, metadata.len()))
 }
 
 /// How names are judged: the options of the caller, and the platform the
@@ -971,10 +1051,17 @@ fn resolve_companion_with(
     // implies: on a case-insensitive volume "._desktop.ini" finds
     // "Desktop.ini", which the rules do not call junk.
     if disposable && stored_exactly(folder_of(path), target) {
-        NameVerdict::Junk(rule)
-    } else {
-        kept
+        return NameVerdict::Junk(rule);
     }
+    // Off macOS a ._NAME beside a file that stays goes only if it holds no
+    // resource fork with content (decision 14); anything not certain, a
+    // failure to read included, keeps it.
+    if fork_checked(rule, judge.host)
+        && fork_is_empty(|offset, len| read_file(path, offset, len)).unwrap_or(false)
+    {
+        return NameVerdict::Junk(rule);
+    }
+    kept
 }
 
 /// Whether the file that a companion accompanies, found at `own` under the
@@ -1350,19 +1437,16 @@ mod tests {
                 judge
             ));
         }
-        // A companion counts by its name only off macOS, where it is junk.
-        assert!(!disposable_by_name(
-            b"._x",
-            FileKind::RegularFile,
-            None,
-            mac(plain)
-        ));
-        assert!(disposable_by_name(
-            b"._x",
-            FileKind::RegularFile,
-            None,
-            elsewhere(plain)
-        ));
+        // A companion never counts by its name: off macOS too it is read
+        // before it goes (decision 14).
+        for judge in [mac(plain), elsewhere(plain)] {
+            assert!(!disposable_by_name(
+                b"._x",
+                FileKind::RegularFile,
+                None,
+                judge
+            ));
+        }
         // An overridable file counts with the unsafe option alone.
         for judge in [mac(plain), elsewhere(plain)] {
             assert!(!disposable_by_name(
@@ -1389,25 +1473,33 @@ mod tests {
     /// runs on.
     #[test]
     fn the_macos_metadata_is_protected_on_macos_alone() {
-        for name in [".DS_Store", "._photo.jpg"] {
-            let protected = classify_bytes(name.as_bytes(), Some(Platform::MacOs));
-            assert!(
-                matches!(
-                    protected,
-                    NameVerdict::Describer(_) | NameVerdict::Companion(_)
-                ),
-                "{protected:?}"
-            );
-            let elsewhere = classify_bytes(name.as_bytes(), None);
-            assert!(
-                matches!(elsewhere, NameVerdict::Junk(rule) if rule.protected_on == Some(Platform::MacOs)),
-                "{elsewhere:?}"
-            );
-            #[cfg(target_os = "macos")]
-            assert_eq!(classify_name(name), protected);
-            #[cfg(not(target_os = "macos"))]
-            assert_eq!(classify_name(name), elsewhere);
+        // The .DS_Store: a describer on macOS, plain junk elsewhere.
+        let protected = classify_bytes(b".DS_Store", Some(Platform::MacOs));
+        assert!(
+            matches!(protected, NameVerdict::Describer(_)),
+            "{protected:?}"
+        );
+        let elsewhere = classify_bytes(b".DS_Store", None);
+        assert!(
+            matches!(elsewhere, NameVerdict::Junk(rule) if rule.protected_on == Some(Platform::MacOs)),
+            "{elsewhere:?}"
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(classify_name(".DS_Store"), protected);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(classify_name(".DS_Store"), elsewhere);
+        // The ._NAME: a companion by name everywhere, read off macOS
+        // (decision 14), never on macOS.
+        for host in [Some(Platform::MacOs), None] {
+            assert!(matches!(
+                classify_bytes(b"._photo.jpg", host),
+                NameVerdict::Companion(rule) if rule.fork_check.is_some()
+            ));
         }
+        assert!(matches!(
+            classify_name("._photo.jpg"),
+            NameVerdict::Companion(_)
+        ));
         for name in [&b".AppleDouble"[..], b"@eaDir"] {
             for host in [Some(Platform::MacOs), None] {
                 assert!(matches!(
@@ -1517,6 +1609,7 @@ mod tests {
             protected_on: None,
             junk_after_hours: ages[0],
             overridable_after_hours: ages[1],
+            fork_check: None,
             note: None,
         }
     }
@@ -1921,6 +2014,131 @@ mod tests {
             kept,
             "{verdict:?}"
         );
+    }
+
+    /// An `AppleDouble` file of one entry: Finder information alone, or a
+    /// resource fork holding `fork`.
+    fn appledouble_file(fork: Option<&[u8]>) -> Vec<u8> {
+        let (id, content): (u32, &[u8]) = match fork {
+            Some(fork) => (2, fork),
+            None => (9, &[0; 32]),
+        };
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x0005_1607_u32.to_be_bytes());
+        bytes.extend_from_slice(&0x0002_0000_u32.to_be_bytes());
+        bytes.extend_from_slice(b"Mac OS X        ");
+        bytes.extend_from_slice(&1_u16.to_be_bytes());
+        bytes.extend_from_slice(&id.to_be_bytes());
+        bytes.extend_from_slice(&38_u32.to_be_bytes());
+        bytes.extend_from_slice(&u32::try_from(content.len()).expect("small").to_be_bytes());
+        bytes.extend_from_slice(content);
+        bytes
+    }
+
+    /// Off macOS a `._NAME` beside a file that stays is junk only if it is
+    /// read with certainty and holds no resource fork with content (the
+    /// owner's decision 14): none, an empty one, or the placeholder that
+    /// macOS writes; a real fork, anything that is not `AppleDouble`, or a
+    /// file that cannot be read keep it. On macOS it is never read; by name
+    /// alone it is a companion everywhere; orphaned, it is junk everywhere.
+    #[test]
+    fn companions_are_read_off_macos() {
+        let placeholder = appledouble_file(Some(&appledouble::BLANK_FORK));
+        let mut nearly = placeholder.clone();
+        let last = nearly.len() - 1;
+        nearly[last] ^= 1;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        fs::write(dir.path().join("photo.jpg"), b"").expect("create the file");
+        let companion = dir.path().join("._photo.jpg");
+        for (content, junk) in [
+            (appledouble_file(None), true),
+            (appledouble_file(Some(b"")), true),
+            (placeholder, true),
+            (nearly, false),
+            (appledouble_file(Some(b"a real resource fork")), false),
+            (b"not AppleDouble".to_vec(), false),
+        ] {
+            fs::write(&companion, &content).expect("write the companion");
+            let off = classify_with(&companion, elsewhere(Options::new())).expect("classified");
+            assert_eq!(off.is_junk(), junk, "{content:?}");
+            assert!(!off.is_junk() || matches!(off, NameVerdict::Junk(rule) if rule.key == "._*"));
+            let on = classify_with(&companion, mac(Options::new())).expect("classified");
+            assert!(matches!(on, NameVerdict::Companion(_)), "{on:?}");
+        }
+        // By name alone, a companion everywhere.
+        for host in [Some(Platform::MacOs), None] {
+            assert!(matches!(
+                classify_bytes(b"._photo.jpg", host),
+                NameVerdict::Companion(rule) if fork_checked(rule, host) == host.is_none()
+            ));
+        }
+        // Orphaned: junk everywhere, never read.
+        fs::write(&companion, b"anything").expect("write the companion");
+        fs::remove_file(dir.path().join("photo.jpg")).expect("remove the file");
+        for judge in [mac(Options::new()), elsewhere(Options::new())] {
+            assert!(
+                classify_with(&companion, judge)
+                    .expect("classified")
+                    .is_junk()
+            );
+        }
+    }
+
+    /// A companion that cannot be read is kept off macOS.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_companions_are_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        // The superuser reads every file, and so finds it empty of forks.
+        let kept = !rustix::process::geteuid().is_root();
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        fs::write(dir.path().join("photo.jpg"), b"").expect("create the file");
+        let companion = dir.path().join("._photo.jpg");
+        fs::write(&companion, appledouble_file(None)).expect("write the companion");
+        fs::set_permissions(&companion, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        let verdict = classify_with(&companion, elsewhere(Options::new()));
+        fs::set_permissions(&companion, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+        assert_eq!(
+            matches!(verdict, Ok(NameVerdict::Companion(_))),
+            kept,
+            "{verdict:?}"
+        );
+    }
+
+    /// The reading of a fork: the head, then the placeholder's bytes; a
+    /// size that changes in between, or a failure of either read, is not
+    /// certain; a file that is no regular file is refused by the path
+    /// reader.
+    #[test]
+    fn forks_are_read_with_certainty() {
+        let placeholder = appledouble_file(Some(&appledouble::BLANK_FORK));
+        let size = placeholder.len() as u64;
+        let read = |shrink: bool| {
+            let file = placeholder.clone();
+            move |offset: u64, len: usize| -> io::Result<(Vec<u8>, u64)> {
+                let start = usize::try_from(offset).expect("small");
+                let end = (start + len).min(file.len());
+                let reported = if shrink && offset > 0 { size - 1 } else { size };
+                Ok((file[start.min(end)..end].to_vec(), reported))
+            }
+        };
+        assert!(fork_is_empty(read(false)).expect("read"));
+        assert!(!fork_is_empty(read(true)).expect("read"));
+        let failing = |_: u64, _: usize| -> io::Result<(Vec<u8>, u64)> {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        };
+        assert!(fork_is_empty(failing).is_err());
+        let mut calls = 0;
+        let second_fails = |offset: u64, len: usize| -> io::Result<(Vec<u8>, u64)> {
+            calls += 1;
+            if calls > 1 {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            read(false)(offset, len)
+        };
+        assert!(fork_is_empty(second_fails).is_err());
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        assert!(read_file(dir.path(), 0, 4).is_err(), "a folder is refused");
     }
 
     /// A bare name lives in the current directory.

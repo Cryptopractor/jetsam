@@ -225,13 +225,14 @@ use crate::data::{self, Rule};
 use crate::error::{JetsamError, NonJunkReason, Result};
 use crate::is_junk::{
     FileKind, Judge, NameVerdict, accompanied_name, classify_aged, classify_bytes,
-    classify_directory_bytes, disposable_by_name, junk_by_age, lstat_error, unsafe_directory_rule,
+    classify_directory_bytes, disposable_by_name, fork_checked, fork_is_empty, junk_by_age,
+    lstat_error, unsafe_directory_rule,
 };
 
 /// The group of an entry in the order of the removal: ordinary entries
 /// first, then companions, then describers (see the module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Group {
+pub(super) enum Group {
     /// Anything that is neither a companion nor a describer.
     Ordinary,
     /// A companion file such as `._NAME`.
@@ -244,7 +245,7 @@ enum Group {
 /// directory, whichever it turns out to be), judged for `host`, the
 /// platform the removal is made for: off macOS a `.DS_Store` and a `._NAME`
 /// are plain junk, and so ordinary entries.
-fn group(name: &[u8], host: Option<Platform>) -> Group {
+pub(super) fn group(name: &[u8], host: Option<Platform>) -> Group {
     if matches!(
         classify_directory_bytes(name, host),
         NameVerdict::Describer(_)
@@ -376,14 +377,27 @@ fn as_windows_reads(path: &Path) -> io::Result<Cow<'_, Path>> {
     Ok(Cow::Borrowed(path))
 }
 
-/// Resolves the path given into the directory to remove.
+/// The refusal of the root of a file system as the directory to remove.
+pub(crate) const ROOT_REMOVED: &str = "the root of a file system cannot be removed";
+
+/// Resolves the path given into the directory to remove (see
+/// [`resolve_as`]), refusing the root of a file system as one that cannot
+/// be removed.
+pub(crate) fn resolve(path: &Path) -> Result<Target> {
+    resolve_as(path, ROOT_REMOVED)
+}
+
+/// Resolves the path given into the directory to work on: to remove, or
+/// to clean.
 ///
 /// The last component is not followed if it is a symbolic link (a link is
 /// not a directory). On Windows the path is first read as Windows reads it
 /// (see [`as_windows_reads`]). A path that ends in `.`, `..` or a root is
 /// then made canonical, because those components name a directory only
-/// through another one; the root of a file system is refused.
-pub(crate) fn resolve(path: &Path) -> Result<Target> {
+/// through another one; the root of a file system is refused, with the
+/// words `root_refusal`, since the target is always opened through its
+/// parent, which a root does not have.
+pub(crate) fn resolve_as(path: &Path, root_refusal: &str) -> Result<Target> {
     if path.as_os_str().is_empty() {
         return Err(JetsamError::NotFound(path.to_path_buf()));
     }
@@ -404,10 +418,7 @@ pub(crate) fn resolve(path: &Path) -> Result<Target> {
     let canonical = fs::canonicalize(path).map_err(|cause| lstat_error(path, cause))?;
     split(&canonical).ok_or_else(|| JetsamError::Io {
         path: path.to_path_buf(),
-        source: io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the root of a file system cannot be removed",
-        ),
+        source: io::Error::new(io::ErrorKind::InvalidInput, root_refusal.to_owned()),
     })
 }
 
@@ -422,7 +433,7 @@ fn is_not_empty(error: &io::Error) -> bool {
 
 /// Whether `child` lies on another file system than `parent`: another
 /// device, or (a bind mount of the same file system) another mount.
-fn crosses(parent: &Meta, child: &Meta) -> bool {
+pub(super) fn crosses(parent: &Meta, child: &Meta) -> bool {
     differ(parent.device, child.device) || differ(parent.mount, child.mount)
 }
 
@@ -432,7 +443,7 @@ fn crosses(parent: &Meta, child: &Meta) -> bool {
 /// (Windows says why itself), or, for a plain denial of the system (the
 /// access control lists of macOS), [`DENIED`]. Only a refusal counts: a
 /// system that cannot answer the question is not taken to refuse.
-fn deletion_denied(path: &Path, answer: io::Result<()>) -> Result<()> {
+pub(super) fn deletion_denied(path: &Path, answer: io::Result<()>) -> Result<()> {
     let Err(cause) = answer else {
         return Ok(());
     };
@@ -463,7 +474,7 @@ fn deletion_denied(path: &Path, answer: io::Result<()>) -> Result<()> {
 /// return) is no program's handle, and says what it is (finding WALK-9 of
 /// the final review of the Windows engines; the Python package did so
 /// already).
-fn opening_error(path: PathBuf, cause: io::Error) -> JetsamError {
+pub(super) fn opening_error(path: PathBuf, cause: io::Error) -> JetsamError {
     match refusal(&cause) {
         Some(found) => blocked_as(path, found.kind, found.reason),
         None => JetsamError::Io {
@@ -474,13 +485,13 @@ fn opening_error(path: PathBuf, cause: io::Error) -> JetsamError {
 }
 
 /// The error for an entry whose removal the check predicts will be refused.
-fn blocked(path: PathBuf, reason: &str) -> JetsamError {
+pub(super) fn blocked(path: PathBuf, reason: &str) -> JetsamError {
     blocked_as(path, io::ErrorKind::PermissionDenied, reason)
 }
 
 /// The error for an entry whose removal the check predicts will be refused,
 /// with the kind of error that the refusal would bring.
-fn blocked_as(path: PathBuf, kind: io::ErrorKind, reason: &str) -> JetsamError {
+pub(super) fn blocked_as(path: PathBuf, kind: io::ErrorKind, reason: &str) -> JetsamError {
     JetsamError::Io {
         path,
         source: io::Error::new(kind, reason.to_owned()),
@@ -514,34 +525,34 @@ impl<'w, D> Chain<'w, D> {
 }
 
 /// One directory being walked.
-struct Frame<D> {
+pub(super) struct Frame<D> {
     /// The open directory: given up just before the directory's removal,
     /// and opened anew if the removal finds it not empty (see
     /// [`Walk::finish`]).
-    dir: D,
+    pub(super) dir: D,
     /// Its metadata.
-    meta: Meta,
+    pub(super) meta: Meta,
     /// Its name within its parent.
-    name: OsString,
+    pub(super) name: OsString,
     /// Its path within the tree (empty for the root of the tree).
-    relative: PathBuf,
+    pub(super) relative: PathBuf,
     /// Its entries, sorted bytewise.
-    entries: Vec<OsString>,
+    pub(super) entries: Vec<OsString>,
     /// The index of the next entry to deal with.
-    next: usize,
+    pub(super) next: usize,
     /// How many times it has been listed again after a refused `rmdir`.
-    relists: u8,
+    pub(super) relists: u8,
     /// Whether it is (or lies inside) a junk directory, whose regular files
     /// and directories are junk whatever their names.
-    junk: bool,
+    pub(super) junk: bool,
     /// Whether the removal has made sure, by listing the directory again,
     /// that only describers are left in it (see the module docs).
-    gated: bool,
+    pub(super) gated: bool,
 }
 
 /// Which phase a walk performs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
+pub(super) enum Phase {
     /// Check everything; change nothing.
     Check,
     /// Remove, checking each entry again as it goes.
@@ -552,38 +563,38 @@ enum Phase {
 /// folders (see the module docs): the path at which it was located when it
 /// was opened, and its identity then.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Place {
+pub(super) struct Place {
     /// The path at which the parent was located (see [`located`]): the one
     /// on which the decision that the target lies outside every unsafe
     /// folder was taken.
-    path: PathBuf,
+    pub(super) path: PathBuf,
     /// The parent's identity, read from its own handle.
-    identity: Identity,
+    pub(super) identity: Identity,
     /// The parent as the errors show it: the path given for it.
-    shown: PathBuf,
+    pub(super) shown: PathBuf,
 }
 
 /// One run of the algorithm on one tree.
-struct Walk<'a, B: Backend> {
+pub(super) struct Walk<'a, B: Backend> {
     /// The file-system operations.
-    backend: &'a B,
+    pub(super) backend: &'a B,
     /// The path as given, from which the paths in errors are built.
-    display: &'a Path,
+    pub(super) display: &'a Path,
     /// How the removal judges names: its options (whether directories that
     /// are not junk directories are entered, and whether overridable unsafe
     /// files count as junk), and the platform it judges for.
-    judge: Judge,
+    pub(super) judge: Judge,
     /// The effective user of the process, for the sticky rule.
-    euid: Option<u32>,
+    pub(super) euid: Option<u32>,
     /// Where the parent of the target lies, looked at with the rest of the
     /// chain; `None` for a backend that pins its folders, which holds the
     /// parent in its place.
-    place: Option<Place>,
+    pub(super) place: Option<Place>,
 }
 
 impl<B: Backend> Walk<'_, B> {
     /// The path to show for an entry of the tree.
-    fn shown(&self, relative: &Path) -> PathBuf {
+    pub(super) fn shown(&self, relative: &Path) -> PathBuf {
         // Joining an empty path would add a trailing separator.
         if relative.as_os_str().is_empty() {
             self.display.to_path_buf()
@@ -595,7 +606,12 @@ impl<B: Backend> Walk<'_, B> {
     /// Lists a directory in the order of `phase`: bytewise by name, and for
     /// the removal of a directory that is not junk as a whole, in the three
     /// groups of the module docs (bytewise within each).
-    fn list_ordered(&self, dir: &B::Dir, phase: Phase, junk: bool) -> io::Result<Vec<OsString>> {
+    pub(super) fn list_ordered(
+        &self,
+        dir: &B::Dir,
+        phase: Phase,
+        junk: bool,
+    ) -> io::Result<Vec<OsString>> {
         let mut names = self.backend.list(dir)?;
         names.sort_unstable_by(|left, right| left.as_encoded_bytes().cmp(right.as_encoded_bytes()));
         if phase == Phase::Remove && !junk {
@@ -694,7 +710,7 @@ impl<B: Backend> Walk<'_, B> {
                 // In the removal, a companion is looked at once more, just
                 // before it is unlinked.
                 NameVerdict::Companion(rule) if phase == Phase::Remove => {
-                    self.accompanied(frame, name, rule, relative)?
+                    self.accompanied(frame, name, rule, meta, relative)?
                 }
                 NameVerdict::Junk(_) | NameVerdict::Describer(_) | NameVerdict::Companion(_) => {
                     None
@@ -732,9 +748,13 @@ impl<B: Backend> Walk<'_, B> {
         }
         // The file must still be the one just examined: a backend that can
         // bind its deletion to an object (Windows) refuses any other, and,
-        // where the verdict rested on the file's age, one that has changed
-        // since (its newest time is another: it is young again, and stays).
-        let unlinked = if !frame.junk && junk_by_age(name.as_encoded_bytes(), self.judge, age) {
+        // where the verdict rested on the file's age or on its content (a
+        // companion read off macOS), one that has changed since (its newest
+        // time is another: it stays).
+        let bound = !frame.junk
+            && (junk_by_age(name.as_encoded_bytes(), self.judge, age)
+                || self.read_companion(name.as_encoded_bytes()));
+        let unlinked = if bound {
             self.backend
                 .unlink_aged(&frame.dir, name, meta.identity(), meta.newest)
         } else {
@@ -775,6 +795,7 @@ impl<B: Backend> Walk<'_, B> {
         frame: &Frame<B::Dir>,
         name: &OsStr,
         rule: &'static Rule,
+        own: &Meta,
         relative: &Path,
     ) -> Result<Option<NonJunkReason>> {
         let io_error = |source: io::Error| JetsamError::Io {
@@ -808,12 +829,45 @@ impl<B: Backend> Walk<'_, B> {
                         classify_bytes(bytes, self.judge.host),
                         NameVerdict::Companion(_)
                     )));
-        Ok((!disposable).then_some(NonJunkReason::Accompanies(rule)))
+        // Off macOS a ._NAME beside a file that stays goes only if it holds
+        // no resource fork with content (decision 14), read now, through a
+        // descriptor or handle opened relative to its folder; the file read
+        // must be the one examined, unchanged, or it is kept.
+        let released = disposable
+            || (fork_checked(rule, self.judge.host) && self.fork_is_empty(frame, name, own));
+        Ok((!released).then_some(NonJunkReason::Accompanies(rule)))
+    }
+
+    /// Whether the companion `name`, of the directory of `frame`, examined
+    /// with the status `own`, holds no resource fork with content (see
+    /// [`fork_is_empty`]), read through the backend: what is read must be
+    /// the file examined (its identity), unchanged since (its newest time),
+    /// or nothing is certain and the companion is kept, as it is when the
+    /// reading fails.
+    pub(super) fn fork_is_empty(&self, frame: &Frame<B::Dir>, name: &OsStr, own: &Meta) -> bool {
+        fork_is_empty(|offset, len| {
+            let excerpt = self.backend.read_at(&frame.dir, name, offset, len)?;
+            if excerpt.identity.differs(own.identity()) || excerpt.newest != own.newest {
+                return Err(io::Error::other(MOVED));
+            }
+            Ok((excerpt.bytes, excerpt.size))
+        })
+        .unwrap_or(false)
+    }
+
+    /// Whether the regular file `name` is a companion that the judgement
+    /// reads (see [`fork_checked`]), so that its deletion is bound to the
+    /// file as it was read (`Backend::unlink_aged`).
+    pub(super) fn read_companion(&self, name: &[u8]) -> bool {
+        matches!(
+            classify_bytes(name, self.judge.host),
+            NameVerdict::Companion(rule) if fork_checked(rule, self.judge.host)
+        )
     }
 
     /// The error that stops the removal when the directory at `relative` in
     /// the tree has left its place, or something else holds its name.
-    fn moved(&self, relative: &Path) -> JetsamError {
+    pub(super) fn moved(&self, relative: &Path) -> JetsamError {
         JetsamError::Io {
             path: self.shown(relative),
             source: io::Error::other(MOVED),
@@ -839,7 +893,7 @@ impl<B: Backend> Walk<'_, B> {
     /// directory lies, so a second read would add a look and tell nothing,
     /// and the path-based backend, whose "handle" is the path itself, could
     /// only ever find the directory now at that path there.
-    fn in_place(
+    pub(super) fn in_place(
         &self,
         container: &B::Dir,
         name: &OsStr,
@@ -901,7 +955,7 @@ impl<B: Backend> Walk<'_, B> {
     /// parent: any of them moved (into a Trash, say) makes the path name
     /// another directory, or none (findings WALK-5 and TP9 of the final
     /// review of the Windows engines).
-    fn parent_in_place(&self) -> Result<()> {
+    pub(super) fn parent_in_place(&self) -> Result<()> {
         // Asked only where the backend does not pin its folders, so there
         // is always a place to look at; were there none, nothing would be.
         self.place
@@ -1384,7 +1438,7 @@ const UNLOCATED: &str = "the folder that holds it cannot be located, so it canno
 /// the path given is never trusted in their place. The Python package
 /// decides the same way at the same points (finding WALK-7 of the final
 /// review of the Windows engines).
-fn located<B: Backend>(
+pub(super) fn located<B: Backend>(
     backend: &B,
     path: &Path,
     target: &Target,
@@ -1416,22 +1470,29 @@ fn located<B: Backend>(
 }
 
 /// The parent of the target, opened, with what the walk knows of it.
-struct Opened<D> {
+pub(super) struct Opened<D> {
     /// The parent, open.
-    parent: D,
+    pub(super) parent: D,
     /// Its metadata, read from what was opened.
-    parent_meta: Meta,
+    pub(super) parent_meta: Meta,
     /// Where it lies (see [`located`]).
-    location: PathBuf,
+    pub(super) location: PathBuf,
     /// The metadata of the target, read in the parent without following it.
-    root_meta: Meta,
+    pub(super) root_meta: Meta,
 }
 
 /// Opens the parent of the target, and reads the metadata of the parent
 /// and of the target, refusing a target that is not a directory, that is
-/// listed as an unsafe directory, that lies inside one, or that is a mount
-/// point.
-fn open_target<B: Backend>(backend: &B, path: &Path, target: &Target) -> Result<Opened<B::Dir>> {
+/// listed as an unsafe directory, that lies inside one, or, unless
+/// `mounted` allows it, that is a mount point (a removal refuses one,
+/// whose `rmdir` would fail after its contents were gone; a cleaning,
+/// which never removes its target, cleans the root of a mounted volume).
+pub(super) fn open_target<B: Backend>(
+    backend: &B,
+    path: &Path,
+    target: &Target,
+    mounted: bool,
+) -> Result<Opened<B::Dir>> {
     // The parent is opened following links (a path through a linked folder
     // is still that folder); only the last component is never followed. A
     // parent that does not exist, or that is not a directory, means the
@@ -1492,9 +1553,9 @@ fn open_target<B: Backend>(backend: &B, path: &Path, target: &Target) -> Result<
         });
     }
     // A target on another device than its parent is a mount point: rmdir
-    // would fail (EBUSY) after its contents were gone, so it is refused
-    // before anything is touched.
-    if differ(parent_meta.device, root_meta.device) {
+    // would fail (EBUSY) after its contents were gone, so a removal refuses
+    // it before anything is touched.
+    if !mounted && differ(parent_meta.device, root_meta.device) {
         return Err(JetsamError::Io {
             path: path.to_path_buf(),
             source: io::Error::new(
@@ -1564,7 +1625,7 @@ pub(crate) fn run<B: Backend>(
         parent_meta,
         location,
         root_meta,
-    } = open_target(backend, path, &target)?;
+    } = open_target(backend, path, &target, false)?;
     let walk = Walk {
         backend,
         display: path,

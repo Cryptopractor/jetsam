@@ -42,6 +42,9 @@ use assert_cmd::Command;
 use predicates::prelude::*;
 use tempfile::TempDir;
 
+/// Every program of the crate.
+const PROGRAMS: [&str; 2] = ["is-junk-file", "remove-empty-dir"];
+
 /// The locale variables, all of which a test that sets its own locale
 /// removes first, so that nothing inherited from the machine decides.
 const LOCALE_VARIABLES: [&str; 4] = ["LC_ALL", "LC_NUMERIC", "LC_CTYPE", "LANG"];
@@ -243,7 +246,7 @@ fn explain_resolves_companions() {
         .stdout(predicate::str::starts_with(if cfg!(target_os = "macos") {
             "true\npattern \"._*\", os-metadata, safe to delete: "
         } else {
-            "true\npattern \"._*\", os-metadata, safe to delete here, since only macOS reads it, and it is kept there while it may be needed: "
+            "true\npattern \"._*\", os-metadata, safe to delete here: what it accompanies is gone or is junk, or it holds no resource fork with content, and only macOS reads the rest: "
         }));
     // Then with photo.jpg beside it: the companion now holds the metadata
     // of a file that is kept, so it is kept too, on macOS; on every other
@@ -258,23 +261,25 @@ fn explain_resolves_companions() {
         .stdout(predicate::str::starts_with(
             "false\npattern \"._*\", os-metadata, kept until the file it accompanies is gone or is junk: ",
         ));
+    // Elsewhere it is read (decision 14): an empty file is no AppleDouble
+    // file read with certainty, so it is kept there too.
     #[cfg(not(target_os = "macos"))]
     program("is-junk-file")
         .arg("--explain")
         .arg(&companion)
         .assert()
-        .code(0)
+        .code(1)
         .stdout(predicate::str::starts_with(
-            "true\npattern \"._*\", os-metadata, safe to delete here, since only macOS reads it, and it is kept there while it may be needed: ",
+            "false\npattern \"._*\", os-metadata, kept until the file it accompanies is gone or is junk: ",
         ));
 }
 
 /// -v and --version print the version, the licence and the disclaimer.
 #[test]
 fn version_prints_the_licence() {
-    // Both programs, both spellings: the version line, then the licence
+    // Every program, both spellings: the version line, then the licence
     // and the warranty disclaimer, as every program of the project prints.
-    for name in ["is-junk-file", "remove-empty-dir"] {
+    for name in PROGRAMS {
         for flag in ["-v", "--version"] {
             program(name).arg(flag).assert().code(0).stdout(
                 predicate::str::starts_with(format!("{name} {}", env!("CARGO_PKG_VERSION")))
@@ -290,7 +295,7 @@ fn version_prints_the_licence() {
 fn help_prints_usage_and_licence() {
     // The help names -v for the version (not clap's default -V) and ends
     // with the licence.
-    for name in ["is-junk-file", "remove-empty-dir"] {
+    for name in PROGRAMS {
         for flag in ["-h", "--help"] {
             program(name).arg(flag).assert().code(0).stdout(
                 predicate::str::contains("Usage:")
@@ -366,7 +371,7 @@ fn help_of_is_junk_file_says_what_is_junk() {
 /// line, which is GNU's.
 #[test]
 fn help_fits_in_eighty_columns() {
-    for name in ["is-junk-file", "remove-empty-dir"] {
+    for name in PROGRAMS {
         for flag in ["-h", "--help"] {
             let output = program(name).arg(flag).output().expect("run");
             let text = String::from_utf8(output.stdout).expect("UTF-8 output");
@@ -954,7 +959,7 @@ fn unsafe_removes_overridable_files_and_never_folders() {
 /// never makes a folder junk, nor a name that another unsafe rule matches.
 #[test]
 fn help_documents_unsafe() {
-    for name in ["is-junk-file", "remove-empty-dir"] {
+    for name in PROGRAMS {
         program(name).arg("-h").assert().code(0).stdout(
             predicate::str::is_match(
                 r"\n      --unsafe +Count overridable unsafe files \(\*\.bak, NAME~\) as junk\n",

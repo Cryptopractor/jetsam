@@ -950,6 +950,16 @@ pub fn explain_for(verdict: NameVerdict, host: Option<Platform>) -> String {
         };
     let (rule, meaning): (_, String) = match verdict {
         NameVerdict::Unlisted => return "no rule matches this name".to_owned(),
+        // A companion read off macOS (decision 14): junk because its file is
+        // gone or junk, or because it holds no resource fork with content.
+        NameVerdict::Junk(rule)
+            if rule.safe && rule.fork_check.is_some() && rule.protected_on != host =>
+        {
+            (
+                rule,
+                "safe to delete here: what it accompanies is gone or is junk, or it holds no resource fork with content, and only macOS reads the rest".to_owned(),
+            )
+        }
         // Junk by a rule protected on another platform alone: the platform
         // rule of decision 7 made it so.
         NameVerdict::Junk(rule)
@@ -1628,6 +1638,17 @@ mod tests {
         assert_eq!(
             explain(NameVerdict::Junk(describer)),
             explain_for(NameVerdict::Junk(describer), Platform::current())
+        );
+        // A companion read off macOS says why it goes.
+        let companion = classify_name("._photo.jpg").rule().expect("a rule");
+        assert!(
+            explain_for(NameVerdict::Junk(companion), None).starts_with(
+                "pattern \"._*\", os-metadata, safe to delete here: what it accompanies is gone or is junk, or it holds no resource fork with content, and only macOS reads the rest: "
+            )
+        );
+        assert!(
+            explain_for(NameVerdict::Junk(companion), Some(Platform::MacOs))
+                .starts_with("pattern \"._*\", os-metadata, safe to delete: ")
         );
         // A .tmp file says by what age it is junk, young or old.
         let tmp = classify_name("x.tmp").rule().expect("a rule");

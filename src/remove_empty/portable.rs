@@ -48,10 +48,10 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io;
+use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use super::backend::{Backend, Identity, Meta};
+use super::backend::{Backend, Excerpt, Identity, Meta};
 use crate::is_junk::FileKind;
 
 /// The backend that works through paths.
@@ -178,6 +178,27 @@ impl Backend for PortableBackend {
         fs::read_dir(dir)?
             .map(|entry| entry.map(|entry| entry.file_name()))
             .collect()
+    }
+
+    fn read_at(&self, dir: &PathBuf, name: &OsStr, offset: u64, len: usize) -> io::Result<Excerpt> {
+        // By path: the stop-gap of this backend (see the module docs). The
+        // status is read from the open file, and anything but a regular file
+        // is refused.
+        let mut file = fs::File::open(dir.join(name))?;
+        let metadata = file.metadata()?;
+        let meta = meta_of(&metadata);
+        if meta.kind != FileKind::RegularFile {
+            return Err(io::Error::other("it is not a regular file"));
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        let mut bytes = Vec::new();
+        file.take(len as u64).read_to_end(&mut bytes)?;
+        Ok(Excerpt {
+            bytes,
+            size: metadata.len(),
+            identity: meta.identity(),
+            newest: meta.newest,
+        })
     }
 
     fn unlink_at(&self, dir: &PathBuf, name: &OsStr, _expected: Identity) -> io::Result<()> {

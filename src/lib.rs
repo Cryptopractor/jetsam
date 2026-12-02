@@ -109,6 +109,7 @@
 //!   `clap`.
 
 mod age;
+mod appledouble;
 #[cfg(feature = "cli")]
 #[doc(hidden)]
 pub mod cli;

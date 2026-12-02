@@ -44,6 +44,11 @@
 #                               on every other platform a name it matches is
 #                               plain junk (see THE PLATFORM RULE); refused
 #                               on every other rule, as is any other value
+#                    fork-check "appledouble", on a companion pattern that
+#                               names protected-on alone: where the
+#                               protection does not apply, the companion is
+#                               still kept if reading it finds a resource
+#                               fork with content (see THE PLATFORM RULE)
 #                    overridable
 #                               true or false; required when safe = false,
 #                               refused when safe = true (see WHAT
@@ -149,7 +154,12 @@
 #   copy of Finder comments) and the ._NAME attributes of its files when it
 #   is cleaned. .AppleDouble and @eaDir carry no protected-on: Netatalk and
 #   Synology DSM, which serve Macs from Linux, write and read them, so they
-#   are protected on every platform.
+#   are protected on every platform. By the owner's decision 14, ._* also
+#   carries fork-check = "appledouble": Samba's vfs_fruit keeps the resource
+#   fork of each file of a Linux server that serves Macs in its ._NAME file
+#   (fruit:resource = file, its default), so off macOS a ._NAME beside a
+#   file that stays is junk only when it is read with certainty and holds
+#   no resource fork with content.
 #
 # SOURCES
 #
@@ -422,8 +432,11 @@ category = "os-metadata"
 safe = true
 companion = true
 protected-on = "macos"
+fork-check = "appledouble"
 note = "AppleDouble file that macOS writes on volumes without extended attributes: ._NAME holds the extended attributes and resource fork of NAME, so it is junk only once NAME is gone or is junk itself."
 # review: protected-on = "macos" by the owner's decision 7 of 2nd December 2026: only macOS writes and reads ._NAME, so it keeps its companion protection there and is plain junk elsewhere, where deleting it loses NAME's tags, Finder information and resource fork for a Mac that meets the volume later. (.AppleDouble and @eaDir stay protected everywhere: Netatalk and Synology DSM read them on Linux.)
+# review: fork-check = "appledouble" by the owner's decision 14 of 2nd December 2026, amending decision 7 for ._NAME: Samba's vfs_fruit, with which Linux servers and NAS devices serve Macs, keeps each file's resource fork in a ._NAME file by default (fruit:resource = file), so off macOS a ._NAME beside a file that stays is kept unless it is read with certainty as AppleDouble holding no resource fork with content (none, one of length 0, or the 286-byte placeholder "This resource fork intentionally left blank").
+# evidence: https://www.samba.org/samba/docs/current/man-html/vfs_fruit.8.html
 
 [[pattern]]
 glob = ".thumbdata*"

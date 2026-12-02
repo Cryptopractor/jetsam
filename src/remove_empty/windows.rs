@@ -407,7 +407,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::SystemTime;
 
-use super::backend::{Backend, Identity, Meta};
+use super::backend::{Backend, Excerpt, Identity, Meta};
 use super::windows_info::{
     self as info, Deleting, Examined, Failure, Limits, Semantics, Waited, Waiter,
 };
@@ -827,6 +827,49 @@ impl Backend for WindowsBackend {
             info::after_removal(identity_at(dir, name), examined.identity(), false)?;
         }
         Ok(())
+    }
+
+    fn read_at(
+        &self,
+        dir: &Directory,
+        name: &OsStr,
+        offset: u64,
+        len: usize,
+    ) -> io::Result<Excerpt> {
+        // Relative to the folder's handle, never following a reparse point
+        // (open_named), a plain file alone, synchronous, sharing everything:
+        // a look, not a hold. The content is read through the standard
+        // library's positioned read on that very handle, which needs no
+        // unsafe code of this crate; the identity and the times come from
+        // the same handle.
+        let handle = open_entry(
+            dir,
+            name,
+            info::READING_ACCESS,
+            info::FILE_NON_DIRECTORY_FILE | info::FILE_SYNCHRONOUS_IO_NONALERT,
+            info::SHARE_ALL,
+        )?;
+        let examined = examine(handle.as_handle())?;
+        info::verified(&examined, FileKind::RegularFile, Identity::UNKNOWN_HERE)?;
+        let file = fs::File::from(handle);
+        let size = file.metadata()?.len();
+        let mut bytes = vec![0; len];
+        let mut filled = 0;
+        while filled < len {
+            let at = offset.saturating_add(filled as u64);
+            let count = std::os::windows::fs::FileExt::seek_read(&file, &mut bytes[filled..], at)?;
+            if count == 0 {
+                break;
+            }
+            filled += count;
+        }
+        bytes.truncate(filled);
+        Ok(Excerpt {
+            bytes,
+            size,
+            identity: examined.identity(),
+            newest: examined.newest,
+        })
     }
 
     fn unlink_aged(

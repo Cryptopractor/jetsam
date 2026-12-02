@@ -105,6 +105,15 @@
 //! rule, on an overridable rule and on every folder rule. They are set on
 //! the extension `tmp` alone (720 and 48).
 //!
+//! A companion rule that names `protected-on` may also carry `fork-check`,
+//! added in schema 5 too (the owner's decision 14 of 2nd December 2026),
+//! whose one value is `"appledouble"`: where the platform's protection does
+//! not apply, a companion beside a file that stays is still kept if reading
+//! it as an `AppleDouble` file finds a resource fork with content (Samba's
+//! `vfs_fruit` keeps the resource forks of a Linux server's files in such
+//! `._NAME` files). It is refused on every other rule, and so is any other
+//! value.
+//!
 //! A companion or a describer rule may also carry `protected-on`, added in
 //! schema 5 too, whose one value is `"macos"`: the rule's protection (a
 //! companion kept while its file stays, a describer kept while anything it
@@ -212,6 +221,14 @@ pub(crate) const PROTECTED_ON_MISPLACED: &str = "protected-on belongs to compani
 /// which they are checked.
 pub(crate) const AGE_KEYS: [&str; 2] = ["junk-after-hours", "overridable-after-hours"];
 
+/// The formats that `fork-check` may name (schema 5): `"appledouble"` alone
+/// (the owner's decision 14 of 2nd December 2026).
+pub(crate) const FORK_FORMATS: [&str; 1] = ["appledouble"];
+
+/// The refusal of `fork-check` on a rule that is not a companion naming
+/// `protected-on` (the same words as the Python package's).
+pub(crate) const FORK_CHECK_MISPLACED: &str = "fork-check belongs to a companion rule that names protected-on: it reads the companion where the platform's protection does not apply, so drop the key";
+
 /// The two forms of thing that a rule can match, which decide whether the
 /// rule may carry the key `overridable` (see [`check_overridable`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,6 +292,10 @@ pub(crate) struct Record {
     /// The age in hours after which a file the rule matches is junk with
     /// the `unsafe` option, as written (see [`check_age`]).
     pub(crate) overridable_after_hours: Option<i64>,
+    /// The format in which a companion is read where its platform's
+    /// protection does not apply, as written (`"appledouble"`; see
+    /// [`check_fork_check`]).
+    pub(crate) fork_check: Option<String>,
     /// Why the rule exists, and, for an unsafe rule, why it is unsafe.
     pub(crate) note: Option<String>,
 }
@@ -336,6 +357,11 @@ struct RawExtension {
     /// option (see [`check_age`]).
     #[serde(rename = "overridable-after-hours")]
     overridable_after_hours: Option<i64>,
+    /// Whether a companion is still kept, off the platform it names in
+    /// `protected-on`, when reading it finds a resource fork with content
+    /// (see [`check_fork_check`]).
+    #[serde(rename = "fork-check")]
+    fork_check: Option<String>,
     /// The optional note.
     note: Option<String>,
 }
@@ -370,6 +396,11 @@ struct RawName {
     /// option (see [`check_age`]).
     #[serde(rename = "overridable-after-hours")]
     overridable_after_hours: Option<i64>,
+    /// Whether a companion is still kept, off the platform it names in
+    /// `protected-on`, when reading it finds a resource fork with content
+    /// (see [`check_fork_check`]).
+    #[serde(rename = "fork-check")]
+    fork_check: Option<String>,
     /// The optional note.
     note: Option<String>,
 }
@@ -402,6 +433,11 @@ struct RawPattern {
     /// option (see [`check_age`]).
     #[serde(rename = "overridable-after-hours")]
     overridable_after_hours: Option<i64>,
+    /// Whether a companion is still kept, off the platform it names in
+    /// `protected-on`, when reading it finds a resource fork with content
+    /// (see [`check_fork_check`]).
+    #[serde(rename = "fork-check")]
+    fork_check: Option<String>,
     /// The optional note.
     note: Option<String>,
 }
@@ -439,6 +475,11 @@ struct RawDirectoryPattern {
     /// option (see [`check_age`]).
     #[serde(rename = "overridable-after-hours")]
     overridable_after_hours: Option<i64>,
+    /// Whether a companion is still kept, off the platform it names in
+    /// `protected-on`, when reading it finds a resource fork with content
+    /// (see [`check_fork_check`]).
+    #[serde(rename = "fork-check")]
+    fork_check: Option<String>,
     /// The note, which an unsafe rule must have.
     note: Option<String>,
 }
@@ -712,6 +753,7 @@ impl From<RawExtension> for Record {
             protected_on: raw.protected_on,
             junk_after_hours: raw.junk_after_hours,
             overridable_after_hours: raw.overridable_after_hours,
+            fork_check: raw.fork_check,
             note: raw.note,
         }
     }
@@ -729,6 +771,7 @@ impl From<RawName> for Record {
             protected_on: raw.protected_on,
             junk_after_hours: raw.junk_after_hours,
             overridable_after_hours: raw.overridable_after_hours,
+            fork_check: raw.fork_check,
             note: raw.note,
         }
     }
@@ -746,6 +789,7 @@ impl From<RawPattern> for Record {
             protected_on: raw.protected_on,
             junk_after_hours: raw.junk_after_hours,
             overridable_after_hours: raw.overridable_after_hours,
+            fork_check: raw.fork_check,
             note: raw.note,
         }
     }
@@ -764,6 +808,7 @@ impl From<RawDirectoryPattern> for Record {
             protected_on: raw.protected_on,
             junk_after_hours: raw.junk_after_hours,
             overridable_after_hours: raw.overridable_after_hours,
+            fork_check: raw.fork_check,
             note: raw.note,
         }
     }
@@ -883,6 +928,27 @@ pub(crate) fn check_age(
     Ok(())
 }
 
+/// Checks the key `fork-check` of a rule, a companion or not, naming
+/// `protected-on` or not (schema 5; the owner's decision 14 of 2nd December
+/// 2026): it belongs to a companion rule that limits its protection to one
+/// platform, since it says how the companion is read on every other, and
+/// its value must be a format that this schema knows ([`FORK_FORMATS`]).
+/// A misplaced key is refused before its value.
+pub(crate) fn check_fork_check(
+    companion: bool,
+    protected_on: Option<&str>,
+    fork_check: Option<&str>,
+) -> Result<(), String> {
+    match fork_check {
+        None => Ok(()),
+        Some(_) if !companion || protected_on.is_none() => Err(FORK_CHECK_MISPLACED.to_owned()),
+        Some(format) if FORK_FORMATS.contains(&format) => Ok(()),
+        Some(format) => Err(format!(
+            "fork-check = {format:?} names no format that this schema knows: the only value is \"appledouble\""
+        )),
+    }
+}
+
 /// The check that the key of one kind of rule must pass.
 type KeyCheck = fn(&Record) -> Result<(), String>;
 
@@ -926,8 +992,8 @@ fn directory_pattern_rule(record: &Record) -> Result<(), String> {
 ///
 /// The checks run in this order, which the Python package follows, so that
 /// both name the same defect of an entry that has several: the key, the
-/// shared fields, the flags, `overridable`, the ages, and then
-/// `protected-on`.
+/// shared fields, the flags, `overridable`, the ages, `protected-on`, and
+/// then `fork-check`.
 fn validate_record(
     file: &str,
     table: &str,
@@ -958,6 +1024,12 @@ fn validate_record(
     )
     .map_err(place)?;
     check_protected_on(raw.companion, raw.describer, raw.protected_on.as_deref()).map_err(place)?;
+    check_fork_check(
+        raw.companion,
+        raw.protected_on.as_deref(),
+        raw.fork_check.as_deref(),
+    )
+    .map_err(place)?;
     Ok(raw)
 }
 
@@ -1222,6 +1294,17 @@ fn platform_expression(protected_on: Option<&str>) -> &'static str {
     }
 }
 
+/// The Rust expression of a validated `fork-check`: `None`, or the
+/// `ForkCheck` variant that its value names ([`FORK_FORMATS`] holds only
+/// `"appledouble"`).
+fn fork_expression(fork_check: Option<&str>) -> &'static str {
+    match fork_check {
+        None => "None",
+        // check_fork_check admits no other value.
+        Some(_) => "Some(ForkCheck::AppleDouble)",
+    }
+}
+
 /// The Rust expression of a validated number of hours: `None`, or
 /// `Some(n)`, positive, as an unsigned number.
 fn hours_expression(hours: Option<i64>) -> String {
@@ -1247,7 +1330,7 @@ fn render_table(output: &mut String, name: &str, kind: &str, doc: &str, records:
             .map_or_else(|| "None".to_owned(), |text| format!("Some({text:?})"));
         let _ = writeln!(
             output,
-            "    Rule {{ kind: RuleKind::{kind}, key: {:?}, category: Category::{}, safe: {}, companion: {}, describer: {}, overridable: {}, protected_on: {}, junk_after_hours: {}, overridable_after_hours: {}, note: {note} }},",
+            "    Rule {{ kind: RuleKind::{kind}, key: {:?}, category: Category::{}, safe: {}, companion: {}, describer: {}, overridable: {}, protected_on: {}, junk_after_hours: {}, overridable_after_hours: {}, fork_check: {}, note: {note} }},",
             record.key,
             category_variant(&record.category),
             record.safe,
@@ -1258,6 +1341,7 @@ fn render_table(output: &mut String, name: &str, kind: &str, doc: &str, records:
             platform_expression(record.protected_on.as_deref()),
             hours_expression(record.junk_after_hours),
             hours_expression(record.overridable_after_hours),
+            fork_expression(record.fork_check.as_deref()),
         );
     }
     let _ = writeln!(output, "];");
@@ -1412,6 +1496,7 @@ mod tests {
             protected_on: None,
             junk_after_hours: None,
             overridable_after_hours: None,
+            fork_check: None,
             note: (!safe).then(|| "Why.".to_owned()),
         }
     }
@@ -1952,7 +2037,7 @@ mod tests {
             folded_unsafe_directories: Vec::new(),
         });
         assert!(
-            output.contains("describer: true, overridable: false, protected_on: Some(Platform::MacOs), junk_after_hours: None, overridable_after_hours: None, note: None }"),
+            output.contains("describer: true, overridable: false, protected_on: Some(Platform::MacOs), junk_after_hours: None, overridable_after_hours: None, fork_check: None, note: None }"),
             "{output}"
         );
         // Refused on a rule that is neither a companion nor a describer.
@@ -2157,6 +2242,100 @@ mod tests {
         assert!(message.ends_with(OVERRIDABLE_MISSING), "{message}");
         assert_eq!(hours_expression(None), "None");
         assert_eq!(hours_expression(Some(48)), "Some(48)");
+    }
+
+    /// `fork-check` is allowed on a companion rule that names
+    /// `protected-on`, with the one value "appledouble", kept and rendered;
+    /// it is refused on a companion without `protected-on`, on a describer
+    /// and on every other rule, and with any other value, in the words of
+    /// the Python package; it is checked last.
+    #[test]
+    fn fork_check_is_checked() {
+        let companion = |extra: &str| {
+            format!(
+                "[[pattern]]\nglob = \"._*\"\ncategory = \"os-metadata\"\nsafe = true\ncompanion = true\n{extra}"
+            )
+        };
+        let tables = parse_filenames(
+            "f.toml",
+            &filenames_file(&companion(
+                "protected-on = \"macos\"\nfork-check = \"appledouble\"\n",
+            )),
+        )
+        .expect("valid");
+        assert_eq!(
+            tables.patterns[0].fork_check.as_deref(),
+            Some("appledouble")
+        );
+        let output = render(&Tables {
+            extensions: Vec::new(),
+            filenames: Vec::new(),
+            directories: Vec::new(),
+            patterns: tables.patterns,
+            directory_patterns: Vec::new(),
+            folded_unsafe_directories: Vec::new(),
+        });
+        assert!(
+            output.contains("fork_check: Some(ForkCheck::AppleDouble), note: None }"),
+            "{output}"
+        );
+        let place = |table: &str, key: &str| format!("[[{table}]] number 1 ({key:?}): ");
+        // A companion without protected-on, a describer with it, a plain
+        // pattern, an exact name, a folder, a folder pattern, an extension.
+        assert_eq!(
+            filenames_error(&companion("fork-check = \"appledouble\"\n")),
+            format!("f.toml: {}{FORK_CHECK_MISPLACED}", place("pattern", "._*"))
+        );
+        for (table, key, text) in [
+            (
+                "entry",
+                ".DS_Store",
+                "[[entry]]\nname = \".DS_Store\"\ncategory = \"os-metadata\"\nsafe = true\ndescriber = true\nprotected-on = \"macos\"\nfork-check = \"appledouble\"\n",
+            ),
+            (
+                "pattern",
+                "ab*",
+                "[[pattern]]\nglob = \"ab*\"\ncategory = \"temp\"\nsafe = true\ncompanion = false\nfork-check = \"appledouble\"\n",
+            ),
+            (
+                "directory",
+                "x",
+                "[[directory]]\nname = \"x\"\ncategory = \"cache\"\nsafe = true\ndescriber = false\nfork-check = \"appledouble\"\n",
+            ),
+        ] {
+            assert_eq!(
+                filenames_error(text),
+                format!("f.toml: {}{FORK_CHECK_MISPLACED}", place(table, key))
+            );
+        }
+        let text = directory_pattern(".x-*", false) + "fork-check = \"appledouble\"\n";
+        assert!(filenames_error(&text).ends_with(FORK_CHECK_MISPLACED));
+        assert!(
+            extensions_error(
+                "[[entry]]\next = \"temp\"\ncategory = \"temp\"\nsafe = true\nfork-check = \"appledouble\"\n"
+            )
+            .ends_with(FORK_CHECK_MISPLACED)
+        );
+        // Any other value, in its own words.
+        for value in ["applesingle", "AppleDouble", ""] {
+            assert_eq!(
+                filenames_error(&companion(&format!(
+                    "protected-on = \"macos\"\nfork-check = {value:?}\n"
+                ))),
+                format!(
+                    "f.toml: {}fork-check = {value:?} names no format that this schema knows: the only value is \"appledouble\"",
+                    place("pattern", "._*")
+                )
+            );
+        }
+        // Checked after protected-on.
+        let message = filenames_error(&companion("protected-on = \"linux\"\nfork-check = \"x\"\n"));
+        assert!(message.contains("protected-on = \"linux\""), "{message}");
+        assert_eq!(fork_expression(None), "None");
+        assert_eq!(
+            fork_expression(Some("appledouble")),
+            "Some(ForkCheck::AppleDouble)"
+        );
     }
 
     /// Unknown keys, such as a misspelt `safe`, are errors.
@@ -2493,7 +2672,7 @@ mod tests {
         .expect("valid");
         assert!(
             render(&tables).contains(
-                "Rule { kind: RuleKind::Extension, key: \"bak\", category: Category::Backup, safe: false, companion: false, describer: false, overridable: true, protected_on: None, junk_after_hours: None, overridable_after_hours: None, note: Some(\"Why.\") },"
+                "Rule { kind: RuleKind::Extension, key: \"bak\", category: Category::Backup, safe: false, companion: false, describer: false, overridable: true, protected_on: None, junk_after_hours: None, overridable_after_hours: None, fork_check: None, note: Some(\"Why.\") },"
             ),
             "{}",
             render(&tables)

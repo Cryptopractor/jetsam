@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use super::RemoveOutcome;
-use super::backend::{Backend, IN_USE, Identity, MOVED, Meta, refused as refused_as};
+use super::backend::{Backend, Excerpt, IN_USE, Identity, MOVED, Meta, refused as refused_as};
 #[cfg(unix)]
 use super::fd::FdBackend;
 use super::portable::PortableBackend;
@@ -85,6 +85,8 @@ enum Op {
     Writable,
     /// [`Backend::check_deletable`].
     Deletable,
+    /// [`Backend::read_at`].
+    Read,
 }
 
 /// Called before each operation with the operation and the name it
@@ -218,6 +220,11 @@ impl<B: Backend> Backend for Faulty<B> {
         self.inner.unlink_aged(dir, name, expected, newest)
     }
 
+    fn read_at(&self, dir: &B::Dir, name: &OsStr, offset: u64, len: usize) -> io::Result<Excerpt> {
+        self.before(Op::Read, name)?;
+        self.inner.read_at(dir, name, offset, len)
+    }
+
     fn rmdir_at(&self, dir: &B::Dir, name: &OsStr, expected: Identity) -> io::Result<()> {
         self.before(Op::Rmdir, name)?;
         self.inner.rmdir_at(dir, name, expected)
@@ -305,6 +312,10 @@ impl<B: Backend, const PINS: bool> Backend for Claiming<B, PINS> {
         newest: Option<SystemTime>,
     ) -> io::Result<()> {
         self.0.unlink_aged(dir, name, expected, newest)
+    }
+
+    fn read_at(&self, dir: &B::Dir, name: &OsStr, offset: u64, len: usize) -> io::Result<Excerpt> {
+        self.0.read_at(dir, name, offset, len)
     }
 
     fn rmdir_at(&self, dir: &B::Dir, name: &OsStr, expected: Identity) -> io::Result<()> {
@@ -5414,4 +5425,121 @@ mod windows {
         assert!(!calls.contains(&Call::Cancel), "cancelled: {calls:?}");
         assert!(!root.exists());
     }
+}
+
+mod reading {
+    //! Tests of the reading of a companion `._NAME` off macOS (the owner's
+    //! decision 14 of 2nd December 2026) through every backend: what
+    //! `read_at` returns, and how the removal re-checks a companion.
+
+    use super::*;
+
+    /// An `AppleDouble` file of one entry: Finder information alone, or a
+    /// resource fork holding `fork`.
+    pub(super) fn appledouble_file(fork: Option<&[u8]>) -> Vec<u8> {
+        let (id, content): (u32, &[u8]) = match fork {
+            Some(fork) => (2, fork),
+            None => (9, &[0; 32]),
+        };
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x0005_1607_u32.to_be_bytes());
+        bytes.extend_from_slice(&0x0002_0000_u32.to_be_bytes());
+        bytes.extend_from_slice(b"Mac OS X        ");
+        bytes.extend_from_slice(&1_u16.to_be_bytes());
+        bytes.extend_from_slice(&id.to_be_bytes());
+        bytes.extend_from_slice(&38_u32.to_be_bytes());
+        bytes.extend_from_slice(&u32::try_from(content.len()).expect("small").to_be_bytes());
+        bytes.extend_from_slice(content);
+        bytes
+    }
+
+    /// `read_at` reads through the folder's handle: the bytes asked for
+    /// from an offset, fewer at the end of the file, none past it, with the
+    /// file's size, identity and newest time as its status gives them; a
+    /// folder, or a name that is not there, is refused.
+    fn reads<B: Backend>(backend: B) {
+        let (_guard, root) = tree(&["sub/"]);
+        fs::write(root.join("f"), b"0123456789").expect("write a file");
+        let dir = backend.open_dir(&root).expect("open the folder");
+        let status = backend.stat_at(&dir, OsStr::new("f")).expect("stat");
+        let excerpt = backend.read_at(&dir, OsStr::new("f"), 2, 4).expect("read");
+        assert_eq!(excerpt.bytes, b"2345");
+        assert_eq!(excerpt.size, 10);
+        assert!(!excerpt.identity.differs(status.identity()));
+        assert_eq!(excerpt.newest, status.newest);
+        let tail = backend
+            .read_at(&dir, OsStr::new("f"), 8, 100)
+            .expect("read");
+        assert_eq!(tail.bytes, b"89");
+        let past = backend.read_at(&dir, OsStr::new("f"), 50, 4).expect("read");
+        assert_eq!(past.bytes, b"");
+        assert!(backend.read_at(&dir, OsStr::new("sub"), 0, 4).is_err());
+        assert!(backend.read_at(&dir, OsStr::new("missing"), 0, 4).is_err());
+    }
+    both_backends!(
+        /// Every backend reads part of a file through its folder.
+        files_are_read_through_their_folders => reads
+    );
+
+    /// The removal re-checks a companion just before it is unlinked: off
+    /// macOS, a `._NAME` whose file arrived meanwhile goes if it holds no
+    /// resource fork with content, and stops the removal if it holds one
+    /// (or cannot be read with certainty, or has changed since its status
+    /// was read); on macOS it stops the removal whatever it holds.
+    fn rechecks<B: Backend + Copy>(backend: B) {
+        for (content, host, goes) in [
+            (appledouble_file(None), None, true),
+            (
+                appledouble_file(Some(&crate::appledouble::BLANK_FORK)),
+                None,
+                true,
+            ),
+            (appledouble_file(Some(b"a real fork")), None, false),
+            (b"garbage".to_vec(), None, false),
+            (appledouble_file(None), Some(Platform::MacOs), false),
+        ] {
+            let (_guard, root) = tree(&[]);
+            fs::write(root.join("._photo.jpg"), &content).expect("write a companion");
+            let arrival = root.join("photo.jpg");
+            let mut arrived = false;
+            let faulty = Faulty::new(backend).on(move |op, name| {
+                if op == Op::StatAt && name == OsStr::new("photo.jpg") && !arrived {
+                    arrived = true;
+                    fs::write(&arrival, b"").expect("the file arrives");
+                }
+                None
+            });
+            let judge = Judge {
+                host,
+                ..mac(Options::new())
+            };
+            let result = walk::run(&faulty, &root, judge, true);
+            if goes {
+                assert!(
+                    matches!(&result, Err(JetsamError::Incomplete { removed, source })
+                        if removed.files_removed == 1
+                            && matches!(**source, JetsamError::ContainsNonJunk { reason: NonJunkReason::Unlisted, .. })),
+                    "{result:?}"
+                );
+                assert!(!root.join("._photo.jpg").exists());
+            } else {
+                assert!(
+                    matches!(
+                        &result,
+                        Err(JetsamError::ContainsNonJunk {
+                            reason: NonJunkReason::Accompanies(_),
+                            ..
+                        })
+                    ),
+                    "{result:?}"
+                );
+                assert!(root.join("._photo.jpg").exists());
+            }
+        }
+    }
+    both_backends!(
+        /// The removal reads a companion off macOS, and keeps what is not
+        /// certain.
+        companions_are_read_off_macos => rechecks
+    );
 }

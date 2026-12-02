@@ -214,10 +214,11 @@ fn directories_and_companions() {
         "an orphaned companion is junk"
     );
     touch(dir.path(), "photo.jpg");
-    assert_eq!(
-        is_junk_file(&companion, &Options::new()),
-        !MAC,
-        "a companion of a kept file is kept on macOS, and junk elsewhere"
+    // Kept on every platform: elsewhere it is read, and an empty file is not
+    // an AppleDouble file read with certainty (decision 14).
+    assert!(
+        !is_junk_file(&companion, &Options::new()),
+        "a companion of a kept file is kept"
     );
 }
 
@@ -361,17 +362,17 @@ mod unix {
         touch(dir.path(), "target.txt");
         symlink(dir.path().join("target.txt"), dir.path().join("link")).expect("create a link");
         let companion = touch(dir.path(), "._link");
-        assert_eq!(
-            matches!(classify(&companion), Ok(NameVerdict::Companion(_))),
-            MAC
-        );
+        assert!(matches!(
+            classify(&companion),
+            Ok(NameVerdict::Companion(_))
+        ));
         let status = Command::new("mkfifo")
             .arg(dir.path().join("pipe"))
             .status()
             .expect("run mkfifo");
         assert!(status.success());
         let companion = touch(dir.path(), "._pipe");
-        assert_eq!(is_junk_file(&companion, &Options::new()), !MAC);
+        assert!(!is_junk_file(&companion, &Options::new()));
     }
 
     /// A named pipe and a socket are never junk, whatever their names.
@@ -520,9 +521,19 @@ fn the_macos_metadata_is_protected_on_macos_alone() {
     let companion = touch(dir.path(), "._notes.txt");
     let plain = Options::new();
     assert_eq!(is_junk_file(&store, &plain), !MAC);
-    assert_eq!(is_junk_file(&companion, &plain), !MAC);
     assert_eq!(jetsam::is_junk_name(".DS_Store", &plain), !MAC);
-    assert_eq!(jetsam::is_junk_name("._notes.txt", &plain), !MAC);
+    // A ._NAME beside a file that stays: kept on macOS; elsewhere read, and
+    // kept unless it is an AppleDouble file without a resource fork with
+    // content (decision 14); by name alone a companion everywhere.
+    assert!(!is_junk_file(&companion, &plain));
+    assert!(!jetsam::is_junk_name("._notes.txt", &plain));
+    let mut empty_of_forks = Vec::new();
+    empty_of_forks.extend_from_slice(&0x0005_1607_u32.to_be_bytes());
+    empty_of_forks.extend_from_slice(&0x0002_0000_u32.to_be_bytes());
+    empty_of_forks.extend_from_slice(&[0; 16]);
+    empty_of_forks.extend_from_slice(&0_u16.to_be_bytes());
+    fs::write(&companion, &empty_of_forks).expect("write the companion");
+    assert_eq!(is_junk_file(&companion, &plain), !MAC);
     for name in [".AppleDouble", "@eaDir"] {
         assert!(matches!(
             jetsam::classify_directory_name(name),
