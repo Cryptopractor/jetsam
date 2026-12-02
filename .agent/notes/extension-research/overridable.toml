@@ -39,17 +39,23 @@
 #                           true, optional otherwise); printed in
 #                           data/extensions.toml as the comment
 #                           "# overridable:" of the entry
+#              junk-after-hours, overridable-after-hours
+#                           (data schema 5; the owner's decision 9) for an
+#                           extension that is not overridable: older than
+#                           so many hours, a file of it is junk without, or
+#                           with, the unsafe option; positive whole numbers,
+#                           overridable-after-hours the smaller
 #
 # STATUS
 #
-#   PROVISIONAL (2nd December 2026). The owner decided on 2nd December 2026
-#   that the unsafe option deletes only the files of rules reviewed and
-#   marked overridable, with evidence. That review of the 219 unsafe file
-#   rules is a separate piece of research, delivered as a table for the
-#   owner's approval (.agent/notes/0.4.0-overridable-review.md) before it is
-#   written here. Until then the implementation marks a provisional set:
-#   the extension bak (here) and the pattern *.*~ (in data/filenames.toml)
-#   are overridable, and every other unsafe file rule is not.
+#   The review of the 219 unsafe file rules
+#   (.agent/notes/0.4.0-overridable-review.md) was approved by the owner in
+#   full on 2nd December 2026 (decision 8 of .agent/notes/0.4.0-design.md):
+#   34 rules are overridable, 17 of them extensions here; every other
+#   unsafe file rule is not. Each rule below gives the reason of the
+#   review's full table (section 5), with its row. The extension tmp is
+#   judged by age (decision 9): junk once older than 720 hours (30 days),
+#   or 48 hours (2 days) with the unsafe option.
 
 [meta]
 kind = "extension-overridable"
@@ -58,736 +64,921 @@ schema = 1
 [[rule]]
 ext = "tmp"
 overridable = false
+junk-after-hours = 720
+overridable-after-hours = 48
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 1): The most generic temporary extension: besides crash-recovery copies (Word, PowerPoint, KeePass, Subversion), Windows installers stage in-use files under GetTempFileName names (<pre><hex>.TMP) in the destination folder and rename them into place at reboot (NSIS InstallLib), which is installer state, as with .rra. The owner's decision 9 of 2nd December 2026 judges it by age instead: a .tmp file is junk once older than 720 hours (30 days), or 48 hours (2 days) with the unsafe option, its age being the time since the newest of its modification, change and creation times; a younger one stays unsafe."
 
 [[rule]]
 ext = "bak"
 overridable = true
-review = "PROVISIONAL (2nd December 2026): marked true in the provisional set that the owner named, until the review of every unsafe file rule (.agent/notes/0.4.0-overridable-review.md) is approved. A .bak file is a backup copy of another file: deleting it loses that copy (as the note says, perhaps the only one of an earlier version), which a person who asks for the unsafe option accepts."
+review = "true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 2): Every documented use is a backup copy (AutoCAD, Chromium, SQL Server, Act!, VEGAS, Terraria, MobileTrans and others); deleting one loses only a backup, which the user may decide not to need."
 
 [[rule]]
 ext = "log"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 3): A log: a diagnostic and audit record found nowhere else."
 
 [[rule]]
 ext = "old"
-overridable = false
+overridable = true
+review = "true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 4): The only documented use is a backup copy of a superseded file, an earlier version."
 
 [[rule]]
 ext = "sav"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 5): Saved games, SPSS datasets and Parallels suspended-machine state: user content and live state."
 
 [[rule]]
 ext = "chk"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 6): CHKDSK fragments are salvaged data, not copies, and .chk is also Gaussian and ESE checkpoint state."
 
 [[rule]]
 ext = "fts"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 7): Also the FITS astronomical data format: user content."
 
 [[rule]]
 ext = "wbk"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 8): Besides the Word backup, .wbk is the WordPerfect Workbook, a container of the user's documents (a second use that the rule's note omits)."
 
 [[rule]]
 ext = "lic"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 9): A licence file; deleting it can stop licensed software from running."
 
 [[rule]]
 ext = "cnt"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 10): Also the WinHelp contents file that a program needs."
 
 [[rule]]
 ext = "diz"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 11): Descriptive text shipped with an archive, not a temporary or backup copy."
 
 [[rule]]
 ext = "new"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 12): A generic staged copy written by many programs: a Slackware .new is a pending configuration, but other installers and programs stage files as .new for a later rename, and the role cannot be told apart by name."
 
 [[rule]]
 ext = "out"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 13): Also a.out executables and the results of scientific codes: user content."
 
 [[rule]]
 ext = "query"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 14): Purpose undocumented; cannot be settled."
 
 [[rule]]
 ext = "syd"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 15): Also the SYSTAT statistical data format: user content."
 
 [[rule]]
 ext = "umb"
-overridable = false
+overridable = true
+review = "true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 16): Both documented uses are backups: MS-DOS MemMaker's copy of the original startup files, and MikroTik User Manager database saves (a use the note omits); deleting one loses only a backup."
 
 [[rule]]
 ext = "lhx"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 17): Documented as firmware."
 
 [[rule]]
 ext = "nav"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 18): Hand-edited navigation meshes shipped with maps: user content."
 
 [[rule]]
 ext = "prv"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 19): Also SoftMaker templates and Vue previews: user content."
 
 [[rule]]
 ext = "sdi"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 20): Also the Windows System Deployment Image (boot.sdi), which WinPE and WinRE need to start."
 
 [[rule]]
 ext = "sik"
-overridable = false
+overridable = true
+review = "true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 21): The only documented use is the backup copy (Sicherungskopie) of the previous version that German-language Word wrote."
 
 [[rule]]
 ext = "spc"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 22): Also code-signing certificates, spectroscopy data and SNES music: user content."
 
 [[rule]]
 ext = "bk"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 23): Also Adobe FrameMaker book files: user content."
 
 [[rule]]
 ext = "bmk"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 24): Also bookmarks and MovieMarks: user content."
 
 [[rule]]
 ext = "cam"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 25): No temporary meaning verified; manufacturing jobs, pictures and recordings."
 
 [[rule]]
 ext = "cb"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 26): Also source code and Reckon Accounts data: user content."
 
 [[rule]]
 ext = "cln"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 27): The Windows 3.x configuration backup is the only verified meaning, but filext.com associates .cln chiefly with HTTP Injector configurations and with cash-register data stores, which cannot be ruled out."
 
 [[rule]]
 ext = "da1"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 28): Also adventure-game data and saved games."
 
 [[rule]]
 ext = "da2"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 29): Also sales data, a licence and game data."
 
 [[rule]]
 ext = "edb"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 30): Also Exchange mailbox databases."
 
 [[rule]]
 ext = "err"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 31): An error log: a diagnostic record."
 
 [[rule]]
 ext = "fix"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 32): No temporary meaning verified; protocol logs, eye-tracking data and images."
 
 [[rule]]
 ext = "fic"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 33): No temporary meaning verified; HFSQL database tables."
 
 [[rule]]
 ext = "fnd"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 34): Saved searches that the user chose to keep: user content."
 
 [[rule]]
 ext = "ftg"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 35): Also Dark Reign game assets, which the game needs to work."
 
 [[rule]]
 ext = "ms"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 36): No temporary meaning verified; source code and documents."
 
 [[rule]]
 ext = "part"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 37): Also BrickLink PartDesigner parts that the user designed."
 
 [[rule]]
 ext = "cvr"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 38): A crash report: a diagnostic record."
 
 [[rule]]
 ext = "download"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 39): Chrome and Edge keep the scripts of a saved page as NAME.js.download: permanent user content."
 
 [[rule]]
 ext = "egt"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 40): Also game texture data and parser grammar tables that programs need."
 
 [[rule]]
 ext = "csi"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 41): Also source code: user content."
 
 [[rule]]
 ext = "etl"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 42): An event trace log, held open by running trace sessions."
 
 [[rule]]
 ext = "csd"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 43): Also Csound files, 3D scenes and embroidery designs: user content."
 
 [[rule]]
 ext = "tt2"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 44): Also Template Toolkit templates: source code."
 
 [[rule]]
 ext = "laccdb"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 45): A lock file of an open Access database."
 
 [[rule]]
 ext = "regtrans-ms"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 46): A live registry transaction log."
 
 [[rule]]
 ext = "lck"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 47): A lock file."
 
 [[rule]]
 ext = "blf"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 48): A live registry log and also vehicle bus recordings."
 
 [[rule]]
 ext = "h64"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 49): Also raw CCTV footage, possibly the only copy of a recording."
 
 [[rule]]
 ext = "lock"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 50): Lock and marker files, and also Cargo.lock and similar source files."
 
 [[rule]]
 ext = "rra"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 51): Installer state: a copy that the installer renames into place at reboot."
 
 [[rule]]
 ext = "tec"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 52): Also TeX Live mappings, Tecplot data and technology files."
 
 [[rule]]
 ext = "bc"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 53): Also LLVM bitcode and bc programs."
 
 [[rule]]
 ext = "mmsyscache"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 54): No creator or contents documented; cannot be settled."
 
 [[rule]]
 ext = "chkn"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 55): IMVU documents it as the creator's project file."
 
 [[rule]]
 ext = "hex"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 56): Chiefly Intel HEX firmware images."
 
 [[rule]]
 ext = "pnf"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 57): Protected driver state of the operating system."
 
 [[rule]]
 ext = "waf"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 58): Other uses (forms, documents, audio) could not be ruled out."
 
 [[rule]]
 ext = "tmt"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 59): No named creator; also project and machine data."
 
 [[rule]]
 ext = "rec"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 60): Salvaged data, PVR video, recutils databases and replays."
 
 [[rule]]
 ext = "idlk"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 61): A lock (owner) file of an open InDesign document."
 
 [[rule]]
 ext = "swo"
-overridable = false
+overridable = true
+review = "true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 62): Vim's second swap file: unsaved edits kept for crash recovery; no second use is documented (file-extensions.org lists only Vim, fileinfo.com and filext.com have no page)."
 
 [[rule]]
 ext = "dap"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 63): Also Access data access pages and other user data."
 
 [[rule]]
 ext = "pft"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 64): Also ChiWriter printer fonts, which a program needs."
 
 [[rule]]
 ext = "glh"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 65): Gallery Lock renames the hidden video itself to .glh."
 
 [[rule]]
 ext = "bu"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 66): Also CCTV recordings and SAP Business One backups."
 
 [[rule]]
 ext = "installstate"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 67): Installer state read at uninstallation."
 
 [[rule]]
 ext = "fsf"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 68): Chiefly FSL FEAT analysis set-ups: user content."
 
 [[rule]]
 ext = "dmp"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 69): A crash dump, and also Oracle Data Pump exports."
 
 [[rule]]
 ext = "db-wal"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 70): Live SQLite state holding committed transactions."
 
 [[rule]]
 ext = "msj"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 71): A live project database holding survey data."
 
 [[rule]]
 ext = "db-shm"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 72): Live SQLite state."
 
 [[rule]]
 ext = "tv5"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 73): Also TValue amortisation projects."
 
 [[rule]]
 ext = "box"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 74): Also mailboxes, Vagrant boxes and toolboxes."
 
 [[rule]]
 ext = "rsc_tmp"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 75): Creator unknown; cannot be settled."
 
 [[rule]]
 ext = "onecache"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 76): OneNote's live store of changes not yet synchronised, not a copy of them."
 
 [[rule]]
 ext = "swn"
-overridable = false
+overridable = true
+review = "true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 77): Vim's third swap file: unsaved edits kept for crash recovery; no second use is documented (file-extensions.org lists only Vim)."
 
 [[rule]]
 ext = "cfa"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 78): Also Bluetooth protocol captures."
 
 [[rule]]
 ext = "temporaryitems"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 79): The note describes a folder (.TemporaryItems, which a folder rule covers); no file of this extension is documented, so its risk cannot be settled."
 
 [[rule]]
 ext = "bdm"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 80): Also AVCHD index files needed to play recorded video."
 
 [[rule]]
 ext = "dca"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 81): Builds can need it, and also DisplayWrite documents."
 
 [[rule]]
 ext = "rld"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 82): Also RDWorks laser-cutting projects."
 
 [[rule]]
 ext = "wfm"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 83): Also oscilloscope waveforms and dBASE forms."
 
 [[rule]]
 ext = "cah"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 84): Also user-created characters."
 
 [[rule]]
 ext = "aso"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 85): Also Simply Accounting import files."
 
 [[rule]]
 ext = "dia"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 86): Part of a SharePoint backup set, and also Dia diagrams."
 
 [[rule]]
 ext = "tof"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 87): Meaning cannot be confirmed from the name."
 
 [[rule]]
 ext = "meb"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 88): Also PRO100 catalogue elements."
 
 [[rule]]
 ext = "rsx"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 89): A look defined by the user, and configuration."
 
 [[rule]]
 ext = "snapdoc"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 90): A project file: user content."
 
 [[rule]]
 ext = "hrd"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 91): Also Colorer colour schemes."
 
 [[rule]]
 ext = "rdn"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 92): Meaning unverified; other uses exist."
 
 [[rule]]
 ext = "phc"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 93): Also embroidery designs."
 
 [[rule]]
 ext = "clp"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 94): A clipboard file that the user saved deliberately, and other formats."
 
 [[rule]]
 ext = "fuse_hidden"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 95): A live stand-in for a file still open."
 
 [[rule]]
 ext = "hax"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 96): Creator unverified; other uses exist."
 
 [[rule]]
 ext = "bsd"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 97): Part of a SharePoint backup set, and also BSDL sources."
 
 [[rule]]
 ext = "tic"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 98): Also TIC-80 cartridges and ArcInfo data."
 
 [[rule]]
 ext = "cdc"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 99): Also cover and drawing documents."
 
 [[rule]]
 ext = "init"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 100): Key material, and also Debian init scripts."
 
 [[rule]]
 ext = "peb"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 101): Also building design projects."
 
 [[rule]]
 ext = "lai"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 102): Build state whose loss makes an installation fail part-way; not a temporary or backup copy."
 
 [[rule]]
 ext = "bmc"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 103): Also video projects."
 
 [[rule]]
 ext = "adm"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 104): Also Group Policy templates and database memo files."
 
 [[rule]]
 ext = "dtf"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 105): Also Q&A databases."
 
 [[rule]]
 ext = "bdi"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 106): Also keyboard skins and other data."
 
 [[rule]]
 ext = "buf"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 107): SQL\\*Plus afiedt.buf is a temporary edit buffer, but .buf is a generic buffer extension of unnamed programs (the databases name SQL\\*Plus and Emacs only as examples), so no rule can promise that its only risk is a temporary copy."
 
 [[rule]]
 ext = "inprogress"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 108): Apache Spark .inprogress event logs are the only record, and the Time Machine meaning is a backup folder."
 
 [[rule]]
 ext = "bmb"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 109): Undocumented by PTC; other uses reported."
 
 [[rule]]
 ext = "xp"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 110): Also images, patterns and maps: user content."
 
 [[rule]]
 ext = "m_p"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 111): Mass-properties reports that the user requested."
 
 [[rule]]
 ext = "mbc"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 112): Also device configurations."
 
 [[rule]]
 ext = "crc"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 113): Also checksum files needed to rejoin split files."
 
 [[rule]]
 ext = "csstore"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 114): A system database (LaunchServices)."
 
 [[rule]]
 ext = "md0"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 115): Ranks set by the user, and disc image segments."
 
 [[rule]]
 ext = "wcc"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 116): Also configurations."
 
 [[rule]]
 ext = "bridgecache"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 117): Holds labels and ratings stored nowhere else: user metadata, not a copy."
 
 [[rule]]
 ext = "mex"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 118): Also user macros and compiled MATLAB code."
 
 [[rule]]
 ext = "ci"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 119): Part of a SharePoint backup set, and also Indexing Service catalogues."
 
 [[rule]]
 ext = "qbt"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 120): Left by an interrupted rebuild of accounting data; Intuit does not say it is disposable."
 
 [[rule]]
 ext = "swm"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 121): Also split Windows image files (install.swm, install2.swm), which Windows Setup and DISM need."
 
 [[rule]]
 ext = "swl"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 122): Also an alternate Macromedia Flash format according to file-extensions.org."
 
 [[rule]]
 ext = "swk"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 123): Also StudyWorks save files: user content."
 
 [[rule]]
 ext = "swj"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 124): Also the SolidWorks journal, a log of a session."
 
 [[rule]]
 ext = "swi"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 125): Also SWiSH Max project files: user content."
 
 [[rule]]
 ext = "swh"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 126): Also the SmartWhois archive format: saved user data."
 
 [[rule]]
 ext = "swg"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 127): Also SWAG Pascal snippet collections: source code."
 
 [[rule]]
 ext = "swf"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 128): Also Adobe Flash movies: user content."
 
 [[rule]]
 ext = "swe"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 129): Also Super Mario Maker World Engine levels: user content."
 
 [[rule]]
 ext = "swd"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 130): Also the Flash debug file that accompanies a compiled movie, rebuilt only from its source with a discontinued tool; not a temporary or backup copy."
 
 [[rule]]
 ext = "swc"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 131): Also compiled Flash and Flex component libraries."
 
 [[rule]]
 ext = "swb"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 132): Also legacy SolidWorks Basic macros and Sketchware Pro project files: user content."
 
 [[rule]]
 ext = "swa"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 133): Also Shockwave Audio: user media."
 
 [[rule]]
 ext = "kate-swp"
-overridable = false
+overridable = true
+review = "true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 134): Kate's swap file: unsaved edits kept for crash recovery; the extension is Kate's alone."
 
 [[rule]]
 ext = "icloud"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 135): A placeholder whose deletion deletes the document from iCloud on every device."
 
 [[rule]]
 ext = "aria2"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 136): The control file is the only record that the file beside it is incomplete: aria2 writes into the final name, preallocated at full size by default, and without the control file the download cannot be resumed, so a deletion leaves a truncated file that looks complete."
 
 [[rule]]
 ext = "xdv"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 137): Besides the XeTeX intermediate, the rule's own evidence (csr-spi-ftdi) shows .xdv as half of a CSR BlueCore firmware backup (.xpv and .xdv): firmware."
 
 [[rule]]
 ext = "asd"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 138): Also Ableton Live analysis files holding warp markers the user set."
 
 [[rule]]
 ext = "cache"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 139): Also ld.so.cache and loaders.cache, which programs need to work."
 
 [[rule]]
 ext = "o"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 140): Toolchains ship crt1.o and others that the compiler needs."
 
 [[rule]]
 ext = "obj"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 141): Chiefly Wavefront 3D models: user content."
 
 [[rule]]
 ext = "pch"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 142): Also Xcode prefix headers (source) and Nastran output."
 
 [[rule]]
 ext = "idb"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 143): Also IDA Pro databases."
 
 [[rule]]
 ext = "sdf"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 144): Also SQL Server Compact databases and other data."
 
 [[rule]]
 ext = "ncb"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 145): Also projects and colour settings."
 
 [[rule]]
 ext = "pyc"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 146): Source-less distributions need it to work."
 
 [[rule]]
 ext = "ldb"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 147): Also LevelDB tables and game levels."
 
 [[rule]]
 ext = "db-journal"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 148): Live SQLite state needed for recovery."
 
 [[rule]]
 ext = "sqlite-journal"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 149): Live SQLite state needed for recovery."
 
 [[rule]]
 ext = "sqlite-wal"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 150): Live SQLite state holding committed transactions."
 
 [[rule]]
 ext = "sqlite-shm"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 151): Live SQLite state."
 
 [[rule]]
 ext = "save"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 152): Also The Sims 4 saved games."
 
 [[rule]]
 ext = "autosave"
-overridable = false
+overridable = true
+review = "true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 153): Every documented use is an automatic save of unsaved work kept for recovery beside the saved original (Blackmagic Fusion, Qt Creator, GDevelop)."
 
 [[rule]]
 ext = "asv"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 154): Also Photoshop Selective Color presets."
 
 [[rule]]
 ext = "orig"
-overridable = false
+overridable = true
+review = "true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 155): Every documented use is a copy of an original kept before a change (patch, merge tools, by hand): an earlier version."
 
 [[rule]]
 ext = "rej"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 156): Not a copy but the only record of hunks that a patch failed to apply, that is of a half-applied change still to be finished by hand."
 
 [[rule]]
 ext = "rpmsave"
-overridable = false
+overridable = true
+review = "true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 157): A backup copy of a configuration file that RPM set aside on upgrade or removal; nothing reads it back and the extension has no other use."
 
 [[rule]]
 ext = "pacsave"
-overridable = false
+overridable = true
+review = "true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 158): A backup copy of a configuration file that pacman set aside on removal; nothing reads it back, and pacdiff offers removal as a normal disposition."
 
 [[rule]]
 ext = "dpkg-old"
-overridable = false
+overridable = true
+review = "true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 159): A backup copy that dpkg keeps when the administrator installs the maintainer's version, or when a modified obsolete conffile is removed; dpkg never reads it back."
 
 [[rule]]
 ext = "rpmnew"
-overridable = false
+overridable = true
+review = "true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 160): A staged copy of the package's new default configuration, recoverable from the package; nothing reads it."
 
 [[rule]]
 ext = "pacnew"
-overridable = false
+overridable = true
+review = "true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 161): A staged copy of the package's new default configuration, recoverable from the package; nothing reads it, and pacdiff offers removal."
 
 [[rule]]
 ext = "dpkg-dist"
-overridable = false
+overridable = true
+review = "true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 162): A staged copy of the new default that the administrator declined; dpkg itself deletes it when the conffile becomes obsolete."
 
 [[rule]]
 ext = "dpkg-new"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 163): Installer state: the staged configuration that dpkg --configure installs."
 
 [[rule]]
 ext = "blend1"
-overridable = false
+overridable = true
+review = "true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 164): Blender's copy of the previous save of a .blend file: an earlier version; the extension is Blender's alone."
 
 [[rule]]
 ext = "aae"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 165): The record of edits made to a photograph: user content, not a copy."
 
 [[rule]]
 ext = "mdmp"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 166): A crash dump, and also mind maps."
 
 [[rule]]
 ext = "ips"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 167): A crash report, and also ROM patches and video."
 
 [[rule]]
 ext = "td"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 168): Also LLVM TableGen sources."
 
 [[rule]]
 ext = "tlog"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 169): Also flight telemetry logs."
 
 [[rule]]
 ext = "bbl"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 170): Shared and kept as precious with papers."
 
 [[rule]]
 ext = "sublime-workspace"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 171): Live workspace state that Sublime Text rewrites and, with hot exit, the only store of untitled buffers that the user chose to keep, not a copy of a saved file."
 
 [[rule]]
 ext = "meta"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 172): Unity asset identity: deleting it breaks references."
 
 [[rule]]
 ext = "peak"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 173): The note describes a rebuildable waveform cache, yet the rule is unsafe for a reason that the data does not record; an unrecorded reason cannot be settled, and a cache is not a temporary or backup copy in the owner's sense."
 
 [[rule]]
 ext = "kicad_prl"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 174): Per-user project view settings, not a temporary or backup copy; the rule is unsafe for a reason that its note does not give."
 
 [[rule]]
 ext = "lrprev"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 175): A preview inside a live Lightroom catalogue, which Adobe documents as a way to recover photographs whose originals are lost; not a temporary or backup copy."
 
 [[rule]]
 ext = "vmem"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 176): A suspended virtual machine's memory: live state."
 
 [[rule]]
 ext = "vbox-prev"
-overridable = false
+overridable = true
+review = "true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 177): VirtualBox's copy of the previous settings, renamed aside before the new file is moved into place and never read back: an earlier version."
 
 [[rule]]
 ext = "gpk"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 178): Also geoprocessing packages, survey databases and game packages."
 
 [[rule]]
 ext = "gdoc"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 179): Deleting it can delete the document online."
 
 [[rule]]
 ext = "gsheet"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 180): Deleting it can delete the spreadsheet online."
 
 [[rule]]
 ext = "gslides"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 181): Deleting it can delete the presentation online."
 
 [[rule]]
 ext = "dwl"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 182): A lock file of an open drawing."
 
 [[rule]]
 ext = "dwl2"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 183): A lock file of an open drawing."
 
 [[rule]]
 ext = "foz"
 overridable = false
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 184): Also captures that developers take on purpose."

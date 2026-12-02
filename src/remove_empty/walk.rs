@@ -224,8 +224,8 @@ use crate::data::Platform;
 use crate::data::{self, Rule};
 use crate::error::{JetsamError, NonJunkReason, Result};
 use crate::is_junk::{
-    FileKind, Judge, NameVerdict, accompanied_name, classify_bytes, classify_bytes_with,
-    classify_directory_bytes, disposable_by_name, lstat_error, unsafe_directory_rule,
+    FileKind, Judge, NameVerdict, accompanied_name, classify_aged, classify_bytes,
+    classify_directory_bytes, disposable_by_name, junk_by_age, lstat_error, unsafe_directory_rule,
 };
 
 /// The group of an entry in the order of the removal: ordinary entries
@@ -681,11 +681,16 @@ impl<B: Backend> Walk<'_, B> {
         outcome: &mut RemoveOutcome,
     ) -> Result<()> {
         let frame = chain.frame;
+        // The file's age, from the status just read through its folder's
+        // handle: a rule that judges by age (.tmp) is judged by it here, in
+        // each phase, as the name is.
+        let age = self.judge.age_of(meta.newest);
         // Inside a junk directory every file is junk; elsewhere the name
-        // decides (an overridable one too, with the unsafe option), and
-        // companions and describers count as junk (see the module docs).
+        // decides (an overridable one too, with the unsafe option; one old
+        // enough, where a rule judges by age), and companions and
+        // describers count as junk (see the module docs).
         if !frame.junk {
-            let reason = match classify_bytes_with(name.as_encoded_bytes(), self.judge) {
+            let reason = match classify_aged(name.as_encoded_bytes(), self.judge, age) {
                 // In the removal, a companion is looked at once more, just
                 // before it is unlinked.
                 NameVerdict::Companion(rule) if phase == Phase::Remove => {
@@ -726,8 +731,16 @@ impl<B: Backend> Walk<'_, B> {
             self.require_in_place(chain.parent, chain.frames())?;
         }
         // The file must still be the one just examined: a backend that can
-        // bind its deletion to an object (Windows) refuses any other.
-        match self.backend.unlink_at(&frame.dir, name, meta.identity()) {
+        // bind its deletion to an object (Windows) refuses any other, and,
+        // where the verdict rested on the file's age, one that has changed
+        // since (its newest time is another: it is young again, and stays).
+        let unlinked = if !frame.junk && junk_by_age(name.as_encoded_bytes(), self.judge, age) {
+            self.backend
+                .unlink_aged(&frame.dir, name, meta.identity(), meta.newest)
+        } else {
+            self.backend.unlink_at(&frame.dir, name, meta.identity())
+        };
+        match unlinked {
             Ok(()) => outcome.files_removed += 1,
             // Removed by someone else meanwhile, or (Windows, where the
             // deletion takes effect only once every handle has closed)
@@ -789,7 +802,7 @@ impl<B: Backend> Walk<'_, B> {
         // file with the unsafe option).
         let bytes = target.as_encoded_bytes();
         let disposable = stored
-            && (disposable_by_name(bytes, meta.kind, self.judge)
+            && (disposable_by_name(bytes, meta.kind, self.judge.age_of(meta.newest), self.judge)
                 || (meta.kind == FileKind::RegularFile
                     && matches!(
                         classify_bytes(bytes, self.judge.host),

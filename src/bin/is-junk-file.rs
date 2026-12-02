@@ -66,14 +66,18 @@ contents of the file are never read:
   1. A name listed exactly decides alone: Thumbs.db and desktop.ini are
      junk, .VolumeIcon.icns is not.
   2. Otherwise any pattern or extension listed as not safe that matches the
-     name decides: the file is not junk. Many are listed so, *.tmp, *.bak,
-     *.log and *.lock among them; after a crash, a .tmp file can be the only
-     copy of a document.
+     name decides: the file is not junk. Many are listed so, *.bak, *.log
+     and *.lock among them. A .tmp file is judged by its age: junk once
+     older than 30 days (2 days with --unsafe), since a younger one may be
+     the working file of a running program, a library that an installer
+     staged, or after a crash the only copy of a document. Its age is the
+     time since the newest of its modification, change and creation times.
   3. Otherwise a pattern or extension listed as safe makes it junk: *.temp
      and *.crdownload, for example.
   4. A name that matches no rule is not junk.
 
-Two kinds of junk depend on what lies beside the file:
+Two kinds of junk depend on what lies beside the file, on macOS; on every
+other platform, where only a Mac would read them, both are plain junk:
 
   - A companion, ._NAME, which macOS writes beside NAME to hold its extended
     attributes and resource fork, is junk only once NAME is gone or is junk

@@ -43,6 +43,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use super::RemoveOutcome;
 use super::backend::{Backend, IN_USE, Identity, MOVED, Meta, refused as refused_as};
@@ -206,6 +207,17 @@ impl<B: Backend> Backend for Faulty<B> {
         self.inner.unlink_at(dir, name, expected)
     }
 
+    fn unlink_aged(
+        &self,
+        dir: &B::Dir,
+        name: &OsStr,
+        expected: Identity,
+        newest: Option<SystemTime>,
+    ) -> io::Result<()> {
+        self.before(Op::Unlink, name)?;
+        self.inner.unlink_aged(dir, name, expected, newest)
+    }
+
     fn rmdir_at(&self, dir: &B::Dir, name: &OsStr, expected: Identity) -> io::Result<()> {
         self.before(Op::Rmdir, name)?;
         self.inner.rmdir_at(dir, name, expected)
@@ -285,6 +297,16 @@ impl<B: Backend, const PINS: bool> Backend for Claiming<B, PINS> {
         self.0.unlink_at(dir, name, expected)
     }
 
+    fn unlink_aged(
+        &self,
+        dir: &B::Dir,
+        name: &OsStr,
+        expected: Identity,
+        newest: Option<SystemTime>,
+    ) -> io::Result<()> {
+        self.0.unlink_aged(dir, name, expected, newest)
+    }
+
     fn rmdir_at(&self, dir: &B::Dir, name: &OsStr, expected: Identity) -> io::Result<()> {
         self.0.rmdir_at(dir, name, expected)
     }
@@ -326,20 +348,32 @@ fn tree(spec: &[&str]) -> (tempfile::TempDir, PathBuf) {
 
 /// The judgement on macOS, where `.DS_Store` and `._NAME` are protected
 /// (the judgement that the scenarios of 0.3.x were written for, run so on
-/// every platform), with `options`.
-const fn mac(options: Options) -> Judge {
+/// every platform), with `options`, now.
+fn mac(options: Options) -> Judge {
     Judge {
         options,
         host: Some(Platform::MacOs),
+        now: SystemTime::now(),
     }
 }
 
 /// The judgement on every other platform, where `.DS_Store` and `._NAME`
-/// are plain junk, with `options`.
-const fn elsewhere(options: Options) -> Judge {
+/// are plain junk, with `options`, now.
+fn elsewhere(options: Options) -> Judge {
     Judge {
         options,
         host: None,
+        now: SystemTime::now(),
+    }
+}
+
+/// The judgement on macOS with `options`, `hours` hours from now: every
+/// file made just before is that old (a file's change time cannot be set
+/// back, so the clock is set forward instead).
+fn later(options: Options, hours: u64) -> Judge {
+    Judge {
+        now: SystemTime::now() + std::time::Duration::from_secs(hours * 3_600),
+        ..mac(options)
     }
 }
 
@@ -551,6 +585,101 @@ both_backends!(
     /// `.DS_Store` and `._NAME` are protected on macOS alone, in a removal
     /// as everywhere, and the removal of a tree of junk is the same on both.
     the_platform_rule_holds_in_a_removal => platforms
+);
+
+/// Files judged by their age in a removal: a tree of .tmp files is refused
+/// while they are young, removed once they are older than 720 hours, or 48
+/// with the unsafe option, in both phases; an Office owner file of the
+/// same extension refuses it at any age; a .tmp whose status, read just
+/// before its deletion, is young again (staged here through the metadata
+/// hook) stops the removal; the removal deletes an aged file through
+/// `unlink_aged` and any other through `unlink_at`.
+fn ages<B: Backend + Copy>(backend: B) {
+    let plain = Options::new();
+    let allowing = plain.allow_unsafe(true);
+    let spec = ["setup.tmp", "sub/", "sub/~WRD0001.TMP", "a.temp"];
+    for (judge, expected) in [
+        (later(plain, 1), false),
+        (later(plain, 721), true),
+        (later(allowing, 47), false),
+        (later(allowing, 49), true),
+    ] {
+        let (_guard, root) = tree(&spec);
+        let checked = walk::run(
+            &backend,
+            &root,
+            Judge {
+                options: judge.options.recursive(true),
+                ..judge
+            },
+            false,
+        );
+        assert_eq!(checked.is_ok(), expected, "{judge:?}: {checked:?}");
+        if !expected {
+            assert!(matches!(
+                checked,
+                Err(JetsamError::ContainsNonJunk { reason: NonJunkReason::Unsafe(rule), .. }) if rule.key == "tmp"
+            ));
+            continue;
+        }
+        let removed = walk::run(
+            &backend,
+            &root,
+            Judge {
+                options: judge.options.recursive(true),
+                ..judge
+            },
+            true,
+        );
+        assert_eq!(counts(removed.expect("removed")), (2, 3), "{judge:?}");
+        assert!(!root.exists());
+    }
+    // An Office owner file refuses the tree at any age.
+    let (_guard, root) = tree(&["~$report.tmp"]);
+    assert!(matches!(
+        walk::run(&backend, &root, later(allowing, 10_000), true),
+        Err(JetsamError::ContainsNonJunk { reason: NonJunkReason::Unsafe(rule), .. }) if rule.key == "~$*"
+    ));
+    // Young again at the moment of its deletion: the status that the walk
+    // reads in the removal says the file was just changed (a time later
+    // than the judgement's now), so it is refused, and the removal stops
+    // part-way with what it removed.
+    let (_guard, root) = tree(&["a.temp", "b.tmp"]);
+    let judge = later(plain, 721);
+    let renewed = judge.now + std::time::Duration::from_secs(1);
+    let removals = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = std::rc::Rc::clone(&removals);
+    let faulty = Faulty::new(backend)
+        .meta(move |op, name, mut meta| {
+            if op == Op::StatAt && name == OsStr::new("b.tmp") && seen.get() > 0 {
+                meta.newest = Some(renewed);
+            }
+            meta
+        })
+        .on({
+            let seen = std::rc::Rc::clone(&removals);
+            move |op, _| {
+                if op == Op::Unlink {
+                    seen.set(seen.get() + 1);
+                }
+                None
+            }
+        });
+    match walk::run(&faulty, &root, judge, true) {
+        Err(JetsamError::Incomplete { removed, source }) => {
+            assert_eq!(counts(removed), (0, 1));
+            assert!(matches!(
+                *source,
+                JetsamError::ContainsNonJunk { reason: NonJunkReason::Unsafe(rule), .. } if rule.key == "tmp"
+            ));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(root.join("b.tmp").exists(), "a young .tmp stays");
+}
+both_backends!(
+    /// .tmp files are judged by their age in a removal, in both phases.
+    tmp_files_are_removed_by_their_age => ages
 );
 
 /// Checking counts what would be removed and changes nothing.

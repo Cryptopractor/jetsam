@@ -62,7 +62,10 @@
 #                         applied: exactly one [[rule]] for each such
 #                         extension and none for a safe one, so that none is
 #                         left undecided by default; its review, when it has
-#                         one, is the entry's "# overridable:" line;
+#                         one, is the entry's "# overridable:" line; it may
+#                         also give an extension that is not overridable
+#                         the ages after which its files are junk
+#                         (junk-after-hours, overridable-after-hours);
 #        assembled.sha512 the SHA-512 of every block of the data file as this
 #                         script last wrote or confirmed it (maintained by the
 #                         script; never edited by hand).
@@ -142,7 +145,7 @@ from typing import IO, NoReturn
 
 # The name under which the script reports, and its version.
 SCRIPT = "assemble-extensions.py"
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 
 # The text of --version: the version, the licence and the disclaimer.
 LICENCE = """\
@@ -207,8 +210,10 @@ RESEARCH_KEYS = frozenset(("ext", "category", "safe", "note"))
 DECISION_FIELDS = ("category", "safe", "note", "evidence", "confidence")
 DECISION_KEYS = frozenset(("ext", "review", *DECISION_FIELDS))
 # The keys of a [[rule]] of overridable.toml: ext and overridable required,
-# review optional (but required when overridable is true).
-OVERRIDABLE_KEYS = frozenset(("ext", "overridable", "review"))
+# review optional (but required when overridable is true), and the ages of
+# data schema 5 optional (only when overridable is false).
+AGE_KEYS = ("junk-after-hours", "overridable-after-hours")
+OVERRIDABLE_KEYS = frozenset(("ext", "overridable", "review", *AGE_KEYS))
 
 # A heading line is "# --- <text> " padded with "-" to this many columns.
 HEADING_WIDTH = 80
@@ -362,6 +367,10 @@ class Entry:
     overridable: bool | None = None
     # Why it is or is not overridable, if the rule says.
     overridable_review: str = ""
+    # The ages in hours after which its files are junk without, and with,
+    # the unsafe option (data schema 5), if the rule gives them.
+    junk_after_hours: int | None = None
+    overridable_after_hours: int | None = None
     # Where the entry was researched, for messages.
     source: str = ""
 
@@ -605,6 +614,19 @@ def apply_overridable(notes: Path, groups: list[Group]) -> int:
             raise AssemblyError(f"{where} ({ext}): review must be one line")
         if overridable and not review:
             raise AssemblyError(f"{where} ({ext}): an overridable extension must say why (review)")
+        ages = [rule.get(key) for key in AGE_KEYS]
+        for key, hours in zip(AGE_KEYS, ages, strict=True):
+            if hours is None:
+                continue
+            if overridable:
+                raise AssemblyError(f"{where} ({ext}): {key} is for an extension not overridable")
+            if not isinstance(hours, int) or isinstance(hours, bool) or hours <= 0:
+                raise AssemblyError(f"{where} ({ext}): {key} must be a positive whole number")
+        if ages[0] is not None and ages[1] is not None and ages[1] >= ages[0]:
+            raise AssemblyError(
+                f"{where} ({ext}): overridable-after-hours must be smaller than junk-after-hours"
+            )
+        entry.junk_after_hours, entry.overridable_after_hours = ages
         entry.overridable = overridable
         entry.overridable_review = str(review)
     undecided = [
@@ -650,6 +672,11 @@ def render_entry(entry: Entry) -> str:
     # for each by apply_overridable), and no safe entry does.
     if not entry.safe:
         lines.append(f"overridable = {'true' if entry.overridable else 'false'}")
+    # The ages of data schema 5, where the rule gives them.
+    if entry.junk_after_hours is not None:
+        lines.append(f"junk-after-hours = {entry.junk_after_hours}")
+    if entry.overridable_after_hours is not None:
+        lines.append(f"overridable-after-hours = {entry.overridable_after_hours}")
     lines.append(f"note = {toml_string(entry.note)}")
     if entry.review:
         lines.append(f"# review: {entry.review}")

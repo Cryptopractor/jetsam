@@ -118,8 +118,8 @@ fn other_file_is_false() {
         .stdout("false\n");
 }
 
-/// A .tmp file is not junk: after a crash it can be the only copy of a
-/// document, so the extension is listed as not safe.
+/// A recent .tmp file is not junk: after a crash it can be the only copy of a
+/// document, so the extension is listed as not safe until it is old.
 #[test]
 fn tmp_files_are_not_junk() {
     let (_guard, root) = fresh();
@@ -131,7 +131,7 @@ fn tmp_files_are_not_junk() {
         .assert()
         .code(1)
         .stdout(predicate::str::starts_with(
-            "false\nextension \"tmp\", temp, not safe to delete: ",
+            "false\nextension \"tmp\", temp, not safe to delete until it is older than 30 days (2 days with --unsafe): ",
         ));
 }
 
@@ -317,7 +317,7 @@ fn help_of_remove_empty_dir_says_what_is_removed() {
                 ))
                 .and(predicate::str::contains("A companion, ._NAME"))
                 .and(predicate::str::contains("a describer, .DS_Store"))
-                .and(predicate::str::contains("*.tmp"))
+                .and(predicate::str::contains("A .tmp file"))
                 .and(predicate::str::contains("Named as PATH itself"))
                 .and(predicate::str::contains(".Trashes"))
                 .and(predicate::str::contains("Exit status:"))
@@ -347,7 +347,7 @@ fn help_of_is_junk_file_says_what_is_junk() {
         .stdout(
             predicate::str::contains("A name listed exactly decides alone")
                 .and(predicate::str::contains("listed as not safe"))
-                .and(predicate::str::contains("*.tmp"))
+                .and(predicate::str::contains("A .tmp file"))
                 .and(predicate::str::contains("A companion, ._NAME"))
                 .and(predicate::str::contains("A describer, .DS_Store"))
                 .and(predicate::str::contains("never followed"))

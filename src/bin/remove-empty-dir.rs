@@ -64,12 +64,19 @@ contents of files are never read. These are junk:
   - A regular file whose exact name is listed as safe to delete (Thumbs.db,
     desktop.ini), or whose name matches a safe pattern or a safe extension
     (*.temp, *.crdownload) and nothing that is listed as not safe. Many
-    names are listed as not safe and are never junk, *.tmp, *.bak, *.log
-    and *.lock among them, since they can hold the only copy of something.
+    names are listed as not safe and are never junk, *.bak, *.log and
+    *.lock among them, since they can hold the only copy of something.
+  - A .tmp file older than 30 days (2 days with --unsafe). A younger one
+    may be the working file of a running program, a library that an
+    installer staged, or after a crash the only copy of a document. Its
+    age is the time since the newest of its modification, change and
+    creation times; the time it was last read does not count.
   - A companion, ._NAME, which macOS writes beside NAME to hold its extended
     attributes and resource fork, and a describer, .DS_Store, which holds
-    metadata about the other entries of its folder. Both are removed with
-    their folder, which goes only if everything else in it goes too.
+    metadata about the other entries of its folder. On macOS both are
+    removed with their folder, which goes only if everything else in it
+    goes too; on every other platform, where only a Mac would read them,
+    they are plain junk.
   - A junk folder, .AppleDouble or @eaDir, met inside the tree. It is
     removed whole, with everything in it whatever the names, with or
     without --recursive: only a symbolic link, a special file or a mount

@@ -38,10 +38,12 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use rustix::fs::{Access, AtFlags, FileType, Mode, OFlags, Stat};
 
 use super::backend::{Backend, Identity, Meta};
+use crate::age;
 use crate::is_junk::FileKind;
 
 /// The backend that works through open directory handles.
@@ -112,7 +114,46 @@ fn meta_of(stat: &Stat) -> Meta {
         owner: Some(stat.st_uid),
         sticky: Mode::from_raw_mode(stat.st_mode).contains(Mode::SVTX),
         immutable: immutable(stat),
+        newest: newest(stat),
     }
+}
+
+/// The newest of the modification, status-change and (on Apple systems,
+/// which record it in `stat`) birth times of `stat`, from which a file's
+/// age is reckoned (see [`crate::age`]). Linux keeps the birth time out of
+/// `stat`; there the change time, which is never older, decides.
+fn newest(stat: &Stat) -> Option<SystemTime> {
+    // The widths of time_t and of the nanoseconds differ between systems;
+    // both are widened to i64, without loss.
+    // The nanoseconds are below 10^9, so no conversion can wrap.
+    #[allow(
+        clippy::unnecessary_cast,
+        clippy::useless_conversion,
+        clippy::cast_possible_wrap
+    )]
+    let times = [
+        age::unix_time(stat.st_mtime as i64, stat.st_mtime_nsec as i64),
+        age::unix_time(stat.st_ctime as i64, stat.st_ctime_nsec as i64),
+        birth(stat),
+    ];
+    age::newest(times)
+}
+
+/// The birth time of `stat`, which Apple systems record.
+#[cfg(target_vendor = "apple")]
+fn birth(stat: &Stat) -> Option<SystemTime> {
+    #[allow(
+        clippy::unnecessary_cast,
+        clippy::useless_conversion,
+        clippy::cast_possible_wrap
+    )]
+    age::unix_time(stat.st_birthtime as i64, stat.st_birthtime_nsec as i64)
+}
+
+/// Other Unix systems keep no birth time in `stat`.
+#[cfg(not(target_vendor = "apple"))]
+fn birth(_stat: &Stat) -> Option<SystemTime> {
+    None
 }
 
 /// The mount ID of the open directory `dir`, which tells a bind mount from

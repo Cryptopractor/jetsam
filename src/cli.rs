@@ -892,6 +892,25 @@ pub fn classify(path: &Path, options: &Options) -> crate::Result<NameVerdict> {
     crate::is_junk::classify_with(path, crate::is_junk::Judge::here(*options))
 }
 
+/// A number of hours in words, in days and hours, each unit with the
+/// singular or plural it needs and a zero unit left out: `30 days`,
+/// `2 days`, `1 day, 12 hours`, `1 hour`.
+#[must_use]
+pub fn hours_in_words(hours: u64) -> String {
+    let (days, hours) = (hours / 24, hours % 24);
+    let mut parts = Vec::new();
+    if days > 0 {
+        parts.push(format!("{days} {}", if days == 1 { "day" } else { "days" }));
+    }
+    if hours > 0 || days == 0 {
+        parts.push(format!(
+            "{hours} {}",
+            if hours == 1 { "hour" } else { "hours" }
+        ));
+    }
+    parts.join(", ")
+}
+
 /// Explains a verdict of [`classify`] in one line: the rule that decided
 /// it, its category, what the verdict means, and the rule's note.
 ///
@@ -918,7 +937,18 @@ pub fn explain(verdict: NameVerdict) -> String {
 pub fn explain_for(verdict: NameVerdict, host: Option<Platform>) -> String {
     // The verdict, not the rule alone, decides the wording: a companion's
     // rule is safe, yet a companion whose file is still there is kept.
-    let (rule, meaning) = match verdict {
+    let aged =
+        |rule: &crate::data::Rule| match (rule.junk_after_hours, rule.overridable_after_hours) {
+            (Some(junk), Some(allowed)) => format!(
+                "{} ({} with --unsafe)",
+                hours_in_words(junk),
+                hours_in_words(allowed)
+            ),
+            (Some(junk), None) => hours_in_words(junk),
+            (None, Some(allowed)) => format!("{} with --unsafe", hours_in_words(allowed)),
+            (None, None) => String::new(),
+        };
+    let (rule, meaning): (_, String) = match verdict {
         NameVerdict::Unlisted => return "no rule matches this name".to_owned(),
         // Junk by a rule protected on another platform alone: the platform
         // rule of decision 7 made it so.
@@ -927,24 +957,40 @@ pub fn explain_for(verdict: NameVerdict, host: Option<Platform>) -> String {
         {
             (
                 rule,
-                "safe to delete here, since only macOS reads it, and it is kept there while it may be needed",
+                "safe to delete here, since only macOS reads it, and it is kept there while it may be needed".to_owned(),
             )
         }
-        // Junk by an unsafe rule: only the unsafe option makes it so, and
-        // only for a rule that is overridable.
+        // Junk by an unsafe rule: the unsafe option makes it so for a rule
+        // that is overridable, and the file's age for a rule that judges it
+        // (data schema 5).
+        NameVerdict::Junk(rule) if !rule.safe && rule.overridable => (
+            rule,
+            "not safe to delete, but overridable, so --unsafe counts it as junk".to_owned(),
+        ),
         NameVerdict::Junk(rule) if !rule.safe => (
             rule,
-            "not safe to delete, but overridable, so --unsafe counts it as junk",
+            format!(
+                "not safe to delete while it is recent, but junk once older than {}, as it is",
+                aged(rule)
+            ),
         ),
-        NameVerdict::Junk(rule) => (rule, "safe to delete"),
-        NameVerdict::Unsafe(rule) => (rule, "not safe to delete"),
+        NameVerdict::Junk(rule) => (rule, "safe to delete".to_owned()),
+        NameVerdict::Unsafe(rule)
+            if rule.junk_after_hours.is_some() || rule.overridable_after_hours.is_some() =>
+        {
+            (
+                rule,
+                format!("not safe to delete until it is older than {}", aged(rule)),
+            )
+        }
+        NameVerdict::Unsafe(rule) => (rule, "not safe to delete".to_owned()),
         NameVerdict::Companion(rule) => (
             rule,
-            "kept until the file it accompanies is gone or is junk",
+            "kept until the file it accompanies is gone or is junk".to_owned(),
         ),
         NameVerdict::Describer(rule) => (
             rule,
-            "kept until everything else in its folder is gone or is junk",
+            "kept until everything else in its folder is gone or is junk".to_owned(),
         ),
     };
     match rule.note {
@@ -1538,11 +1584,11 @@ mod tests {
             unsafe_rule.starts_with("extension \"lock\", lock, not safe to delete: "),
             "{unsafe_rule}"
         );
-        // .tmp is listed, but not as safe: after a crash it can hold the only
-        // copy of a document.
+        // .tmp is listed, but not as safe while it is recent: after a crash it
+        // can hold the only copy of a document.
         let tmp = explain(classify_name("~WRD0001.tmp"));
         assert!(
-            tmp.starts_with("extension \"tmp\", temp, not safe to delete: "),
+            tmp.starts_with("extension \"tmp\", temp, not safe to delete until it is older than 30 days (2 days with --unsafe): "),
             "{tmp}"
         );
         let mut rule = *classify_name("a.temp").rule().expect("a rule");
@@ -1583,6 +1629,45 @@ mod tests {
             explain(NameVerdict::Junk(describer)),
             explain_for(NameVerdict::Junk(describer), Platform::current())
         );
+        // A .tmp file says by what age it is junk, young or old.
+        let tmp = classify_name("x.tmp").rule().expect("a rule");
+        let note = tmp.note.expect("a note");
+        assert_eq!(
+            explain(NameVerdict::Unsafe(tmp)),
+            format!(
+                "extension \"tmp\", temp, not safe to delete until it is older than 30 days (2 days with --unsafe): {note}"
+            )
+        );
+        assert_eq!(
+            explain(NameVerdict::Junk(tmp)),
+            format!(
+                "extension \"tmp\", temp, not safe to delete while it is recent, but junk once older than 30 days (2 days with --unsafe), as it is: {note}"
+            )
+        );
+        let mut one_sided = *tmp;
+        one_sided.overridable_after_hours = None;
+        let leaked: &'static crate::data::Rule = Box::leak(Box::new(one_sided));
+        assert!(explain(NameVerdict::Unsafe(leaked)).contains("older than 30 days:"));
+        let mut other_side = *tmp;
+        other_side.junk_after_hours = None;
+        let leaked: &'static crate::data::Rule = Box::leak(Box::new(other_side));
+        assert!(explain(NameVerdict::Unsafe(leaked)).contains("older than 2 days with --unsafe:"));
+        let mut neither = *tmp;
+        neither.junk_after_hours = None;
+        neither.overridable_after_hours = None;
+        let leaked: &'static crate::data::Rule = Box::leak(Box::new(neither));
+        assert!(explain(NameVerdict::Junk(leaked)).contains("older than , as it is"));
+        for (hours, words) in [
+            (720, "30 days"),
+            (48, "2 days"),
+            (36, "1 day, 12 hours"),
+            (25, "1 day, 1 hour"),
+            (24, "1 day"),
+            (1, "1 hour"),
+            (0, "0 hours"),
+        ] {
+            assert_eq!(hours_in_words(hours), words);
+        }
         // A file that the unsafe option makes junk says so.
         let backup = classify_name("x.bak").rule().expect("a rule");
         assert_eq!(

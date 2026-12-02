@@ -95,6 +95,16 @@
 //! every folder rule (`[[directory]]`, `[[directory-pattern]]`): the
 //! `unsafe` option never removes a folder.
 //!
+//! An unsafe file rule that is not overridable may also carry
+//! `junk-after-hours` and `overridable-after-hours`, added in schema 5 too
+//! (the owner's decision 9 of 2nd December 2026): positive whole numbers of
+//! hours, after which a file the rule matches is junk without the `unsafe`
+//! option, or with it; when both are given, `overridable-after-hours` must
+//! be the smaller. A file's age is the time since the newest of its
+//! modification, change and creation times. They are refused on a safe
+//! rule, on an overridable rule and on every folder rule. They are set on
+//! the extension `tmp` alone (720 and 48).
+//!
 //! A companion or a describer rule may also carry `protected-on`, added in
 //! schema 5 too, whose one value is `"macos"`: the rule's protection (a
 //! companion kept while its file stays, a describer kept while anything it
@@ -134,7 +144,9 @@
 //!   unsafe file rule and refused on every other rule, which says whether
 //!   the `unsafe` option may delete what the rule matches; and the key
 //!   `protected-on`, allowed on companion and describer rules alone, which
-//!   limits their protection to one platform.
+//!   limits their protection to one platform; and the keys
+//!   `junk-after-hours` and `overridable-after-hours`, which judge the
+//!   files of an unsafe rule by their age.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -196,6 +208,10 @@ pub(crate) const PLATFORMS: [&str; 1] = ["macos"];
 /// a describer (the same words as the Python package's).
 pub(crate) const PROTECTED_ON_MISPLACED: &str = "protected-on belongs to companion and describer rules only: it limits their protection to one platform, and this rule has none";
 
+/// The two keys that judge a file by its age (schema 5), in the order in
+/// which they are checked.
+pub(crate) const AGE_KEYS: [&str; 2] = ["junk-after-hours", "overridable-after-hours"];
+
 /// The two forms of thing that a rule can match, which decide whether the
 /// rule may carry the key `overridable` (see [`check_overridable`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,6 +269,12 @@ pub(crate) struct Record {
     /// describer applies, as written (`"macos"`), or `None` where it applies
     /// everywhere (see [`check_protected_on`]).
     pub(crate) protected_on: Option<String>,
+    /// The age in hours after which a file the rule matches is junk without
+    /// the `unsafe` option, as written (see [`check_age`]).
+    pub(crate) junk_after_hours: Option<i64>,
+    /// The age in hours after which a file the rule matches is junk with
+    /// the `unsafe` option, as written (see [`check_age`]).
+    pub(crate) overridable_after_hours: Option<i64>,
     /// Why the rule exists, and, for an unsafe rule, why it is unsafe.
     pub(crate) note: Option<String>,
 }
@@ -306,6 +328,14 @@ struct RawExtension {
     /// tables (see [`check_protected_on`]).
     #[serde(rename = "protected-on")]
     protected_on: Option<String>,
+    /// The age in hours after which a match is junk without the `unsafe`
+    /// option (see [`check_age`]).
+    #[serde(rename = "junk-after-hours")]
+    junk_after_hours: Option<i64>,
+    /// The age in hours after which a match is junk with the `unsafe`
+    /// option (see [`check_age`]).
+    #[serde(rename = "overridable-after-hours")]
+    overridable_after_hours: Option<i64>,
     /// The optional note.
     note: Option<String>,
 }
@@ -332,6 +362,14 @@ struct RawName {
     /// [`check_protected_on`]).
     #[serde(rename = "protected-on")]
     protected_on: Option<String>,
+    /// The age in hours after which a match is junk without the `unsafe`
+    /// option (see [`check_age`]).
+    #[serde(rename = "junk-after-hours")]
+    junk_after_hours: Option<i64>,
+    /// The age in hours after which a match is junk with the `unsafe`
+    /// option (see [`check_age`]).
+    #[serde(rename = "overridable-after-hours")]
+    overridable_after_hours: Option<i64>,
     /// The optional note.
     note: Option<String>,
 }
@@ -356,6 +394,14 @@ struct RawPattern {
     /// [`check_protected_on`]).
     #[serde(rename = "protected-on")]
     protected_on: Option<String>,
+    /// The age in hours after which a match is junk without the `unsafe`
+    /// option (see [`check_age`]).
+    #[serde(rename = "junk-after-hours")]
+    junk_after_hours: Option<i64>,
+    /// The age in hours after which a match is junk with the `unsafe`
+    /// option (see [`check_age`]).
+    #[serde(rename = "overridable-after-hours")]
+    overridable_after_hours: Option<i64>,
     /// The optional note.
     note: Option<String>,
 }
@@ -385,6 +431,14 @@ struct RawDirectoryPattern {
     /// [`check_protected_on`]).
     #[serde(rename = "protected-on")]
     protected_on: Option<String>,
+    /// The age in hours after which a match is junk without the `unsafe`
+    /// option (see [`check_age`]).
+    #[serde(rename = "junk-after-hours")]
+    junk_after_hours: Option<i64>,
+    /// The age in hours after which a match is junk with the `unsafe`
+    /// option (see [`check_age`]).
+    #[serde(rename = "overridable-after-hours")]
+    overridable_after_hours: Option<i64>,
     /// The note, which an unsafe rule must have.
     note: Option<String>,
 }
@@ -656,6 +710,8 @@ impl From<RawExtension> for Record {
             describer: false,
             overridable: raw.overridable,
             protected_on: raw.protected_on,
+            junk_after_hours: raw.junk_after_hours,
+            overridable_after_hours: raw.overridable_after_hours,
             note: raw.note,
         }
     }
@@ -671,6 +727,8 @@ impl From<RawName> for Record {
             describer: raw.describer,
             overridable: raw.overridable,
             protected_on: raw.protected_on,
+            junk_after_hours: raw.junk_after_hours,
+            overridable_after_hours: raw.overridable_after_hours,
             note: raw.note,
         }
     }
@@ -686,6 +744,8 @@ impl From<RawPattern> for Record {
             describer: false,
             overridable: raw.overridable,
             protected_on: raw.protected_on,
+            junk_after_hours: raw.junk_after_hours,
+            overridable_after_hours: raw.overridable_after_hours,
             note: raw.note,
         }
     }
@@ -702,6 +762,8 @@ impl From<RawDirectoryPattern> for Record {
             describer: false,
             overridable: raw.overridable,
             protected_on: raw.protected_on,
+            junk_after_hours: raw.junk_after_hours,
+            overridable_after_hours: raw.overridable_after_hours,
             note: raw.note,
         }
     }
@@ -770,6 +832,57 @@ pub(crate) fn check_protected_on(
     }
 }
 
+/// Checks the keys that judge a file by its age, `junk-after-hours` and
+/// `overridable-after-hours` (schema 5; the owner's decision 9 of 2nd
+/// December 2026), given in that order in `ages`, on a rule of the form
+/// `form`, safe and overridable or not.
+///
+/// They belong to an unsafe file rule that is not overridable (a folder is
+/// never judged by its age, a safe rule is junk at any age, and an
+/// overridable rule at any age with the unsafe option), and each must be a
+/// positive number of hours; when both are given, the unsafe option may
+/// only shorten the wait. A misplaced key is refused before its value.
+pub(crate) fn check_age(
+    form: Form,
+    safe: bool,
+    overridable: Option<bool>,
+    ages: [Option<i64>; 2],
+) -> Result<(), String> {
+    for (key, value) in AGE_KEYS.into_iter().zip(ages) {
+        let Some(hours) = value else {
+            continue;
+        };
+        if form == Form::Folder {
+            return Err(format!(
+                "{key} is never on a folder rule: no folder is judged by its age, so drop the key"
+            ));
+        }
+        if safe {
+            return Err(format!(
+                "{key} belongs to unsafe file rules only: a safe rule is junk at any age, so drop the key"
+            ));
+        }
+        if overridable == Some(true) {
+            return Err(format!(
+                "{key} belongs to rules that are not overridable: an overridable rule is junk with the unsafe option at any age, so drop the key"
+            ));
+        }
+        if hours <= 0 {
+            return Err(format!(
+                "{key} = {hours} must be a positive number of hours"
+            ));
+        }
+    }
+    if let [Some(junk), Some(allowed)] = ages
+        && allowed >= junk
+    {
+        return Err(format!(
+            "overridable-after-hours = {allowed} must be smaller than junk-after-hours = {junk}: the unsafe option may only shorten the wait"
+        ));
+    }
+    Ok(())
+}
+
 /// The check that the key of one kind of rule must pass.
 type KeyCheck = fn(&Record) -> Result<(), String>;
 
@@ -813,7 +926,8 @@ fn directory_pattern_rule(record: &Record) -> Result<(), String> {
 ///
 /// The checks run in this order, which the Python package follows, so that
 /// both name the same defect of an entry that has several: the key, the
-/// shared fields, the flags, `overridable`, and then `protected-on`.
+/// shared fields, the flags, `overridable`, the ages, and then
+/// `protected-on`.
 fn validate_record(
     file: &str,
     table: &str,
@@ -836,6 +950,13 @@ fn validate_record(
     check_common(&raw.category, raw.safe, raw.note.as_deref()).map_err(place)?;
     check_flags(raw.safe, raw.companion, raw.describer).map_err(place)?;
     check_overridable(form, raw.safe, raw.overridable).map_err(place)?;
+    check_age(
+        form,
+        raw.safe,
+        raw.overridable,
+        [raw.junk_after_hours, raw.overridable_after_hours],
+    )
+    .map_err(place)?;
     check_protected_on(raw.companion, raw.describer, raw.protected_on.as_deref()).map_err(place)?;
     Ok(raw)
 }
@@ -1101,6 +1222,12 @@ fn platform_expression(protected_on: Option<&str>) -> &'static str {
     }
 }
 
+/// The Rust expression of a validated number of hours: `None`, or
+/// `Some(n)`, positive, as an unsigned number.
+fn hours_expression(hours: Option<i64>) -> String {
+    hours.map_or_else(|| "None".to_owned(), |hours| format!("Some({hours})"))
+}
+
 /// Renders one table of rules as a documented Rust `static` array.
 fn render_table(output: &mut String, name: &str, kind: &str, doc: &str, records: &[Record]) {
     use std::fmt::Write as _;
@@ -1120,7 +1247,7 @@ fn render_table(output: &mut String, name: &str, kind: &str, doc: &str, records:
             .map_or_else(|| "None".to_owned(), |text| format!("Some({text:?})"));
         let _ = writeln!(
             output,
-            "    Rule {{ kind: RuleKind::{kind}, key: {:?}, category: Category::{}, safe: {}, companion: {}, describer: {}, overridable: {}, protected_on: {}, note: {note} }},",
+            "    Rule {{ kind: RuleKind::{kind}, key: {:?}, category: Category::{}, safe: {}, companion: {}, describer: {}, overridable: {}, protected_on: {}, junk_after_hours: {}, overridable_after_hours: {}, note: {note} }},",
             record.key,
             category_variant(&record.category),
             record.safe,
@@ -1129,6 +1256,8 @@ fn render_table(output: &mut String, name: &str, kind: &str, doc: &str, records:
             // Validated: true only on an unsafe file rule so marked.
             record.overridable == Some(true),
             platform_expression(record.protected_on.as_deref()),
+            hours_expression(record.junk_after_hours),
+            hours_expression(record.overridable_after_hours),
         );
     }
     let _ = writeln!(output, "];");
@@ -1281,6 +1410,8 @@ mod tests {
             describer: false,
             overridable: None,
             protected_on: None,
+            junk_after_hours: None,
+            overridable_after_hours: None,
             note: (!safe).then(|| "Why.".to_owned()),
         }
     }
@@ -1821,7 +1952,7 @@ mod tests {
             folded_unsafe_directories: Vec::new(),
         });
         assert!(
-            output.contains("describer: true, overridable: false, protected_on: Some(Platform::MacOs), note: None }"),
+            output.contains("describer: true, overridable: false, protected_on: Some(Platform::MacOs), junk_after_hours: None, overridable_after_hours: None, note: None }"),
             "{output}"
         );
         // Refused on a rule that is neither a companion nor a describer.
@@ -1890,6 +2021,142 @@ mod tests {
         );
         assert_eq!(platform_expression(None), "None");
         assert_eq!(platform_expression(Some("macos")), "Some(Platform::MacOs)");
+    }
+
+    /// The keys of age are allowed on an unsafe file rule that is not
+    /// overridable, of every table of file rules, kept and rendered; each is
+    /// refused on a folder rule, a safe rule and an overridable rule, and
+    /// with a value that is not positive, in the words of the Python
+    /// package; with both, the unsafe option may only shorten the wait.
+    #[test]
+    fn ages_are_checked() {
+        let unsafe_extension = |extra: &str| {
+            format!(
+                "[[entry]]\next = \"tmp\"\ncategory = \"temp\"\nsafe = false\noverridable = false\n{extra}note = \"Why.\"\n"
+            )
+        };
+        let records = parse_extensions(
+            "x.toml",
+            &extensions_file(&unsafe_extension(
+                "junk-after-hours = 720\noverridable-after-hours = 48\n",
+            )),
+        )
+        .expect("valid");
+        assert_eq!(
+            (
+                records[0].junk_after_hours,
+                records[0].overridable_after_hours
+            ),
+            (Some(720), Some(48))
+        );
+        let output = render(&Tables {
+            extensions: records,
+            filenames: Vec::new(),
+            directories: Vec::new(),
+            patterns: Vec::new(),
+            directory_patterns: Vec::new(),
+            folded_unsafe_directories: Vec::new(),
+        });
+        assert!(
+            output.contains("junk_after_hours: Some(720), overridable_after_hours: Some(48),"),
+            "{output}"
+        );
+        // Either key alone, on the exact names and patterns too.
+        for extra in ["junk-after-hours = 1\n", "overridable-after-hours = 1\n"] {
+            assert!(parse_extensions("x.toml", &extensions_file(&unsafe_extension(extra))).is_ok());
+            let tables = parse_filenames(
+                "f.toml",
+                &filenames_file(&format!(
+                    "[[entry]]\nname = \"x\"\ncategory = \"temp\"\nsafe = false\ndescriber = false\noverridable = false\n{extra}note = \"Why.\"\n\
+                     [[pattern]]\nglob = \"xy*\"\ncategory = \"temp\"\nsafe = false\ncompanion = false\noverridable = false\n{extra}note = \"Why.\"\n"
+                )),
+            )
+            .expect("valid");
+            assert_eq!(tables.names.len() + tables.patterns.len(), 2);
+        }
+    }
+
+    /// Each key of age is refused on a folder rule, a safe rule and an
+    /// overridable rule, and with a value that is not positive, in the words
+    /// of the Python package; with both, the unsafe option may only shorten
+    /// the wait; they are checked after `overridable`.
+    #[test]
+    fn ages_are_refused_where_they_do_not_belong() {
+        let unsafe_extension = |extra: &str| {
+            format!(
+                "[[entry]]\next = \"tmp\"\ncategory = \"temp\"\nsafe = false\noverridable = false\n{extra}note = \"Why.\"\n"
+            )
+        };
+        let place = |table: &str, key: &str| format!("[[{table}]] number 1 ({key:?}): ");
+        for key in AGE_KEYS {
+            // A folder rule, safe or not, exact or a pattern.
+            for safe in [true, false] {
+                let text = directory(".x", safe) + &format!("{key} = 1\n");
+                assert_eq!(
+                    filenames_error(&text),
+                    format!(
+                        "f.toml: {}{key} is never on a folder rule: no folder is judged by its age, so drop the key",
+                        place("directory", ".x")
+                    )
+                );
+            }
+            let text = directory_pattern(".x-*", false) + &format!("{key} = 1\n");
+            assert!(filenames_error(&text).ends_with(&format!(
+                "{key} is never on a folder rule: no folder is judged by its age, so drop the key"
+            )));
+            // A safe rule.
+            assert_eq!(
+                extensions_error(&format!(
+                    "[[entry]]\next = \"temp\"\ncategory = \"temp\"\nsafe = true\n{key} = 1\n"
+                )),
+                format!(
+                    "x.toml: {}{key} belongs to unsafe file rules only: a safe rule is junk at any age, so drop the key",
+                    place("entry", "temp")
+                )
+            );
+            // An overridable rule.
+            assert_eq!(
+                extensions_error(&format!(
+                    "[[entry]]\next = \"bak\"\ncategory = \"backup\"\nsafe = false\noverridable = true\n{key} = 1\nnote = \"Why.\"\n"
+                )),
+                format!(
+                    "x.toml: {}{key} belongs to rules that are not overridable: an overridable rule is junk with the unsafe option at any age, so drop the key",
+                    place("entry", "bak")
+                )
+            );
+            // A value that is not positive.
+            for hours in [0, -1] {
+                assert_eq!(
+                    extensions_error(&unsafe_extension(&format!("{key} = {hours}\n"))),
+                    format!(
+                        "x.toml: {}{key} = {hours} must be a positive number of hours",
+                        place("entry", "tmp")
+                    )
+                );
+            }
+        }
+        // The unsafe option may only shorten the wait.
+        for (junk, allowed) in [(48, 48), (48, 720)] {
+            assert_eq!(
+                extensions_error(&unsafe_extension(&format!(
+                    "junk-after-hours = {junk}\noverridable-after-hours = {allowed}\n"
+                ))),
+                format!(
+                    "x.toml: {}overridable-after-hours = {allowed} must be smaller than junk-after-hours = {junk}: the unsafe option may only shorten the wait",
+                    place("entry", "tmp")
+                )
+            );
+        }
+        // A value that is no whole number is refused by the parser.
+        let message = extensions_error(&unsafe_extension("junk-after-hours = 1.5\n"));
+        assert!(message.contains("junk-after-hours"), "{message}");
+        // Checked after overridable, before protected-on.
+        let message = extensions_error(
+            "[[entry]]\next = \"tmp\"\ncategory = \"temp\"\nsafe = false\njunk-after-hours = 1\nnote = \"Why.\"\n",
+        );
+        assert!(message.ends_with(OVERRIDABLE_MISSING), "{message}");
+        assert_eq!(hours_expression(None), "None");
+        assert_eq!(hours_expression(Some(48)), "Some(48)");
     }
 
     /// Unknown keys, such as a misspelt `safe`, are errors.
@@ -2226,7 +2493,7 @@ mod tests {
         .expect("valid");
         assert!(
             render(&tables).contains(
-                "Rule { kind: RuleKind::Extension, key: \"bak\", category: Category::Backup, safe: false, companion: false, describer: false, overridable: true, protected_on: None, note: Some(\"Why.\") },"
+                "Rule { kind: RuleKind::Extension, key: \"bak\", category: Category::Backup, safe: false, companion: false, describer: false, overridable: true, protected_on: None, junk_after_hours: None, overridable_after_hours: None, note: Some(\"Why.\") },"
             ),
             "{}",
             render(&tables)

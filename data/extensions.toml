@@ -42,6 +42,9 @@
 #              overridable
 #                        true or false; required when safe = false, refused
 #                        when safe = true (see WHAT "overridable" MEANS)
+#              junk-after-hours, overridable-after-hours
+#                        positive whole numbers of hours, on an unsafe entry
+#                        that is not overridable alone (see AGE)
 #              note      one line; required when safe = false
 #
 # WHAT "safe" MEANS
@@ -67,9 +70,20 @@
 #   A name that several unsafe rules match (an extension and a pattern of
 #   data/filenames.toml) is junk with the option only if every one of them
 #   is overridable. The reason is the comment "# overridable:" of an entry.
-#   The marking is PROVISIONAL (2nd December 2026) until the owner approves
-#   the review of every unsafe file rule (.agent/notes/0.4.0-overridable-
-#   review.md): bak is true, every other unsafe extension false.
+#   The marking is that of the review of every unsafe file rule, which the
+#   owner approved on 2nd December 2026 (.agent/notes/0.4.0-overridable-
+#   review.md): 17 extensions are overridable, every other unsafe one is
+#   not, and each says why with the row of the review.
+#
+# AGE
+#
+#   An unsafe entry that is not overridable may be judged by its age
+#   (schema 5; the owner's decision 9 of 2nd December 2026): older than
+#   junk-after-hours, a file of it is junk; older than
+#   overridable-after-hours (the smaller), junk with the unsafe option. Its
+#   age is the time since the newest of its modification, change and
+#   creation times, never its access time; a time in the future makes it
+#   young. Only tmp is so judged: 720 hours (30 days) and 48 (2 days).
 #
 # PROVENANCE
 #
@@ -102,10 +116,13 @@ ext = "tmp"
 category = "temp"
 safe = false
 overridable = false
+junk-after-hours = 720
+overridable-after-hours = 48
 note = "Temporary file of many programs, and after a crash or power cut often the only copy of the work: Word (~wrd####.tmp), PowerPoint (PPT####.tmp), Acrobat autosave, KeePass (Database.kdbx.tmp) and Subversion (svn-commit.tmp) leave data in .tmp files."
 # review: downgraded on 30th November 2026 after the hostile review proved that deleting a match can lose data that exists nowhere else.
 # confidence: medium
 # evidence: https://mskb.pkisolutions.com/kb/211632 ; https://learn.microsoft.com/en-us/office/troubleshoot/powerpoint/damaged-presentation ; https://sources.debian.org/src/keepass2/2.57%2Bdfsg-3/KeePassLib/Serialization/FileTransactionEx.cs ; https://raw.githubusercontent.com/apache/subversion/1.14.x/subversion/libsvn_subr/cmdline.c
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 1): The most generic temporary extension: besides crash-recovery copies (Word, PowerPoint, KeePass, Subversion), Windows installers stage in-use files under GetTempFileName names (<pre><hex>.TMP) in the destination folder and rename them into place at reboot (NSIS InstallLib), which is installer state, as with .rra. The owner's decision 9 of 2nd December 2026 judges it by age instead: a .tmp file is junk once older than 720 hours (30 days), or 48 hours (2 days) with the unsafe option, its age being the time since the newest of its modification, change and creation times; a younger one stays unsafe.
 
 [[entry]]
 ext = "temp"
@@ -124,7 +141,7 @@ overridable = true
 note = "Backup copy made by AutoCAD, Chromium browsers, SQL Server, Act!, VEGAS, Terraria and many others; often the only copy of a previous version or of a whole database."
 # confidence: high
 # evidence: https://fileinfo.com/extension/bak
-# overridable: PROVISIONAL (2nd December 2026): marked true in the provisional set that the owner named, until the review of every unsafe file rule (.agent/notes/0.4.0-overridable-review.md) is approved. A .bak file is a backup copy of another file: deleting it loses that copy (as the note says, perhaps the only one of an earlier version), which a person who asks for the unsafe option accepts.
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 2): Every documented use is a backup copy (AutoCAD, Chromium, SQL Server, Act!, VEGAS, Terraria, MobileTrans and others); deleting one loses only a backup, which the user may decide not to need.
 
 [[entry]]
 ext = "log"
@@ -134,15 +151,17 @@ overridable = false
 note = "Plain-text log written by operating systems, servers, installers and applications; a diagnostic and audit record that exists nowhere else."
 # confidence: high
 # evidence: https://fileinfo.com/extension/log
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 3): A log: a diagnostic and audit record found nowhere else.
 
 [[entry]]
 ext = "old"
 category = "backup"
 safe = false
-overridable = false
+overridable = true
 note = "Backup copy renamed to .old by installers, editors or users when a newer version is written; it may be the only copy of the previous version."
 # confidence: high
 # evidence: https://fileinfo.com/extension/old
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 4): The only documented use is a backup copy of a superseded file, an earlier version.
 
 [[entry]]
 ext = "sav"
@@ -152,6 +171,7 @@ overridable = false
 note = "Saved game for many games and emulators, SPSS statistical dataset and Parallels Desktop suspended-VM state; all are irreplaceable user data, not junk."
 # confidence: high
 # evidence: https://fileinfo.com/extension/sav
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 5): Saved games, SPSS datasets and Parallels suspended-machine state: user content and live state.
 
 [[entry]]
 ext = "chk"
@@ -161,6 +181,7 @@ overridable = false
 note = "CHKDSK and ScanDisk recovered fragments may hold the only copy of lost data; .chk is also Gaussian checkpoint files, ESE database checkpoints and StarCraft map data."
 # confidence: high
 # evidence: https://fileinfo.com/extension/chk ; https://ccl.net/cca/documents/dyoung/topics-orig/checkpoint.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 6): CHKDSK fragments are salvaged data, not copies, and .chk is also Gaussian and ESE checkpoint state.
 
 [[entry]]
 ext = "gid"
@@ -178,6 +199,7 @@ overridable = false
 note = "Windows Help full-text search index, rebuilt on demand; but .fts is also a standard FITS astronomical image and data extension, so files may be scientific data."
 # confidence: high
 # evidence: https://fileinfo.com/extension/fts ; https://www.iana.org/assignments/media-types/application/fits
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 7): Also the FITS astronomical data format: user content.
 
 [[entry]]
 ext = "wbk"
@@ -187,6 +209,7 @@ overridable = false
 note = "Microsoft Word backup copy made when Always create backup copy is on; it is the only copy of the previous version and Microsoft cites it as a recovery source."
 # confidence: high
 # evidence: https://fileinfo.com/extension/wbk ; https://learn.microsoft.com/en-us/office/troubleshoot/word/recover-lost-unsaved-corrupted-document
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 8): Besides the Word backup, .wbk is the WordPerfect Workbook, a container of the user's documents (a second use that the rule's note omits).
 
 [[entry]]
 ext = "lic"
@@ -196,6 +219,7 @@ overridable = false
 note = "Software licence file (VMware, Autodesk, Citrix, FlexNet and others) and Lic LEGO instruction projects; deleting one can stop licensed software from running."
 # confidence: low
 # evidence: https://fileinfo.com/extension/lic
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 9): A licence file; deleting it can stop licensed software from running.
 
 [[entry]]
 ext = "cnt"
@@ -205,6 +229,7 @@ overridable = false
 note = "Android app media cache (Twitter, Facebook, Skype) is rebuildable, but .cnt is also the WinHelp contents file shipped with programs, whose loss breaks the Help contents."
 # confidence: high
 # evidence: https://fileinfo.com/extension/cnt
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 10): Also the WinHelp contents file that a program needs.
 
 [[entry]]
 ext = "diz"
@@ -214,6 +239,7 @@ overridable = false
 note = "FILE_ID.DIZ description shipped inside BBS-era and scene archives and left behind after extraction; it is descriptive text that may exist nowhere else once the archive is gone."
 # confidence: medium
 # evidence: https://fileinfo.com/extension/diz
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 11): Descriptive text shipped with an archive, not a temporary or backup copy.
 
 [[entry]]
 ext = "new"
@@ -223,6 +249,7 @@ overridable = false
 note = "Staged new copy of a file (Slackware .new configuration files, installers, editors); it may be the only copy of a pending configuration or of data from an interrupted save."
 # confidence: medium
 # evidence: https://fileinfo.com/extension/new ; https://www.linuxquestions.org/questions/slackware-14/new-configuration-files-installed-4175584191/
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 12): A generic staged copy written by many programs: a Slackware .new is a pending configuration, but other installers and programs stage files as .new for a later rename, and the role cannot be told apart by name.
 
 [[entry]]
 ext = "out"
@@ -232,6 +259,7 @@ overridable = false
 note = "Generic program output (Pro/ENGINEER temporary data, redirected stdout); but a.out is a compiled executable and .out holds results from scientific codes, so files may be irreplaceable."
 # confidence: high
 # evidence: https://fileinfo.com/extension/out ; https://www.file-extensions.org/file-types/temporary
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 13): Also a.out executables and the results of scientific codes: user content.
 
 [[entry]]
 ext = "query"
@@ -241,6 +269,7 @@ overridable = false
 note = "Windows Me PCHealth and Windows Help query file of undocumented purpose; no authoritative source shows it is disposable, so it is kept."
 # confidence: low
 # evidence: https://filext.com/file-extension/QUERY ; https://www.file-extensions.org/extension/query (no fileinfo.com page: HTTP 404)
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 14): Purpose undocumented; cannot be settled.
 
 [[entry]]
 ext = "syd"
@@ -250,15 +279,17 @@ overridable = false
 note = "Backup of AUTOEXEC.BAT, CONFIG.SYS, WIN.INI or SYSTEM.INI made by Windows SysEdit; .syd is also the SYSTAT statistical data format."
 # confidence: high
 # evidence: https://jeffpar.github.io/kbarchive/kb/073/Q73126 ; https://www.file-extensions.org/extension/syd (no fileinfo.com page: HTTP 404)
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 15): Also the SYSTAT statistical data format: user content.
 
 [[entry]]
 ext = "umb"
 category = "backup"
 safe = false
-overridable = false
+overridable = true
 note = "MS-DOS MemMaker copy of the original CONFIG.SYS and AUTOEXEC.BAT, used to undo its changes; it is the only copy of those original startup files."
 # confidence: medium
 # evidence: https://www.file-extensions.org/extension/umb ; https://www.vogons.org/viewtopic.php?p=831537 (no fileinfo.com page: HTTP 404)
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 16): Both documented uses are backups: MS-DOS MemMaker's copy of the original startup files, and MikroTik User Manager database saves (a use the note omits); deleting one loses only a backup.
 
 [[entry]]
 ext = "lhx"
@@ -268,6 +299,7 @@ overridable = false
 note = "No temporary meaning could be verified; .lhx is documented as GridSense LineTracker firmware, so deleting it could remove the only copy of a firmware image."
 # confidence: low
 # evidence: https://www.file-extensions.org/extension/lhx (no fileinfo.com or filext.com page)
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 17): Documented as firmware.
 
 [[entry]]
 ext = "nav"
@@ -277,6 +309,7 @@ overridable = false
 note = "Source and id Tech bot navigation mesh, generated per map but often hand-edited and shipped with custom maps and servers; also a legacy MSN program component."
 # confidence: medium
 # evidence: https://fileinfo.com/extension/nav
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 18): Hand-edited navigation meshes shipped with maps: user content.
 
 [[entry]]
 ext = "prv"
@@ -286,6 +319,7 @@ overridable = false
 note = "Free Folder Hider backup holding hidden-folder data; .prv is also a SoftMaker Presentations template and an E-on Vue preview, so files may be user content."
 # confidence: medium
 # evidence: https://fileinfo.com/extension/prv
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 19): Also SoftMaker templates and Vue previews: user content.
 
 [[entry]]
 ext = "sdi"
@@ -295,15 +329,17 @@ overridable = false
 note = "No temporary meaning verified; .sdi is the Windows System Deployment Image (boot.sdi is needed to boot WinPE and WinRE) and an index or data format in other programs."
 # confidence: low
 # evidence: https://fileinfo.com/extension/sdi ; https://filext.com/file-extension/SDI
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 20): Also the Windows System Deployment Image (boot.sdi), which WinPE and WinRE need to start.
 
 [[entry]]
 ext = "sik"
 category = "backup"
 safe = false
-overridable = false
+overridable = true
 note = "Backup copy (German Sicherungskopie) made by older German-language Microsoft Word versions; it may be the only copy of the previous version of a document."
 # confidence: medium
 # evidence: https://filext.com/file-extension/SIK ; https://www.file-extensions.org/extension/sik (no fileinfo.com page: HTTP 404)
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 21): The only documented use is the backup copy (Sicherungskopie) of the previous version that German-language Word wrote.
 
 [[entry]]
 ext = "spc"
@@ -313,6 +349,7 @@ overridable = false
 note = "Corel WordPerfect temporary data; but .spc is also a PKCS #7 code-signing certificate, the Thermo Galactic spectroscopy format and SNES music, all user content."
 # confidence: high
 # evidence: https://fileinfo.com/extension/spc ; https://www.file-extensions.org/file-types/temporary ; https://en.wikipedia.org/wiki/SPC_file_format
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 22): Also code-signing certificates, spectroscopy data and SNES music: user content.
 
 [[entry]]
 ext = "bk"
@@ -322,6 +359,7 @@ overridable = false
 note = "Samsung Smart Switch backup control file and generic backup copies; also Adobe FrameMaker book files, so deleting one can destroy a backup or a document."
 # confidence: high
 # evidence: https://fileinfo.com/extension/bk
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 23): Also Adobe FrameMaker book files: user content.
 
 [[entry]]
 ext = "bmk"
@@ -331,6 +369,7 @@ overridable = false
 note = "BillMinder backup; .bmk is also WinHelp bookmarks (WINHELP.BMK), PowerDVD MovieMarks and Nokia bookmarks, all user data with no other copy."
 # confidence: medium
 # evidence: https://fileinfo.com/extension/bmk
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 24): Also bookmarks and MovieMarks: user content.
 
 [[entry]]
 ext = "cam"
@@ -340,6 +379,7 @@ overridable = false
 note = "No temporary meaning verified; .cam holds Gerber and FastCAM manufacturing jobs, Casio camera pictures and MSN Messenger webcam recordings, all user content."
 # confidence: low
 # evidence: https://fileinfo.com/extension/cam
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 25): No temporary meaning verified; manufacturing jobs, pictures and recordings.
 
 [[entry]]
 ext = "cb"
@@ -349,6 +389,7 @@ overridable = false
 note = "Windows 95 clean boot file per extension databases (no Microsoft confirmation); .cb is also CoolBASIC, Brief and COMBAS source code and Reckon Accounts data."
 # confidence: low
 # evidence: https://filext.com/file-extension/CB ; https://www.file-extensions.org/extension/cb (no fileinfo.com page: HTTP 404)
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 26): Also source code and Reckon Accounts data: user content.
 
 [[entry]]
 ext = "cln"
@@ -358,6 +399,7 @@ overridable = false
 note = "Windows 3.x configuration backup (SYSTEM.CLN, WIN.CLN, PROTOCOL.CLN); a backup copy of configuration that may exist nowhere else."
 # confidence: medium
 # evidence: https://www.file-extensions.org/extension/cln ; https://filext.com/file-extension/CLN (no fileinfo.com page: HTTP 404)
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 27): The Windows 3.x configuration backup is the only verified meaning, but filext.com associates .cln chiefly with HTTP Injector configurations and with cash-register data stores, which cannot be ruled out.
 
 [[entry]]
 ext = "da1"
@@ -367,6 +409,7 @@ overridable = false
 note = "Windows 9x registry backup per extension databases; .da1 is also AGT adventure-game data and a Star Trek Generations saved game, so deleting it can break a game or lose a save."
 # confidence: low
 # evidence: https://fileinfo.com/extension/da1 ; https://www.file-extensions.org/extension/da1 ; https://filext.com/file-extension/DA1
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 28): Also adventure-game data and saved games.
 
 [[entry]]
 ext = "da2"
@@ -376,6 +419,7 @@ overridable = false
 note = "Numbered data or backup file like .da1; .da2 is also HammerTap DeepAnalysis eBay sales data, an Ad-Aware licence and AGT adventure-game data, all user data."
 # confidence: low
 # evidence: https://fileinfo.com/extension/da2 ; https://filext.com/file-extension/DA1
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 29): Also sales data, a licence and game data.
 
 [[entry]]
 ext = "edb"
@@ -385,6 +429,7 @@ overridable = false
 note = "Windows Search index (Windows.edb) is rebuildable, but .edb is also the Microsoft Exchange mailbox database and other ESE stores, so deleting one can destroy mail."
 # confidence: high
 # evidence: https://fileinfo.com/extension/edb
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 30): Also Exchange mailbox databases.
 
 [[entry]]
 ext = "err"
@@ -394,6 +439,7 @@ overridable = false
 note = "Error log written by AutoCAD (acad.err), Visual FoxPro and programs redirecting standard error; a diagnostic record that exists nowhere else."
 # confidence: high
 # evidence: https://fileinfo.com/extension/err
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 31): An error log: a diagnostic record.
 
 [[entry]]
 ext = "fix"
@@ -403,6 +449,7 @@ overridable = false
 note = "No temporary meaning verified; .fix is used for FIX protocol message logs, Tobii eye-tracking data, Vimage images, patches and repaired-file output, all potentially unique."
 # confidence: low
 # evidence: https://filext.com/file-extension/FIX ; https://www.file-extensions.org/extension/fix (no fileinfo.com page: HTTP 404)
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 32): No temporary meaning verified; protocol logs, eye-tracking data and images.
 
 [[entry]]
 ext = "fic"
@@ -412,6 +459,7 @@ overridable = false
 note = "No temporary meaning verified; .fic is the WinDev HFSQL data file that holds an application's database tables, so deleting it destroys data."
 # confidence: low
 # evidence: https://fileinfo.com/extension/fic ; https://windev.com/storage/en_US/ebook/windevmobile/concepts/52
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 33): No temporary meaning verified; HFSQL database tables.
 
 [[entry]]
 ext = "fnd"
@@ -421,6 +469,7 @@ overridable = false
 note = "Windows 95 to XP saved search and Agent Ransack saved search criteria; these are files the user chose to save, not disposable state."
 # confidence: low
 # evidence: https://fileinfo.com/extension/fnd ; https://filext.com/file-extension/FND
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 34): Saved searches that the user chose to keep: user content.
 
 [[entry]]
 ext = "ftg"
@@ -430,6 +479,7 @@ overridable = false
 note = "Windows Help full-text group index, rebuilt on demand; but Dark Reign (still sold on GOG) stores its game assets in .ftg archives, so deleting one breaks the game."
 # confidence: medium
 # evidence: https://fileinfo.com/extension/ftg ; https://filext.com/file-extension/FTG ; https://corepunch.github.io/orca/dark-reign-formats/
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 35): Also Dark Reign game assets, which the game needs to work.
 
 [[entry]]
 ext = "ms"
@@ -439,6 +489,7 @@ overridable = false
 note = "No temporary meaning verified; .ms is 3ds Max MAXScript and Maxwell Render source code and troff ms-macro documents, all user content."
 # confidence: low
 # evidence: https://fileinfo.com/extension/ms ; https://filext.com/file-extension/MS
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 36): No temporary meaning verified; source code and documents.
 
 [[entry]]
 ext = "part"
@@ -448,6 +499,7 @@ overridable = false
 note = "Partial download from Firefox, eMule, Transmission and yt-dlp, which can be fetched again; but BrickLink PartDesigner saves user-designed LEGO parts as .part files."
 # confidence: medium
 # evidence: https://fileinfo.com/extension/part ; https://github.com/Cheenzo/StudioParts
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 37): Also BrickLink PartDesigner parts that the user designed.
 
 [[entry]]
 ext = "crdownload"
@@ -465,6 +517,7 @@ overridable = false
 note = "Microsoft Office and Outlook crash report written to the Temp folder; a diagnostic record that exists nowhere else."
 # confidence: high
 # evidence: https://fileinfo.com/extension/cvr ; https://www.file-extensions.org/file-types/temporary
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 38): A crash report: a diagnostic record.
 
 [[entry]]
 ext = "download"
@@ -475,6 +528,7 @@ note = "Safari and P2P partial download, but Chrome and Edge also rename the scr
 # review: downgraded on 30th November 2026 after the hostile review proved that deleting a match can lose data that exists nowhere else.
 # confidence: medium
 # evidence: https://codereview.chromium.org/2060923002 ; https://chromium.googlesource.com/chromium/src/+/refs/heads/main/chrome/browser/download/chrome_download_manager_delegate.cc ; https://fileinfo.com/extension/download
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 39): Chrome and Edge keep the scripts of a saved page as NAME.js.download: permanent user content.
 
 [[entry]]
 ext = "mxdl"
@@ -501,6 +555,7 @@ overridable = false
 note = "EagleGet partial download, but .egt is also FaceGen texture data shipped with Oblivion and Fallout 3/New Vegas and GOLD Parser grammar tables, so deleting one breaks programs."
 # confidence: high
 # evidence: https://fileinfo.com/extension/egt ; https://en.wikipedia.org/wiki/GOLD_(parser) ; https://forums.nexusmods.com/topic/691337-modifying-egt-and-egm-files ; https://pyffi.readthedocs.io/en/latest/pyffi/formats/egt.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 40): Also game texture data and parser grammar tables that programs need.
 
 [[entry]]
 ext = "csi"
@@ -510,6 +565,7 @@ overridable = false
 note = "Microsoft SharePoint Server 2007 temporary data; .csi is also ContentServ and Campbell Scientific EdLog source code, so files may be user code."
 # confidence: medium
 # evidence: https://fileinfo.com/extension/csi ; https://www.file-extensions.org/file-types/temporary
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 41): Also source code: user content.
 
 [[entry]]
 ext = "etl"
@@ -519,6 +575,7 @@ overridable = false
 note = "Windows Event Tracing log (kernel, setup, diagnostics, performance); a diagnostic record that exists nowhere else, and running trace sessions hold files open."
 # confidence: high
 # evidence: https://fileinfo.com/extension/etl
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 42): An event trace log, held open by running trace sessions.
 
 [[entry]]
 ext = "csd"
@@ -528,6 +585,7 @@ overridable = false
 note = "Steam game backup; .csd is also Csound unified orchestra-and-score files, Manga Studio 3D scenes and embroidery designs, all user content."
 # confidence: high
 # evidence: https://fileinfo.com/extension/csd ; https://csound.com/manual/invoke/the-csd-file-format/
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 43): Also Csound files, 3D scenes and embroidery designs: user content.
 
 [[entry]]
 ext = "tt2"
@@ -537,6 +595,7 @@ overridable = false
 note = "Office installer leftover font copy (such as WindowsLEELAWAD.tt2), but .tt2 is also a Perl Template Toolkit template extension, so files may be source code."
 # confidence: high
 # evidence: https://fileinfo.com/extension/tt2 ; https://metacpan.org/pod/Catalyst::View::TT
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 44): Also Template Toolkit templates: source code.
 
 [[entry]]
 ext = "laccdb"
@@ -546,6 +605,7 @@ overridable = false
 note = "Microsoft Access lock file beside an open .accdb; live locking state for multi-user databases, removed by Access itself when the database closes."
 # confidence: high
 # evidence: https://fileinfo.com/extension/laccdb
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 45): A lock file of an open Access database.
 
 [[entry]]
 ext = "regtrans-ms"
@@ -555,6 +615,7 @@ overridable = false
 note = "Windows Common Log File System container for registry transactions on NTUSER.DAT and system hives; a live transaction log, so deleting it can corrupt or roll back the registry."
 # confidence: high
 # evidence: https://fileinfo.com/extension/regtrans-ms ; https://www.file-extensions.org/extension/regtrans-ms
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 46): A live registry transaction log.
 
 [[entry]]
 ext = "ewc2"
@@ -581,6 +642,7 @@ overridable = false
 note = "Lock file of Paradox, Dreamweaver, Inventor, Pegasus Mail, ACT!, Java logging and VMware; live state guarding a file in use, so deleting it risks concurrent writes."
 # confidence: high
 # evidence: https://fileinfo.com/extension/lck ; https://www.file-extensions.org/extension/lck ; https://docs.oracle.com/javase/8/docs/api/java/util/logging/FileHandler.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 47): A lock file.
 
 [[entry]]
 ext = "blf"
@@ -590,6 +652,7 @@ overridable = false
 note = "Windows CLFS base log for registry transactions, whose deletion can corrupt the hive log; Vector CANoe and CANalyzer also save vehicle bus recordings as .blf."
 # confidence: high
 # evidence: https://fileinfo.com/extension/blf ; https://www.file-extensions.org/extension/blf
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 48): A live registry log and also vehicle bus recordings.
 
 [[entry]]
 ext = "adadownload"
@@ -623,6 +686,7 @@ overridable = false
 note = "Audio-less raw H.264 stream used as an intermediate by some editors and muxers; also reported as raw CCTV DVR footage, which may be the only copy of a recording."
 # confidence: medium
 # evidence: https://www.file-extensions.org/extension/h64 ; https://filext.com/file-extension/H64 ; fileinfo.com has no page
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 49): Also raw CCTV footage, possibly the only copy of a recording.
 
 [[entry]]
 ext = "lock"
@@ -632,6 +696,7 @@ overridable = false
 note = "Lock or marker file (Firefox parent.lock, Minecraft session.lock); also Cargo.lock, yarn.lock, Gemfile.lock, composer.lock and poetry.lock, which are source files."
 # confidence: high
 # evidence: https://fileinfo.com/extension/lock ; https://www.file-extensions.org/extension/lock ; https://doc.rust-lang.org/cargo/guide/cargo-toml-vs-cargo-lock.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 50): Lock and marker files, and also Cargo.lock and similar source files.
 
 [[entry]]
 ext = "rra"
@@ -641,6 +706,7 @@ overridable = false
 note = "InstallShield InstallScript copy of a file locked during installation, renamed into place at reboot, so deleting it leaves the update incomplete; vRigger also uses .rra."
 # confidence: high
 # evidence: https://www.file-extensions.org/extension/rra ; https://community.revenera.com/s/article/locked-file-represented-by-rra-file ; https://fileinfo.com/extension/rra
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 51): Installer state: a copy that the installer renames into place at reboot.
 
 [[entry]]
 ext = "tec"
@@ -650,6 +716,7 @@ overridable = false
 note = "Samsung phone JPEG image cache; but .tec is also TECkit mappings shipped with XeTeX in TeX Live, Tecplot ASCII data, Tanner L-Edit technology files and TECO macros."
 # confidence: high
 # evidence: https://www.file-extensions.org/extension/tec ; https://fileinfo.com/extension/tec
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 52): Also TeX Live mappings, Tecplot data and technology files.
 
 [[entry]]
 ext = "imgcache"
@@ -676,6 +743,7 @@ overridable = false
 note = "Incomplete BitTorrent download (BitComet, BitLord) or Adobe Bridge cache; but .bc is also LLVM bitcode, GNU bc programs and OpenTerrainGenerator biome configurations."
 # confidence: high
 # evidence: https://fileinfo.com/extension/bc ; https://fileinfo.com/extension/bc%21 ; https://www.file-extensions.org/extension/bc ; https://llvm.org/docs/BitCodeFormat.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 53): Also LLVM bitcode and bc programs.
 
 [[entry]]
 ext = "mmsyscache"
@@ -685,6 +753,7 @@ overridable = false
 note = "Reported as an Android system cache, but no creator or documented contents could be found and users report it holding deleted media, so deletion cannot be shown safe."
 # confidence: low
 # evidence: https://www.file-extensions.org/extension/mmsyscache ; https://forum.earlybird.club/threads/miscellaneous-files.770308/ ; https://forums.androidcentral.com/threads/system-cache-where-is-it-located-at.957195 ; https://www.askmefast.com/Htc_phone_file_restore_from_mmsyscache_files-qna9006269.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 54): No creator or contents documented; cannot be settled.
 
 [[entry]]
 ext = "partial"
@@ -702,6 +771,7 @@ overridable = false
 note = "Listed as IMVU Create Mode temporary data, but IMVU documents .CHKN as the product project file saved from Create Mode, so it is the work of the creator."
 # confidence: high
 # evidence: https://www.file-extensions.org/extension/chkn ; https://create.imvu.com/articles/studio/imvu-studio-creator-glossary-of-terms ; fileinfo.com has no page
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 55): IMVU documents it as the creator's project file.
 
 [[entry]]
 ext = "hex"
@@ -711,6 +781,7 @@ overridable = false
 note = "Hex dump text; but .hex is chiefly Intel HEX firmware and microcontroller images (Arduino, MPLAB, Keil, Arduboy, Pioneer and Magellan updates), which are user deliverables."
 # confidence: high
 # evidence: https://fileinfo.com/extension/hex ; https://www.file-extensions.org/extension/hex
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 56): Chiefly Intel HEX firmware images.
 
 [[entry]]
 ext = "pnf"
@@ -720,6 +791,7 @@ overridable = false
 note = "Windows precompiled INF in the system INF folder; normally regenerated from its INF, but it is protected operating-system driver state, not junk."
 # confidence: medium (regeneration is reported by third parties; held false because it lives in a protected system folder that Microsoft manages only through driver tools such as pnputil)
 # evidence: https://fileinfo.com/extension/pnf ; https://www.file-extensions.org/extension/pnf ; https://learn.microsoft.com/en-us/archive/blogs/alex_semi/harvesting-drivers-from-cwindowssystem32driverstorefilerepository-and-pnf-files
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 57): Protected driver state of the operating system.
 
 [[entry]]
 ext = "waf"
@@ -729,6 +801,7 @@ overridable = false
 note = "Obsolete Internet Explorer for Mac cache; the extension is also claimed for WinAIR forms, documents mixing text and graphics, and audio, and none could be ruled out."
 # confidence: low
 # evidence: https://www.file-extensions.org/extension/waf ; https://filext.com/file-extension/WAF ; https://pcmatic.com/file-extension/open/extension/WinAIR~Forms~Form~File/waf.html ; fileinfo.com has no page
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 58): Other uses (forms, documents, audio) could not be ruled out.
 
 [[entry]]
 ext = "tmt"
@@ -738,6 +811,7 @@ overridable = false
 note = "Generic application temporary file with no named creator; TimeCult projects, TRUMPF machine data and PTV TimetableManager data also use .tmt."
 # confidence: medium
 # evidence: https://www.file-extensions.org/extension/tmt ; https://www.npmjs.com/package/@scalenc/tmt-format ; fileinfo.com has no page
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 59): No named creator; also project and machine data.
 
 [[entry]]
 ext = "reapeaks"
@@ -755,6 +829,7 @@ overridable = false
 note = "fsck FAT-repair recovery file (FSCK0000.REC) holding salvaged data, possibly the only copy; .rec is also Topfield PVR video, GNU recutils databases and game replays."
 # confidence: high
 # evidence: https://fileinfo.com/extension/rec ; https://www.file-extensions.org/extension/rec ; https://www.gnu.org/software/recutils/
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 60): Salvaged data, PVR video, recutils databases and replays.
 
 [[entry]]
 ext = "idlk"
@@ -764,15 +839,17 @@ overridable = false
 note = "Adobe InDesign lock file for an open .indd document; live owner state, and on a shared volume deleting it lets a second user edit the same document."
 # confidence: high
 # evidence: https://fileinfo.com/extension/idlk ; https://www.file-extensions.org/extension/idlk
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 61): A lock (owner) file of an open InDesign document.
 
 [[entry]]
 ext = "swo"
 category = "temp"
 safe = false
-overridable = false
+overridable = true
 note = "Vim second swap file, used when a .swp already exists; holds unsaved edits for crash recovery, so deleting it can lose work."
 # confidence: high
 # evidence: https://www.file-extensions.org/extension/swo ; https://vimhelp.org/recover.txt.html ; fileinfo.com has no page
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 62): Vim's second swap file: unsaved edits kept for crash recovery; no second use is documented (file-extensions.org lists only Vim, fileinfo.com and filext.com have no page).
 
 [[entry]]
 ext = "dap"
@@ -782,6 +859,7 @@ overridable = false
 note = "SpeedBit Download Accelerator Plus partial download; but .dap is also Microsoft Access data access pages, Diet Analysis Plus profiles and Dragon Age: Origins settings."
 # confidence: high
 # evidence: https://fileinfo.com/extension/dap ; https://www.file-extensions.org/extension/dap
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 63): Also Access data access pages and other user data.
 
 [[entry]]
 ext = "pft"
@@ -791,6 +869,7 @@ overridable = false
 note = "Described as Corel WordPerfect temporary copies of the document being edited, which may hold unsaved work; ChiWriter printer fonts also use .pft."
 # confidence: low
 # evidence: https://www.file-extensions.org/extension/pft ; https://fileinfo.com/extension/pft
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 64): Also ChiWriter printer fonts, which a program needs.
 
 [[entry]]
 ext = "little"
@@ -809,6 +888,7 @@ note = "Gallery Lock for Android (over 10 million installs) hides a video by ren
 # review: downgraded on 30th November 2026 after the hostile review proved that deleting a match can lose data that exists nowhere else.
 # confidence: medium
 # evidence: https://stackpointer.io/software/how-to-recover-media-files-from-gallery-lock-pro/228/ ; https://doi.org/10.12816/0026463 ; https://www.file-extensions.org/extension/glh
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 65): Gallery Lock renames the hidden video itself to .glh.
 
 [[entry]]
 ext = "bu"
@@ -818,6 +898,7 @@ overridable = false
 note = "Pegasus Mail temporary file; but .bu is also Samsung CCTV DVR video recordings and SAP Business One backups, both irreplaceable user data."
 # confidence: high
 # evidence: https://www.file-extensions.org/extension/bu ; https://fileinfo.com/extension/bu
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 66): Also CCTV recordings and SAP Business One backups.
 
 [[entry]]
 ext = "pkf"
@@ -835,6 +916,7 @@ overridable = false
 note = "Microsoft .NET InstallUtil state saved at installation and read at uninstallation; deleting it can break removal of the installed service or assembly."
 # confidence: high
 # evidence: https://fileinfo.com/extension/installstate ; https://www.file-extensions.org/extension/installstate
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 67): Installer state read at uninstallation.
 
 [[entry]]
 ext = "fsf"
@@ -844,6 +926,7 @@ overridable = false
 note = "Described as a Microsoft Office cache file; but .fsf is chiefly FSL FEAT fMRI analysis setup scripts (design.fsf), which are scientific user content."
 # confidence: high (unsafe); medium (Office junk meaning)
 # evidence: https://www.file-extensions.org/extension/fsf ; https://fsl.fmrib.ox.ac.uk/fsl/fslwiki/FEAT/UserGuide ; fileinfo.com has no page
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 68): Chiefly FSL FEAT analysis set-ups: user content.
 
 [[entry]]
 ext = "dmp"
@@ -853,6 +936,7 @@ overridable = false
 note = "Windows and application crash or memory dump, a diagnostic record found nowhere else; Oracle Data Pump exports (expdat.dmp) are database backups."
 # confidence: high
 # evidence: https://fileinfo.com/extension/dmp ; https://www.file-extensions.org/extension/dmp ; https://docs.oracle.com/en/database/oracle/oracle-database/19/sutil/oracle-datapump-export-utility.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 69): A crash dump, and also Oracle Data Pump exports.
 
 [[entry]]
 ext = "db-wal"
@@ -862,6 +946,7 @@ overridable = false
 note = "SQLite write-ahead log; holds committed transactions not yet checkpointed into the database, so deleting it loses data and can corrupt the database."
 # confidence: high
 # evidence: https://fileinfo.com/extension/db-wal ; https://www.sqlite.org/wal.html ; https://www.sqlite.org/howtocorrupt.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 70): Live SQLite state holding committed transactions.
 
 [[entry]]
 ext = "msj"
@@ -871,6 +956,7 @@ overridable = false
 note = "MicroSurvey CAD live project database kept beside the drawing; it holds survey data and crash-recovery states, so deleting it can lose work."
 # confidence: high
 # evidence: https://www.file-extensions.org/extension/msj ; https://helpdesk.microsurvey.com/article/2310-drawing-recovery-series-msj-database-folder ; https://helpdesk.microsurvey.com/article/1506-microsurvey-embeddedcad-2022-known-issues ; fileinfo.com has no page
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 71): A live project database holding survey data.
 
 [[entry]]
 ext = "db-shm"
@@ -880,6 +966,7 @@ overridable = false
 note = "SQLite WAL shared-memory index and lock state; it normally exists only while the database is open, and deleting it under a live connection can corrupt the database."
 # confidence: medium (harmless if no process has the database open, but a name-only tool cannot know that, and many databases on macOS and Android are held open by daemons)
 # evidence: https://fileinfo.com/extension/db-shm ; https://www.sqlite.org/wal.html ; https://www.sqlite.org/howtocorrupt.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 72): Live SQLite state.
 
 [[entry]]
 ext = "tv5"
@@ -889,6 +976,7 @@ overridable = false
 note = "WordPerfect overflow file holding parts of the open document that do not fit in memory, so possibly unsaved work; TValue amortisation projects also use .tv5."
 # confidence: medium
 # evidence: https://www.file-extensions.org/extension/tv5 ; fileinfo.com has no page
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 73): Also TValue amortisation projects.
 
 [[entry]]
 ext = "box"
@@ -898,6 +986,7 @@ overridable = false
 note = "Microsoft SMS temporary holding file; but .box is also mailboxes (Foxmail, Lotus Domino mail.box), Vagrant boxes, Corel Painter toolboxes and CCTV media."
 # confidence: high
 # evidence: https://www.file-extensions.org/extension/box ; https://fileinfo.com/extension/box ; https://developer.hashicorp.com/vagrant/docs/boxes/format
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 74): Also mailboxes, Vagrant boxes and toolboxes.
 
 [[entry]]
 ext = "exd"
@@ -916,6 +1005,7 @@ note = "Temporary file of unidentified programs; with no known creator its safet
 # review: safe = false: the research marked it safe with low confidence and an unknown creator, which the policy treats as doubt.
 # confidence: low (creator unknown; consider safe = false if any doubt is unacceptable)
 # evidence: https://www.file-extensions.org/extension/rsc_tmp ; fileinfo.com has no page
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 75): Creator unknown; cannot be settled.
 
 [[entry]]
 ext = "onecache"
@@ -925,6 +1015,7 @@ overridable = false
 note = "Microsoft OneNote offline cache (OneNoteOfflineCache.onecache); OneNote writes changes here first, so it can hold the only copy of unsynchronised notes."
 # confidence: high
 # evidence: https://www.file-extensions.org/extension/onecache ; https://learn.microsoft.com/en-us/answers/questions/4764081/onenoteofflinecache-onecache ; https://support.microsoft.com/en-us/onenote/recovering-data-from-the-onenote-cache ; fileinfo.com has no page
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 76): OneNote's live store of changes not yet synchronised, not a copy of them.
 
 [[entry]]
 ext = "objectcache"
@@ -938,10 +1029,11 @@ note = "Game or application object cache, such as The Sims 3 world .objectCache 
 ext = "swn"
 category = "temp"
 safe = false
-overridable = false
+overridable = true
 note = "Vim third swap file, used when .swp and .swo already exist; holds unsaved edits for crash recovery, so deleting it can lose work."
 # confidence: high
 # evidence: https://www.file-extensions.org/extension/swn ; https://vimhelp.org/recover.txt.html ; fileinfo.com has no page
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 77): Vim's third swap file: unsaved edits kept for crash recovery; no second use is documented (file-extensions.org lists only Vim).
 
 [[entry]]
 ext = "cfa"
@@ -951,6 +1043,7 @@ overridable = false
 note = "Adobe Media Encoder conformed audio cache (Premiere Pro, After Effects); but .cfa is also Frontline ComProbe Bluetooth protocol captures, which are user data."
 # confidence: high
 # evidence: https://fileinfo.com/extension/cfa ; https://www.file-extensions.org/extension/cfa
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 78): Also Bluetooth protocol captures.
 
 [[entry]]
 ext = "temporaryitems"
@@ -960,6 +1053,7 @@ overridable = false
 note = "macOS .TemporaryItems folder at a volume root; apps stage safe-saves there, and macOS keeps orphaned temporary files as Recovered Files rather than deleting them."
 # confidence: medium
 # evidence: https://www.file-extensions.org/extension/temporaryitems ; https://support.apple.com/guide/mac-help/mchlp2919/mac ; https://forums.macrumors.com/threads/how-to-access-folder-temporatyitems-folders-501.2122122 ; fileinfo.com has no page
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 79): The note describes a folder (.TemporaryItems, which a folder rule covers); no file of this extension is documented, so its risk cannot be settled.
 
 [[entry]]
 ext = "nov"
@@ -993,6 +1087,7 @@ overridable = false
 note = "Pro/ENGINEER (Creo) scratch file, but AVCHD camcorders write INDEX.BDM and MOVIEOBJ.BDM, and deleting them breaks playback of the recorded video."
 # confidence: high
 # evidence: https://www.file-extensions.org/extension/bdm https://fileinfo.com/extension/bdm https://community.ptc.com/t5/3D-Part-Assembly-Design/How-not-to-create-m-p-bom-inf-files/m-p/765128
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 80): Also AVCHD index files needed to play recorded video.
 
 [[entry]]
 ext = "dca"
@@ -1002,6 +1097,7 @@ overridable = false
 note = "Visual Basic 6 active designer cache; command-line /MAKE builds can fail without it, and .dca is also the IBM DisplayWrite (DCA/RFT) document format."
 # confidence: high
 # evidence: https://learn.microsoft.com/en-us/previous-versions/visualstudio/visual-basic-6/aa241721(v=vs.60) https://github.com/jeffpar/kbarchive/blob/master/kb/190/Q190165 https://fileinfo.com/extension/dca https://www.file-extensions.org/extension/dca
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 81): Builds can need it, and also DisplayWrite documents.
 
 [[entry]]
 ext = "rld"
@@ -1011,6 +1107,7 @@ overridable = false
 note = "Norton Commander 5 temporary file, but RDWorks (Ruida laser control software) saves its editable laser-cutting projects as .rld files."
 # confidence: high
 # evidence: https://www.file-extensions.org/extension/rld https://forum.lightburnsoftware.com/t/can-i-open-rdworks-project-files/2009 https://filext.com/file-extension/RLD
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 82): Also RDWorks laser-cutting projects.
 
 [[entry]]
 ext = "wfm"
@@ -1020,6 +1117,7 @@ overridable = false
 note = "Pro Tools waveform cache (WaveCache.wfm), but Tektronix oscilloscopes save measured waveform data and dBASE saves form source code as .wfm."
 # confidence: high
 # evidence: https://fileinfo.com/extension/wfm https://www.file-extensions.org/extension/wfm https://www.sweetwater.com/sweetcare/articles/pro-tools-isnt-drawing-waveforms-for-my-audio-clips-but-i-can-hear-them/
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 83): Also oscilloscope waveforms and dBASE forms.
 
 [[entry]]
 ext = "cah"
@@ -1029,6 +1127,7 @@ overridable = false
 note = "Ulead Photo Explorer thumbnail cache, but the 5e Companion App for Android stores user-created Dungeons and Dragons characters as .cah files."
 # confidence: high
 # evidence: https://www.file-extensions.org/extension/cah https://fileinfo.com/extension/cah
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 84): Also user-created characters.
 
 [[entry]]
 ext = "aso"
@@ -1038,6 +1137,7 @@ overridable = false
 note = "Flash authoring tool cache of compiled ActionScript 2 classes, but Sage Simply Accounting (Accpac) uses .aso for its data import files."
 # confidence: medium
 # evidence: https://www.file-extensions.org/extension/aso https://mikechambers.com/blog/2004/07/27/new-aso-cache-clearing-commands/ https://www.iana.org/assignments/media-types/application/vnd.accpac.simply.aso
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 85): Also Simply Accounting import files.
 
 [[entry]]
 ext = "dia"
@@ -1047,6 +1147,7 @@ overridable = false
 note = "SharePoint 2007 backup copy of search index settings (SETTINGS.DIA); deleting breaks restore, and Dia diagram editor documents use .dia."
 # confidence: high
 # evidence: https://learn.microsoft.com/en-us/previous-versions/office/sharepoint-2007-products-and-technologies/cc678867(v=office.12) https://fileinfo.com/extension/dia https://www.file-extensions.org/extension/dia
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 86): Part of a SharePoint backup set, and also Dia diagrams.
 
 [[entry]]
 ext = "heu"
@@ -1064,6 +1165,7 @@ overridable = false
 note = "Presto! Mr. Photo temporary thumbnail, but other unidentified programs reportedly use .tof, so the meaning cannot be confirmed from the name alone."
 # confidence: low
 # evidence: https://www.file-extensions.org/extension/tof https://filext.com/file-extension/TOF
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 87): Meaning cannot be confirmed from the name.
 
 [[entry]]
 ext = "meb"
@@ -1073,6 +1175,7 @@ overridable = false
 note = "WordPerfect Macro Editor overflow file, but PRO100 interior design software stores reusable catalogue furniture elements as .meb files."
 # confidence: high
 # evidence: https://www.file-extensions.org/extension/meb https://fileinfo.com/extension/meb
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 88): Also PRO100 catalogue elements.
 
 [[entry]]
 ext = "bridgecachet"
@@ -1100,6 +1203,7 @@ overridable = false
 note = "RED Alert sidecar for RED R3D clips that holds the look the user defined, and RSLinx also stores configuration as .rsx, so it is not junk."
 # confidence: medium
 # evidence: https://fileinfo.com/extension/rsx https://www.file-extensions.org/extension/rsx
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 89): A look defined by the user, and configuration.
 
 [[entry]]
 ext = "snapdoc"
@@ -1109,6 +1213,7 @@ overridable = false
 note = "Ashampoo Snap project file holding the screenshot plus its editable annotations; it can be the only editable copy, so it is user content."
 # confidence: high
 # evidence: https://www.file-extensions.org/extension/snapdoc https://support.ashampoo.com/hc/en-us/articles/25074041718418-Snap-17-Manual https://www.softpedia.com/progChangelog/Ashampoo-Magical-Snap-Changelog-38517.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 90): A project file: user content.
 
 [[entry]]
 ext = "hrd"
@@ -1118,6 +1223,7 @@ overridable = false
 note = "MSC Patran device-dependent hardcopy temporary file, but the Colorer library (FarColorer and others) stores colour schemes as .hrd files."
 # confidence: high
 # evidence: https://www.file-extensions.org/extension/hrd https://github.com/colorer/Colorer-schemes https://colorer.sourceforge.net/hrc-ref/index.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 91): Also Colorer colour schemes.
 
 [[entry]]
 ext = "prmdc"
@@ -1135,6 +1241,7 @@ overridable = false
 note = "Listed as OpenSSL temporary data, but no OpenSSL documentation mentions .rdn (probably confused with .rnd) and route tools also use .rdn."
 # confidence: low
 # evidence: https://www.file-extensions.org/extension/rdn https://file.org/extension/rdn https://man.openbsd.org/openssl.1
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 92): Meaning unverified; other uses exist.
 
 [[entry]]
 ext = "phc"
@@ -1144,6 +1251,7 @@ overridable = false
 note = "Pegasus Mail IMAP folder header cache, but Brother home embroidery machines use .phc for stitch design files, which are user content."
 # confidence: high
 # evidence: https://www.file-extensions.org/extension/phc
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 93): Also embroidery designs.
 
 [[entry]]
 ext = "clp"
@@ -1153,6 +1261,7 @@ overridable = false
 note = "Windows Clipboard Viewer file, which a user saves deliberately; .clp is also used by Finale clips, CrazyTalk, Clipper and Quattro Pro."
 # confidence: high
 # evidence: https://fileinfo.com/extension/clp https://www.file-extensions.org/extension/clp
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 94): A clipboard file that the user saved deliberately, and other formats.
 
 [[entry]]
 ext = "fuse_hidden"
@@ -1163,6 +1272,7 @@ note = "FUSE stand-in (.fuse_hidden<hex>) for a file deleted while still open; d
 # review: safe = false, consistent with the pattern .fuse_hidden* and with .nfs*: a live stand-in and a leftover cannot be told apart by name.
 # confidence: high
 # evidence: https://blog.hartwork.org/posts/fuse_hidden-files/ https://android.googlesource.com/platform/external/libfuse/+/refs/heads/android11-d2-release/include/fuse.h https://www.file-extensions.org/extension/fuse_hidden
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 95): A live stand-in for a file still open.
 
 [[entry]]
 ext = "hax"
@@ -1172,6 +1282,7 @@ overridable = false
 note = "Unattributed temporary wave data whose creating program cannot be verified; .hax is also used by CyberLink TalkingShow and Outpost Firewall."
 # confidence: low
 # evidence: https://www.file-extensions.org/extension/hax https://file.org/extension/hax
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 96): Creator unverified; other uses exist.
 
 [[entry]]
 ext = "ytf"
@@ -1189,6 +1300,7 @@ overridable = false
 note = "SharePoint 2007 backup copy of the search index, not junk; .bsd is also BSDL chip description source used for JTAG boundary-scan testing."
 # confidence: high
 # evidence: https://learn.microsoft.com/en-us/previous-versions/office/sharepoint-2007-products-and-technologies/cc678867(v=office.12) https://fileinfo.com/extension/bsd https://www.file-extensions.org/extension/bsd
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 97): Part of a SharePoint backup set, and also BSDL sources.
 
 [[entry]]
 ext = "cache-3"
@@ -1206,6 +1318,7 @@ overridable = false
 note = "TruKnox application cache, but the TIC-80 fantasy console stores user-made game cartridges as .tic, and ArcInfo uses .tic for control points."
 # confidence: high
 # evidence: https://fileinfo.com/extension/tic https://github.com/nesbox/TIC-80/wiki/.tic-File-Format https://www.file-extensions.org/extension/tic
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 98): Also TIC-80 cartridges and ArcInfo data.
 
 [[entry]]
 ext = "indexpositions"
@@ -1223,6 +1336,7 @@ overridable = false
 note = "AutoCAD DesignCenter preview cache, but Nero CoverDesigner and Canvastic save user-made cover and drawing documents as .cdc files."
 # confidence: high
 # evidence: https://fileinfo.com/extension/cdc https://www.file-extensions.org/extension/cdc
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 99): Also cover and drawing documents.
 
 [[entry]]
 ext = "thumbdata4"
@@ -1241,6 +1355,7 @@ overridable = false
 note = "Described as a WebMoney Keeper Classic temporary key file, which holds key material; Debian packaging also uses debian/<package>.init scripts."
 # confidence: medium
 # evidence: https://www.file-extensions.org/extension/init https://manpages.debian.org/unstable/debhelper/dh_installinit.1.en.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 100): Key material, and also Debian init scripts.
 
 [[entry]]
 ext = "peb"
@@ -1250,6 +1365,7 @@ overridable = false
 note = "WordPerfect program editor overflow file, but ProEST+ Buildings stores pre-engineered building design and estimate projects as .peb."
 # confidence: high
 # evidence: https://fileinfo.com/extension/peb https://www.file-extensions.org/extension/peb
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 101): Also building design projects.
 
 [[entry]]
 ext = "lai"
@@ -1260,6 +1376,7 @@ note = "GNU Libtool build intermediate (.libs/libfoo.lai, installed as libfoo.la
 # review: downgraded on 30th November 2026 after the hostile review proved that deleting a match can lose data that exists nowhere else.
 # confidence: medium
 # evidence: https://www.file-extensions.org/extension/lai ; file:///opt/local/share/libtool/build-aux/ltmain.sh (GNU Libtool 2.6.2, lines 4824-4825 and 11296)
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 102): Build state whose loss makes an installation fail part-way; not a temporary or backup copy.
 
 [[entry]]
 ext = "bmc"
@@ -1269,6 +1386,7 @@ overridable = false
 note = "Windows Remote Desktop bitmap cache (bcache22.bmc), but Bolide Movie Creator saves user video projects as .bmc, as do some embroidery tools."
 # confidence: high
 # evidence: https://fileinfo.com/extension/bmc https://www.file-extensions.org/extension/bmc
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 103): Also video projects.
 
 [[entry]]
 ext = "adm"
@@ -1278,6 +1396,7 @@ overridable = false
 note = "Extensis Portfolio admin-mode flag, but .adm is also used by Group Policy templates, Advantage Database memo files and other user or system data."
 # confidence: high
 # evidence: https://fileinfo.com/extension/adm https://www.file-extensions.org/extension/adm
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 104): Also Group Policy templates and database memo files.
 
 [[entry]]
 ext = "dtf"
@@ -1287,6 +1406,7 @@ overridable = false
 note = "Lotus Domino update-task temporary file, but Symantec Q&A stores user databases as .dtf, so the extension is not reliably junk."
 # confidence: high
 # evidence: https://fileinfo.com/extension/dtf https://www.file-extensions.org/extension/dtf
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 105): Also Q&A databases.
 
 [[entry]]
 ext = "bdi"
@@ -1296,6 +1416,7 @@ overridable = false
 note = "Pro/ENGINEER temporary file, but Baidu Input for iOS uses .bdi for keyboard skins and other tools reportedly store data as .bdi."
 # confidence: medium
 # evidence: https://fileinfo.com/extension/bdi https://www.file-extensions.org/extension/bdi https://file.org/extension/bdi
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 106): Also keyboard skins and other data.
 
 [[entry]]
 ext = "buf"
@@ -1305,6 +1426,7 @@ overridable = false
 note = "SQL*Plus afiedt.buf edit buffer; after an EDIT session it may hold the only copy of a statement the user typed, so deleting it can lose work."
 # confidence: medium
 # evidence: https://docs.oracle.com/en/database/oracle/oracle-database/21/sqpug/EDIT.html https://fileinfo.com/extension/buf https://www.file-extensions.org/extension/buf
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 107): SQL\*Plus afiedt.buf is a temporary edit buffer, but .buf is a generic buffer extension of unnamed programs (the databases name SQL\*Plus and Emacs only as examples), so no rule can promise that its only risk is a temporary copy.
 
 [[entry]]
 ext = "inprogress"
@@ -1314,6 +1436,7 @@ overridable = false
 note = "Time Machine in-progress backup folder that is resumed on the next run; Apache Spark also leaves .inprogress event logs that are the only record."
 # confidence: high
 # evidence: https://fileinfo.com/extension/inprogress https://www.file-extensions.org/extension/inprogress https://issues.apache.org/jira/browse/SPARK-17119
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 108): Apache Spark .inprogress event logs are the only record, and the Time Machine meaning is a backup folder.
 
 [[entry]]
 ext = "bmb"
@@ -1323,6 +1446,7 @@ overridable = false
 note = "Reported as Pro/ENGINEER temporary data but not documented by PTC; other programs reportedly use .bmb for sprite banks and ZIP-based backups."
 # confidence: low
 # evidence: https://www.file-extensions.org/extension/bmb https://filext.com/file-extension/BMB
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 109): Undocumented by PTC; other uses reported.
 
 [[entry]]
 ext = "wov"
@@ -1340,6 +1464,7 @@ overridable = false
 note = "WindowBlinds temporary data, but REXPaint ASCII art images, FastTracker 2 patterns and XPilot maps are user content using .xp."
 # confidence: high
 # evidence: https://fileinfo.com/extension/xp https://www.file-extensions.org/extension/xp https://docs.rs/rexpaint
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 110): Also images, patterns and maps: user content.
 
 [[entry]]
 ext = "m_p"
@@ -1349,6 +1474,7 @@ overridable = false
 note = "Not temporary: Creo and Pro/ENGINEER write requested mass-properties reports as <model>.m_p in the working directory, which are user output."
 # confidence: high
 # evidence: https://support.ptc.com/help/creo/creo_pma/usascii/model-based_definition/To_Generate_a_Mass_Properties_Rep.html https://community.ptc.com/t5/3D-Part-Assembly-Design/How-not-to-create-m-p-bom-inf-files/m-p/765128 https://www.file-extensions.org/extension/m_p
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 111): Mass-properties reports that the user requested.
 
 [[entry]]
 ext = "mbc"
@@ -1358,6 +1484,7 @@ overridable = false
 note = "Mulberry e-mail client cache, but .mbc is also used for ModBus and other device configuration files, which cannot be rebuilt."
 # confidence: medium
 # evidence: https://www.file-extensions.org/extension/mbc https://file.org/extension/mbc
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 112): Also device configurations.
 
 [[entry]]
 ext = "crc"
@@ -1367,6 +1494,7 @@ overridable = false
 note = "Pro/ENGINEER temporary file, but Total Commander writes .crc files holding the name, size and checksum needed to rejoin split files."
 # confidence: high
 # evidence: https://fileinfo.com/extension/crc https://www.file-extensions.org/extension/crc https://community.ptc.com/t5/3D-Part-Assembly-Design/How-not-to-create-m-p-bom-inf-files/m-p/765128
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 113): Also checksum files needed to rejoin split files.
 
 [[entry]]
 ext = "csstore"
@@ -1376,6 +1504,7 @@ overridable = false
 note = "macOS LaunchServices database (com.apple.LaunchServices-*-v2.csstore); deleting it can break app and file associations until it is rebuilt."
 # confidence: high
 # evidence: https://www.file-extensions.org/extension/csstore https://eclecticlight.co/2023/10/11/launchservices-problems-in-sonoma-14-0/ https://eclecticlight.co/2017/08/11/launch-services-database-problems-correcting-and-rebuilding/
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 114): A system database (LaunchServices).
 
 [[entry]]
 ext = "md0"
@@ -1385,6 +1514,7 @@ overridable = false
 note = "Photoshop File Browser cache that holds ranks the user set, and Alcohol 120% disc image segments use .md0, so deletion can destroy data."
 # confidence: high
 # evidence: https://fileinfo.com/extension/md0 https://www.file-extensions.org/extension/md0
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 115): Ranks set by the user, and disc image segments.
 
 [[entry]]
 ext = "wcc"
@@ -1394,6 +1524,7 @@ overridable = false
 note = "Wincam 2000 cache is unverified and obsolete, and other programs such as Kvaser CanKing reportedly save their configurations as .wcc."
 # confidence: low
 # evidence: https://www.file-extensions.org/extension/wcc https://file.org/extension/wcc
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 116): Also configurations.
 
 [[entry]]
 ext = "bridgecache"
@@ -1404,6 +1535,7 @@ note = "Adobe Bridge exported folder cache that can hold labels and ratings stor
 # review: note points to the exact-name rule that matches the real file.
 # confidence: medium
 # evidence: https://fileinfo.com/extension/bridgecache https://fileinfo.com/extension/bcm https://helpx.adobe.com/bridge/kb/cache-bridge-cs4-cs5.html https://www.file-extensions.org/extension/bridgecache
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 117): Holds labels and ratings stored nowhere else: user metadata, not a copy.
 
 [[entry]]
 ext = "mex"
@@ -1413,6 +1545,7 @@ overridable = false
 note = "WordPerfect Macro Editor temporary file, but Macro Express stores user macros as .mex and old MATLAB versions used .mex for compiled code."
 # confidence: high
 # evidence: https://fileinfo.com/extension/mex https://www.file-extensions.org/extension/mex
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 118): Also user macros and compiled MATLAB code.
 
 [[entry]]
 ext = "ci"
@@ -1422,6 +1555,7 @@ overridable = false
 note = "SharePoint 2007 backup copy of the search index, not junk; Windows Indexing Service catalogues and PolySpace output also use .ci."
 # confidence: high
 # evidence: https://learn.microsoft.com/en-us/previous-versions/office/sharepoint-2007-products-and-technologies/cc678867(v=office.12) https://fileinfo.com/extension/ci https://www.file-extensions.org/extension/ci
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 119): Part of a SharePoint backup set, and also Indexing Service catalogues.
 
 [[entry]]
 ext = "qbt"
@@ -1431,6 +1565,7 @@ overridable = false
 note = "QuickBooks temporary file from a data rebuild; a leftover marks an interrupted rebuild of accounting data, and Intuit does not say it is disposable."
 # confidence: medium
 # evidence: https://www.file-extensions.org/extension/qbt https://www.solvusoft.com/en/file-extensions/file-extension-qbt/
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 120): Left by an interrupted rebuild of accounting data; Intuit does not say it is disposable.
 
 # --- Added after the hostile review of 30th November 2026 ---------------------
 
@@ -1443,6 +1578,7 @@ note = "Vim fourth swap file, used when the earlier ones exist (.swp, .swo, .swn
 # review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
 # confidence: high
 # evidence: https://vimhelp.org/recover.txt.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 121): Also split Windows image files (install.swm, install2.swm), which Windows Setup and DISM need.
 
 [[entry]]
 ext = "swl"
@@ -1453,6 +1589,7 @@ note = "Vim fifth swap file, used when the earlier ones exist (.swp, .swo, .swn 
 # review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
 # confidence: high
 # evidence: https://vimhelp.org/recover.txt.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 122): Also an alternate Macromedia Flash format according to file-extensions.org.
 
 [[entry]]
 ext = "swk"
@@ -1463,6 +1600,7 @@ note = "Vim sixth swap file, used when the earlier ones exist (.swp, .swo, .swn 
 # review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
 # confidence: high
 # evidence: https://vimhelp.org/recover.txt.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 123): Also StudyWorks save files: user content.
 
 [[entry]]
 ext = "swj"
@@ -1473,6 +1611,7 @@ note = "Vim seventh swap file, used when the earlier ones exist (.swp, .swo, .sw
 # review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
 # confidence: high
 # evidence: https://vimhelp.org/recover.txt.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 124): Also the SolidWorks journal, a log of a session.
 
 [[entry]]
 ext = "swi"
@@ -1483,6 +1622,7 @@ note = "Vim eighth swap file, used when the earlier ones exist (.swp, .swo, .swn
 # review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
 # confidence: high
 # evidence: https://vimhelp.org/recover.txt.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 125): Also SWiSH Max project files: user content.
 
 [[entry]]
 ext = "swh"
@@ -1493,6 +1633,7 @@ note = "Vim ninth swap file, used when the earlier ones exist (.swp, .swo, .swn 
 # review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
 # confidence: high
 # evidence: https://vimhelp.org/recover.txt.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 126): Also the SmartWhois archive format: saved user data.
 
 [[entry]]
 ext = "swg"
@@ -1503,6 +1644,7 @@ note = "Vim tenth swap file, used when the earlier ones exist (.swp, .swo, .swn 
 # review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
 # confidence: high
 # evidence: https://vimhelp.org/recover.txt.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 127): Also SWAG Pascal snippet collections: source code.
 
 [[entry]]
 ext = "swf"
@@ -1513,6 +1655,7 @@ note = "Vim eleventh swap file, holding unsaved edits for crash recovery; also t
 # review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
 # confidence: high
 # evidence: https://vimhelp.org/recover.txt.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 128): Also Adobe Flash movies: user content.
 
 [[entry]]
 ext = "swe"
@@ -1523,6 +1666,7 @@ note = "Vim twelfth swap file, used when the earlier ones exist (.swp, .swo, .sw
 # review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
 # confidence: high
 # evidence: https://vimhelp.org/recover.txt.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 129): Also Super Mario Maker World Engine levels: user content.
 
 [[entry]]
 ext = "swd"
@@ -1533,6 +1677,7 @@ note = "Vim thirteenth swap file, used when the earlier ones exist (.swp, .swo, 
 # review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
 # confidence: high
 # evidence: https://vimhelp.org/recover.txt.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 130): Also the Flash debug file that accompanies a compiled movie, rebuilt only from its source with a discontinued tool; not a temporary or backup copy.
 
 [[entry]]
 ext = "swc"
@@ -1543,6 +1688,7 @@ note = "Vim fourteenth swap file, holding unsaved edits for crash recovery; also
 # review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
 # confidence: high
 # evidence: https://vimhelp.org/recover.txt.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 131): Also compiled Flash and Flex component libraries.
 
 [[entry]]
 ext = "swb"
@@ -1553,6 +1699,7 @@ note = "Vim fifteenth swap file, used when the earlier ones exist (.swp, .swo, .
 # review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
 # confidence: high
 # evidence: https://vimhelp.org/recover.txt.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 132): Also legacy SolidWorks Basic macros and Sketchware Pro project files: user content.
 
 [[entry]]
 ext = "swa"
@@ -1563,16 +1710,18 @@ note = "Vim sixteenth swap file, used when the earlier ones exist (.swp, .swo, .
 # review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
 # confidence: high
 # evidence: https://vimhelp.org/recover.txt.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 133): Also Shockwave Audio: user media.
 
 [[entry]]
 ext = "kate-swp"
 category = "temp"
 safe = false
-overridable = false
+overridable = true
 note = "Kate (KDE) swap file .NAME.kate-swp holding unsaved edits for crash recovery; deleting it can lose work."
 # review: added on 30th November 2026 after the hostile review.
 # confidence: high
 # evidence: https://docs.kde.org/stable_kf6/en/kate/katepart/config-dialog.html ; https://unix.stackexchange.com/questions/69041/how-can-i-recover-after-kate-crashes
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 134): Kate's swap file: unsaved edits kept for crash recovery; the extension is Kate's alone.
 
 [[entry]]
 ext = "icloud"
@@ -1583,6 +1732,7 @@ note = "iCloud Drive placeholder .NAME.icloud of a document not downloaded (macO
 # review: added on 30th November 2026 after the hostile review.
 # confidence: high
 # evidence: https://eclecticlight.co/2023/10/25/macos-sonoma-has-changed-icloud-drive-radically/ ; https://mjtsai.com/blog/2015/07/15/how-icloud-drive-deletes-your-files-without-warning
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 135): A placeholder whose deletion deletes the document from iCloud on every device.
 
 # --- Candidates of the hostile review of 30th November 2026 -------------------
 
@@ -1613,6 +1763,7 @@ note = "aria2 (and uGet with its aria2 plug-in) control file holding the progres
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/aria2 ; https://www.file-extensions.org/extension/aria2 ; https://aria2.github.io/manual/en/html/aria2c.html ; https://raw.githubusercontent.com/aria2/aria2/master/src/RequestGroup.cc
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 136): The control file is the only record that the file beside it is incomplete: aria2 writes into the final name, preallocated at full size by default, and without the control file the download cannot be resumed, so a deletion leaves a truncated file that looks complete.
 
 [[entry]]
 ext = "ytdl"
@@ -1749,6 +1900,7 @@ note = "XeTeX extended DVI intermediate (xelatex -no-pdf), normally turned into 
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://www.file-extensions.org/extension/xdv ; https://fileinfo.com/extension/xdv ; https://file.org/extension/xdv ; https://github.com/lorf/csr-spi-ftdi
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 137): Besides the XeTeX intermediate, the rule's own evidence (csr-spi-ftdi) shows .xdv as half of a CSR BlueCore firmware backup (.xpv and .xdv): firmware.
 
 [[entry]]
 ext = "pek"
@@ -1858,6 +2010,7 @@ note = "Word AutoRecover snapshot of an open document, possibly the only copy of
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/asd ; https://learn.microsoft.com/en-us/office/troubleshoot/word/recover-lost-unsaved-corrupted-document ; https://www.ableton.com/en/live-manual/12/managing-files-and-sets/
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 138): Also Ableton Live analysis files holding warp markers the user set.
 
 [[entry]]
 ext = "cache"
@@ -1868,6 +2021,7 @@ note = "Generic cache, usually rebuildable; but /etc/ld.so.cache and the gdk-pix
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/cache ; https://man7.org/linux/man-pages/man8/ld.so.8.html ; https://man7.org/linux/man-pages/man8/ldconfig.8.html ; https://bugs.launchpad.net/bugs/1611505
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 139): Also ld.so.cache and loaders.cache, which programs need to work.
 
 [[entry]]
 ext = "o"
@@ -1878,6 +2032,7 @@ note = "Compiled object file, usually rebuilt by make; but C toolchains ship crt
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://packages.debian.org/bookworm/amd64/libc6-dev/filelist ; https://packages.debian.org/bookworm/amd64/libgcc-12-dev/filelist ; https://learn.microsoft.com/en-us/cpp/build/reference/file-types-created-for-visual-cpp-projects ; https://fileinfo.com/extension/o
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 140): Toolchains ship crt1.o and others that the compiler needs.
 
 [[entry]]
 ext = "obj"
@@ -1888,6 +2043,7 @@ note = "Visual C++ object file, rebuilt by a build; but .obj is chiefly the Wave
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/obj ; https://learn.microsoft.com/en-us/cpp/build/reference/file-types-created-for-visual-cpp-projects ; https://www.loc.gov/preservation/digital/formats/fdd/fdd000507.shtml
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 141): Chiefly Wavefront 3D models: user content.
 
 [[entry]]
 ext = "pch"
@@ -1898,6 +2054,7 @@ note = "Visual C++ precompiled header, rebuilt by a build; but Xcode prefix head
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/pch ; https://learn.microsoft.com/en-us/cpp/build/reference/file-types-created-for-visual-cpp-projects
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 142): Also Xcode prefix headers (source) and Nastran output.
 
 [[entry]]
 ext = "idb"
@@ -1908,6 +2065,7 @@ note = "Visual C++ minimal-rebuild state, rebuilt by a build; but .idb is also t
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/idb ; https://learn.microsoft.com/en-us/cpp/build/reference/file-types-created-for-visual-cpp-projects ; https://docs.hex-rays.com/archive/database-conversion-from-idb-to-i64
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 143): Also IDA Pro databases.
 
 [[entry]]
 ext = "sdf"
@@ -1918,6 +2076,7 @@ note = "Visual C++ 2010 IntelliSense database; but .sdf is also SQL Server Compa
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/sdf ; https://www.zabkat.com/blog/cleanup-visual-studio-project.htm ; https://www.file-extensions.org/extension/sdf ; https://devblogs.microsoft.com/cppblog/intellisensebrowsing-options-in-vc-2010
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 144): Also SQL Server Compact databases and other data.
 
 [[entry]]
 ext = "ncb"
@@ -1928,6 +2087,7 @@ note = "Visual C++ 6 to 2008 IntelliSense browse database, recreated by Visual S
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://www.file-extensions.org/extension/ncb ; https://fileinfo.com/extension/ncb ; https://learn.microsoft.com/en-us/previous-versions/visualstudio/visual-studio-2008/hx0cxhaw(v=vs.90) ; https://learn.microsoft.com/en-us/previous-versions/ms364071(v=vs.80)
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 145): Also projects and colour settings.
 
 [[entry]]
 ext = "pyc"
@@ -1938,6 +2098,7 @@ note = "Python bytecode, normally rebuilt from its .py source; but Python import
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://peps.python.org/pep-3147/ ; https://fileinfo.com/extension/pyc ; https://www.file-extensions.org/extension/pyc ; https://docs.python.org/3/library/compileall.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 146): Source-less distributions need it to work.
 
 [[entry]]
 ext = "ldb"
@@ -1948,6 +2109,7 @@ note = "Access lock file beside an open .mdb; but LevelDB tables (Chrome and Ele
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/ldb ; https://www.file-extensions.org/extension/ldb ; https://dev.makerpendium.de/docs/lucifer/ldb-en.htm ; https://docs.libretro.com/library/easyrpg/
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 147): Also LevelDB tables and game levels.
 
 [[entry]]
 ext = "db-journal"
@@ -1958,6 +2120,7 @@ note = "SQLite rollback journal; a hot journal left by a crash is needed to roll
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/db-journal ; https://www.sqlite.org/tempfiles.html ; https://www.sqlite.org/howtocorrupt.html ; https://www.file-extensions.org/extension/db-journal
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 148): Live SQLite state needed for recovery.
 
 [[entry]]
 ext = "sqlite-journal"
@@ -1968,6 +2131,7 @@ note = "SQLite rollback journal of a database named NAME.sqlite; a hot journal l
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://www.sqlite.org/tempfiles.html ; https://www.sqlite.org/howtocorrupt.html ; https://www.file-extensions.org/extension/sqlite-journal ; https://forums.zotero.org/discussion/comment/416557/
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 149): Live SQLite state needed for recovery.
 
 [[entry]]
 ext = "sqlite-wal"
@@ -1978,6 +2142,7 @@ note = "SQLite write-ahead log of a database named NAME.sqlite; it holds committ
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://www.sqlite.org/tempfiles.html ; https://www.sqlite.org/howtocorrupt.html ; https://www.file-extensions.org/extension/sqlite-wal ; https://developer.apple.com/library/archive/qa/qa1809/_index.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 150): Live SQLite state holding committed transactions.
 
 [[entry]]
 ext = "sqlite-shm"
@@ -1988,6 +2153,7 @@ note = "SQLite WAL shared-memory index of a database named NAME.sqlite; deleting
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://www.sqlite.org/tempfiles.html ; https://www.sqlite.org/howtocorrupt.html ; https://www.file-extensions.org/extension/sqlite-shm ; https://sqlite.org/forum/forumpost/f97faf08ca
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 151): Live SQLite state.
 
 [[entry]]
 ext = "save"
@@ -1998,16 +2164,18 @@ note = "GNU nano emergency save of an unsaved buffer (NAME.save, nano.save) on S
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/save ; https://www.file-extensions.org/extension/save ; https://git.savannah.gnu.org/cgit/nano.git/plain/src/nano.c ; https://git.savannah.gnu.org/cgit/nano.git/plain/src/files.c
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 152): Also The Sims 4 saved games.
 
 [[entry]]
 ext = "autosave"
 category = "temp"
 safe = false
-overridable = false
+overridable = true
 note = "Automatic save of unsaved work, such as the unsaved .comp project that Blackmagic Fusion keeps beside the saved one; it may be the only copy of recent changes."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/autosave ; https://www.file-extensions.org/extension/autosave ; https://raw.githubusercontent.com/qt-creator/qt-creator/master/src/plugins/coreplugin/editormanager/editormanager.cpp ; https://raw.githubusercontent.com/github/gitignore/main/Qt.gitignore
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 153): Every documented use is an automatic save of unsaved work kept for recovery beside the saved original (Blackmagic Fusion, Qt Creator, GDevelop).
 
 [[entry]]
 ext = "asv"
@@ -2018,16 +2186,18 @@ note = "MATLAB autosave of an unsaved M-file, kept for recovery after a crash; P
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/asv ; https://www.file-extensions.org/extension/asv ; https://www.mathworks.com/help/matlab/matlab_prog/save-and-back-up-code.html ; https://quarktest.freshdesk.com/en/support/solutions/articles/35000011457-bad-file-format-70-
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 154): Also Photoshop Selective Color presets.
 
 [[entry]]
 ext = "orig"
 category = "backup"
 safe = false
-overridable = false
+overridable = true
 note = "Original copy kept by patch (-b, or on a mismatch), by merge tools or by hand before a change; it may be the only copy of the previous version."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/orig ; https://man7.org/linux/man-pages/man1/patch.1.html ; https://www.file-extensions.org/extension/orig ; https://git-scm.com/docs/git-mergetool
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 155): Every documented use is a copy of an original kept before a change (patch, merge tools, by hand): an earlier version.
 
 [[entry]]
 ext = "rej"
@@ -2038,66 +2208,73 @@ note = "Hunks that patch could not apply (NAME.rej); the only record of changes 
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://man7.org/linux/man-pages/man1/patch.1.html ; https://git-scm.com/docs/git-apply ; https://www.file-extensions.org/extension/rej ; https://filext.com/file-extension/REJ
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 156): Not a copy but the only record of hunks that a patch failed to apply, that is of a half-applied change still to be finished by hand.
 
 [[entry]]
 ext = "rpmsave"
 category = "backup"
 safe = false
-overridable = false
+overridable = true
 note = "RPM copy of a configuration file that the user had modified, saved when a package upgrade or removal replaced it; the only copy of those settings."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/rpmsave ; https://raw.githubusercontent.com/rpm-software-management/rpm/master/lib/fsm.cc ; https://www.cl.cam.ac.uk/~jw35/docs/rpm_config.html
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 157): A backup copy of a configuration file that RPM set aside on upgrade or removal; nothing reads it back and the extension has no other use.
 
 [[entry]]
 ext = "pacsave"
 category = "backup"
 safe = false
-overridable = false
+overridable = true
 note = "pacman copy of a modified configuration file, saved when its package was removed; the only copy of the user's settings."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/pacsave ; https://gitlab.archlinux.org/pacman/pacman/-/raw/master/lib/libalpm/remove.c ; https://gitlab.archlinux.org/pacman/pacman/-/raw/master/lib/libalpm/add.c ; https://www.file-extensions.org/extension/pacsave
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 158): A backup copy of a configuration file that pacman set aside on removal; nothing reads it back, and pacdiff offers removal as a normal disposition.
 
 [[entry]]
 ext = "dpkg-old"
 category = "backup"
 safe = false
-overridable = false
+overridable = true
 note = "dpkg copy of a configuration file that the user had modified, kept when the package's new version was installed; the only copy of those settings."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://raw.githubusercontent.com/guillemj/dpkg/main/lib/dpkg/dpkg.h ; https://raw.githubusercontent.com/guillemj/dpkg/main/src/main/configure.c ; https://manpages.debian.org/unstable/dpkg/dpkg.1.en.html ; https://raw.githubusercontent.com/guillemj/dpkg/main/src/dpkg-maintscript-helper.sh
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 159): A backup copy that dpkg keeps when the administrator installs the maintainer's version, or when a modified obsolete conffile is removed; dpkg never reads it back.
 
 [[entry]]
 ext = "rpmnew"
 category = "temp"
 safe = false
-overridable = false
+overridable = true
 note = "RPM new default configuration that was not installed because the user had modified the file; it is waiting to be compared and merged."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/rpmnew ; https://www.cl.cam.ac.uk/~jw35/docs/rpm_config.html ; https://www.novell.com/documentation/opensuse103/opensuse103_reference/data/sec_rpm_pakete_verwalten.html ; https://www.mankier.com/8/rpmconf
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 160): A staged copy of the package's new default configuration, recoverable from the package; nothing reads it.
 
 [[entry]]
 ext = "pacnew"
 category = "temp"
 safe = false
-overridable = false
+overridable = true
 note = "pacman new default configuration that was not installed because the user had modified the file; it is waiting to be compared and merged."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/pacnew ; https://gitlab.archlinux.org/pacman/pacman/-/raw/master/lib/libalpm/add.c ; https://gitlab.archlinux.org/pacman/pacman/-/raw/master/lib/libalpm/remove.c ; https://man.archlinux.org/man/pacman.8.en
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 161): A staged copy of the package's new default configuration, recoverable from the package; nothing reads it, and pacdiff offers removal.
 
 [[entry]]
 ext = "dpkg-dist"
 category = "temp"
 safe = false
-overridable = false
+overridable = true
 note = "dpkg new default configuration that the user chose not to install; it is kept for comparison and merging."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://raw.githubusercontent.com/guillemj/dpkg/main/lib/dpkg/dpkg.h ; https://raw.githubusercontent.com/guillemj/dpkg/main/src/main/configure.c ; https://manpages.debian.org/unstable/dpkg/dpkg.1.en.html
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 162): A staged copy of the new default that the administrator declined; dpkg itself deletes it when the conffile becomes obsolete.
 
 [[entry]]
 ext = "dpkg-new"
@@ -2108,16 +2285,18 @@ note = "dpkg new configuration file staged by an unpack and installed by dpkg --
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://raw.githubusercontent.com/guillemj/dpkg/main/src/main/configure.c ; https://raw.githubusercontent.com/guillemj/dpkg/main/lib/dpkg/dpkg.h ; https://raw.githubusercontent.com/guillemj/dpkg/main/src/main/archives.c ; https://raw.githubusercontent.com/guillemj/dpkg/main/src/dpkg-maintscript-helper.sh
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 163): Installer state: the staged configuration that dpkg --configure installs.
 
 [[entry]]
 ext = "blend1"
 category = "backup"
 safe = false
-overridable = false
+overridable = true
 note = "Blender copy of the previous save of a .blend file, kept as a backup; it may be the only copy of the earlier version of a scene."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/blend1 ; https://raw.githubusercontent.com/blender/blender/main/source/blender/blenloader/intern/writefile.cc ; https://raw.githubusercontent.com/blender/blender/main/source/blender/makesdna/DNA_userdef_types.h ; https://raw.githubusercontent.com/blender/blender/main/source/blender/makesrna/intern/rna_userdef.cc
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 164): Blender's copy of the previous save of a .blend file: an earlier version; the extension is Blender's alone.
 
 [[entry]]
 ext = "aae"
@@ -2128,6 +2307,7 @@ note = "Apple Photos sidecar (IMG_NNNN.AAE) holding the edits made to a photo on
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/aae ; https://www.file-extensions.org/extension/aae ; https://community.adobe.com/t5/after-effects/what-are-aae-files-and-how-do-i-open-them/m-p/7684794
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 165): The record of edits made to a photograph: user content, not a copy.
 
 [[entry]]
 ext = "mdmp"
@@ -2138,6 +2318,7 @@ note = "Windows minidump written after a crash, a diagnostic record found nowher
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/mdmp ; https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/analyzing-a-user-mode-dump-file ; https://learn.microsoft.com/en-us/archive/blogs/wer/faq ; https://learn.microsoft.com/en-us/archive/blogs/tom/looking-at-crashes-that-watson-has-stored
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 166): A crash dump, and also mind maps.
 
 [[entry]]
 ext = "ips"
@@ -2148,6 +2329,7 @@ note = "Apple diagnostic and crash report (iOS, iPadOS, macOS), a record found n
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/ips ; https://developer.apple.com/tutorials/data/documentation/xcode/acquiring-crash-reports-and-diagnostic-logs.md ; https://github.com/Atmosphere-NX/Atmosphere/blob/master/docs/components/modules/loader.md
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 167): A crash report, and also ROM patches and video.
 
 [[entry]]
 ext = "td"
@@ -2158,6 +2340,7 @@ note = "Thunder (Xunlei) partial download that can be fetched again; but LLVM Ta
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/td ; https://llvm.org/docs/TableGen/ProgRef.html ; https://filext.com/file-extension/TD
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 168): Also LLVM TableGen sources.
 
 [[entry]]
 ext = "tlog"
@@ -2168,6 +2351,7 @@ note = "MSBuild file-tracking log in an intermediate folder, rebuilt by a build;
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://filext.com/file-extension/TLOG ; https://ardupilot.org/planner/docs/mission-planner-telemetry-logs.html ; https://learn.microsoft.com/en-us/visualstudio/ide/msbuild-logs ; https://docs.qgroundcontrol.com/master/en/qgc-user-guide/settings_view/general.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 169): Also flight telemetry logs.
 
 [[entry]]
 ext = "bbl"
@@ -2178,6 +2362,7 @@ note = "BibTeX or biber output, regenerated from the .bib file; but papers are o
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://mirrors.ctan.org/support/latexmk/latexmk.txt ; https://tex.org.uk/support/latexmk/latexmk.txt ; https://info.arxiv.org/help/submit_tex.html ; https://fileinfo.com/extension/bbl
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 170): Shared and kept as precious with papers.
 
 [[entry]]
 ext = "sublime-workspace"
@@ -2188,6 +2373,7 @@ note = "Sublime Text project workspace state; with hot exit it also holds the co
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://forum.sublimetext.com/t/unsaved-file-buffers-wiped-when-project-workspace-file-moved/65806 ; https://fileinfo.com/extension/sublime-workspace ; https://www.sublimetext.com/docs/projects.html ; https://forum.sublimetext.com/t/workspace-is-not-saved-when-exiting-sublime-text-hot-exit-quirk/59074
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 171): Live workspace state that Sublime Text rewrites and, with hot exit, the only store of untitled buffers that the user chose to keep, not a copy of a saved file.
 
 [[entry]]
 ext = "meta"
@@ -2198,6 +2384,7 @@ note = "Unity asset metadata (NAME.meta) holding the asset's ID and import setti
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://docs.unity.com/en-us/engine/current/manual/assets-and-media/import-assets/asset-metadata ; https://fileinfo.com/extension/meta ; https://www.tensorflow.org/versions/r1.15/api_docs/python/tf/train/import_meta_graph ; https://docs.cloudera.com/runtime/7.2.17/data-protection/topics/hdfs-datanodes.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 172): Unity asset identity: deleting it breaks references.
 
 [[entry]]
 ext = "peak"
@@ -2208,6 +2395,7 @@ note = "Peak (waveform display) file of Steinberg Cubase and Nuendo, Ardour and 
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/peak ; https://www.file-extensions.org/extension/peak ; https://manual.ardour.org/working-with-sessions/cleaning_up/ ; https://manual.ardour.org/working-with-sessions/whats-in-a-session
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 173): The note describes a rebuildable waveform cache, yet the rule is unsafe for a reason that the data does not record; an unrecorded reason cannot be settled, and a cache is not a temporary or backup copy in the owner's sense.
 
 [[entry]]
 ext = "sfap1"
@@ -2254,6 +2442,7 @@ note = "KiCad project local settings (layer visibility, selection filter, panel 
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://docs.kicad.org/8.0/en/kicad/kicad.html ; https://gitlab.com/kicad/code/kicad/-/raw/master/common/project/project_local_settings.cpp ; https://gitlab.com/kicad/code/kicad/-/raw/master/include/project/project_local_settings.h ; https://gitlab.com/kicad/code/kicad/-/raw/10.0/common/project/project_local_settings.cpp
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 174): Per-user project view settings, not a temporary or backup copy; the rule is unsafe for a reason that its note does not give.
 
 [[entry]]
 ext = "schdocpreview"
@@ -2282,6 +2471,7 @@ note = "Adobe Lightroom Classic preview inside the catalog's Previews.lrdata fol
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://www.file-extensions.org/extension/lrprev ; https://community.adobe.com/t5/lightroom-classic-discussions/should-i-delete-lr-catalog-previews-lrdata-file-to-free-space-in-harddrive/m-p/10543030/highlight/true ; https://community.adobe.com/t5/lightroom-classic-discussions/good-way-to-clean-up-old-previews/m-p/14845339 ; https://helpx.adobe.com/lightroom-classic/kb/extract-previews-for-lost-images-lightroom.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 175): A preview inside a live Lightroom catalogue, which Adobe documents as a way to recover photographs whose originals are lost; not a temporary or backup copy.
 
 [[entry]]
 ext = "vmem"
@@ -2292,16 +2482,18 @@ note = "VMware memory file; with a suspended machine or a snapshot taken with me
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/vmem ; https://knowledge.broadcom.com/external/article/323788 ; https://knowledge.broadcom.com/external/article/303392
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 176): A suspended virtual machine's memory: live state.
 
 [[entry]]
 ext = "vbox-prev"
 category = "backup"
 safe = false
-overridable = false
+overridable = true
 note = "VirtualBox backup of the previous settings of a virtual machine (.vbox), kept to roll back a failed change; it may be the only good copy."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/vbox-prev ; https://raw.githubusercontent.com/VirtualBox/virtualbox/main/src/VBox/Runtime/r3/xml.cpp ; https://raw.githubusercontent.com/VirtualBox/virtualbox/main/src/VBox/Main/xml/Settings.cpp ; https://www.dbi-services.com/blog/vbox-issue-e_fail-0x80004005/
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 177): VirtualBox's copy of the previous settings, renamed aside before the new file is moved into place and never read back: an earlier version.
 
 [[entry]]
 ext = "gpk"
@@ -2312,6 +2504,7 @@ note = "WaveLab peak file, but ArcGIS geoprocessing packages, Bentley GEOPAK coo
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/gpk ; https://filext.com/file-extension/GPK ; https://www.steinberg.help/r/wavelab-audio-peak-files-.gpk ; https://www.kvraudio.com/forum/viewtopic.php?p=8650932
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 178): Also geoprocessing packages, survey databases and game packages.
 
 [[entry]]
 ext = "gdoc"
@@ -2322,6 +2515,7 @@ note = "Google Drive shortcut to a Google Docs document; it holds no content, bu
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/gdoc ; https://community.obsidian.md/plugins/gdocs ; https://knowledge.workspace.google.com/admin/drive/drive-sync-faq-for-admins ; https://support.google.com/drive/answer/2375102
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 179): Deleting it can delete the document online.
 
 [[entry]]
 ext = "gsheet"
@@ -2332,6 +2526,7 @@ note = "Google Drive shortcut to a Google Sheets spreadsheet; deleting it from a
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://community.obsidian.md/plugins/gdocs ; https://fileinfo.com/extension/gsheet ; https://knowledge.workspace.google.com/admin/drive/drive-sync-faq-for-admins ; https://support.google.com/drive/answer/2375102
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 180): Deleting it can delete the spreadsheet online.
 
 [[entry]]
 ext = "gslides"
@@ -2342,6 +2537,7 @@ note = "Google Drive shortcut to a Google Slides presentation; deleting it from 
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/gdoc ; https://community.obsidian.md/plugins/gdocs ; https://fileinfo.com/extension/gslides ; https://knowledge.workspace.google.com/admin/drive/drive-sync-faq-for-admins
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 181): Deleting it can delete the presentation online.
 
 [[entry]]
 ext = "dwl"
@@ -2352,6 +2548,7 @@ note = "AutoCAD and TurboCAD drawing lock file naming who has the drawing open; 
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/dwl ; https://fileinfo.com/extension/dwl2 ; https://help.autodesk.com/cloudhelp/2019/ENU/AutoCAD-Core/files/GUID-7E20A4D7-EB74-4354-8ADE-7EF172F0E16D.htm ; https://docs.mulesoft.com/dataweave/latest/dataweave-create-module
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 182): A lock file of an open drawing.
 
 [[entry]]
 ext = "dwl2"
@@ -2362,6 +2559,7 @@ note = "AutoCAD drawing lock file (with .dwl) naming who has the drawing open; d
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://fileinfo.com/extension/dwl2 ; https://help.autodesk.com/cloudhelp/2019/ENU/AutoCAD-Core/files/GUID-7E20A4D7-EB74-4354-8ADE-7EF172F0E16D.htm ; https://3dswym.3dexperience.3ds.com/wiki/draftsight-user-community/why-do-i-see-read-only-error-when-i-try-to-open-dwg-file-in-draftsight_20qJE63XQhCQqmvsYUXPZg
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 183): A lock file of an open drawing.
 
 [[entry]]
 ext = "foz"
@@ -2372,3 +2570,4 @@ note = "Fossilize pipeline database: Steam and Mesa shader caches, but also capt
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # confidence: high
 # evidence: https://raw.githubusercontent.com/ValveSoftware/Fossilize/master/README.md ; https://gitlab.freedesktop.org/mesa/mesa/-/raw/main/docs/envvars.rst ; https://gitlab.freedesktop.org/mesa/mesa/-/raw/main/src/util/fossilize_db.c ; https://lists.freedesktop.org/archives/mesa-commit/2020-June/105257.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 184): Also captures that developers take on purpose.

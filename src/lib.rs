@@ -108,6 +108,7 @@
 //!   Without it (`default-features = false`) the crate does not depend on
 //!   `clap`.
 
+mod age;
 #[cfg(feature = "cli")]
 #[doc(hidden)]
 pub mod cli;

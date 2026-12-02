@@ -107,6 +107,8 @@ fn meta_of(metadata: &fs::Metadata) -> Meta {
         owner,
         sticky,
         immutable,
+        // The times that the standard library gives (see crate::age).
+        newest: crate::age::of_metadata(metadata),
     }
 }
 

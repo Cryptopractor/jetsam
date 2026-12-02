@@ -305,6 +305,21 @@ pub struct Rule {
     /// `None` for every other rule, `.AppleDouble` and `@eaDir` included,
     /// whose protection applies everywhere.
     pub protected_on: Option<Platform>,
+    /// The age in hours after which a file this rule matches is junk
+    /// without the `unsafe` option (`junk-after-hours`), for an unsafe rule
+    /// that is not overridable: the extension `tmp` alone, 720 hours (30
+    /// days), by the owner's decision 9 of 2nd December 2026. A file's age
+    /// is the time since the newest of its modification, change and
+    /// creation times (never its access time); a timestamp in the future
+    /// makes it young. Only the functions that look at a file on disk can
+    /// judge an age: to the judgement of a name alone, such a file is
+    /// unsafe.
+    pub junk_after_hours: Option<u64>,
+    /// The age in hours after which a file this rule matches is junk with
+    /// the `unsafe` option (`overridable-after-hours`): 48 hours (2 days)
+    /// for `tmp`, and smaller than [`junk_after_hours`](Rule::junk_after_hours)
+    /// where both are given.
+    pub overridable_after_hours: Option<u64>,
     /// Why the rule exists and, for a rule that is not safe, why not.
     pub note: Option<&'static str>,
 }
@@ -791,11 +806,11 @@ mod tests {
         assert_eq!(Platform::current(), None);
     }
 
-    /// Until the owner approves the review of every unsafe file rule, the
-    /// overridable rules are the provisional set of 2nd December 2026: the
-    /// extension `bak` and the editor backups `*.*~`, and nothing else.
+    /// The overridable rules are the 34 of the review that the owner
+    /// approved on 2nd December 2026 (decision 8), and nothing else; `tmp`
+    /// alone is judged by age (decision 9), 720 hours and 48.
     #[test]
-    fn the_provisional_overridable_rules_hold() {
+    fn the_approved_overridable_rules_hold() {
         let overridable: Vec<String> = extensions()
             .iter()
             .chain(filenames())
@@ -805,8 +820,78 @@ mod tests {
             .filter(|rule| rule.overridable)
             .map(ToString::to_string)
             .collect();
-        assert_eq!(overridable, ["extension \"bak\"", "pattern \"*.*~\""]);
-        assert!(!find_extension("tmp").expect("listed").overridable);
+        let mut expected: Vec<String> = [
+            "bak",
+            "old",
+            "umb",
+            "sik",
+            "swo",
+            "swn",
+            "kate-swp",
+            "autosave",
+            "orig",
+            "rpmsave",
+            "pacsave",
+            "dpkg-old",
+            "rpmnew",
+            "pacnew",
+            "dpkg-dist",
+            "blend1",
+            "vbox-prev",
+        ]
+        .iter()
+        .map(|key| format!("extension {key:?}"))
+        .chain(
+            [
+                ".swp", ".swo", ".swn", ".swm", ".swl", ".swk", ".swh", ".swj", ".swi",
+            ]
+            .iter()
+            .map(|key| format!("file name {key:?}")),
+        )
+        .chain(
+            [
+                ".*.swp",
+                "*.swo",
+                "*.!qB",
+                ".goutputstream-*",
+                "*.*~",
+                "#*#",
+                "*___jb_tmp___",
+                "*___jb_old___",
+            ]
+            .iter()
+            .map(|key| format!("pattern {key:?}")),
+        )
+        .collect();
+        let mut overridable = overridable;
+        overridable.sort();
+        expected.sort();
+        assert_eq!(overridable, expected);
+        // *.swp is not overridable (SOLIDWORKS macros), so a Vim swap of a
+        // named file, which it matches too, stays refused.
+        let swp = patterns()
+            .iter()
+            .find(|rule| rule.key == "*.swp")
+            .expect("listed");
+        assert!(!swp.overridable);
         assert!(!find_extension("log").expect("listed").overridable);
+        let tmp = find_extension("tmp").expect("listed");
+        assert!(!tmp.overridable && !tmp.safe);
+        assert_eq!(
+            (tmp.junk_after_hours, tmp.overridable_after_hours),
+            (Some(720), Some(48))
+        );
+        let aged: Vec<_> = extensions()
+            .iter()
+            .chain(filenames())
+            .chain(directories())
+            .chain(patterns())
+            .chain(directory_patterns())
+            .filter(|rule| {
+                rule.junk_after_hours.is_some() || rule.overridable_after_hours.is_some()
+            })
+            .map(|rule| rule.key)
+            .collect();
+        assert_eq!(aged, ["tmp"]);
     }
 }

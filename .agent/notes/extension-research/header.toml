@@ -42,6 +42,9 @@
 #              overridable
 #                        true or false; required when safe = false, refused
 #                        when safe = true (see WHAT "overridable" MEANS)
+#              junk-after-hours, overridable-after-hours
+#                        positive whole numbers of hours, on an unsafe entry
+#                        that is not overridable alone (see AGE)
 #              note      one line; required when safe = false
 #
 # WHAT "safe" MEANS
@@ -67,9 +70,20 @@
 #   A name that several unsafe rules match (an extension and a pattern of
 #   data/filenames.toml) is junk with the option only if every one of them
 #   is overridable. The reason is the comment "# overridable:" of an entry.
-#   The marking is PROVISIONAL (2nd December 2026) until the owner approves
-#   the review of every unsafe file rule (.agent/notes/0.4.0-overridable-
-#   review.md): bak is true, every other unsafe extension false.
+#   The marking is that of the review of every unsafe file rule, which the
+#   owner approved on 2nd December 2026 (.agent/notes/0.4.0-overridable-
+#   review.md): 17 extensions are overridable, every other unsafe one is
+#   not, and each says why with the row of the review.
+#
+# AGE
+#
+#   An unsafe entry that is not overridable may be judged by its age
+#   (schema 5; the owner's decision 9 of 2nd December 2026): older than
+#   junk-after-hours, a file of it is junk; older than
+#   overridable-after-hours (the smaller), junk with the unsafe option. Its
+#   age is the time since the newest of its modification, change and
+#   creation times, never its access time; a time in the future makes it
+#   young. Only tmp is so judged: 720 hours (30 days) and 48 (2 days).
 #
 # PROVENANCE
 #
