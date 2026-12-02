@@ -1115,7 +1115,10 @@ class PathBackend:
         the Rust crate's path-based backend.
         """
         if os.name == "posix" and not os.access(_os_path(directory.path), os.W_OK | os.X_OK):
-            raise OSError(errno.EACCES, os.strerror(errno.EACCES), directory.path)
+            # Never on Windows, where nothing is asked beforehand.
+            raise OSError(  # pragma: not windows
+                errno.EACCES, os.strerror(errno.EACCES), directory.path
+            )
 
     def check_deletable(self, directory: _PathDir, name: str) -> None:
         """Raise PermissionError if macOS says the entry may not be deleted, asked by path."""

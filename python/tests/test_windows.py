@@ -6723,9 +6723,18 @@ def test_oplocks_never_stall_the_reading_of_a_companion(tmp_path: Path) -> None:
             isinstance(result, RefusalError) and result.strerror == WAITED
         ), (result, took)
         assert took < BOUND, took
+        # Judged eleven minutes from now, once the companion's quiet period
+        # (ten minutes) has passed, so that the cleaning reaches the reading.
         cleaned, _took = bounded(
             functools.partial(
-                _clean, backend, root, recursive=False, unsafe=False, remove=True, host=None
+                _clean,
+                backend,
+                root,
+                recursive=False,
+                unsafe=False,
+                remove=True,
+                host=None,
+                now=time.time_ns() + 660 * 10**9,
             )
         )
         assert isinstance(cleaned, IncompleteCleanError), cleaned

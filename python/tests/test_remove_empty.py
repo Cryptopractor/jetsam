@@ -1357,10 +1357,16 @@ def sweep_interrupts(backend: Any, base: Path, scenario: Scenario) -> int:
 #: backend, whose removal is swept through the model of the system, on every
 #: platform (see the tests of junk_cleaner._windows), and whose own closing
 #: is CloseHandle, called directly. The walk's code, which every backend
-#: shares, is swept here.
+#: shares, is swept here. A sweep runs the walk again for every instant, on
+#: a tree of its own, under the profiler: on Windows, which makes and removes
+#: files slowly, the path backend is swept as it is alone, every instant
+#: still (the backend's code of Windows runs in it, and the walk's whole
+#: chain of looks), and its claim to pin is swept on POSIX alone, where both
+#: backends sweep it: it changes only which of the walk's shared code runs,
+#: and took two fifths of these sweeps' time.
 SWEPT: list[Any] = [
     PathBackend(),
-    PinnedPathBackend(),
+    *([] if sys.platform == "win32" else [PinnedPathBackend()]),
     *([FdBackend(), PinnedFdBackend()] if _remove_empty._USE_FD else []),
 ]
 
@@ -1512,9 +1518,12 @@ def test_opened_descriptors_are_never_lost(tmp_path: Path) -> None:
     finally:
         sys.setprofile(None)
     assert not open_descriptors() - before
-    with pytest.raises(OSError, match="Bad file descriptor") as closed:
+    with pytest.raises(OSError) as closed:  # noqa: PT011 - each platform's own words
         os.fstat(descriptor)
-    assert closed.value.errno == errno.EBADF
+    # EBADF everywhere, in each platform's words: POSIX's "Bad file
+    # descriptor", and Windows' "[WinError 6] The handle is invalid"
+    # (ERROR_INVALID_HANDLE, which Python maps to EBADF).
+    assert closed.value.errno == errno.EBADF or getattr(closed.value, "winerror", None) == 6
 
 
 def guarded_spans(scope: ast.AST) -> list[tuple[int, int]]:

@@ -502,7 +502,9 @@ def _name_bytes(name: str | bytes) -> bytes:
         return name
     try:
         return os.fsencode(name)
-    except UnicodeEncodeError:
+    # Never on Windows, whose os.fsencode passes a lone surrogate through
+    # itself (UTF-8 with "surrogatepass", PEP 529): it gives these very bytes.
+    except UnicodeEncodeError:  # pragma: not windows
         return name.encode("utf-8", "surrogatepass")
 
 
@@ -1679,7 +1681,10 @@ def _classify_in(path: PathArg, judge: _Judge, pending: _Pending, stored: _Store
     """
     try:
         raw = os.fsencode(os.fspath(path))
-    except UnicodeEncodeError as error:
+    # Never on Windows, whose os.fsencode encodes every str (UTF-8 with
+    # "surrogatepass", PEP 529); such a path is looked up there, and is judged
+    # by its name like any other.
+    except UnicodeEncodeError as error:  # pragma: not windows
         raise JunkCleanerIOError(errno.EINVAL, UNENCODABLE, _shown(path)) from error
     try:
         # os.lstat looks at the link itself, never at its target.
