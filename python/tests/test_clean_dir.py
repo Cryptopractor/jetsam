@@ -81,6 +81,7 @@ from test_remove_empty import (
     link_directory,
     on_another_device,
     reports_inodes,
+    respelled,
     tree,
 )
 
@@ -671,6 +672,27 @@ def test_cleanings_judge_what_companions_accompany(backend: Any, tmp_path: Path)
     failure = incomplete(inject(backend, "stat_at", "photo.jpg", 2, denied()), root)
     assert failure.cleaned == CleanOutcome()
     assert [failed(root, each) for each in failure.failures] == [("._photo.jpg", errno.EACCES)]
+
+
+def test_cleanings_judge_companions_by_stored_names(backend: Any, tmp_path: Path) -> None:
+    """What a companion accompanies is judged by the name its folder stores (finding WALK-6).
+
+    A look that finds it under the companion's own spelling while the
+    folder stores it under another (as a volume that ignores case finds
+    ``@eaDir`` stored as ``@EaDir``) keeps the companion, though the name
+    looked for is a describer folder's, which would let it go. Staged
+    through the listing on every volume, so that this does not depend on
+    how the volume of the test treats case. As the Rust crate's
+    ``stored_under_another_spelling``.
+    """
+    root = tree(tmp_path, ["@eaDir/", "._@eaDir"])
+    # Stored under the spelling looked for: the companion goes.
+    assert files(root, clean(backend, root, remove=False)) == ["._@eaDir"]
+    # Stored under another: it stays, and so does everything else.
+    staged = Faulty(backend, list_hook=respelled("@eaDir", "@EaDir"))
+    for remove in (False, True):
+        assert clean(staged, root, remove=remove) == CleanOutcome()
+    assert left(root) == ["._@eaDir", "@eaDir/"]
 
 
 @pytest.mark.parametrize(

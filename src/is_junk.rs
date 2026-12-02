@@ -2368,6 +2368,38 @@ mod tests {
         );
     }
 
+    /// A companion whose file a look finds under the companion's own
+    /// spelling, while its folder stores it under another (as a volume that
+    /// ignores case finds `@eaDir` stored as `@EaDir`), is judged by the
+    /// stored name and kept, though the name looked for is a describer
+    /// folder's, which would let it go: staged with a look that finds the
+    /// folder, on every volume, beside a folder that stores it so, and
+    /// beside one that stores it under the very spelling looked for.
+    #[test]
+    fn companions_are_judged_by_the_stored_name_on_every_volume() {
+        let rule = classify_name("._@eaDir").rule().expect("a companion rule");
+        assert!(rule.companion);
+        for (stored, verdict) in [
+            ("@EaDir", NameVerdict::Companion(rule)),
+            ("@eaDir", NameVerdict::Junk(rule)),
+        ] {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let folder = dir.path().join(stored);
+            fs::create_dir(&folder).expect("create a folder");
+            let companion = dir.path().join("._@eaDir");
+            fs::write(&companion, b"").expect("create a companion");
+            // Whatever the volume, the look finds the folder.
+            let found = resolve_companion_with(
+                &companion,
+                rule,
+                mac(Options::new()),
+                &Pending::none(),
+                |_| fs::symlink_metadata(&folder),
+            );
+            assert_eq!(found, verdict, "stored as {stored}");
+        }
+    }
+
     /// A companion whose file is there but cannot be examined is kept.
     #[test]
     fn companions_of_unreadable_files_are_kept() {

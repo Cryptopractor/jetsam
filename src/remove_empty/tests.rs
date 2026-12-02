@@ -104,6 +104,12 @@ type MetaHook = Box<dyn FnMut(Op, &OsStr, Meta) -> Meta>;
 /// to pass on (no file system of Unix has named streams to stage).
 type StreamsHook = Box<dyn FnMut(bool) -> bool>;
 
+/// Called with the names a listing returns; returns the names to pass on:
+/// a folder that stores a file under another spelling than the one by which
+/// a look finds it (as a volume that ignores case does) is staged so on
+/// every volume.
+type ListHook = Box<dyn FnMut(Vec<OsString>) -> Vec<OsString>>;
+
 /// A backend that wraps another and lets a test interfere.
 struct Faulty<B> {
     /// The real backend.
@@ -114,6 +120,8 @@ struct Faulty<B> {
     meta_hook: RefCell<MetaHook>,
     /// The hook that may alter the answer about named streams.
     streams_hook: RefCell<StreamsHook>,
+    /// The hook that may alter the names a listing returns.
+    list_hook: RefCell<ListHook>,
 }
 
 impl<B> Faulty<B> {
@@ -124,7 +132,14 @@ impl<B> Faulty<B> {
             hook: RefCell::new(Box::new(|_, _| None)),
             meta_hook: RefCell::new(Box::new(|_, _, meta| meta)),
             streams_hook: RefCell::new(Box::new(|named| named)),
+            list_hook: RefCell::new(Box::new(|names| names)),
         }
+    }
+
+    /// Sets the hook that may alter the names a listing returns.
+    fn listing(mut self, hook: impl FnMut(Vec<OsString>) -> Vec<OsString> + 'static) -> Self {
+        self.list_hook = RefCell::new(Box::new(hook));
+        self
     }
 
     /// Sets the hook that may alter the answer about named streams.
@@ -198,7 +213,8 @@ impl<B: Backend> Backend for Faulty<B> {
 
     fn list(&self, dir: &B::Dir) -> io::Result<Vec<OsString>> {
         self.before(Op::List, OsStr::new(""))?;
-        self.inner.list(dir)
+        let names = self.inner.list(dir)?;
+        Ok((self.list_hook.borrow_mut())(names))
     }
 
     fn named_streams(&self, dir: &B::Dir) -> io::Result<bool> {
@@ -1864,6 +1880,43 @@ fn companions_by_stored_names<B: Backend + Copy>(backend: B) {
         );
     }
     assert!(root.join("THUMBS.DB").exists());
+
+    // The same, staged on every volume: the file the companion accompanies
+    // arrives under the companion's own spelling, which every volume finds,
+    // and its folder stores it under another (as a volume that ignores case
+    // finds `Thumbs.db` stored as `THUMBS.DB`): judged by the stored name,
+    // which is not junk, it keeps the companion, though the name looked
+    // for is junk.
+    let (_guard, root) = tree(&["._Thumbs.db", "a.temp"]);
+    let arrival = root.join("Thumbs.db");
+    let respelled = Faulty::new(backend)
+        .on(move |op, name| {
+            if op == Op::Unlink && name == "a.temp" {
+                fs::write(&arrival, b"").expect("the file arrives");
+            }
+            None
+        })
+        .listing(|names| {
+            names
+                .into_iter()
+                .map(|name| {
+                    if name == "Thumbs.db" {
+                        OsString::from("THUMBS.DB")
+                    } else {
+                        name
+                    }
+                })
+                .collect()
+        });
+    let result = run(&respelled, &root, false, true);
+    assert!(
+        matches!(&result, Err(JetsamError::Incomplete { source, .. })
+            if matches!(&**source, JetsamError::ContainsNonJunk { path, reason: NonJunkReason::Accompanies(_) }
+                if path == &root.join("._Thumbs.db"))),
+        "{result:?}"
+    );
+    assert!(root.join("._Thumbs.db").exists(), "the companion stays");
+    assert!(root.join("Thumbs.db").exists());
 
     // The look at the stored names failing stops the removal, naming the
     // companion. A companion of a companion is staged: in the removal the
@@ -6546,6 +6599,43 @@ mod cleaning {
     both_backends!(
         /// Companions of folders, links, companions and describers.
         cleanings_judge_what_companions_accompany => accompanied
+    );
+
+    /// What a companion accompanies is judged by the name its folder stores
+    /// (finding WALK-6): a look that finds it under the companion's own
+    /// spelling while the folder stores it under another (as a volume that
+    /// ignores case finds `@eaDir` stored as `@EaDir`) keeps the companion,
+    /// though the name looked for is a describer folder's, which would let
+    /// it go. Staged through the listing on every volume, so that this does
+    /// not depend on how the volume of the test treats case.
+    fn stored_under_another_spelling<B: Backend + Copy>(backend: B) {
+        let options = mac(Options::new());
+        // Stored under the spelling looked for: the companion goes.
+        let (_guard, root) = tree(&["@eaDir/", "._@eaDir"]);
+        let checked = clean(&backend, &root, options, false).expect("checked");
+        assert_eq!(files(&root, &checked), ["._@eaDir"]);
+        // Stored under another: it stays, and so does everything else.
+        let respelled = Faulty::new(backend).listing(|names| {
+            names
+                .into_iter()
+                .map(|name| {
+                    if name == "@eaDir" {
+                        OsString::from("@EaDir")
+                    } else {
+                        name
+                    }
+                })
+                .collect()
+        });
+        for remove in [false, true] {
+            let cleaned = clean(&respelled, &root, options, remove).expect("cleaned");
+            assert_eq!(cleaned, CleanOutcome::default());
+        }
+        assert_eq!(left(&root), ["._@eaDir", "@eaDir/"]);
+    }
+    both_backends!(
+        /// Companions of files stored under another spelling are kept.
+        cleanings_judge_companions_by_stored_names => stored_under_another_spelling
     );
 
     /// A describer is judged on a fresh look at its folder: an entry gone

@@ -756,6 +756,40 @@ def test_unreadable_neighbours_keep_companions(
     assert classify_mac(companion).verdict is Verdict.COMPANION
 
 
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [("@EaDir", Verdict.COMPANION), ("@eaDir", Verdict.JUNK)],
+    ids=["another-spelling", "the-same-spelling"],
+)
+def test_companions_are_judged_by_the_stored_name_on_every_volume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stored: str, expected: Verdict
+) -> None:
+    """A companion is judged by the name its folder stores for what it accompanies.
+
+    A look that finds the folder ``@eaDir`` under the companion's own
+    spelling while the folder of both stores it as ``@EaDir`` (as a volume
+    that ignores case does) keeps the companion, though the name looked for
+    is a describer folder's, which would let it go; stored under that very
+    spelling, it lets the companion go. Staged with a look that finds the
+    folder on every volume, so that this does not depend on how the volume
+    of the test treats case. As the Rust crate's
+    ``companions_are_judged_by_the_stored_name_on_every_volume``.
+    """
+    folder = tmp_path / stored
+    folder.mkdir()
+    companion = touch(tmp_path, "._@eaDir")
+    real_lstat = os.lstat
+
+    def lstat(path: Any) -> os.stat_result:
+        """Find the folder under the companion's spelling; pass everything else on."""
+        if os.path.basename(os.fsencode(path)) == b"@eaDir":
+            return real_lstat(folder)
+        return real_lstat(path)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    assert classify_mac(companion).verdict is expected
+
+
 @pytest.mark.skipif(not POSIX, reason="needs POSIX links and pipes")
 def test_companions_of_special_files_are_kept(tmp_path: Path) -> None:
     """Only a missing file, a junk file or a junk or describer folder releases a companion."""

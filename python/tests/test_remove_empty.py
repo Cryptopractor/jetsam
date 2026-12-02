@@ -309,7 +309,10 @@ class Faulty:
 
     ``hook(op, name)`` runs before each operation and may act on the file
     system or return an OSError to raise; ``meta_hook(op, name, meta)`` may
-    alter returned metadata.
+    alter returned metadata; ``list_hook(names)`` may alter the names a
+    listing returns (a folder that stores a file under another spelling
+    than the one by which a look finds it, as a volume that ignores case
+    does, is staged so on every volume).
     """
 
     def __init__(
@@ -317,11 +320,13 @@ class Faulty:
         inner: Any,
         hook: Callable[[str, str], OSError | None] | None = None,
         meta_hook: Callable[[str, str, Meta], Meta] | None = None,
+        list_hook: Callable[[list[str]], list[str]] | None = None,
     ) -> None:
         """Wrap ``inner`` with the hooks given."""
         self.inner = inner
         self.hook = hook or (lambda _op, _name: None)
         self.meta_hook = meta_hook or (lambda _op, _name, meta: meta)
+        self.list_hook = list_hook or (lambda names: names)
 
     def _before(self, op: str, name: str) -> None:
         """Run the hook for an operation and raise the error it returns, if any."""
@@ -365,9 +370,9 @@ class Faulty:
         return self.inner.named_streams(directory)  # type: ignore[no-any-return]
 
     def list(self, directory: Any) -> list[str]:
-        """List a directory, once the hook has run."""
+        """List a directory, once the hook has run, through the listing hook."""
         self._before("list", "")
-        return self.inner.list(directory)  # type: ignore[no-any-return]
+        return self.list_hook(self.inner.list(directory))
 
     def pins_folders(self) -> bool:
         """Whether the wrapped backend pins its folders (or claims to)."""
@@ -1328,6 +1333,41 @@ def test_companions_are_judged_by_stored_names(backend: Any, tmp_path: Path) -> 
     else:
         assert (cause.reason, cause.path) == (NonJunkReason.UNLISTED, str(root / "THUMBS.DB"))
     assert (root / "THUMBS.DB").exists()
+
+
+def respelled(old: str, new: str) -> Callable[[list[str]], list[str]]:
+    """A listing hook under which the folder stores ``old`` as ``new``."""
+    return lambda names: [new if name == old else name for name in names]
+
+
+def test_companions_are_judged_by_stored_names_on_every_volume(
+    backend: Any, tmp_path: Path
+) -> None:
+    """The same as the test above, staged on every volume.
+
+    The file the companion accompanies arrives under the companion's own
+    spelling, which every volume finds, and its folder stores it under
+    another (as a volume that ignores case finds ``Thumbs.db`` stored as
+    ``THUMBS.DB``): judged by the stored name, which is not junk, it keeps
+    the companion, though the name looked for is junk. As the Rust crate's
+    ``companions_by_stored_names``.
+    """
+    root = tree(tmp_path, ["._Thumbs.db", "a.temp"])
+
+    def arrival(op: str, name: str) -> OSError | None:
+        """Bring Thumbs.db in as a.temp goes."""
+        if op == "unlink" and name == "a.temp":
+            (root / "Thumbs.db").write_bytes(b"")
+        return None
+
+    staged = Faulty(backend, arrival, list_hook=respelled("Thumbs.db", "THUMBS.DB"))
+    with pytest.raises(IncompleteRemovalError) as caught:
+        _run(staged, root, False, remove=True)
+    cause = caught.value.__cause__
+    assert isinstance(cause, ContainsNonJunkError)
+    assert (cause.reason, cause.path) == (NonJunkReason.ACCOMPANIES, str(root / "._Thumbs.db"))
+    assert (root / "._Thumbs.db").exists(), "the companion stays"
+    assert (root / "Thumbs.db").exists()
 
 
 def test_companions_whose_listing_fails_stop_the_removal(backend: Any, tmp_path: Path) -> None:
