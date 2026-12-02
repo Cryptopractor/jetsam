@@ -2491,31 +2491,43 @@ at its own acceptance criteria. Each departure, and why:
   directory that a removal or a cleaning opens is closed exactly once,
   whatever single interrupt arrives (a `KeyboardInterrupt`, or whatever a
   signal handler raises), wherever it arrives: the opening hands the
-  directory to the walk with no instant of an interrupt in between (on
-  POSIX `os.open` is called from C, which stores the descriptor before
-  control comes back to Python), a closing gives the directory up in the
-  instruction before `os.close` or `CloseHandle` itself is called, and the
-  clean-up at the end of a walk keeps an interrupt that arrives while it
-  closes, closes the rest, and then raises it. Under real signals (at least
-  8,000 runs on each of Python 3.11, 3.12, 3.13 and 3.14, 19,078 of them
-  interrupted) no descriptor was lost, where before about one interrupted
-  walk in ten lost one. A Ctrl+C leaves no handle open in the Python
-  package on Windows either: a deletion under way is cancelled, and
-  answers, before the interrupt goes further. What remains: Python offers
-  no way to keep an interrupt out of every instruction, so a second
-  interrupt that arrives at the very instant at which the clean-up turns
-  back to its closing, after keeping a first, ends it, and the directories
-  that it had not yet closed stay open; on Windows, a second interrupt
-  delivered at one of the few instructions that no guard covers, right
-  after a first, ends the settling of a deletion early, which is then left
-  to the thread that makes it, which closes its handle once it answers (so
-  no handle is ever closed under it, nor left open), and it may still take
-  effect (a Ctrl+C pressed again a human interval later is kept); and a
-  frame-evaluation hook (PEP 523, which some debuggers install) makes the
-  return of every Python function an instant of an interrupt too, at which
-  a directory being handed back can be lost. A Rust program knows no such
-  interrupt: Ctrl+C ends the process, and a deletion under way with it,
-  which takes effect or not as the system has it.
+  directory to the walk with no instant of an interrupt in between (on POSIX
+  `os.open` is called from C, which stores the descriptor before control
+  comes back to Python), a closing gives the directory up in the instruction
+  before `os.close` or `CloseHandle` itself is called, and the clean-up at
+  the end of a walk keeps an interrupt that arrives while it closes, closes
+  the rest, and then raises it. Under real signals (at least 8,000 runs on
+  each of Python 3.11, 3.12, 3.13 and 3.14, 19,078 of them interrupted) no
+  descriptor was lost, where before about one interrupted walk in ten lost
+  one. A Ctrl+C leaves no handle open in the Python package on Windows
+  either: a deletion under way is cancelled until it answers, or, once it
+  has gone unanswered through pauses that add up to a second on a local disk
+  (ten on a network share), is left to the thread that makes it, which
+  closes its handle once it answers; only then does the interrupt go
+  further. What remains: Python offers no way to keep an interrupt out of
+  every instruction, so a second interrupt that arrives at the very instant
+  at which the clean-up turns back to its closing, after keeping a first,
+  ends it, and the directories that it had not yet closed stay open; on
+  Windows, an interrupt delivered at the very instant at which the settling
+  of a deletion begins, right after a first, or at which the settling takes
+  itself up again after keeping a further one (the entry of the function
+  that settles it, the one instant that no guard covers), ends that settling
+  early: the deletion is then left to the thread that makes it, which closes
+  its handle once it answers (so no handle is ever closed under it, nor left
+  open), and it may still take effect (a Ctrl+C pressed again a human
+  interval later is kept); and since the settling keeps each further
+  interrupt by calling itself again, a storm of interrupts can reach
+  Python's recursion limit (1,000 frames by default, less the depth of the
+  caller's stack): after nearly a thousand interrupts within the settling of
+  one deletion, what goes further is a `RecursionError`, with those
+  interrupts chained to it, rather than the first interrupt, though the
+  deletion is settled all the same; and a storm that went on long enough
+  would end the settling early, as above; and a frame-evaluation hook (PEP
+  523, which some debuggers install) makes the return of every Python
+  function an instant of an interrupt too, at which a directory being handed
+  back can be lost. A Rust program knows no such interrupt: Ctrl+C ends the
+  process, and a deletion under way with it, which takes effect or not as
+  the system has it.
 - **Names, and one exception.** File contents are not examined, by
   design; an unusual file that happens to carry a safe name (`notes.temp`)
   is treated as junk, and everything inside a junk folder is treated as
