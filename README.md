@@ -966,7 +966,7 @@ one, the minimum supported Rust included.
 
 ## Changes
 
-### 0.3.1 (unreleased)
+### 0.3.1 (2nd December 2026)
 
 An unsafe folder in another spelling was removed with its parent. 0.3.0
 refused a folder named as the target if its name was that of an unsafe
