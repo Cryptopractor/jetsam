@@ -126,12 +126,15 @@ impl fmt::Display for RemoveOutcome {
 /// [`data`](crate::data) (see [`is_junk_file`](crate::is_junk_file)).
 /// Anything else — a file that is not junk, a symbolic link, a special
 /// file, a mount point of another file system — makes the tree not
-/// removable. `path` itself must be a directory and not a symbolic link
-/// (`link/` and `link/.`, and on Windows `link\` and `link\.`, a junction
-/// included, name, as POSIX resolves them, the directory the link leads
-/// to, which is judged and removed as any target, the link itself staying);
-/// a junk or describer folder given as `path` is judged entry by entry,
-/// like any other.
+/// removable. `path` itself must be a directory and not a symbolic link,
+/// with a trailing separator too: `link/` and `link/.`, and on Windows
+/// `link\` and `link\.`, a junction included, are refused as the link
+/// ([`JetsamError::NotADirectory`](crate::JetsamError::NotADirectory)), and
+/// a removal never reaches the directory that the link leads to, which it
+/// would remove while the link was left dangling ([`clean_dir`](crate::clean_dir),
+/// which removes no folder, takes them as POSIX resolves them); a junk or
+/// describer folder given as `path` is judged entry by entry, like any
+/// other.
 ///
 /// # Guarantees
 ///

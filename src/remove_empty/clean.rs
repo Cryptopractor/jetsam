@@ -30,10 +30,13 @@
 //! directory is ever removed, the target included, even an empty one (the
 //! owner's decisions of 2nd December 2026, section 5 of the design note of
 //! 0.4.0). It reuses the machinery of the removal (`walk.rs`): the target
-//! is resolved and opened as a removal opens it, and refused as a removal
-//! refuses it (an unsafe folder in any ASCII spelling or by a folder
-//! pattern, by its identity, or a folder inside an unsafe folder), but for
-//! a root (see "Roots" below); every
+//! is resolved and opened as a removal opens it (but that a link given
+//! with a trailing separator, `link/` or `link/.`, names the directory that
+//! it leads to, as POSIX resolves it, where a removal refuses it as the
+//! link: `walk::Trailing`), and refused as a removal refuses it (an unsafe
+//! folder in any ASCII spelling or by a folder pattern, by its identity,
+//! or a folder inside an unsafe folder), but for a root (see "Roots"
+//! below); every
 //! entry is examined relative to its folder's handle or descriptor and never
 //! followed; every folder entered is opened relative to its parent's
 //! handle, held (pinned, on Windows) while it is walked, and compared with
@@ -146,7 +149,7 @@ use std::path::{Path, PathBuf};
 use super::backend::{Backend, removal_blocker};
 use super::backend::{Identity, Meta, differ, same};
 use super::walk::{
-    Frame, Opened, Phase, Place, Walk, blocked, crosses, deletion_denied, open_target,
+    Frame, Opened, Phase, Place, Trailing, Walk, blocked, crosses, deletion_denied, open_target,
     opening_error, resolve_target,
 };
 use crate::clean::CleanOutcome;
@@ -883,7 +886,9 @@ pub(crate) fn run_listed<B: Backend>(
     pending: Pending,
     report: Report<'_>,
 ) -> Result<CleanOutcome> {
-    match resolve_target(path)? {
+    // A link given with a trailing separator names the directory it leads
+    // to, as POSIX resolves it: a cleaning removes no folder.
+    match resolve_target(path, Trailing::Directory)? {
         Ok(target) => below(
             backend,
             path,

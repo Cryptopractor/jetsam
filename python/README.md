@@ -213,11 +213,16 @@ saves are never junk, backups are junk only with `unsafe=True`, and a
   POSIX has no call that unlinks a name only if it still names a given
   file, so a process that can write to the folder and renames another file
   over the name in that interval has that file unlinked in its place.
-- A path that ends in a separator, or in `/.`, after a link (`link/`,
-  `link/.`) names the directory that the link leads to, as POSIX resolves
-  it, and the link stays; `link` alone is refused. A target whose parent
-  may be searched but not read is reached by opening that parent for search
-  alone (`O_SEARCH` on macOS, `O_PATH` on Linux).
+- A link given as the target is refused as a link with a trailing
+  separator too (`link/`, `link/.`, and on Windows the same with a
+  backslash), and nothing is removed: as POSIX resolves `link/`, the
+  removal would take the directory that the link leads to and leave the
+  link dangling (the owner's decision of 2nd December 2026: fail safe).
+  `clean_dir`, which removes no folder, takes `link/` and `link/.` as POSIX
+  resolves them, cleaning the directory that the link leads to, and the
+  link stays. A target whose parent may be searched but not read is reached
+  by opening that parent for search alone (`O_SEARCH` on macOS, `O_PATH` on
+  Linux).
 - On Windows it works through directory handles, through ctypes (no
   dependency): every entry is opened by its exact name relative to its
   folder's handle, never following a junction, a symbolic link or any other
@@ -362,11 +367,6 @@ before upgrading.
   `is_junk_file` and `classify` answer that they are junk, a removal takes
   them with their folder, and a cleaning removes them. On macOS nothing
   changes for them.
-- **The directory that a link leads to, given as `link/` or `link/.`**
-  (on Windows with a backslash too): such a path now names that directory,
-  as POSIX resolves it, so `remove_empty_dir("link/")` removes it if it
-  holds nothing but junk (the link stays), where 0.3.x refused the path as
-  a link. `link` alone is still refused.
 
 **Kept by default now, which 0.3.x deleted:**
 

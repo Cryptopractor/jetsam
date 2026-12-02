@@ -1227,7 +1227,8 @@ def _resolve(path: str) -> tuple[str, str]:
 
     The root of a file system is refused, in words of its own, since a
     removal opens its target through its parent, which a root does not have
-    (see :func:`_resolve_target`).
+    (see :func:`_resolve_target`). A link in the last name is the target,
+    with a trailing separator too, and is refused as a link.
     """
     target = _resolve_target(path)
     if isinstance(target, str):
@@ -1254,7 +1255,7 @@ def _is_link(path: str) -> bool:
         return False
 
 
-def _resolve_target(path: str) -> tuple[str, str] | str:
+def _resolve_target(path: str, *, through_links: bool = False) -> tuple[str, str] | str:
     r"""Resolve the path given into the parent and name of the directory to work on.
 
     The directory to remove, or to clean: its parent and its name, or, for
@@ -1273,13 +1274,17 @@ def _resolve_target(path: str) -> tuple[str, str] | str:
     every version and platform say "not found".
 
     The last name is not followed if it is a symbolic link (a link is not a
-    directory), unless the path goes through it: a path that ends in a
-    separator, or in ``/.``, after a link (``link/``, ``link/.``) names, as
-    POSIX resolves it, the directory that the link leads to, and is made
-    canonical like the paths above; the directory so reached is judged by
-    its own name, path and identity as any target, and the link itself is
-    never removed (a minor finding of the hostile review of 0.4.0: such a
-    path was refused as a link).
+    directory). A path that ends in a separator, or in ``/.``, after a link
+    (``link/``, ``link/.``) names the link itself for a removal, exactly as
+    without the separator, which the removal then refuses as a link (the
+    owner's decision of 2nd December 2026, fail safe: as POSIX resolves it,
+    the removal would take the directory that the link leads to and leave
+    the link dangling, where 0.3.1 refused it); with ``through_links`` (a
+    cleaning, which removes no folder), it names, as POSIX resolves it, the
+    directory that the link leads to, which is then made canonical like the
+    paths above, and judged by its own name, path and identity as any
+    target, the link staying (a minor finding of the hostile review of
+    0.4.0). As the Rust crate's ``Trailing``.
     """
     if not path:
         raise PathNotFoundError(path)
@@ -1290,7 +1295,9 @@ def _resolve_target(path: str) -> tuple[str, str] | str:
         except OSError as error:
             raise _not_found_or_io(path, error) from error
     target = _split(path)
-    if target is not None and not (_goes_through(path) and _is_link(os.path.join(*target))):
+    if target is not None and not (
+        through_links and _goes_through(path) and _is_link(os.path.join(*target))
+    ):
         return target
     try:
         status = os.stat(_os_path(path))
@@ -2864,12 +2871,13 @@ def remove_empty_dir(
     last, and looks again before it does. Symbolic links, special files,
     mount points and directories listed as unsafe (``.Trashes``) are never
     junk, but inside a junk or describer directory, which goes whole with
-    everything in it; ``path`` itself must be a directory, not a link (but
-    ``link/`` and ``link/.``, and on Windows the same with a backslash, name
-    the directory that the link leads to, as POSIX resolves them, and the
-    link stays), and may be neither an unsafe directory nor inside one. A
-    junk or describer directory given as ``path`` is judged entry by entry,
-    like any other.
+    everything in it; ``path`` itself must be a directory, not a link, with
+    a trailing separator too (``link/`` and ``link/.``, and on Windows the
+    same with a backslash, are refused as the link: a removal never reaches
+    the directory that the link leads to, which it would remove while the
+    link was left dangling), and may be neither an unsafe directory nor
+    inside one. A junk or describer directory given as ``path`` is judged
+    entry by entry, like any other.
 
     With ``unsafe``, a regular file whose name only overridable unsafe rules
     match counts as junk (see :func:`~junk_cleaner.is_junk_name`); a folder

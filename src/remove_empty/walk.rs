@@ -418,12 +418,30 @@ fn as_windows_reads(path: &Path) -> io::Result<Cow<'_, Path>> {
 /// The refusal of the root of a file system as the directory to remove.
 pub(crate) const ROOT_REMOVED: &str = "the root of a file system cannot be removed";
 
+/// What a path that ends in a separator, or in a separator and `.`, after a
+/// symbolic link in its last name (`link/`, `link/.`) names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Trailing {
+    /// The link itself, exactly as without the separator, which the
+    /// removal then refuses as a link: a removal never follows a link to
+    /// its target, whatever follows its name (the owner's decision of 2nd
+    /// December 2026, fail safe: as POSIX resolves it, `remove-empty-dir
+    /// link/` would remove the directory that the link leads to and leave
+    /// the link dangling, where 0.3.1 refused it).
+    Link,
+    /// The directory that the link leads to, as POSIX resolves it (`ls
+    /// link/`): a cleaning, which removes no folder, cleans it, and the link
+    /// stays (a minor finding of the hostile review of 0.4.0).
+    Directory,
+}
+
 /// Resolves the path given into the directory to remove (see
 /// [`resolve_target`]), refusing the root of a file system as one that
 /// cannot be removed, since a removal opens its target through its parent,
-/// which a root does not have.
+/// which a root does not have. A link in the last name is the target, with
+/// a trailing separator too ([`Trailing::Link`]), and is refused as a link.
 pub(crate) fn resolve(path: &Path) -> Result<Target> {
-    resolve_target(path)?.map_err(|_| JetsamError::Io {
+    resolve_target(path, Trailing::Link)?.map_err(|_| JetsamError::Io {
         path: path.to_path_buf(),
         source: io::Error::new(io::ErrorKind::InvalidInput, ROOT_REMOVED.to_owned()),
     })
@@ -435,24 +453,28 @@ pub(crate) fn resolve(path: &Path) -> Result<Target> {
 /// share's, `\\server\share\`, or a volume's, `\\?\Volume{…}\`).
 ///
 /// The last component is not followed if it is a symbolic link (a link is
-/// not a directory), unless the path goes through it: a path that ends in a
-/// separator, or in `/.`, after a link (`link/`, `link/.`) names, as POSIX
-/// resolves it, the directory that the link leads to (`ls link/`, `rm -r
-/// link/`), and is made canonical like the paths below; the directory so
+/// not a directory). A path that ends in a separator, or in `/.`, after a
+/// link (`link/`, `link/.`) names the link itself for a removal
+/// ([`Trailing::Link`]), and for a cleaning ([`Trailing::Directory`]), as
+/// POSIX resolves it, the directory that the link leads to (`ls link/`),
+/// which is then made canonical like the paths below; the directory so
 /// reached is judged by its own name, path and identity as any target, and
-/// the link itself is never removed (a minor finding of the hostile review
-/// of 0.4.0: such a path was refused as a link). On Windows the path is
-/// first read as Windows reads it (see [`as_windows_reads`]). A path that
-/// ends in `.`, `..` or a root is then made canonical, because those
-/// components name a directory only through another one.
-pub(crate) fn resolve_target(path: &Path) -> Result<std::result::Result<Target, PathBuf>> {
+/// the link itself is never removed. On Windows the path is first read as
+/// Windows reads it (see [`as_windows_reads`]). A path that ends in `.`,
+/// `..` or a root is then made canonical, because those components name a
+/// directory only through another one.
+pub(crate) fn resolve_target(
+    path: &Path,
+    trailing: Trailing,
+) -> Result<std::result::Result<Target, PathBuf>> {
     if path.as_os_str().is_empty() {
         return Err(JetsamError::NotFound(path.to_path_buf()));
     }
     let path = as_windows_reads(path).map_err(|cause| lstat_error(path, cause))?;
     let path = path.as_ref();
     if let Some(target) = split(path)
-        && !(goes_through(path.as_os_str().as_encoded_bytes())
+        && !(trailing == Trailing::Directory
+            && goes_through(path.as_os_str().as_encoded_bytes())
             && fs::symlink_metadata(target.parent.join(&target.name))
                 .is_ok_and(|found| found.file_type().is_symlink()))
     {
@@ -2202,13 +2224,17 @@ mod tests {
         }
     }
 
-    /// A link given with a trailing separator, or with `/.`, names the
-    /// directory it leads to, as POSIX resolves it; without one, it is the
-    /// link, which is refused; a cleaning through it cleans that directory
-    /// and leaves the link (a minor finding of the hostile review of 0.4.0).
+    /// A link given with a trailing separator, or with `/.`: a removal takes
+    /// the link itself, as without one, and refuses it as a link, removing
+    /// nothing (the owner's decision of 2nd December 2026, fail safe: it
+    /// would otherwise remove the directory that the link leads to, and
+    /// leave the link dangling); a cleaning, which removes no folder, cleans
+    /// the directory that it leads to, as POSIX resolves it, and leaves the
+    /// link (a minor finding of the hostile review of 0.4.0). Without the
+    /// separator both refuse the link.
     #[cfg(unix)]
     #[test]
-    fn links_given_with_a_trailing_separator_lead_to_their_directory() {
+    fn links_given_with_a_trailing_separator() {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let real = dir.path().join("real");
         fs::create_dir(&real).expect("create a folder");
@@ -2216,27 +2242,52 @@ mod tests {
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&real, &link).expect("create a link");
         let canonical = fs::canonicalize(&real).expect("canonical");
-        for given in ["link/", "link/.", "link//"] {
-            let target = resolve(&dir.path().join(given)).expect("resolves");
-            assert_eq!(target.parent.join(&target.name), canonical, "{given}");
+        let options = crate::Options::new();
+        for given in ["link/", "link/.", "link//", "link"] {
+            let path = dir.path().join(given);
+            // The removal: the link, refused, in both phases.
+            let target = resolve(&path).expect("resolves");
+            assert_eq!(target.name, OsString::from("link"), "{given}");
+            for refused in [
+                crate::check_removable(&path, &options),
+                crate::remove_empty_dir(&path, &options),
+            ] {
+                assert!(
+                    matches!(&refused, Err(JetsamError::NotADirectory { kind, .. })
+                        if *kind == crate::FileKind::Symlink),
+                    "{given}: {refused:?}"
+                );
+            }
+            assert!(link.is_symlink() && real.join("a.temp").exists(), "{given}");
+            // The cleaning: the directory the link leads to, with a
+            // separator; the link, refused, without one.
+            let cleaned = resolve_target(&path, Trailing::Directory).expect("resolves");
+            if given == "link" {
+                assert_eq!(cleaned, Ok(target));
+            } else {
+                let cleaned = cleaned.expect("a directory with a parent");
+                assert_eq!(cleaned.parent.join(&cleaned.name), canonical, "{given}");
+            }
         }
-        assert_eq!(
-            resolve(&link).expect("resolves").name,
-            OsString::from("link")
-        );
         assert!(matches!(
-            crate::check_clean(&link, &crate::Options::new()),
+            crate::check_clean(&link, &options),
             Err(JetsamError::NotADirectory { .. })
         ));
         let through = dir.path().join("link/");
-        let cleaned = crate::clean_dir(&through, &crate::Options::new()).expect("cleaned");
+        let cleaned = crate::clean_dir(&through, &options).expect("cleaned");
         assert_eq!(cleaned.removed, [through.join("a.temp")]);
         assert!(link.is_symlink() && real.is_dir());
-        // A dangling link leads nowhere.
+        // A dangling link leads nowhere: the removal refuses the link, and
+        // the cleaning finds nothing.
         let dangling = dir.path().join("dangling");
         std::os::unix::fs::symlink(dir.path().join("missing"), &dangling).expect("a link");
+        let given = dir.path().join("dangling/");
+        assert_eq!(
+            resolve(&given).expect("resolves").name,
+            OsString::from("dangling")
+        );
         assert!(matches!(
-            resolve(&dir.path().join("dangling/")),
+            resolve_target(&given, Trailing::Directory),
             Err(JetsamError::NotFound(_))
         ));
     }

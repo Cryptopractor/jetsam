@@ -32,9 +32,12 @@ owner's decisions of 2nd December 2026, section 5 of the design note of
 0.4.0). It mirrors the Rust crate's ``src/remove_empty/clean.rs`` step for
 step, and reuses the machinery of the removal
 (:mod:`junk_cleaner._remove_empty`): the target is resolved and opened as a
-removal opens it, and refused as a removal refuses it (an unsafe folder in
-any ASCII spelling or by a folder pattern, by its identity, or a folder
-inside an unsafe folder), but for a root (see "Roots" below); every entry
+removal opens it (but that a link given with a trailing separator,
+``link/`` or ``link/.``, names the directory that it leads to, as POSIX
+resolves it, where a removal refuses it as the link), and refused as a
+removal refuses it (an unsafe folder in any ASCII spelling or by a folder
+pattern, by its identity, or a folder inside an unsafe folder), but for a
+root (see "Roots" below); every entry
 is examined relative to its folder's
 handle or descriptor and never followed; every folder entered is opened
 relative to its parent's handle, held (pinned, on Windows) while it is
@@ -1155,7 +1158,9 @@ def _clean(  # noqa: PLR0913 - a tree, whether it is cleaned, and how it is judg
     pending, age_by = _prepare(backend, _reboot_values(reboot))
     judge = judge.reckoning(age_by)
     shown = os.fsdecode(os.fspath(path))
-    target = _resolve_target(shown)
+    # A link given with a trailing separator names the directory it leads
+    # to, as POSIX resolves it: a cleaning removes no folder.
+    target = _resolve_target(shown, through_links=True)
     if isinstance(target, str):
         return _clean_root(
             backend,

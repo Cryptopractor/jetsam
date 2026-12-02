@@ -548,6 +548,40 @@ fn bad_targets_exit_with_two() {
         .stderr(predicate::str::contains("not a directory"));
 }
 
+/// A symbolic link given as the target of a removal, with a trailing
+/// separator or `/.` too, is refused as a link (status 2), in the dry run
+/// and the removal, and nothing is removed: a removal never follows a link
+/// to the directory it leads to (the owner's decision of 2nd December 2026,
+/// fail safe: as POSIX resolves `link/`, the removal would take that
+/// directory and leave the link dangling). clean-dir, which removes no
+/// folder, cleans that directory through `link/`, and the link stays.
+#[cfg(unix)]
+#[test]
+fn links_are_refused_as_targets_of_a_removal_whatever_follows_them() {
+    let (_guard, root) = fresh();
+    let real = root.join("real");
+    fs::create_dir(&real).expect("create a directory");
+    fs::write(real.join("a.temp"), b"").expect("create a file");
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&real, &link).expect("create a link");
+    for given in ["link", "link/", "link/."] {
+        for flags in [&["--dry-run"][..], &[]] {
+            program("remove-empty-dir")
+                .args(flags)
+                .arg(root.join(given))
+                .assert()
+                .code(2)
+                .stderr(predicate::str::contains("is a symbolic link"));
+        }
+        assert!(link.is_symlink() && real.join("a.temp").exists(), "{given}");
+    }
+    program("clean-dir")
+        .arg(root.join("link/"))
+        .assert()
+        .code(0);
+    assert!(link.is_symlink() && real.is_dir() && !real.join("a.temp").exists());
+}
+
 /// --recursive removes a nested tree; without it the subdirectory blocks.
 #[test]
 fn recursion_is_optional() {

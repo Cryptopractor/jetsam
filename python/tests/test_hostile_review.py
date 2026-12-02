@@ -44,21 +44,25 @@ import pytest
 from junk_cleaner import (
     CleanOutcome,
     ContainsNonJunkError,
+    FileKind,
     IncompleteCleanError,
     JunkCleanerError,
     JunkCleanerIOError,
     NonJunkReason,
+    NotADirectoryError,
     PathNotFoundError,
     Verdict,
     _is_junk,
     _remove_empty,
     check_clean,
+    check_removable,
     classify,
     classify_directory_name,
     classify_name,
     clean_dir,
     is_junk_file,
     is_junk_name,
+    remove_empty_dir,
 )
 from junk_cleaner._appledouble import BLANK_FORK
 from junk_cleaner._backend import CHANGED, DENIED, MOVED, UNIDENTIFIED, Excerpt, Meta
@@ -682,13 +686,19 @@ def test_paths_that_go_through_their_last_name() -> None:
 
 
 @pytest.mark.skipif(not POSIX, reason="POSIX symbolic links")
-def test_links_given_with_a_trailing_separator_lead_to_their_directory(  # pragma: not windows
+def test_links_given_with_a_trailing_separator(  # pragma: not windows
     tmp_path: Path,
 ) -> None:
-    """``link/`` and ``link/.`` name the directory a link leads to, as POSIX resolves them.
+    """A removal refuses ``link/`` and ``link/.`` as the link; a cleaning takes its directory.
 
-    Without the separator the link is refused; a cleaning through it cleans
-    that directory and leaves the link; a dangling link leads nowhere.
+    The removal takes the link itself, as without the separator, and refuses
+    it as a link in both phases, removing nothing (the owner's decision of
+    2nd December 2026, fail safe: it would otherwise remove the directory
+    that the link leads to, and leave the link dangling). A cleaning, which
+    removes no folder, cleans the directory that it leads to, as POSIX
+    resolves it, and leaves the link; a dangling link leads it nowhere.
+    Without the separator both refuse the link. As the Rust crate's test of
+    the same name.
     """
     real = tmp_path / "real"
     real.mkdir()
@@ -696,20 +706,30 @@ def test_links_given_with_a_trailing_separator_lead_to_their_directory(  # pragm
     link = tmp_path / "link"
     link.symlink_to(real)
     canonical = os.path.realpath(real)
-    for given in ("link/", "link/.", "link//"):
-        target = _remove_empty._resolve_target(str(tmp_path) + "/" + given)
-        assert isinstance(target, tuple)
-        assert os.path.join(*target) == canonical, given
-    resolved = _remove_empty._resolve_target(str(link))
-    assert isinstance(resolved, tuple)
-    assert resolved[1] == "link"
+    for given in ("link/", "link/.", "link//", "link"):
+        path = str(tmp_path) + "/" + given
+        assert _remove_empty._resolve_target(path) == (str(tmp_path), "link"), given
+        for removal in (check_removable, remove_empty_dir):
+            with pytest.raises(NotADirectoryError) as refused:
+                removal(path)
+            assert refused.value.kind is FileKind.SYMLINK, given
+        assert link.is_symlink()
+        assert (real / "a.temp").exists(), given
+        through = _remove_empty._resolve_target(path, through_links=True)
+        if given == "link":
+            assert through == (str(tmp_path), "link")
+        else:
+            assert isinstance(through, tuple)
+            assert os.path.join(*through) == canonical, given
     with pytest.raises(NotADirectoryError):
         check_clean(link)
-    through = str(link) + "/"
-    cleaned = clean_dir(through)
-    assert cleaned.removed == (os.path.join(through, "a.temp"),)
+    through_path = str(link) + "/"
+    cleaned = clean_dir(through_path)
+    assert cleaned.removed == (os.path.join(through_path, "a.temp"),)
     assert link.is_symlink()
     assert real.is_dir()
     (tmp_path / "dangling").symlink_to(tmp_path / "missing")
+    dangling = str(tmp_path / "dangling") + "/"
+    assert _remove_empty._resolve_target(dangling) == (str(tmp_path), "dangling")
     with pytest.raises(PathNotFoundError):
-        _remove_empty._resolve_target(str(tmp_path / "dangling") + "/")
+        _remove_empty._resolve_target(dangling, through_links=True)

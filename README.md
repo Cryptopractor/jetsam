@@ -1174,15 +1174,16 @@ is refused. On Windows the path given is read as Win32 reads it (trailing
 dots and spaces dropped from every name) unless it is verbatim (`\\?\`) or
 in the form of the NT namespace (`\??\`), when it is taken name for name.
 
-The target itself is never followed if it is a symbolic link, but a path
-that goes through one is: a path that ends in a separator, or in a
-separator and `.`, after a link (`link/`, `link/.`; on Windows `link\` and
-`link\.` as well, a junction included) names, as POSIX resolves it, the
-directory that the link leads to (as `ls link/` and `rm -r link/` take it).
-That directory is made canonical, and judged by its own name, path and
-identity as any target is, and the link itself is never removed. A link
-given without the separator is refused (`not a directory: 'link' is a
-symbolic link`), and a link that leads nowhere is not found. The parent of
+The target itself is never followed if it is a symbolic link, with a
+trailing separator too: `link`, `link/` and `link/.` (on Windows `link\`
+and `link\.` as well, a junction included) are all refused as the link
+(`not a directory: 'link/' is a symbolic link`, exit status 2), and nothing
+is removed. As POSIX resolves `link/` (as `rm -r link/` takes it), the
+removal would take the directory that the link leads to and leave the link
+dangling; 0.3.1 refused it, and so does 0.4.0 (the owner's decision of 2nd
+December 2026: fail safe). A cleaning, which removes no folder, takes
+`link/` and `link/.` as POSIX resolves them (see
+[How a cleaning works](#how-a-cleaning-works-and-why-it-differs-from-a-removal)). The parent of
 the target is never listed, only searched, so a parent that this process
 may search but not read (mode `111`) is opened for search alone, with
 `O_SEARCH` on macOS and `O_PATH` on Linux, whose descriptor serves every
@@ -1271,9 +1272,15 @@ will be left intact, even empty directories").
 > Finder ignores.)
 
 **The target** must be a directory, and is resolved and refused as a
-removal resolves and refuses its target (`link/` included, and a parent that
-may be searched but not read: see
-[How a removal works](#how-a-removal-works-and-what-it-guarantees)): a
+removal resolves and refuses its target (a parent that may be searched but
+not read included: see
+[How a removal works](#how-a-removal-works-and-what-it-guarantees)), but
+for a link given with a trailing separator: `clean-dir link/` and
+`clean-dir link/.` (on Windows `link\` and `link\.` as well, a junction
+included) clean the directory that the link leads to, as POSIX resolves
+it, made canonical and judged by its own name, path and identity as any
+target, and the link stays; `link` alone is refused as a link, and a link
+that leads nowhere is not found. It is refused: a
 folder listed as unsafe, in any ASCII spelling of its name or by a folder
 pattern, or by its identity, and a folder inside one. A junk or describer
 folder named as the target is judged entry by entry, like any other
@@ -1897,11 +1904,6 @@ this before upgrading.
   `is_junk_file` and `classify` answer that they are junk, a removal takes
   them with their folder, and a cleaning removes them. On macOS nothing
   changes for them.
-- **The directory that a link leads to, given as `link/` or `link/.`**
-  (on Windows `link\` and `link\.` too): such a path now names that
-  directory, as POSIX resolves it, so `remove-empty-dir link/` removes it if
-  it holds nothing but junk (the link stays), where 0.3.x refused the path
-  as a link. `link` alone is still refused.
 
 **Kept by default now, which 0.3.x deleted:**
 
@@ -2022,8 +2024,9 @@ code held (two of its comments were narrowed: below).
   reversibly); `clean-dir` printed nothing until the end (now each file as
   it goes); a folder that moved during a cleaning was reported in the words
   of a removal, and a dry run blamed a plain lack of permission on an
-  access control list; a target whose parent may be searched but not read,
-  and a link given with a trailing `/`, were refused.
+  access control list; a target whose parent may be searched but not read
+  was refused, and so was a link given to `clean-dir` with a trailing `/`
+  (a removal still refuses it as a link).
 - **The documentation.** Absolute statements that the code's own exceptions
   contradicted (unsafe folders never entered, unsafe names never junk, an
   age still described by the rule it replaced), `NAME~` promised as junk
@@ -2115,10 +2118,10 @@ as the section above says.
   (`JetsamError::IncompleteClean`, Python `IncompleteCleanError`, exit
   status 3); `CleanOutcome`. Written with the removal's machinery, against
   every backend; `clean-dir` prints each file as it removes it.
-- **Targets** of a removal and a cleaning: `link/` and `link/.` name the
-  directory that the link leads to, as POSIX resolves them; a parent that
-  may be searched but not read is opened for search alone (`O_SEARCH` on
-  macOS, `O_PATH` on Linux).
+- **Targets**: for a cleaning, `link/` and `link/.` name the directory that
+  the link leads to, as POSIX resolves them (a removal refuses them as the
+  link, as 0.3.x did); for both, a parent that may be searched but not read
+  is opened for search alone (`O_SEARCH` on macOS, `O_PATH` on Linux).
 - **The programs** escape every path that they print, reversibly (see
   [Paths as the programs print them](#paths-as-the-programs-print-them)).
 - **Rust API**: `Options` (`#[non_exhaustive]`, built with methods);
