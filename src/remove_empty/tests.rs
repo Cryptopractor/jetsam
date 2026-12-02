@@ -5949,6 +5949,36 @@ mod cleaning {
         moved_folders(FdBackend);
     }
 
+    /// On Windows the backend pins every folder it is cleaning in: a folder
+    /// that another program tries to move away meanwhile cannot be moved
+    /// (a sharing violation, or access denied), and the cleaning finishes
+    /// where it was, removing everything.
+    #[cfg(windows)]
+    #[test]
+    fn folders_being_cleaned_are_pinned_on_windows() {
+        let options = mac(Options::new().recursive(true));
+        let (guard, root) = tree(&["a/", "a/x.temp", "a/y.temp", "b/", "b/z.temp"]);
+        let away = guard.path().join("away");
+        let moved_from = root.join("a");
+        let refused = std::rc::Rc::new(std::cell::Cell::new(None));
+        let told = std::rc::Rc::clone(&refused);
+        let mover = Faulty::new(WindowsBackend).on(move |op, name| {
+            if op == Op::StatAt && name == OsStr::new("y.temp") && told.get().is_none() {
+                let outcome = fs::rename(&moved_from, &away);
+                told.set(Some(outcome.map_err(|error| error.raw_os_error())));
+            }
+            None
+        });
+        let cleaned = clean(&mover, &root, options, true).expect("cleaned in place");
+        assert!(
+            matches!(refused.get(), Some(Err(Some(32 | 5)))),
+            "{:?}",
+            refused.get()
+        );
+        assert_eq!(files(&root, &cleaned), ["a/x.temp", "a/y.temp", "b/z.temp"]);
+        assert!(root.join("a").is_dir() && root.join("b").is_dir());
+    }
+
     /// The io error of a failure, with the path relative to `root`.
     fn failed(root: &Path, failure: &JetsamError) -> (PathBuf, String) {
         match failure {
@@ -6406,6 +6436,29 @@ mod reading {
         /// Every backend reads part of a file through its folder.
         files_are_read_through_their_folders => reads
     );
+
+    /// On Windows a companion is read through the engine while another
+    /// program holds it open, sharing reading and writing (as the Finder's
+    /// client or Samba may): the reading shares everything, so it neither
+    /// fails nor disturbs the holder.
+    #[cfg(windows)]
+    #[test]
+    fn files_held_open_are_read_on_windows() {
+        let (_guard, root) = tree(&[]);
+        fs::write(root.join("._photo.jpg"), appledouble_file(None)).expect("write a companion");
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.join("._photo.jpg"))
+            .expect("hold the companion open");
+        let dir = WindowsBackend.open_dir(&root).expect("open the folder");
+        let excerpt = WindowsBackend
+            .read_at(&dir, OsStr::new("._photo.jpg"), 0, 26)
+            .expect("read while held");
+        assert_eq!(excerpt.bytes.len(), 26);
+        assert_eq!(excerpt.size, 70);
+        drop(held);
+    }
 
     /// The removal re-checks a companion just before it is unlinked: off
     /// macOS, a `._NAME` whose file arrived meanwhile goes if it holds no
