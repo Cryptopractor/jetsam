@@ -45,6 +45,7 @@ from junk_cleaner import (
     CleanOutcome,
     ContainsNonJunkError,
     IncompleteCleanError,
+    JunkCleanerError,
     JunkCleanerIOError,
     NonJunkReason,
     PathNotFoundError,
@@ -60,7 +61,7 @@ from junk_cleaner import (
     is_junk_name,
 )
 from junk_cleaner._appledouble import BLANK_FORK
-from junk_cleaner._backend import CHANGED, DENIED, MOVED, Excerpt, Meta
+from junk_cleaner._backend import CHANGED, DENIED, MOVED, UNIDENTIFIED, Excerpt, Meta
 from junk_cleaner._clean_dir import (
     _SYSTEM_VOLUME_CLEANED,
     _clean,
@@ -71,7 +72,7 @@ from junk_cleaner._clean_dir import (
 from junk_cleaner._pending import _NO_PENDING, _Pending, _prepare
 from junk_cleaner._remove_empty import FdBackend, PathBackend, _default_backend, _run
 from test_is_junk import appledouble_file, elsewhere, mac, settled
-from test_remove_empty import BACKENDS, Faulty, tree
+from test_remove_empty import BACKENDS, Faulty, deletes_bound, tree, unidentified
 
 POSIX = os.name == "posix"
 #: Nanoseconds in an hour.
@@ -222,7 +223,8 @@ def test_companions_of_listed_files_are_kept_by_walks(backend: Any, tmp_path: Pa
     The removal looks for the file again just before the companion goes (here
     it arrives then, listed by its path); the cleaning finds it beside it.
     Not listed, the same companion goes off macOS once its quiet period has
-    passed.
+    passed (where the backend can bind its deletion: see
+    :func:`test_remove_empty.deletes_bound`).
     """
     for is_listed in (True, False):
         root = tree(tmp_path / f"r{int(is_listed)}", [])
@@ -243,11 +245,16 @@ def test_companions_of_listed_files_are_kept_by_walks(backend: Any, tmp_path: Pa
                 _run(arriving, root, False, remove=True, host=None, now=later(), reboot=reboot)
             assert kept.value.reason is NonJunkReason.ACCOMPANIES
             assert (root / "._a.temp").exists()
-        else:
+        elif deletes_bound(backend):
             removed = _run(
                 arriving, root, False, remove=True, host=None, now=later(), reboot=reboot
             )
             assert removed.files_removed == 2
+        else:
+            with pytest.raises(JunkCleanerError) as unbound:
+                _run(arriving, root, False, remove=True, host=None, now=later(), reboot=reboot)
+            assert unidentified(unbound.value), unbound.value
+            assert (root / "._a.temp").exists()
     root = tree(tmp_path / "c", ["a.temp"])
     made(root, "._a.temp", appledouble_file(None))
     for remove in (False, True):
@@ -353,14 +360,24 @@ def unpinned_backends() -> list[Any]:
     [
         (lambda meta: dataclasses.replace(meta, inode=(meta.inode or 0) + 1), MOVED),
         (lambda meta: dataclasses.replace(meta, modified=time.time_ns()), CHANGED),
+        (lambda meta: dataclasses.replace(meta, inode=None), UNIDENTIFIED),
     ],
-    ids=["another file", "changed"],
+    ids=["another file", "changed", "unidentified"],
 )
 def test_files_are_looked_at_again_before_their_unlink(
     backend: Any, tmp_path: Path, alter: Any, words: str
 ) -> None:
-    """A file not as judged at the look before its unlink is kept and reported (U1)."""
+    """A file not as judged at the look before its unlink is kept and reported (U1).
+
+    Another identity (MOVED), another modification time for a file judged by
+    its age (CHANGED), or no identity, then or now (UNIDENTIFIED: it cannot
+    be shown to be the file judged). A backend that reads no identity at all
+    (see :func:`test_remove_empty.deletes_bound`) cannot tell another
+    identity, and says so.
+    """
     checks = not backend.pins_folders()
+    if words == MOVED and not deletes_bound(backend):
+        words = UNIDENTIFIED
 
     def altering(nth: int) -> Any:
         """Alter the ``nth`` status of ``x.tmp``."""
@@ -433,7 +450,11 @@ def test_files_gone_at_the_look_are_not_removed(backend: Any, tmp_path: Path) ->
 
 @pytest.mark.parametrize("backend", BACKENDS, ids=lambda backend: type(backend).__name__)
 def test_companions_are_read_after_the_chain(backend: Any, tmp_path: Path) -> None:
-    """A companion is read once the chain is looked at, and looked at again before its unlink."""
+    """A companion is read once the chain is looked at, and looked at again before its unlink.
+
+    A backend that cannot bind the deletion keeps it at that look, and
+    unlinks nothing (see :func:`test_remove_empty.deletes_bound`).
+    """
     root = tree(tmp_path, ["photo.jpg"])
     made(root, "._photo.jpg", appledouble_file(None))
     operations: list[tuple[str, str]] = []
@@ -442,18 +463,30 @@ def test_companions_are_read_after_the_chain(backend: Any, tmp_path: Path) -> No
         """Record each operation."""
         operations.append((op, name))
 
-    cleaned = _clean(
-        Faulty(backend, record),
-        root,
-        recursive=False,
-        unsafe=False,
-        remove=True,
-        host=None,
-        now=later(),
-    )
-    assert cleaned.removed == (str(root / "._photo.jpg"),)
+    def cleaning() -> CleanOutcome:
+        """The cleaning, every operation recorded."""
+        return _clean(
+            Faulty(backend, record),
+            root,
+            recursive=False,
+            unsafe=False,
+            remove=True,
+            host=None,
+            now=later(),
+        )
+
+    if deletes_bound(backend):
+        assert cleaning().removed == (str(root / "._photo.jpg"),)
+    else:
+        with pytest.raises(IncompleteCleanError) as unbound:
+            cleaning()
+        assert unidentified(unbound.value), unbound.value
     read = next(index for index, (op, _) in enumerate(operations) if op == "read")
-    unlinked = max(index for index, (op, _) in enumerate(operations) if op == "unlink")
+    # Past the end where nothing is unlinked.
+    unlinked = max(
+        (index for index, (op, _) in enumerate(operations) if op == "unlink"),
+        default=len(operations),
+    )
     if not backend.pins_folders():
         looked = max(index for index, (op, _) in enumerate(operations[:read]) if op == "stat_path")
         assert all(op in {"stat_path", "stat_at"} for op, _ in operations[looked:read])

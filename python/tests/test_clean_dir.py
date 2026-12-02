@@ -82,6 +82,7 @@ from test_remove_empty import (
     Ledger,
     Predicting,
     Scenario,
+    deletes_bound,
     denied,
     inject,
     link_directory,
@@ -90,6 +91,7 @@ from test_remove_empty import (
     respelled,
     sweep_interrupts,
     tree,
+    unidentified,
 )
 
 POSIX = os.name == "posix"
@@ -285,14 +287,22 @@ def test_cleanings_follow_the_options_and_ages(
 
     Overridable files go with the option alone; a name that a rule that is
     not overridable also matches never; folders never; a .tmp by its age,
-    with and without the option.
+    with and without the option (where the backend can bind its deletion:
+    see :func:`test_remove_empty.deletes_bound`).
     """
     root = tree(
         tmp_path,
         ["report.bak", ".#report.bak", ".notes.swp", "x.tmp", ".Trashes/", ".Trashes/y.bak"],
     )
     now = None if hours is None else later(hours)
-    cleaned = clean(backend, root, recursive=True, unsafe=unsafe, now=now)
+    if "x.tmp" in expected and not deletes_bound(backend):
+        failure = incomplete(backend, root, recursive=True, unsafe=unsafe, now=now)
+        assert unidentified(failure), failure
+        assert (root / "x.tmp").exists()
+        cleaned = failure.cleaned
+        expected = [name for name in expected if name != "x.tmp"]
+    else:
+        cleaned = clean(backend, root, recursive=True, unsafe=unsafe, now=now)
     assert files(root, cleaned) == expected
     assert (root / ".#report.bak").exists()
     assert (root / ".notes.swp").exists()
@@ -351,6 +361,14 @@ def test_cleanings_judge_companions_and_describers(backend: Any, tmp_path: Path)
         # Within its quiet period it stays, whatever it holds.
         assert clean(backend, root, remove=False, recursive=True, host=None) == CleanOutcome()
         checked = clean(backend, root, remove=False, recursive=True, host=None, now=settled())
+        assert len(checked.removed) == int(goes), content
+        # A backend that cannot bind the deletion keeps it (see
+        # test_remove_empty.deletes_bound).
+        if goes and not deletes_bound(backend):
+            failure = incomplete(backend, root, recursive=True, host=None, now=settled())
+            assert unidentified(failure), failure
+            assert (root / "._photo.jpg").exists()
+            continue
         cleaned = clean(backend, root, recursive=True, host=None, now=settled())
         assert checked.removed == cleaned.removed
         assert len(files(root, cleaned)) == int(goes), content
@@ -691,7 +709,17 @@ def test_cleanings_judge_what_companions_accompany(backend: Any, tmp_path: Path)
     root = tree(tmp_path / "c", ["x", "._._x"])
     (root / "._x").write_bytes(appledouble_file(None))
     assert clean(backend, root, remove=False, host=None) == CleanOutcome()
-    assert files(root, clean(backend, root, host=None, now=settled())) == ["._._x", "._x"]
+    if deletes_bound(backend):
+        assert files(root, clean(backend, root, host=None, now=settled())) == ["._._x", "._x"]
+    else:
+        # A backend that cannot bind the deletion of the companion read keeps
+        # it (see test_remove_empty.deletes_bound); its own companion, released
+        # by it and judged by its name, goes all the same, as it would were the
+        # deletion of the first to fail for any other reason.
+        failure = incomplete(backend, root, host=None, now=settled())
+        assert unidentified(failure), failure
+        assert files(root, failure.cleaned) == ["._._x"]
+        assert (root / "._x").exists()
     # A describer and its companion: both go, unless anything stays.
     for index, (names, removed) in enumerate(
         [([".DS_Store", "._.DS_Store"], 2), ([".DS_Store", "._.DS_Store", "keep.txt"], 0)]

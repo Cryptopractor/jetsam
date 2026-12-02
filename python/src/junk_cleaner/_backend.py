@@ -78,6 +78,17 @@ CHANGED: Final = "it was changed while it was being removed, and is young again"
 UNTIMED: Final = (
     "its times are not known, so it cannot be shown unchanged since it was judged, and it stays"
 )
+#: The message of a file judged by its age or its contents of which no
+#: identity (device and inode) is known, at its judgement or at the look that
+#: the walk takes at it immediately before its unlink: it cannot be shown to be
+#: the file that was judged, and stays (it fails closed, as :data:`UNTIMED`
+#: does for its times). A file judged by its name alone is deleted without
+#: one, as before. Only a backend that neither pins its folders nor reads
+#: identities can see it: the path backend, off POSIX. The same words as the
+#: Rust crate's ``UNIDENTIFIED``.
+UNIDENTIFIED: Final = (
+    "its identity is not known, so it cannot be shown to be the file that was judged, and it stays"
+)
 
 # --- The reasons of the refusals ----------------------------------------------------
 #

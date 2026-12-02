@@ -57,6 +57,7 @@ from junk_cleaner import (
     ContainsNonJunkError,
     DataError,
     FileKind,
+    IncompleteCleanError,
     IncompleteRemovalError,
     JunkCleanerError,
     JunkCleanerIOError,
@@ -80,6 +81,7 @@ from junk_cleaner._appledouble import BLANK_FORK
 from junk_cleaner._backend import (
     BEING_DELETED,
     IN_USE,
+    UNIDENTIFIED,
     BeingDeletedError,
     Excerpt,
     HeldOpenError,
@@ -245,6 +247,35 @@ def backend(request: pytest.FixtureRequest) -> Any:
 def unpinned(request: pytest.FixtureRequest) -> Any:
     """Each backend in turn that does not pin its folders, as it is."""
     return request.param
+
+
+def deletes_bound(backend: Any) -> bool:
+    """Whether ``backend`` deletes a file judged by its age or by its content.
+
+    A ``.tmp``, or a companion off macOS, whose deletion is bound to the file
+    as it was judged: a backend that pins its folders binds the deletion
+    itself, and any other needs the file's identity, at its judgement and at
+    the look before its unlink (``_Walk._unchanged``). The path backend reads
+    none on Windows, and keeps every such file, refused with
+    :data:`~junk_cleaner._backend.UNIDENTIFIED`: it fails closed. As the Rust
+    crate's tests' ``deletes_bound``.
+    """
+    if backend.pins_folders():
+        return True
+    status = backend.stat_path(os.path.dirname(os.path.abspath(__file__)))
+    return status.device is not None and status.inode is not None
+
+
+def unidentified(error: BaseException) -> bool:
+    """Whether ``error`` refuses only files kept as unidentified (see :func:`deletes_bound`).
+
+    A removal that stopped part-way on one included.
+    """
+    if isinstance(error, IncompleteCleanError):
+        return bool(error.failures) and all(unidentified(each) for each in error.failures)
+    if isinstance(error, IncompleteRemovalError):
+        return error.__cause__ is not None and unidentified(error.__cause__)
+    return isinstance(error, OSError) and error.strerror == UNIDENTIFIED
 
 
 # --- POSIX objects, in a form that mypy checks on every platform ------------------
@@ -3835,11 +3866,19 @@ def test_the_platform_rule_holds_in_a_removal(backend: Any, tmp_path: Path) -> N
     and elsewhere (off macOS the two are ordinary junk, taken with the
     ordinary entries); whatever is not junk refuses the tree on both; on
     macOS the describer waits for a fresh look at its folder, one listing
-    more than elsewhere.
+    more than elsewhere. Off macOS the deletion of a companion is bound to
+    it, so a backend that cannot bind one keeps it (see
+    :func:`deletes_bound`).
     """
     for index, host in enumerate([Platform.MACOS, None]):
         root = tree(tmp_path / f"a{index}", [".DS_Store", "._a.temp", "a.temp", "._gone"])
-        assert counts(_run(backend, root, False, remove=True, host=host)) == (1, 4)
+        if host is None and not deletes_bound(backend):
+            with pytest.raises(JunkCleanerError) as kept:
+                _run(backend, root, False, remove=True, host=host)
+            assert unidentified(kept.value), kept.value
+            assert (root / "._gone").exists() or (root / "._a.temp").exists()
+        else:
+            assert counts(_run(backend, root, False, remove=True, host=host)) == (1, 4)
         root = tree(tmp_path / f"b{index}", [".DS_Store", "keep.txt"])
         with pytest.raises(ContainsNonJunkError) as refused:
             _run(backend, root, False, remove=True, host=host)
@@ -3910,7 +3949,8 @@ def test_tmp_files_are_removed_by_their_age(
     """A tree of .tmp files is refused while they are young, removed once old enough.
 
     720 hours without the unsafe option, 48 with it, in both phases; as the
-    Rust crate's scenario ``ages``.
+    Rust crate's scenario ``ages``. A backend that cannot bind the deletion
+    of a file judged by its age keeps it (see :func:`deletes_bound`).
     """
     root = tree(tmp_path, ["setup.tmp", "sub/", "sub/~WRD0001.TMP", "a.temp"])
     now = later(hours)
@@ -3923,6 +3963,12 @@ def test_tmp_files_are_removed_by_their_age(
         assert (root / "setup.tmp").exists()
         return
     assert counts(_run(backend, root, True, remove=False, unsafe=unsafe, now=now)) == (2, 3)
+    if not deletes_bound(backend):
+        with pytest.raises(JunkCleanerError) as kept:
+            _run(backend, root, True, remove=True, unsafe=unsafe, now=now)
+        assert unidentified(kept.value), kept.value
+        assert (root / "setup.tmp").exists()
+        return
     assert counts(_run(backend, root, True, remove=True, unsafe=unsafe, now=now)) == (2, 3)
     assert not root.exists()
 
@@ -3975,7 +4021,9 @@ def test_aged_files_are_deleted_through_unlink_aged(tmp_path: Path) -> None:
 
     Any other file goes through unlink_at; the descriptor and path backends
     delete through unlink_at in either case, having examined the name just
-    before.
+    before. The path backend of Windows, which reads no identity, keeps the
+    file judged by its age at that look, before unlink_aged (see
+    :func:`deletes_bound`).
     """
     calls: list[tuple[str, str, int | None]] = []
 
@@ -3995,6 +4043,13 @@ def test_aged_files_are_deleted_through_unlink_aged(tmp_path: Path) -> None:
             super().unlink_aged(directory, name, expected, newest)
 
     root = tree(tmp_path, ["a.temp", "b.tmp"])
+    if not deletes_bound(Recording()):
+        with pytest.raises(IncompleteRemovalError) as stopped:
+            _run(Recording(), root, False, remove=True, now=later(721))
+        assert unidentified(stopped.value), stopped.value
+        assert calls == [("unlink_at", "a.temp", None)]
+        assert (root / "b.tmp").exists()
+        return
     assert counts(_run(Recording(), root, False, remove=True, now=later(721))) == (1, 2)
     assert [(how, name) for how, name, _newest in calls] == [
         ("unlink_at", "a.temp"),
@@ -4068,7 +4123,8 @@ def test_companions_are_read_again_before_they_go(
     no resource fork with content, and the removal then stops at the file;
     one that holds a fork, or cannot be read with certainty, stops the
     removal, as it does on macOS whatever it holds. As the Rust crate's
-    ``rechecks``.
+    ``rechecks``. A backend that cannot bind the deletion keeps one that
+    would go (see :func:`deletes_bound`).
     """
     root = tree(tmp_path, [])
     (root / "._photo.jpg").write_bytes(content)
@@ -4081,7 +4137,12 @@ def test_companions_are_read_again_before_they_go(
             (root / "photo.jpg").write_bytes(b"")
         return None
 
-    if goes:
+    if goes and not deletes_bound(backend):
+        with pytest.raises(JunkCleanerError) as kept_unidentified:
+            _run(Faulty(backend, arrival), root, False, remove=True, host=host, now=LATER())
+        assert unidentified(kept_unidentified.value), kept_unidentified.value
+        assert (root / "._photo.jpg").exists()
+    elif goes:
         with pytest.raises(IncompleteRemovalError) as stopped:
             _run(Faulty(backend, arrival), root, False, remove=True, host=host, now=LATER())
         assert counts(stopped.value.removed) == (0, 1)
@@ -4300,13 +4361,22 @@ def test_listed_files_are_refused_as_listed_whatever_their_names(
 def test_tmp_ages_fall_back_where_the_reboot_list_is_unreadable(
     backend: Any, tmp_path: Path
 ) -> None:
-    """A .tmp old by its modification time is removed; where the list is unreadable, it is young."""
+    """A .tmp old by its modification time is removed; where the list is unreadable, it is young.
+
+    A backend that cannot bind the deletion of a file judged by its age
+    keeps it (see :func:`deletes_bound`).
+    """
     root = tree(tmp_path, ["old.tmp"])
     long_ago = time.time() - 721 * 3_600
     os.utime(root / "old.tmp", (long_ago, long_ago))
     with pytest.raises(ContainsNonJunkError):
         _run(backend, root, False, remove=False, reboot=None)
-    assert counts(_run(backend, root, False, remove=True, reboot=[])) == (1, 1)
+    if deletes_bound(backend):
+        assert counts(_run(backend, root, False, remove=True, reboot=[])) == (1, 1)
+    else:
+        with pytest.raises(JunkCleanerIOError) as kept:
+            _run(backend, root, False, remove=True, reboot=[])
+        assert unidentified(kept.value), kept.value
 
 
 def test_readings_of_companions_tell_failures_apart(backend: Any, tmp_path: Path) -> None:
@@ -4367,7 +4437,8 @@ def test_removals_say_that_the_unsafe_option_is_suspended(backend: Any, tmp_path
     A backup (an overridable rule) and a ``.tmp`` 3 days old (the option's
     2 days) are refused with the reason ``unsafe-suspended`` and their rule;
     without the option, a backup is refused as unsafe; with the list
-    readable, both go. As the Rust crate's
+    readable, both go (the ``.tmp`` where the backend can bind its deletion:
+    see :func:`deletes_bound`). As the Rust crate's
     ``removals_say_that_the_unsafe_option_is_suspended``.
     """
     for name in ("report.bak", "report.tmp"):
@@ -4386,6 +4457,11 @@ def test_removals_say_that_the_unsafe_option_is_suspended(backend: Any, tmp_path
         with pytest.raises(ContainsNonJunkError) as plain:
             _run(backend, root, False, remove=False, now=later, reboot=None)
         assert plain.value.reason is NonJunkReason.UNSAFE
+        if name == "report.tmp" and not deletes_bound(backend):
+            with pytest.raises(JunkCleanerIOError) as kept:
+                _run(backend, root, False, remove=True, unsafe=True, now=later, reboot=[])
+            assert unidentified(kept.value), kept.value
+            continue
         assert counts(
             _run(backend, root, False, remove=True, unsafe=True, now=later, reboot=[])
         ) == (

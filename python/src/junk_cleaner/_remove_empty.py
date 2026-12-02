@@ -169,7 +169,13 @@ inode), and, for a file judged by its age (``.tmp``) or by its content (a
 times must be the same; anything else keeps the file, and the removal stops
 ("it was moved or replaced while it was being removed", or "it was changed
 while it was being removed, and is young again"; finding U1 of the hostile
-review of 0.4.0). What remains is the interval between that look
+review of 0.4.0). Such a file of which no identity is known, at its
+judgement or at that look (the path backend reads none on Windows), cannot
+be shown to be the file judged, and is kept too ("its identity is not known,
+so it cannot be shown to be the file that was judged, and it stays"): it
+fails closed. A file judged by its name alone is still deleted without an
+identity, which changes nothing of its judgement. What remains is the
+interval between that look
 (``fstatat``) and the unlink (``unlinkat``), two consecutive system calls on
 the same folder's descriptor: POSIX has no call that unlinks a name only if
 it still names a given file, so a process that can write to the folder and
@@ -329,6 +335,7 @@ from ._backend import (
     DENIED,
     MOVED,
     MOVED_CLEANING,
+    UNIDENTIFIED,
     Backend,
     BeingDeletedError,
     D,
@@ -1758,14 +1765,19 @@ class _Walk(Generic[D]):
         hostile review of 0.4.0; see the module docs): what holds the name
         must be a regular file of the same identity, and, where its judgement
         rested on its times (``bound``: its age, or its content), with the
-        same modification time and the same newest time. True if so; False
-        if nothing holds the name any more (it is gone, and nothing is
-        deleted); an :class:`OSError` otherwise, the file kept ("it was
-        moved or replaced while it was being removed" for another object,
-        "it was changed while it was being removed, and is young again" for a
-        time that changed, or the failure to look). Asked only where the
-        backend does not pin its folders, whose deletions it binds to the
-        object itself. As the Rust crate's ``Walk::unchanged``.
+        same modification time and the same newest time, and an identity
+        known both then and now (one unknown cannot show that the file is
+        the one judged, so the file is kept: it fails closed). True if so;
+        False if nothing holds the name any more (it is gone, and nothing is
+        deleted); an :class:`OSError` otherwise, the file kept
+        (:data:`~junk_cleaner._backend.MOVED` for another object,
+        :data:`~junk_cleaner._backend.CHANGED` for a time that changed,
+        :data:`~junk_cleaner._backend.UNIDENTIFIED` for an identity unknown,
+        or the failure to look). A file judged by its name alone needs no
+        identity, and is deleted without one, as before: what holds its name
+        is judged by that name too. Asked only where the backend does not pin
+        its folders, whose deletions it binds to the object itself. As the
+        Rust crate's ``Walk::unchanged``.
         """
         try:
             now = self.backend.stat_at(frame.directory, name)
@@ -1777,8 +1789,14 @@ class _Walk(Generic[D]):
             or _differ(now.inode, meta.inode)
         ):
             raise OSError(None, MOVED, name)
-        if bound and (now.modified != meta.modified or now.newest != meta.newest):
-            raise OSError(None, CHANGED, name)
+        if bound:
+            # A time that differs says what happened, so it is told first.
+            if now.modified != meta.modified or now.newest != meta.newest:
+                raise OSError(None, CHANGED, name)
+            # Without an identity, then or now, nothing shows that the file
+            # is the one judged: it stays.
+            if None in (meta.device, meta.inode, now.device, now.inode):
+                raise OSError(None, UNIDENTIFIED, name)
         return True
 
     def _list_ordered(self, directory: D, phase: _Phase, *, junk: bool) -> list[str]:
