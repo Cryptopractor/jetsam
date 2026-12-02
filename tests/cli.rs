@@ -1017,7 +1017,11 @@ fn clean_dir_removes_junk_files_and_never_a_folder() {
         .code(0)
         .stdout(cleaning_report("removed", &[root.join("a.temp")]))
         .stderr("");
-    let deeper = [root.join("__pycache__/x.pyc"), root.join("sub/b.temp")];
+    // Built with the platform's separator, as the program prints a path.
+    let deeper = [
+        root.join("__pycache__").join("x.pyc"),
+        root.join("sub").join("b.temp"),
+    ];
     program("clean-dir")
         .arg("-n")
         .arg("-r")
