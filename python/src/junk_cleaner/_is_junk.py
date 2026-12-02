@@ -145,9 +145,10 @@ never has; one of which it cannot be told whether the list names it
 (it fails closed). Where that
 list cannot be read, every age of that call is reckoned from the **newest**
 of the modification time, the status-change time (POSIX ``ctime``; on
-Windows the creation time that ``st_ctime`` holds up to Python 3.14) and
+Windows the change time that the engine reads, as a removal reads it) and
 the creation (birth) time where the system records it, as before decision
-15 (it fails closed). A name that several unsafe rules match is junk only if every
+15, and the unsafe option is suspended, so that what it alone would let go
+stays (it fails closed). A name that several unsafe rules match is junk only if every
 one of them lets it go, each by its own condition (overridable with the
 option, or old enough). Only the functions that look at a file on disk know
 an age; to the judgement of a name alone such a file is unsafe. The current
@@ -1322,9 +1323,12 @@ def classify_directory_name(name: str | bytes) -> NameVerdict:
     ASCII case (``.Trash-*``); otherwise the name is unlisted.
 
     A junk directory, or a describer directory whose folder holds nothing
-    else that must stay, is removed whole by :func:`remove_empty_dir`; an
-    unsafe one stops it. Safe rules match their exact name alone; only
-    ASCII letters fold, so a look-alike outside ASCII is unlisted.
+    else that must stay, met inside a tree, is removed whole by
+    :func:`remove_empty_dir`, whatever it holds (named as its target, it is
+    judged entry by entry); an unsafe one stops it, but inside a junk
+    directory, where everything is junk. Safe rules match their exact name
+    alone; only ASCII letters fold, so a look-alike outside ASCII is
+    unlisted.
 
     >>> classify_directory_name("@eaDir").verdict
     <Verdict.DESCRIBER: 'describer'>
@@ -1599,8 +1603,10 @@ def classify(path: PathArg) -> NameVerdict:
     :func:`is_junk_file` applies the unsafe option. It judges for the
     platform the package runs on: off macOS a ``.DS_Store`` is junk whatever
     lies beside it, and a ``._NAME`` beside a file that stays is junk only if
-    reading it shows, with certainty, that it holds no resource fork with
-    content (an orphaned one is junk everywhere, without being read).
+    nothing has touched it for more than ten minutes (the newest of its
+    times) and reading it shows, with certainty, that it holds no resource
+    fork with content (an orphaned one is junk everywhere, without being
+    read).
 
     The list of the files that Windows renames or deletes at its next
     restart (``PendingFileRenameOperations``) is read once, and consulted
@@ -1616,7 +1622,9 @@ def classify(path: PathArg) -> NameVerdict:
         PathNotFoundError: Nothing exists at ``path``.
         NotAFileError: ``path`` names something other than a regular file.
         JunkCleanerIOError: The file system cannot be asked, for example for
-            lack of permission.
+            lack of permission; or, with ``errno`` ``EINVAL``, ``path`` is a
+            ``str`` that the file system cannot encode (a lone surrogate on
+            POSIX), which names no file there.
     """
     return _classify_here(path)
 

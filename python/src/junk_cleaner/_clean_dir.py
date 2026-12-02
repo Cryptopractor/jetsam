@@ -66,10 +66,11 @@ What is entered:
 - Without ``recursive``, the target's own entries alone: no subfolder is
   entered, junk folders included.
 - With it, every subfolder, except an unsafe folder (never entered, in any
-  spelling or by pattern), a folder on another device or mount (never
-  crossed into), and a link or a junction (never followed). A describer
-  folder (``.AppleDouble``, ``@eaDir``) is entered only once it is junk
-  (below).
+  spelling or by pattern, but inside a junk folder: below), a folder on
+  another device or mount (never crossed into), and a link or a junction
+  (never followed). A describer folder (``.AppleDouble``, ``@eaDir``) is
+  entered only once it is junk (below). A junk or describer folder named
+  as the target is judged entry by entry, like any target.
 
 What is removed:
 
@@ -1225,14 +1226,17 @@ def clean_dir(path: PathArg, *, recursive: bool = False, unsafe: bool = False) -
     - Without ``recursive``, only the target's own entries are judged: no
       subfolder is entered, junk folders included.
     - With it, every subfolder is entered, except unsafe folders (never
-      entered), folders on another device or mount (never crossed into), and
-      links and junctions (never followed). Inside a junk folder
-      (``__pycache__``) every file is removed, at any depth, and every folder
-      kept. A describer (``.DS_Store``; the folders ``.AppleDouble`` and
-      ``@eaDir``) is judged whole: it goes only once every other entry of its
-      folder is gone or junk and the folder holds no other subfolder (which
-      stays, and may be described); a describer folder that goes so is
-      emptied of its files and kept.
+      entered, but inside a junk folder), folders on another device or mount
+      (never crossed into), and links and junctions (never followed). Inside
+      a junk folder (``__pycache__``) met below the target every file is
+      removed, at any depth, whatever its name, and every folder entered and
+      kept, one named like an unsafe folder included; a junk folder named as
+      the target is judged entry by entry, like any target. A describer
+      (``.DS_Store``; the folders ``.AppleDouble`` and ``@eaDir``) is judged
+      whole: it goes only once every other entry of its folder is gone or
+      junk (a junk file whose deletion failed counts as junk) and the folder
+      holds no other subfolder (which stays, and may be described); a
+      describer folder that goes so is emptied of its files and kept.
     - Elsewhere a file is judged as :func:`~junk_cleaner.is_junk_file`
       judges it: by its name, its age where a rule judges age (``.tmp``), the
       ``unsafe`` option (suspended, and said so in the outcome's
@@ -1250,8 +1254,9 @@ def clean_dir(path: PathArg, *, recursive: bool = False, unsafe: bool = False) -
 
     On failure the cleaning carries on: a file that cannot be removed is
     skipped, a folder that cannot be entered is skipped, a folder that moved
-    or was replaced while the cleaning was inside it is never entered again,
-    and the cleaning goes on everywhere else; each file is removed or
+    or was replaced while the cleaning was inside it is never entered again
+    (its failure says "it was moved or replaced while it was being
+    cleaned"), and the cleaning goes on everywhere else; each file is removed or
     untouched, never half-removed. If anything failed,
     :class:`~junk_cleaner.IncompleteCleanError` is raised, which holds what
     was removed and every failure with its path and cause. This differs
@@ -1290,10 +1295,12 @@ def check_clean(path: PathArg, *, recursive: bool = False, unsafe: bool = False)
     """Check what :func:`clean_dir` would remove from the directory at ``path``, removing nothing.
 
     It walks the same way, and reports the files that would be removed and
-    every failure that can be predicted (flags, sticky directories, access
-    control lists, and on Windows the refusals that the check of a removal
+    every failure that can be predicted (a folder that this process may not
+    write, in the system's words; flags, sticky directories, access control
+    lists, and on Windows the refusals that the check of a removal
     predicts). It opens, reads and closes, and never asks the system to
-    delete, mark or write anything.
+    delete, mark or write anything; off macOS it reads the ``._NAME`` files
+    that their content may release, as the cleaning reads them.
 
     Args:
         path: The directory to check.
