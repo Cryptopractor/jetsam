@@ -283,6 +283,7 @@ from ._is_junk import (
     _newest_of_status,
     _os_path,
     _read_span,
+    _refusal,
     _regular,
     _unsafe_directory_rule,
 )
@@ -1612,6 +1613,13 @@ class _Walk(Generic[D]):
         counts: _Counts,
     ) -> None:
         """Count or remove a regular file that is junk; refuse one that is not."""
+        # A file on the list of reboot operations of Windows is never junk,
+        # whatever its name or age, in a junk folder too (the owner's decision
+        # 15, as amended), in each phase: its verdict is that, before any its
+        # name would give (as classify's), so that a listed file is refused
+        # for that reason whatever its name.
+        if self._held_for_restart(frame, name, meta):
+            raise ContainsNonJunkError(shown, NonJunkReason.PENDING_REBOOT)
         # The file's age, from the status just read through its folder: a
         # rule that judges by age (.tmp) is judged by it here, in each phase,
         # as the name is.
@@ -1629,15 +1637,12 @@ class _Walk(Generic[D]):
                 and verdict.rule is not None
             ):
                 self._accompanied(frame, name, verdict.rule, meta, shown)
-            elif verdict.verdict is Verdict.UNSAFE:
-                raise ContainsNonJunkError(shown, NonJunkReason.UNSAFE, rule=verdict.rule)
-            elif verdict.verdict is Verdict.UNLISTED:
-                raise ContainsNonJunkError(shown, NonJunkReason.UNLISTED)
-        # A file on the list of reboot operations of Windows is never junk,
-        # whatever its name or age, in a junk folder too (the owner's decision
-        # 15), in each phase.
-        if self._held_for_restart(frame, name, meta):
-            raise ContainsNonJunkError(shown, NonJunkReason.PENDING_REBOOT)
+            else:
+                # The one mapping of verdicts to reasons: an unsafe name is
+                # refused with its rule, an unlisted one too.
+                refusal = _refusal(verdict)
+                if refusal is not None:
+                    raise ContainsNonJunkError(shown, refusal, rule=verdict.rule)
         if phase is _Phase.CHECK:
             # Predict the refusals that flags, sticky directories, access
             # control lists and programs holding the file open cause.
@@ -1781,14 +1786,25 @@ class _Walk(Generic[D]):
         The list of reboot operations of Windows (see
         :mod:`junk_cleaner._pending`): by its identity, or by its final path,
         the path at which its folder lies now, as the system reads it back
-        from the folder's handle, joined with its name (asked only where the
-        list names anything). As the Rust crate's ``held_for_restart``.
+        from the folder's handle, joined with its name, or, by a backend that
+        reads no path back (the path-based one), the canonical path of the
+        path at which the walk found it (asked only where the list names
+        anything); where neither identity nor path can be had, it is taken to
+        be listed, and kept (it fails closed). As the Rust crate's
+        ``held_for_restart``.
         """
 
         def final_path() -> str | None:
-            """The path at which the file lies now, through its folder's handle."""
+            """The path at which the file lies now: through its folder, or made canonical."""
             folder = self.backend.path_of(frame.directory)
-            return None if folder is None else os.path.join(folder, name)
+            if folder is not None:
+                return os.path.join(folder, name)
+            try:
+                return os.path.realpath(
+                    self._shown(os.path.join(frame.relative, name)), strict=True
+                )
+            except (OSError, ValueError):
+                return None
 
         return self.pending.holds((meta.device, meta.inode), final_path)
 
@@ -2409,25 +2425,6 @@ def _identity_at(path: PathArg) -> Identity:
     except (OSError, ValueError):
         return UNKNOWN
     return meta.device, meta.inode
-
-
-def _held_for_restart(pending: _Pending, path: PathArg) -> bool:
-    """Whether the file at ``path`` is on the list of reboot operations ``pending``.
-
-    By its identity, or by its final path (its canonical path, as the Rust
-    crate's ``fs::canonicalize`` gives it). Never where the list is empty,
-    and nothing is then read. As the Rust crate's ``held_for_restart`` of
-    ``is_junk_file``.
-    """
-
-    def final_path() -> str | None:
-        """The canonical path of the file, if it can be had."""
-        try:
-            return os.path.realpath(os.fsdecode(os.fspath(path)), strict=True)
-        except (OSError, ValueError):
-            return None
-
-    return bool(pending) and pending.holds(_identity_at(path), final_path)
 
 
 def _read_beside(path: bytes, offset: int, length: int) -> tuple[bytes, int]:

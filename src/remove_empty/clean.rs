@@ -267,6 +267,12 @@ impl<B: Backend> Cleaning<'_, '_, B> {
         meta: &Meta,
         relative: &Path,
     ) -> Step<B::Dir> {
+        // A file on the list of reboot operations of Windows is never junk,
+        // whatever its name or age (see crate::pending): kept, as any file
+        // that is not junk is, before its name is judged (as classify).
+        if self.walk.held_for_restart(frame, name, meta) {
+            return Step::Next;
+        }
         let judge = self.judge();
         let bytes = name.as_encoded_bytes();
         let age = judge.age_of(meta.modified, meta.newest);
@@ -279,12 +285,11 @@ impl<B: Backend> Cleaning<'_, '_, B> {
                     self.companion_goes(frame, name, rule, meta, relative)
                 }
                 NameVerdict::Describer(_) => self.describer_goes(frame, name, relative),
-                NameVerdict::Unsafe(_) | NameVerdict::Unlisted => false,
+                NameVerdict::Unsafe(_) | NameVerdict::Unlisted | NameVerdict::PendingReboot => {
+                    false
+                }
             };
-        // A file on the list of reboot operations of Windows is never junk,
-        // whatever its name or age (see crate::pending): kept, as any file
-        // that is not junk is.
-        if !junk || self.walk.held_for_restart(frame, name, meta) {
+        if !junk {
             return Step::Next;
         }
         let shown = self.walk.shown(relative);
@@ -529,7 +534,9 @@ impl<B: Backend> Cleaning<'_, '_, B> {
                     judge,
                     true,
                 ),
-                NameVerdict::Unsafe(_) | NameVerdict::Unlisted => false,
+                NameVerdict::Unsafe(_) | NameVerdict::Unlisted | NameVerdict::PendingReboot => {
+                    false
+                }
             },
         )
     }
@@ -604,7 +611,9 @@ impl<B: Backend> Cleaning<'_, '_, B> {
                     true
                 }
                 NameVerdict::Unsafe(_) => return Step::Next,
-                NameVerdict::Companion(_) | NameVerdict::Unlisted => false,
+                NameVerdict::Companion(_) | NameVerdict::Unlisted | NameVerdict::PendingReboot => {
+                    false
+                }
             };
         self.enter(frame, name, meta, relative, junk)
     }
@@ -705,7 +714,22 @@ pub(crate) fn run<B: Backend>(
     // crate::pending: one that cannot be read makes ages be reckoned by the
     // newest of a file's times).
     let (pending, age_by) = crate::pending::prepare(backend, crate::pending::read_here);
-    let judge = judge.reckoning(age_by);
+    run_listed(backend, path, judge.reckoning(age_by), remove, pending)
+}
+
+/// [`run`], with the list of reboot operations `pending` given (the tests
+/// and the conformance cases give their own).
+///
+/// # Errors
+///
+/// As [`run`].
+pub(crate) fn run_listed<B: Backend>(
+    backend: &B,
+    path: &Path,
+    judge: Judge,
+    remove: bool,
+    pending: Pending,
+) -> Result<CleanOutcome> {
     match resolve_target(path)? {
         Ok(target) => run_below(backend, path, &target, judge, remove, pending),
         Err(root) => {

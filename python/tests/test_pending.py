@@ -107,11 +107,29 @@ def test_files_are_held_by_identity_or_path() -> None:
         return None
 
     assert pending.holds((1, 5), nowhere)
+    # A known identity that is not listed, and no final path: not listed. An
+    # identity of which a part is unknown, and no final path: it cannot be
+    # told, so it is taken to be listed (fail closed).
     assert not pending.holds((1, 6), nowhere)
-    assert not pending.holds((1, None), nowhere)
-    assert not pending.holds((None, 5), nowhere)
+    assert pending.holds((1, None), nowhere)
+    assert pending.holds((None, 5), nowhere)
+    assert pending.holds((None, None), nowhere)
+    # With a final path, the path decides where the identity cannot.
+    assert not pending.holds((None, None), lambda: "C:\\kept.tmp")
     assert pending.holds((2, 9), lambda: "c:\\gone.TMP")
     assert not pending.holds((2, 9), lambda: "c:\\kept.tmp")
+    # A listed path resolved to its final path (an 8.3 short name, a link)
+    # names that final path too.
+
+    def canonical(path: str) -> str | None:
+        """The long final path of the short name, examined verbatim; none for others."""
+        if path == "\\\\?\\C:\\PROGRA~1\\App\\lib.dll":
+            return "\\\\?\\C:\\Program Files\\App\\lib.dll"
+        return None
+
+    resolved = _Pending.resolved(["\\??\\C:\\PROGRA~1\\App\\lib.dll"], lambda _: None, canonical)
+    assert resolved.holds((None, None), lambda: "C:\\Program Files\\App\\LIB.DLL")
+    assert resolved.holds((None, None), lambda: "C:\\PROGRA~1\\App\\lib.dll")
     calls: list[int] = []
 
     def ask() -> str | None:

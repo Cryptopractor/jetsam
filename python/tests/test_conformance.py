@@ -54,9 +54,11 @@ from junk_cleaner import (
     NameVerdict,
     NonJunkReason,
     Platform,
+    Verdict,
 )
 from junk_cleaner._clean_dir import _clean
 from junk_cleaner._is_junk import _classify, _classify_aged, _classify_directory_bytes, _Judge
+from junk_cleaner._pending import _Pending, _prepare
 from junk_cleaner._remove_empty import _default_backend, _run
 
 HERE = Path(__file__).resolve().parent
@@ -116,6 +118,27 @@ def fresh(tmp_path: Path, case: dict[str, Any]) -> Path:
     return root
 
 
+def listing(root: Path, case: dict[str, Any]) -> list[str]:
+    r"""The strings of a list of reboot operations that names the entries ``listed`` of ``case``.
+
+    As the system would name them, below ``root``: on Windows by their NT
+    paths, ``\??\`` before each; elsewhere, where no system has the list, by
+    their paths. The removal, the cleaning and :func:`pending` examine and
+    resolve each as for the system's own list
+    (:func:`~junk_cleaner._pending._prepare`). Empty where the case names
+    none: the system's own list is never read here. As the Rust crate's
+    ``listing`` of its conformance harness.
+    """
+    prefix = "\\??\\" if os.name == "nt" else ""
+    return [prefix + str(root.joinpath(*entry.split("/"))) for entry in case.get("listed", [])]
+
+
+def pending(root: Path, case: dict[str, Any]) -> _Pending:
+    """The list of reboot operations of ``case`` (see :func:`listing`), as judgements take it."""
+    listed, _age_by = _prepare(_default_backend(), listing(root, case))
+    return listed
+
+
 def described(verdict: NameVerdict) -> tuple[str, str | None, str | None]:
     """Describe a verdict as (verdict, rule kind, rule key), as the file does."""
     rule = verdict.rule
@@ -156,11 +179,11 @@ def test_the_vocabulary_of_the_judgement_is_shared() -> None:
     shapes = {
         "name": {"name", "verdict", "rule", "key"},
         "dirname": {"name", "verdict", "rule", "key"},
-        "file": {"description", "entries", "contents", "file", "verdict"},
+        "file": {"description", "entries", "contents", "file", "verdict", "listed"},
         "tree": {"description", "target", "entries", "contents", "recursive", "expect"}
-        | {"directories", "files", "entry", "reason"},
+        | {"directories", "files", "entry", "reason", "listed"},
         "clean": {"description", "target", "entries", "contents", "recursive", "expect"}
-        | {"removed", "entry", "reason"},
+        | {"removed", "entry", "reason", "listed"},
     }
     for kind, keys in shapes.items():
         for case in CONFORMANCE[kind]:
@@ -168,6 +191,25 @@ def test_the_vocabulary_of_the_judgement_is_shared() -> None:
             assert case.get("platform", "macos") in HOSTS
             assert isinstance(case.get("unsafe", False), bool)
             assert isinstance(case.get("age-hours", 0), int)
+            # The listed entries are entries of the case's tree.
+            assert set(case.get("listed", [])) <= set(case.get("entries", [])), (kind, case)
+
+
+#: The words of the shared vocabulary of verdicts, as the Rust crate's
+#: conformance harness writes them (src/tests.rs): ``pending-reboot`` (a file
+#: on disk that the list of reboot operations names) included.
+VERDICTS = ["junk", "unsafe", "companion", "describer", "unlisted", "pending-reboot"]
+
+
+def test_the_vocabulary_of_verdicts_is_shared() -> None:
+    """The package knows every verdict of the vocabulary, and no other; every case uses one."""
+    assert sorted(verdict.value for verdict in Verdict) == sorted(VERDICTS)
+    for kind in ("name", "dirname", "file"):
+        for case in CONFORMANCE[kind]:
+            assert Verdict(case["verdict"]).value in VERDICTS
+    # A name alone cannot know the list: only a file on disk is pending a restart.
+    for kind in ("name", "dirname"):
+        assert all(case["verdict"] != "pending-reboot" for case in CONFORMANCE[kind])
 
 
 #: The words of the shared vocabulary of reasons, as the Rust crate's
@@ -215,9 +257,10 @@ def test_directory_names_classify_as_specified(case: dict[str, Any], host: Platf
 def test_files_classify_as_specified(
     case: dict[str, Any], host: Platform | None, tmp_path: Path
 ) -> None:
-    """Every file on disk classifies as the file says, its neighbours and contents included."""
+    """Every file on disk classifies as the file says, its neighbours, contents and list counted."""
     build(tmp_path, case["entries"], case.get("contents", {}), case.get("age-hours", 0))
-    assert _classify(tmp_path / case["file"], judge(case, host)).verdict.value == case["verdict"]
+    verdict = _classify(tmp_path / case["file"], judge(case, host), pending(tmp_path, case))
+    assert verdict.verdict.value == case["verdict"]
 
 
 @pytest.mark.parametrize(("case", "host"), cases("tree"))
@@ -243,6 +286,7 @@ def test_trees_remove_as_specified(
             unsafe=judged.unsafe,
             host=host,
             now=judged.now,
+            reboot=listing(root, case),
         )
 
     if case["expect"] == "removed":
@@ -288,6 +332,7 @@ def test_cleanings_remove_as_specified(
             remove=remove,
             host=host,
             now=judged.now,
+            reboot=listing(root, case),
         )
 
     if case["expect"] != "cleaned":

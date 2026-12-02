@@ -50,6 +50,7 @@ from junk_cleaner import (
     ForkCheck,
     JunkCleanerIOError,
     NameVerdict,
+    NonJunkReason,
     NotAFileError,
     PathNotFoundError,
     Platform,
@@ -58,6 +59,8 @@ from junk_cleaner import (
     Verdict,
     _is_junk,
     _matching,
+    _pending,
+    _remove_empty,
     classify,
     classify_directory_name,
     classify_name,
@@ -1613,27 +1616,26 @@ def test_files_on_the_reboot_list_are_found(
 ) -> None:
     """A file on the list of reboot operations is found by its identity, or by its final path.
 
-    Not where the list is empty, nor where neither matches; a file that
-    cannot be examined is compared by its path alone. The reading of a
+    Not where the list is empty, nor where neither matches; a file whose
+    identity and final path cannot be had is taken to be listed. The reading of a
     companion by path refuses a path without a name, and looks for a bare
     name in the current folder. As the Rust crate's
     ``files_on_the_reboot_list_are_found``.
     """
-    from junk_cleaner import _pending, _remove_empty  # noqa: PLC0415
-
     file = tmp_path / "nsa1.tmp"
     file.write_bytes(b"")
     identity = _remove_empty._identity_at(file)
     by_identity = _pending._Pending.of(["x"], lambda _path: identity)
-    assert _remove_empty._held_for_restart(by_identity, file)
+    assert _is_junk._held_for_restart(by_identity, file)
     by_path = _pending._Pending.of([os.path.realpath(file)], lambda _path: None)
-    assert _remove_empty._held_for_restart(by_path, file)
+    assert _is_junk._held_for_restart(by_path, file)
     elsewhere_listed = _pending._Pending.of(["x"], lambda _path: None)
-    assert not _remove_empty._held_for_restart(elsewhere_listed, file)
-    assert not _remove_empty._held_for_restart(_pending._NO_PENDING, file)
-    # A file that cannot be examined is compared by its path alone.
+    assert not _is_junk._held_for_restart(elsewhere_listed, file)
+    assert not _is_junk._held_for_restart(_pending._NO_PENDING, file)
+    # A file of which neither the identity nor the final path can be had
+    # cannot be told from a listed one: taken to be listed (it fails closed).
     assert _remove_empty._identity_at(tmp_path / "missing") == _pending.UNKNOWN
-    assert not _remove_empty._held_for_restart(by_identity, tmp_path / "missing")
+    assert _is_junk._held_for_restart(by_identity, tmp_path / "missing")
     # The reading of a companion by path.
     with pytest.raises(OSError):  # noqa: PT011 - no name to read
         _is_junk._read_file(b"/", 0, 4)
@@ -1645,3 +1647,144 @@ def test_files_on_the_reboot_list_are_found(
     (tmp_path / "a.temp").write_bytes(b"")
     assert is_junk_file(tmp_path / "a.temp")
     assert classify(tmp_path / "a.temp").is_junk
+
+
+def test_only_regular_files_are_read_as_companions(tmp_path: Path) -> None:
+    """The one test of every reading of a companion refuses what is no regular file.
+
+    In the words of the Rust crate's, on every platform: a folder's status
+    is refused, a regular file's is not.
+    """
+    with pytest.raises(OSError, match=_is_junk.NOT_REGULAR):
+        _is_junk._regular(os.stat(tmp_path), "folder")
+    file = tmp_path / "f"
+    file.write_bytes(b"")
+    _is_junk._regular(os.stat(file), "f")
+
+
+# --- Decision 15, as amended: the verdict of a file that the list names ------------------
+
+
+def listing_of(folder: Path, names: list[str]) -> _pending._Pending:
+    """The list of reboot operations that names the files ``names`` of ``folder``.
+
+    As the system would name them (by their paths), each examined and
+    resolved as for the system's own list
+    (:func:`~junk_cleaner._pending._prepare`). As the Rust crate's
+    ``listing_of``.
+    """
+    paths = [str(folder.joinpath(*name.split("/"))) for name in names]
+    listed, _age_by = _pending._prepare(_remove_empty._default_backend(), paths)
+    return listed
+
+
+def test_listed_files_are_pending_a_restart(tmp_path: Path) -> None:
+    """A file on the list of reboot operations is pending a restart, whatever its name or age.
+
+    The owner's decision 15, as amended: an old ``.tmp``, a name that no
+    rule matches, an unsafe name even with the unsafe option, on every
+    platform judged. The companion of a listed junk file stays a companion,
+    and a describer beside one stays; not listed, the same files are judged
+    by their names. A folder is no regular file, list or not. As the Rust
+    crate's ``listed_files_are_pending_a_restart``.
+    """
+    (tmp_path / "d").mkdir()
+    names = ["report.tmp", "notes.txt", "report.bak", "a.temp", "._a.temp"]
+    for name in [*names, "d/.DS_Store", "d/b.temp"]:
+        (tmp_path / name).write_bytes(b"")
+    # Judged long after the files were made, so that the .tmp is old.
+    plain = dataclasses.replace(mac(), now=time.time_ns() + hours(2_000))
+    allowing = dataclasses.replace(plain, unsafe=True)
+    none = _pending._NO_PENDING
+
+    def judged(name: str, judge: _is_junk._Judge, pending: _pending._Pending) -> NameVerdict:
+        """The verdict on the file ``name`` of the folder, as ``judge`` judges, with ``pending``."""
+        return _is_junk._classify(tmp_path.joinpath(*name.split("/")), judge, pending)
+
+    # Not listed: the names decide.
+    assert judged("report.tmp", plain, none).is_junk
+    assert judged("notes.txt", plain, none).verdict is Verdict.UNLISTED
+    assert judged("report.bak", plain, none).verdict is Verdict.UNSAFE
+    assert judged("report.bak", allowing, none).is_junk
+    assert judged("._a.temp", plain, none).is_junk
+    assert judged("d/.DS_Store", plain, none).is_junk
+    # Listed: pending a restart, whatever the name, the age or the options give.
+    listed = listing_of(tmp_path, ["report.tmp", "notes.txt", "report.bak", "a.temp"])
+    for name in ["report.tmp", "notes.txt", "report.bak", "a.temp"]:
+        for judge in (plain, allowing, elsewhere()):
+            verdict = judged(name, judge, listed)
+            assert verdict == NameVerdict(Verdict.PENDING_REBOOT, None), name
+            assert not verdict.is_junk
+    # The companion of a listed junk file stays: its file does.
+    assert judged("._a.temp", plain, listed).verdict is Verdict.COMPANION
+    # A describer beside a listed junk file stays: it describes it.
+    beside = listing_of(tmp_path / "d", ["b.temp"])
+    assert judged("d/.DS_Store", plain, beside).verdict is Verdict.DESCRIBER
+    assert judged("d/b.temp", plain, beside).verdict is Verdict.PENDING_REBOOT
+    # A folder is not judged by the list: it is no regular file.
+    with pytest.raises(NotAFileError):
+        _is_junk._classify(tmp_path / "d", plain, beside)
+
+
+def test_verdicts_refuse_removals_for_their_reasons() -> None:
+    """A listed file is never junk and has no rule; each verdict refuses for its own reason.
+
+    Or does not: a junk file, a companion and a describer let a removal
+    pass (whatever they describe must pass the removal's check itself).
+    The one mapping knows every verdict that refuses. As the Rust crate's
+    ``verdicts_refuse_removals_for_their_reasons``.
+    """
+    listed = NameVerdict(Verdict.PENDING_REBOOT, None)
+    assert not listed.is_junk
+    assert listed.rule is None
+    assert _is_junk._refusal(listed) is NonJunkReason.PENDING_REBOOT
+    assert _is_junk._refusal(classify_name("main.rs")) is NonJunkReason.UNLISTED
+    refused = classify_name("Cargo.lock")
+    assert refused.verdict is Verdict.UNSAFE
+    assert _is_junk._refusal(refused) is NonJunkReason.UNSAFE
+    for verdict in (classify_name("a.temp"), classify_name("._a.temp"), name_mac(".DS_Store")):
+        assert verdict.rule is not None
+        assert _is_junk._refusal(verdict) is None, verdict
+    passing = {Verdict.JUNK, Verdict.COMPANION, Verdict.DESCRIBER}
+    assert set(_is_junk._REFUSALS) == set(Verdict) - passing
+
+
+def test_the_public_judgements_consult_the_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``classify`` and ``is_junk_file`` read the list, and a file it names is pending a restart.
+
+    The system's list injected (only Windows has one, and only an
+    administrator may write it): a listed junk file is pending a restart,
+    with or without the unsafe option, and its neighbour that is not listed
+    is junk. Where neither the identity nor the final path of a file can be
+    had, a list that names anything takes it to be named (it fails closed).
+    """
+    listed_file = tmp_path / "a.temp"
+    other = tmp_path / "b.temp"
+    for file in (listed_file, other):
+        file.write_bytes(b"")
+    listed = listing_of(tmp_path, ["a.temp"])
+    monkeypatch.setattr(_remove_empty, "_pending_here", lambda: (listed, "modified"))
+    assert classify(listed_file) == NameVerdict(Verdict.PENDING_REBOOT, None)
+    assert not is_junk_file(listed_file)
+    assert not is_junk_file(listed_file, unsafe=True)
+    assert classify(other).is_junk
+    assert is_junk_file(other)
+    # A list that names something else: a file known by its identity, or
+    # by its final path, is not named.
+    elsewhere_listed = listing_of(tmp_path, ["elsewhere.tmp"])
+    monkeypatch.setattr(_remove_empty, "_pending_here", lambda: (elsewhere_listed, "modified"))
+    assert is_junk_file(other)
+    monkeypatch.setattr(_remove_empty, "_identity_at", lambda _path: _pending.UNKNOWN)
+    assert is_junk_file(other)
+
+    def unresolvable(path: Any, *, strict: bool = False) -> str:
+        """No final path can be had."""
+        del path, strict
+        raise OSError(errno.EIO, "unresolvable")
+
+    # Neither can be had: taken to be named.
+    monkeypatch.setattr(os.path, "realpath", unresolvable)
+    assert classify(other).verdict is Verdict.PENDING_REBOOT
+    assert not is_junk_file(other)

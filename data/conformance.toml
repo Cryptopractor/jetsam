@@ -45,6 +45,7 @@
 #                entries      the folder holding the file ("/" marks a folder)
 #                file         the file to classify
 #                verdict      junk | unsafe | companion | describer | unlisted
+#                             | pending-reboot (see listed, below)
 # [[tree]]     the removal of a directory tree (see below)
 # [[clean]]    the cleaning of a directory tree (see below; schema 5)
 #
@@ -77,6 +78,13 @@
 #   contents   a table from an entry to its bytes, in hexadecimal (every
 #              other file is empty). The ._NAME files of the cases of the
 #              owner's decision 14 are AppleDouble files so.
+#   listed     the entries that the list of reboot operations of Windows
+#              names (decision 15, as amended): the runner injects a list
+#              that names them as the system would, on every platform. A
+#              listed file is never junk: classified, its verdict is
+#              pending-reboot; a removal refuses it with the reason
+#              pending-reboot; a cleaning keeps it, its companion and the
+#              describer of its folder.
 
 [meta]
 schema = 5
@@ -1901,3 +1909,48 @@ recursive = true
 expect = "cleaned"
 removed = ["a.tmp", "sub/b.tmp"]
 age-hours = 2000
+
+# --- Added with decision 15, as amended: the list of reboot operations -------
+#
+# Each case injects a list of the files that Windows renames or deletes at
+# its next start (listed); a listed file is never junk, whatever its name or
+# age, and keeps its companion.
+
+[[file]]
+description = "A .tmp file last modified long ago is not junk where the list of reboot operations names it."
+entries = ["report.tmp"]
+file = "report.tmp"
+verdict = "pending-reboot"
+age-hours = 2000
+listed = ["report.tmp"]
+
+[[file]]
+description = "A listed file whose name matches no rule is pending a restart too, whatever its name."
+entries = ["notes.txt"]
+file = "notes.txt"
+verdict = "pending-reboot"
+listed = ["notes.txt"]
+
+[[file]]
+description = "The companion of a listed junk file is kept: its file stays."
+entries = ["a.temp", "._a.temp"]
+file = "._a.temp"
+verdict = "companion"
+listed = ["a.temp"]
+
+[[tree]]
+description = "A listed junk file refuses a removal."
+entries = ["a.temp", "b.temp"]
+recursive = false
+expect = "contains-non-junk"
+entry = "b.temp"
+reason = "pending-reboot"
+listed = ["b.temp"]
+
+[[clean]]
+description = "A cleaning keeps a listed junk file and its companion, and removes the rest."
+entries = ["a.temp", "x.temp", "._x.temp"]
+recursive = false
+expect = "cleaned"
+removed = ["a.temp"]
+listed = ["x.temp"]

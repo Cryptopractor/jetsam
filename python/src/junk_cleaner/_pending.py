@@ -50,6 +50,7 @@ every platform; only Windows has the list. The twin of the Rust crate's
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
@@ -132,13 +133,39 @@ class _Pending:
 
     @classmethod
     def of(cls, paths: Iterable[str], identity: Callable[[str], Identity | None]) -> _Pending:
-        """The list of ``paths``, each examined through ``identity`` (by :func:`_openable`)."""
+        """The list of ``paths``, each examined through ``identity`` (by :func:`_openable`).
+
+        None resolved: the tests' way of naming files by their identity or
+        their path alone. As the Rust crate's ``Pending::of``.
+        """
+        return cls.resolved(paths, identity, lambda _: None)
+
+    @classmethod
+    def resolved(
+        cls,
+        paths: Iterable[str],
+        identity: Callable[[str], Identity | None],
+        canonical: Callable[[str], str | None],
+    ) -> _Pending:
+        """As :meth:`of`, each path also resolved through ``canonical`` to its final path.
+
+        The key of the final path (None where it cannot be resolved) is
+        kept beside the key of the path as listed: a list that names a file
+        by an 8.3 short name, or through a link, then names its final path
+        too, which a backend that knows no identities (the path-based
+        backend on Windows) compares a file's final path with. As the Rust
+        crate's ``Pending::resolved``.
+        """
         keys: list[str] = []
         identities: list[Identity] = []
         for path in paths:
-            found = identity(_openable(path))
+            openable = _openable(path)
+            found = identity(openable)
             if found is not None:
                 identities.append(found)
+            final = canonical(openable)
+            if final is not None:
+                keys.append(_path_key(final))
             keys.append(_path_key(path))
         return cls(tuple(keys), tuple(identities))
 
@@ -154,15 +181,21 @@ class _Pending:
         on that device are both known, and both equal those of a listed
         path; otherwise the key of the file's final path (read back from its
         folder's handle, or the canonical path), where it can be had, is
-        compared with the listed keys. As the Rust crate's ``holds``.
+        compared with the listed keys. Where neither can be had, the
+        identity unknown and the final path too, it cannot be told whether
+        the file is listed, and it is taken to be: kept (it fails closed).
+        As the Rust crate's ``holds``.
         """
         if not self:
             return False
         device, inode = identity
-        if device is not None and inode is not None and (device, inode) in self.identities:
+        known = device is not None and inode is not None
+        if known and (device, inode) in self.identities:
             return True
         found = final_path()
-        return found is not None and _path_key(found) in self.keys
+        if found is None:
+            return not known
+        return _path_key(found) in self.keys
 
 
 #: The list that names nothing: every platform but Windows, and Windows when the
@@ -191,4 +224,11 @@ def _prepare(backend: Backend[D], values: list[str] | None) -> tuple[_Pending, A
             return None
         return meta.device, meta.inode
 
-    return _Pending.of(_pending_paths(values), identity), "modified"
+    def canonical(path: str) -> str | None:
+        """The final path of what ``path`` names, if it can be resolved."""
+        try:
+            return os.path.realpath(path, strict=True)
+        except (OSError, ValueError):
+            return None
+
+    return _Pending.resolved(_pending_paths(values), identity, canonical), "modified"

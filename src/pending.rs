@@ -37,6 +37,15 @@
 //! and Windows Update does the same: a file named there, as source or
 //! destination, is kept whatever its age or its name.
 //!
+//! Every judgement of a file on disk consults the list for every verdict
+//! it gives, before the name is judged (the decision as amended the same
+//! day): `classify` answers `NameVerdict::PendingReboot` for a listed
+//! file, a removal refuses it with `NonJunkReason::PendingReboot`, and a
+//! cleaning keeps it, with its companion and the describer of its folder.
+//! A file whose identity is not wholly known and whose final path cannot
+//! be had cannot be told from a listed one, and is taken to be listed
+//! ([`Pending::holds`]: it fails closed).
+//!
 //! The list is read once on each public call (it changes over time), only
 //! on Windows; elsewhere it is empty and nothing is read. A list that is
 //! absent is empty; one that cannot be read makes every judgement of age
@@ -58,9 +67,10 @@ pub(crate) const UNKNOWN: Identity = Identity {
 };
 
 /// The files on the list of reboot operations, as a judgement compares a
-/// file with them: the key of each path (see [`path_key`]), and the
-/// identity of each that could be examined (which catches 8.3 short names,
-/// links and other spellings of the same file).
+/// file with them: the key of each path as listed, and of its final path
+/// where it can be resolved (see [`path_key`]), and the identity of each
+/// that could be examined (both catch 8.3 short names, links and other
+/// spellings of the same file).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Pending {
     /// The keys of the paths listed.
@@ -80,15 +90,36 @@ impl Pending {
     }
 
     /// The list of the paths `paths` (as [`pending_paths`] gives them), each
-    /// examined through `identity` (`None` if it cannot be).
-    pub(crate) fn of(
+    /// examined through `identity` (`None` if it cannot be), and none
+    /// resolved: the tests' way of naming files by their identity or their
+    /// path alone.
+    #[cfg(test)]
+    pub(crate) fn of(paths: &[Vec<u16>], identity: impl FnMut(&Path) -> Option<Identity>) -> Self {
+        Self::resolved(paths, identity, |_| None)
+    }
+
+    /// The list of the paths `paths` (as [`pending_paths`] gives them), each
+    /// examined through `identity` (`None` if it cannot be), and each also
+    /// resolved through `canonical` to its final path (`None` if it cannot
+    /// be), whose key is kept beside the key of the path as listed: a list
+    /// that names a file by an 8.3 short name, or through a link, then
+    /// names its final path too, which a backend that knows no identities
+    /// (the path-based backend on Windows) compares a file's final path
+    /// with.
+    pub(crate) fn resolved(
         paths: &[Vec<u16>],
         mut identity: impl FnMut(&Path) -> Option<Identity>,
+        mut canonical: impl FnMut(&Path) -> Option<PathBuf>,
     ) -> Self {
         let mut pending = Self::none();
         for path in paths {
-            if let Some(found) = identity(&openable(path)) {
+            let openable = openable(path);
+            if let Some(found) = identity(&openable) {
                 pending.identities.push(found);
+            }
+            if let Some(resolved) = canonical(&openable) {
+                let units: Vec<u16> = resolved.to_string_lossy().encode_utf16().collect();
+                pending.keys.push(path_key(&units));
             }
             pending.keys.push(path_key(path));
         }
@@ -102,8 +133,11 @@ impl Pending {
 
     /// Whether the file of the identity `identity`, whose final path
     /// `final_path` gives (asked only where an identity alone cannot tell),
-    /// is listed: by its identity, where both are known, or by its path,
-    /// compared as Windows compares paths.
+    /// is listed: by its identity, where both its parts are known, or by its
+    /// final path, compared as Windows compares paths. Where neither can be
+    /// had, the identity unknown and the final path too, it cannot be told
+    /// whether the file is listed, and it is taken to be: kept (it fails
+    /// closed).
     pub(crate) fn holds(
         &self,
         identity: Identity,
@@ -112,20 +146,19 @@ impl Pending {
         if self.is_empty() {
             return false;
         }
-        let known = |found: &Identity| {
-            identity.device.is_some()
-                && identity.inode.is_some()
-                && found.device == identity.device
-                && found.inode == identity.inode
-        };
-        if self.identities.iter().any(known) {
+        let known = identity.device.is_some() && identity.inode.is_some();
+        let same =
+            |found: &Identity| found.device == identity.device && found.inode == identity.inode;
+        if known && self.identities.iter().any(same) {
             return true;
         }
-        final_path().is_some_and(|path| {
-            let units: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
-            let key = path_key(&units);
-            self.keys.contains(&key)
-        })
+        match final_path() {
+            Some(path) => {
+                let units: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
+                self.keys.contains(&path_key(&units))
+            }
+            None => !known,
+        }
     }
 }
 
@@ -191,9 +224,11 @@ pub(crate) fn prepare<B: Backend>(
     match read() {
         Ok(None) => (Pending::none(), AgeBy::Modified),
         Ok(Some(multi)) => (
-            Pending::of(&pending_paths(&multi), |path| {
-                backend.stat_path(path).ok().map(|meta| meta.identity())
-            }),
+            Pending::resolved(
+                &pending_paths(&multi),
+                |path| backend.stat_path(path).ok().map(|meta| meta.identity()),
+                |path| std::fs::canonicalize(path).ok(),
+            ),
             AgeBy::Modified,
         ),
         Err(_) => (Pending::none(), AgeBy::Newest),
@@ -287,9 +322,31 @@ mod tests {
         let identity = |device, inode| Identity { device, inode };
         let nowhere = || None;
         assert!(pending.holds(identity(Some(1), Some(5)), nowhere));
+        // A known identity that is not listed, and no final path: not
+        // listed. An identity of which a part is unknown, and no final path:
+        // it cannot be told, so it is taken to be listed (fail closed).
         assert!(!pending.holds(identity(Some(1), Some(6)), nowhere));
-        assert!(!pending.holds(identity(Some(1), None), nowhere));
-        assert!(!pending.holds(identity(None, Some(5)), nowhere));
+        assert!(pending.holds(identity(Some(1), None), nowhere));
+        assert!(pending.holds(identity(None, Some(5)), nowhere));
+        assert!(pending.holds(identity(None, None), nowhere));
+        // With a final path, the path decides where the identity cannot.
+        assert!(!pending.holds(identity(None, None), || Some(PathBuf::from(r"C:\kept.tmp"))));
+        // A listed path resolved to its final path (an 8.3 short name, a
+        // link) names that final path too.
+        let resolved = Pending::resolved(
+            &[units(r"\??\C:\PROGRA~1\App\lib.dll")],
+            |_| None,
+            |path| {
+                (path == Path::new(r"\\?\C:\PROGRA~1\App\lib.dll"))
+                    .then(|| PathBuf::from(r"\\?\C:\Program Files\App\lib.dll"))
+            },
+        );
+        assert!(resolved.holds(identity(None, None), || Some(PathBuf::from(
+            r"C:\Program Files\App\LIB.DLL"
+        ))));
+        assert!(resolved.holds(identity(None, None), || Some(PathBuf::from(
+            r"C:\PROGRA~1\App\lib.dll"
+        ))));
         assert!(
             pending.holds(identity(Some(2), Some(9)), || Some(PathBuf::from(
                 r"c:\gone.TMP"
@@ -344,10 +401,37 @@ mod tests {
             !pending.holds(identity, || None),
             "a Unix path is not opened verbatim"
         );
+        // On Windows the path-based backend gives no identity: with no final
+        // path either, the file cannot be told from a listed one, and is
+        // taken to be listed (it fails closed).
         #[cfg(windows)]
-        assert_eq!(pending.holds(identity, || None), identity.device.is_some());
+        assert!(pending.holds(identity, || None), "fails closed");
         assert!(pending.holds(identity, || Some(file.clone())));
         #[cfg(not(windows))]
         assert!(matches!(read_here(), Ok(None)));
+    }
+
+    /// The system's own list, read from the registry as every judgement of
+    /// a file on disk reads it (Windows alone; nothing is written: the value
+    /// is usually absent, and only an administrator may write it): it is
+    /// readable without privilege, and what it holds parses, each entry
+    /// examined without error, the temporary folder of the test on none.
+    #[cfg(windows)]
+    #[test]
+    fn the_systems_list_is_read_from_the_registry() {
+        use crate::remove_empty::portable::PortableBackend;
+        let value = read_here().expect("the session manager's key is readable by every user");
+        let entries = value.as_deref().map_or_else(Vec::new, pending_paths);
+        let (pending, by) = prepare(&PortableBackend, || Ok(value.clone()));
+        assert_eq!(by, AgeBy::Modified);
+        assert_eq!(pending.is_empty(), entries.is_empty());
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let file = dir.path().join("a.temp");
+        std::fs::write(&file, b"").expect("create a file");
+        let identity = crate::remove_empty::identity_at(&file).expect("its identity");
+        assert!(
+            !pending.holds(identity, || std::fs::canonicalize(&file).ok()),
+            "a file just made is on no list"
+        );
     }
 }

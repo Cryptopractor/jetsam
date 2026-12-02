@@ -241,6 +241,30 @@ pub(crate) fn remove(path: &Path, judge: Judge, remove: bool) -> Result<RemoveOu
     walk::run(&DefaultBackend::default(), path, judge, remove)
 }
 
+/// [`remove`], with the list of reboot operations `pending` given (the
+/// conformance cases give their own).
+#[cfg(test)]
+pub(crate) fn remove_listed(
+    path: &Path,
+    judge: Judge,
+    remove: bool,
+    pending: crate::pending::Pending,
+) -> Result<RemoveOutcome> {
+    walk::run_listed(&DefaultBackend::default(), path, judge, remove, pending)
+}
+
+/// [`clean`], with the list of reboot operations `pending` given (the
+/// conformance cases give their own).
+#[cfg(test)]
+pub(crate) fn clean_listed(
+    path: &Path,
+    judge: Judge,
+    remove: bool,
+    pending: crate::pending::Pending,
+) -> Result<crate::CleanOutcome> {
+    clean::run_listed(&DefaultBackend::default(), path, judge, remove, pending)
+}
+
 /// Cleans the directory at `path` (or, unless `remove`, checks what a
 /// cleaning would remove), as `judge` judges, through the backend of this
 /// platform: the walk of [`clean_dir`](crate::clean_dir) and

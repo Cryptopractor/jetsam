@@ -721,21 +721,15 @@ fn modified_and_listed<B: Backend + Copy>(backend: B) {
         counts(walk::run_listed(&aged, &root, judge, false, Pending::none()).expect("checked")),
         (1, 1)
     );
-    // Listed for the next restart: never junk.
+    // Listed for the next restart, as the system lists it: never junk, on
+    // every backend (by its identity where the backend knows identities,
+    // and by its final path everywhere).
     for remove in [false, true] {
         let (_guard, root) = tree(&["a.temp"]);
-        let listed = {
-            let dir = backend.open_dir(&root).expect("open");
-            backend
-                .stat_at(&dir, OsStr::new("a.temp"))
-                .expect("stat")
-                .identity()
-        };
-        let pending = Pending::of(&[vec![u16::from(b'x')]], move |_| Some(listed));
+        let pending = listing(&backend, &root.join("a.temp"));
         let refused = walk::run_listed(&backend, &root, judge, remove, pending.clone());
         assert!(
-            matches!(&refused, Err(JetsamError::ContainsNonJunk { path, reason: NonJunkReason::PendingReboot }) if path == &root.join("a.temp"))
-                || listed.inode.is_none(),
+            matches!(&refused, Err(JetsamError::ContainsNonJunk { path, reason: NonJunkReason::PendingReboot }) if path == &root.join("a.temp")),
             "{refused:?}"
         );
         let cleaned = crate::remove_empty::clean::run_below(
@@ -746,31 +740,116 @@ fn modified_and_listed<B: Backend + Copy>(backend: B) {
             remove,
             pending,
         );
-        if listed.inode.is_some() {
-            assert_eq!(
-                cleaned.expect("cleaned"),
-                crate::clean::CleanOutcome::default()
+        assert_eq!(
+            cleaned.expect("cleaned"),
+            crate::clean::CleanOutcome::default()
+        );
+        assert!(root.join("a.temp").exists());
+    }
+    // The list decides before the name does, as in the classification: a
+    // listed file whose name is unsafe, or matches no rule, is refused for
+    // the list, not for its name; not listed, for its name.
+    for (name, unlisted) in [("report.bak", "unsafe"), ("notes.txt", "unlisted")] {
+        let (_guard, root) = tree(&[name]);
+        let alone = walk::run_listed(&backend, &root, judge, false, Pending::none());
+        assert!(
+            matches!(
+                (&alone, unlisted),
+                (
+                    Err(JetsamError::ContainsNonJunk {
+                        reason: NonJunkReason::Unsafe(_),
+                        ..
+                    }),
+                    "unsafe"
+                ) | (
+                    Err(JetsamError::ContainsNonJunk {
+                        reason: NonJunkReason::Unlisted,
+                        ..
+                    }),
+                    "unlisted"
+                )
+            ),
+            "{alone:?}"
+        );
+        let pending = listing(&backend, &root.join(name));
+        for remove in [false, true] {
+            let refused = walk::run_listed(&backend, &root, judge, remove, pending.clone());
+            assert!(
+                matches!(
+                    &refused,
+                    Err(JetsamError::ContainsNonJunk {
+                        reason: NonJunkReason::PendingReboot,
+                        ..
+                    })
+                ),
+                "{name}: {refused:?}"
             );
-            assert!(root.join("a.temp").exists());
         }
+        assert!(root.join(name).exists());
     }
 }
+/// The list of reboot operations naming `file` as the system would: on
+/// Windows by its NT path (`\??\` before it), elsewhere (where no system
+/// has the list, and the tests stage one) by its path as written; each entry
+/// examined through `backend` and resolved to its final path, as
+/// `crate::pending::prepare` does.
+fn listing<B: Backend>(backend: &B, file: &Path) -> Pending {
+    let prefix = if cfg!(windows) { r"\??\" } else { "" };
+    let mut units: Vec<u16> = prefix.encode_utf16().collect();
+    units.extend(file.to_string_lossy().encode_utf16());
+    Pending::resolved(
+        &[units],
+        |path| backend.stat_path(path).ok().map(|meta| meta.identity()),
+        |path| fs::canonicalize(path).ok(),
+    )
+}
+
+/// The list naming `file` by its path alone (as `listing` does, but neither
+/// examined nor resolved): a backend must find it by the final path of the
+/// file, read back from its folder's handle or made canonical.
+fn listing_by_path(file: &Path) -> Pending {
+    let final_path = fs::canonicalize(file).expect("a final path");
+    let units: Vec<u16> = final_path.to_string_lossy().encode_utf16().collect();
+    Pending::of(&[units], |_| None)
+}
+
 /// A file on the reboot list found by its final path, read back from its
 /// folder's handle (the list's spelling of it, its identity not examined):
 /// refused by a removal, kept by a cleaning.
 fn listed_by_path<B: Backend + Copy>(backend: B) {
-    let (_guard, root) = tree(&["a.temp"]);
-    let final_path = {
-        let dir = backend.open_dir(&root).expect("open");
-        backend.dir_path(&dir).map(|folder| folder.join("a.temp"))
-    };
-    let Some(final_path) = final_path else {
-        return;
-    };
-    let units: Vec<u16> = final_path.to_string_lossy().encode_utf16().collect();
-    let pending = Pending::of(&[units], |_| None);
+    let (_guard, root) = tree(&["a.temp", "b.temp"]);
+    let pending = listing_by_path(&root.join("a.temp"));
     assert!(matches!(
-        walk::run_listed(&backend, &root, mac(Options::new()), false, pending),
+        walk::run_listed(&backend, &root, mac(Options::new()), false, pending.clone()),
+        Err(JetsamError::ContainsNonJunk {
+            reason: NonJunkReason::PendingReboot,
+            ..
+        })
+    ));
+    let cleaned = crate::remove_empty::clean::run_below(
+        &backend,
+        &root,
+        &walk::resolve(&root).expect("resolved"),
+        mac(Options::new()),
+        true,
+        pending,
+    )
+    .expect("cleaned");
+    assert_eq!(cleaned.removed, [root.join("b.temp")]);
+    assert!(root.join("a.temp").exists());
+    // A backend whose statuses give no identity, and that reads no path
+    // back from a folder (as the path-based one on Windows): the walk finds
+    // the file by its canonical path all the same, and keeps it.
+    let (_guard, root) = tree(&["a.temp"]);
+    let blind = Faulty::new(backend)
+        .on(|op, _| (op == Op::DirPath).then(|| error(io::ErrorKind::Other)))
+        .meta(|_, _, mut meta| {
+            meta.inode = None;
+            meta
+        });
+    let pending = listing_by_path(&root.join("a.temp"));
+    assert!(matches!(
+        walk::run_listed(&blind, &root, mac(Options::new()), false, pending),
         Err(JetsamError::ContainsNonJunk {
             reason: NonJunkReason::PendingReboot,
             ..
@@ -787,17 +866,7 @@ both_backends!(
 /// are protected), though the file's name is junk.
 fn listed_keep_their_metadata<B: Backend + Copy>(backend: B) {
     let (_guard, root) = tree(&["x.temp", "._x.temp", ".DS_Store", "a.temp"]);
-    let listed = {
-        let dir = backend.open_dir(&root).expect("open");
-        backend
-            .stat_at(&dir, OsStr::new("x.temp"))
-            .expect("stat")
-            .identity()
-    };
-    if listed.inode.is_none() {
-        return;
-    }
-    let pending = Pending::of(&[vec![u16::from(b'x')]], move |_| Some(listed));
+    let pending = listing(&backend, &root.join("x.temp"));
     let cleaned = crate::remove_empty::clean::run_below(
         &backend,
         &root,
@@ -6836,7 +6905,11 @@ mod cleaning {
         // path before each deletion: found replaced, the cleaning stops,
         // having removed nothing, with that one failure, naming the root.
         let (_guard, root) = tree(&["a.temp", "b.temp"]);
+        // Every status is given a device (as on_another_device does), so
+        // that a backend that reports none (the path-based one on Windows)
+        // can tell the injected root of the system from this tree's.
         let lying = Faulty::new(Claiming::<_, false>(backend)).meta(|op, _, mut meta| {
+            meta.device = Some(meta.device.unwrap_or(1));
             if op == Op::StatPath {
                 meta.kind = FileKind::RegularFile;
             }
@@ -6879,13 +6952,19 @@ mod cleaning {
         let moved_from = root.join("a");
         let moved_to = away.clone();
         let mut done = false;
-        let relocating = Faulty::new(backend).on(move |op, name| {
-            if op == Op::StatAt && name == OsStr::new("y.temp") && !done {
-                done = true;
-                fs::rename(&moved_from, &moved_to).expect("move the folder away");
-            }
-            None
-        });
+        // Every status is given a device, as in replaced_roots.
+        let relocating = Faulty::new(backend)
+            .on(move |op, name| {
+                if op == Op::StatAt && name == OsStr::new("y.temp") && !done {
+                    done = true;
+                    fs::rename(&moved_from, &moved_to).expect("move the folder away");
+                }
+                None
+            })
+            .meta(|_, _, mut meta| {
+                meta.device = Some(meta.device.unwrap_or(1));
+                meta
+            });
         match run_root(
             &relocating,
             &root,

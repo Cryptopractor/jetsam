@@ -107,7 +107,7 @@ from junk_cleaner._backend import (
     RefusalError,
 )
 from junk_cleaner._clean_dir import _clean
-from junk_cleaner._remove_empty import MAX_RELISTS, PathBackend, _resolve, _run
+from junk_cleaner._remove_empty import MAX_RELISTS, PathBackend, _pending_here, _resolve, _run
 from junk_cleaner._windows import (
     Handle,
     WindowsBackend,
@@ -5402,17 +5402,20 @@ def oplock_held(
 def bounded(run: Callable[[], object]) -> tuple[object, float]:
     """Run ``run`` on a thread of its own; what it returned or raised, and how long it took.
 
-    Fails the test if it has not ended within :data:`BOUND` (the thread is
-    left to end once the holder lets go).
+    Whatever it raises is recorded as its outcome, an error of the package
+    or any other (a refusal of a backend, such as :data:`WAITED`, is an
+    ``OSError``), so that a thread that ended by raising is never taken for
+    one still running. Fails the test if it has not ended within
+    :data:`BOUND` (the thread is left to end once the holder lets go).
     """
     outcome: list[object] = []
 
     def worker() -> None:
-        """Run, keeping whatever comes of it."""
+        """Run, keeping whatever comes of it, a return or any exception."""
         started = time.perf_counter()
         try:
             result: object = run()
-        except JunkCleanerError as error:
+        except Exception as error:  # noqa: BLE001 - every outcome is the test's to judge
             result = error
         outcome.append((result, time.perf_counter() - started))
 
@@ -6467,10 +6470,16 @@ def test_oplocks_never_stall_the_reading_of_a_companion(tmp_path: Path) -> None:
             finally:
                 backend.close(parent)
 
-        result, _took = bounded(read)
+        # The reading answers, or is refused as held by an oplock not let go
+        # of (the guest refused it so), within the bound: the open completes
+        # at once on the oplock, and the reading is cancelled after the
+        # limits of a deletion on a local volume (a tenth of a second, then
+        # a second of cancellations at most).
+        result, took = bounded(read)
         assert isinstance(result, Excerpt) or (
             isinstance(result, RefusalError) and result.strerror == WAITED
-        ), result
+        ), (result, took)
+        assert took < BOUND, took
         cleaned, _took = bounded(
             functools.partial(
                 _clean, backend, root, recursive=False, unsafe=False, remove=True, host=None
@@ -6482,3 +6491,92 @@ def test_oplocks_never_stall_the_reading_of_a_companion(tmp_path: Path) -> None:
         assert isinstance(failure, JunkCleanerIOError)
         assert (failure.filename, failure.strerror) == (str(companion), WAITED)
     assert companion.exists()
+
+
+@windows_only
+def test_the_folder_of_windows_is_asked_for_until_it_fits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``GetSystemWindowsDirectoryW`` is asked again, larger, where the buffer was too small.
+
+    And a call that fails raises the system's error. Staged with a stand-in
+    for the call (the real one never needs more than its first buffer, and
+    never fails), as the Rust crate's ``final_path`` decision is tested.
+    """
+    calls: list[int] = []
+
+    def growing(buffer: Any, size: int) -> int:
+        """Answer the size needed the first time, then the folder."""
+        calls.append(size)
+        if len(calls) == 1:
+            return size + 10
+        buffer.value = "C:\\Windows"
+        return len("C:\\Windows")
+
+    def failing(buffer: Any, size: int) -> int:
+        """Fail, as a call that sets the last error does (0 is its failure)."""
+        del buffer, size
+        return 0
+
+    system = real_system()
+    monkeypatch.setattr(_windows, "_windows_directory_function", lambda: growing)
+    assert system.windows_directory() == "C:\\Windows"
+    assert calls == [512, 522]
+    monkeypatch.setattr(_windows, "_windows_directory_function", lambda: failing)
+    with pytest.raises(OSError):  # noqa: PT011 - the system's own error
+        system.windows_directory()
+
+
+@windows_only
+def test_the_list_of_reboot_operations_is_queried_from_the_registry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The value is read from the key of the session manager, with its type.
+
+    Staged with stand-ins for winreg (the value is absent on most systems,
+    and only an administrator may write it; nothing is written to the
+    registry), so that the reading of a value that is there runs: its data
+    and its type come back as the system gave them.
+    """
+    if sys.platform == "win32":  # for mypy: winreg is Windows' alone
+        import winreg  # noqa: PLC0415 - a module of Windows alone
+
+        opened: list[object] = []
+
+        @contextmanager
+        def open_key(root: object, key: str) -> Iterator[str]:
+            """Open nothing, recording what was asked for."""
+            opened.append((root, key))
+            yield "key"
+
+        def query(key: str, name: str) -> tuple[object, int]:
+            """Answer a list of one pair."""
+            assert (key, name) == ("key", "PendingFileRenameOperations")
+            return (["\\??\\C:\\Temp\\nsa1.tmp", ""], winreg.REG_MULTI_SZ)
+
+        monkeypatch.setattr(winreg, "OpenKey", open_key)
+        monkeypatch.setattr(winreg, "QueryValueEx", query)
+        assert _windows._query_pending() == (
+            ["\\??\\C:\\Temp\\nsa1.tmp", ""],
+            winreg.REG_MULTI_SZ,
+        )
+        assert opened == [
+            (winreg.HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\Session Manager")
+        ]
+
+
+@windows_only
+def test_the_public_judgements_read_the_list_of_the_system(tmp_path: Path) -> None:
+    """``classify`` and ``is_junk_file`` read the system's own list, which names no new file.
+
+    A reading alone: nothing is written to the registry (the value is absent
+    on most systems, and only an administrator may write it; the tests that
+    need a list inject one). The list is read without error, as a list or
+    as one that cannot be read, and a junk file made now is not on it, so it
+    is junk, and its verdict is junk.
+    """
+    pending, age_by = _pending_here()
+    assert age_by in {"modified", "newest"}
+    file = tmp_path / "a.temp"
+    file.write_bytes(b"")
+    assert not _is_junk._held_for_restart(pending, file)
+    assert _is_junk.classify(file).verdict is _is_junk.Verdict.JUNK
+    assert _is_junk.is_junk_file(file)
