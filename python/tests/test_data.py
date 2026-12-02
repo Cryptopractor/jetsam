@@ -40,7 +40,7 @@ from pathlib import Path
 import pytest
 
 import junk_cleaner
-from junk_cleaner import Category, DataError, Rule, RuleKind, _data
+from junk_cleaner import Category, DataError, Platform, Rule, RuleKind, _data
 
 #: The data folder of the repository, when the tests run from a checkout.
 REPOSITORY_DATA = Path(__file__).resolve().parents[2] / "data"
@@ -1042,3 +1042,113 @@ def test_data_is_read_from_the_package_itself(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.split() == ["myapp._vendor.junk_cleaner", str(len(_data.extensions()))]
+
+
+# --- protected-on (schema 5) ----------------------------------------------------------
+
+#: The refusal of protected-on on a rule that is neither a companion nor a
+#: describer, in the words of the Rust crate.
+PROTECTED_ON_MISPLACED = (
+    "protected-on belongs to companion and describer rules only: it limits their "
+    "protection to one platform, and this rule has none"
+)
+
+
+def test_protected_on_is_kept_on_companions_and_describers() -> None:
+    """Allowed on a describer, file or folder, and on a companion, with the one value macos."""
+    tables = _data.parse_filenames(
+        "f.toml",
+        filenames_file(
+            name_table("entry", ".DS_Store", 'protected-on = "macos"\n', describer="true")
+            + name_table("directory", "@eaDir", 'protected-on = "macos"\n', describer="true")
+            + pattern("._*", companion="true", extra='protected-on = "macos"\n')
+        ),
+    )
+    for rule in (tables.names[0], tables.directories[0], tables.patterns[0]):
+        assert rule.protected_on is Platform.MACOS, rule
+    plain = _data.parse_filenames("f.toml", filenames_file(name_table("entry", "a")))
+    assert plain.names[0].protected_on is None
+
+
+@pytest.mark.parametrize(
+    ("text", "filenames", "place"),
+    [
+        (
+            extensions_file(entry(extra='protected-on = "macos"\n')),
+            False,
+            '[[entry]] number 1 ("temp")',
+        ),
+        (
+            filenames_file(name_table("entry", "Thumbs.db", 'protected-on = "macos"\n')),
+            True,
+            '[[entry]] number 1 ("Thumbs.db")',
+        ),
+        (
+            filenames_file(name_table("directory", "__pycache__", 'protected-on = "macos"\n')),
+            True,
+            '[[directory]] number 1 ("__pycache__")',
+        ),
+        (
+            filenames_file(pattern("*.!ut", extra='protected-on = "macos"\n')),
+            True,
+            '[[pattern]] number 1 ("*.!ut")',
+        ),
+        (
+            filenames_file(directory_pattern(".x-*", extra='protected-on = "macos"\n')),
+            True,
+            '[[directory-pattern]] number 1 (".x-*")',
+        ),
+    ],
+    ids=["extension", "file-name", "directory", "pattern", "directory-pattern"],
+)
+def test_protected_on_is_refused_on_every_other_rule(
+    text: str, filenames: bool, place: str
+) -> None:
+    """A rule that is neither a companion nor a describer has no protection to limit."""
+    name = "f.toml" if filenames else "x.toml"
+    assert rejected(text, filenames=filenames) == f"{name}: {place}: {PROTECTED_ON_MISPLACED}"
+
+
+@pytest.mark.parametrize("value", ["linux", "darwin", "MacOS", ""])
+def test_protected_on_names_known_platforms_only(value: str) -> None:
+    """Any other value than "macos" is refused, in the words of the Rust crate."""
+    text = filenames_file(pattern("._*", companion="true", extra=f'protected-on = "{value}"\n'))
+    assert rejected(text, filenames=True) == (
+        f'f.toml: [[pattern]] number 1 ("._*"): protected-on = "{value}" names no platform '
+        'that this schema knows: the only value is "macos"'
+    )
+
+
+def test_protected_on_is_checked_last_and_must_be_text() -> None:
+    """Overridable comes first, as in the Rust crate; a value that is not a string is refused."""
+    unsafe = name_table("entry", "x", 'protected-on = "macos"\nnote = "Why."\n', safe="false")
+    assert rejected(filenames_file(unsafe), filenames=True).endswith(OVERRIDABLE_MISSING)
+    number = pattern("._*", companion="true", extra="protected-on = 1\n")
+    assert rejected(filenames_file(number), filenames=True) == (
+        'f.toml: [[pattern]] number 1 ("._*"): protected-on must be a string, not 1'
+    )
+    check = _data._check_protected_on
+    assert check(companion=False, describer=False, protected_on=None) is None
+    assert check(companion=True, describer=False, protected_on="macos") is None
+    assert check(companion=False, describer=True, protected_on="macos") is None
+    assert check(companion=False, describer=False, protected_on="macos") == PROTECTED_ON_MISPLACED
+
+
+def test_only_the_macos_metadata_is_protected_on_macos_alone() -> None:
+    """Only .DS_Store and ._* name a platform, macOS; the folder describers name none."""
+    every = (
+        *_data.extensions(),
+        *_data.filenames(),
+        *_data.directories(),
+        *_data.patterns(),
+        *_data.directory_patterns(),
+    )
+    named = [f"{rule} {rule.protected_on}" for rule in every if rule.protected_on is not None]
+    assert named == ['file name ".DS_Store" macos', 'pattern "._*" macos']
+    for name in (".AppleDouble", "@eaDir"):
+        rule = _data.find_directory(name)
+        assert rule is not None
+        assert rule.protected_on is None
+    assert Platform.MACOS.value == "macos"
+    assert str(Platform.MACOS) == "macos"
+    assert "Platform" in junk_cleaner.__all__

@@ -67,6 +67,7 @@ Every exception derives from :class:`JunkCleanerError`.
 # The rules of the canonical data.
 from ._data import (
     Category,
+    Platform,
     Rule,
     RuleKind,
     directories,
@@ -131,6 +132,7 @@ __all__ = [
     "NonJunkReason",
     "NotAFileError",
     "PathNotFoundError",
+    "Platform",
     "RemoveOutcome",
     "Rule",
     "RuleKind",

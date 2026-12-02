@@ -68,6 +68,17 @@ names beside them count as junk. The classifications
 (:func:`classify_name`, :func:`classify`, :func:`classify_directory_name`)
 take no option and report the verdict of the rules alone.
 
+The platform rule: a companion or a describer rule may name the one
+platform on which its protection applies (:attr:`~junk_cleaner.Rule.protected_on`):
+``.DS_Store`` and ``._*``, which macOS alone writes and reads, are protected
+when the package runs on macOS, and on every other platform a name they
+match is plain junk, whatever lies beside it (the owner's decision 7 of 2nd
+December 2026). ``.AppleDouble`` and ``@eaDir`` are protected everywhere:
+Netatalk and Synology DSM read them on Linux. The judgement takes the
+platform as an input of its own (a :class:`_Judge`); only the public
+functions supply the platform the package runs on (:func:`_host`), so that
+the judgement of every platform is tested on every platform.
+
 A directory name is decided by the folder rules alone, in this order,
 wherever a folder is judged (the target of a removal, every folder above
 it, every folder met inside the tree, and :func:`classify_directory_name`):
@@ -110,6 +121,7 @@ from dataclasses import dataclass
 from typing import AnyStr, Final, TypeAlias
 
 from ._data import (
+    Platform,
     Rule,
     _find_directory_bytes,
     _find_extension_bytes,
@@ -337,10 +349,67 @@ def _companion_target(rule: Rule, name: bytes) -> bytes | None:
     return None if target in (b"", b".", b"..") else target
 
 
-def _of_rule(rule: Rule) -> NameVerdict:
-    """The verdict that a rule gives on its own."""
+def _host(platform: str = sys.platform) -> Platform | None:
+    """The platform the package runs on, as the data names platforms.
+
+    ``Platform.MACOS`` on macOS (``sys.platform`` is ``"darwin"``), and None
+    everywhere else, for a platform that no rule can name. The only place
+    where the running platform is read: every judgement takes the platform
+    as an input of its own (see :class:`_Judge`), so that the judgement of
+    each platform is tested on every platform. As the Rust crate's
+    ``Platform::current``.
+    """
+    return Platform.MACOS if platform == "darwin" else None
+
+
+def _protected_here(rule: Rule, host: Platform | None) -> bool:
+    """Whether the protection of ``rule`` (as a companion or a describer) applies on ``host``.
+
+    Everywhere for a rule that names no platform, and on the platform it
+    names alone for one that does (``protected-on``; the owner's decision 7
+    of 2nd December 2026). ``host`` is the platform the judgement is made
+    for, None for a platform that no rule can name. As the Rust crate's
+    ``protected_here``.
+    """
+    return rule.protected_on is None or rule.protected_on is host
+
+
+@dataclass(frozen=True, slots=True)
+class _Judge:
+    """How names are judged: the caller's unsafe option, and the platform judged for.
+
+    The platform is an input of its own, so that the judgement of every
+    platform (macOS, where ``.DS_Store`` and ``._NAME`` are protected, and
+    every other, where they are plain junk) is tested on every platform;
+    only the public functions make a judge for the platform the package
+    runs on (:meth:`here`). As the Rust crate's ``Judge``.
+    """
+
+    unsafe: bool
+    """Whether a file whose name only overridable unsafe rules match is junk."""
+    host: Platform | None
+    """The platform the judgement is made for, as the data names platforms.
+
+    None for a platform that no rule can name.
+    """
+
+    @classmethod
+    def here(cls, *, unsafe: bool = False) -> _Judge:
+        """The judgement of the public functions: the caller's option, on the running platform."""
+        return cls(unsafe=unsafe, host=_host())
+
+
+def _of_rule(rule: Rule, host: Platform | None) -> NameVerdict:
+    """The verdict that a rule gives on its own, judged for ``host``.
+
+    ``host`` is the platform the judgement is made for: a companion or a
+    describer whose protection applies on another platform alone is plain
+    junk (see :func:`_protected_here`).
+    """
     if not rule.safe:
         return NameVerdict(Verdict.UNSAFE, rule)
+    if not _protected_here(rule, host):
+        return NameVerdict(Verdict.JUNK, rule)
     if rule.companion:
         return NameVerdict(Verdict.COMPANION, rule)
     if rule.describer:
@@ -356,13 +425,17 @@ _DIRECTORY_PATTERNS: Final = tuple(
 )
 
 
-def _classify_bytes(name: bytes) -> NameVerdict:
-    """Classify a file name given as the bytes the operating system stores."""
+def _classify_bytes(name: bytes, host: Platform | None) -> NameVerdict:
+    """Classify a file name given as the bytes the operating system stores, for ``host``.
+
+    ``host`` is the platform the judgement is made for (see
+    :func:`_protected_here`).
+    """
     # 1. An exact file name is the most specific rule there is, and the data
     #    guarantees that no unsafe rule contradicts a safe one.
     rule = _find_filename_bytes(name)
     if rule is not None:
-        return _of_rule(rule)
+        return _of_rule(rule, host)
     # 2. Patterns: any unsafe match decides at once (fail closed); the first
     #    safe match is kept until the extension has had its say.
     first_safe: Rule | None = None
@@ -386,7 +459,7 @@ def _classify_bytes(name: bytes) -> NameVerdict:
         return NameVerdict(Verdict.UNSAFE, ext_rule)
     # 4. A safe pattern, then a safe extension.
     decided = first_safe or ext_rule
-    return _UNLISTED if decided is None else _of_rule(decided)
+    return _UNLISTED if decided is None else _of_rule(decided, host)
 
 
 def _refusing_among(
@@ -427,17 +500,17 @@ def _refusing_rule(name: bytes) -> Rule | None:
     )
 
 
-def _classify_bytes_with(name: bytes, *, unsafe: bool) -> NameVerdict:
-    """Classify a file name given as bytes, with or without the unsafe option.
+def _classify_bytes_with(name: bytes, judge: _Judge) -> NameVerdict:
+    """Classify a file name given as bytes, as ``judge`` judges.
 
-    :func:`_classify_bytes`; with the option, a name whose verdict is unsafe
-    is made junk (with the rule that decided it) when every unsafe rule that
-    matches it is overridable, or else reported with the rule that refuses
-    it (see :func:`_refusing_among`). As the Rust crate's
-    ``classify_bytes_with``.
+    :func:`_classify_bytes` for the judge's platform; with the unsafe
+    option, a name whose verdict is unsafe is made junk (with the rule that
+    decided it) when every unsafe rule that matches it is overridable, or
+    else reported with the rule that refuses it (see
+    :func:`_refusing_among`). As the Rust crate's ``classify_bytes_with``.
     """
-    verdict = _classify_bytes(name)
-    if not unsafe or verdict.verdict is not Verdict.UNSAFE:
+    verdict = _classify_bytes(name, judge.host)
+    if not judge.unsafe or verdict.verdict is not Verdict.UNSAFE:
         return verdict
     refusing = _refusing_rule(name)
     if refusing is None:
@@ -445,8 +518,8 @@ def _classify_bytes_with(name: bytes, *, unsafe: bool) -> NameVerdict:
     return NameVerdict(Verdict.UNSAFE, refusing)
 
 
-def _classify_directory_bytes(name: bytes) -> NameVerdict:
-    """Classify a directory name given as the bytes the operating system stores.
+def _classify_directory_bytes(name: bytes, host: Platform | None) -> NameVerdict:
+    """Classify a directory name given as the bytes the operating system stores, for ``host``.
 
     The one judgement of folder names, which every place where a folder is
     judged uses (see the module docstring for the order), as the Rust
@@ -457,7 +530,7 @@ def _classify_directory_bytes(name: bytes) -> NameVerdict:
     #    rule also matches in another case, so it never hides one.
     rule = _find_directory_bytes(name)
     if rule is not None:
-        return _of_rule(rule)
+        return _of_rule(rule, host)
     # 2. An unsafe name in another ASCII case: a case-insensitive volume
     #    opens the unsafe folder itself under this spelling, so it must be
     #    refused as that folder (fail closed). The first in the data of two
@@ -483,23 +556,25 @@ def _unsafe_directory_rule(name: bytes) -> Rule | None:
     unsafe name exactly as a folder met inside the tree is, because all
     three ask the one judgement (the Rust crate's ``unsafe_directory_rule``).
     """
-    verdict = _classify_directory_bytes(name)
+    # Whether a folder is unsafe does not depend on the platform (only the
+    # protection of a safe rule does), so it is asked for none.
+    verdict = _classify_directory_bytes(name, None)
     return verdict.rule if verdict.verdict is Verdict.UNSAFE else None
 
 
-def _disposable_by_name(name: bytes, kind: FileKind, *, unsafe: bool = False) -> bool:
+def _disposable_by_name(name: bytes, kind: FileKind, judge: _Judge) -> bool:
     """Whether an entry may be left to a removal as far as its neighbours are concerned.
 
-    Judged by its stored name and kind alone, with or without the unsafe
-    option: a regular file whose name is junk (an overridable one with the
-    option) or a describer, or a directory whose name is a junk directory or
-    a describer (folders are never overridable). Used to settle companions
-    and describers, which depend on what lies beside them.
+    Judged by its stored name and kind alone, as ``judge`` judges: a regular
+    file whose name is junk (an overridable one with the unsafe option; a
+    ``.DS_Store`` off macOS) or a describer, or a directory whose name is a
+    junk directory or a describer (folders are never overridable). Used to
+    settle companions and describers, which depend on what lies beside them.
     """
     if kind is FileKind.REGULAR_FILE:
-        verdict = _classify_bytes_with(name, unsafe=unsafe).verdict
+        verdict = _classify_bytes_with(name, judge).verdict
     elif kind is FileKind.DIRECTORY:
-        verdict = _classify_directory_bytes(name).verdict
+        verdict = _classify_directory_bytes(name, judge.host).verdict
     else:
         return False
     return verdict in (Verdict.JUNK, Verdict.DESCRIBER)
@@ -508,20 +583,31 @@ def _disposable_by_name(name: bytes, kind: FileKind, *, unsafe: bool = False) ->
 def classify_name(name: str | bytes) -> NameVerdict:
     """Classify a file name (the last component of a path) by the rules alone.
 
+    The name is judged for the platform the package runs on: off macOS a
+    ``.DS_Store`` and a ``._NAME`` are plain junk (see the platform rule in
+    the documentation of this module, and
+    :attr:`~junk_cleaner.Rule.protected_on`).
+
     >>> classify_name("report.TEMP").is_junk
     True
     >>> classify_name("report.tmp").verdict
     <Verdict.UNSAFE: 'unsafe'>
     >>> classify_name("Cargo.lock").verdict
     <Verdict.UNSAFE: 'unsafe'>
-    >>> classify_name("._photo.jpg").verdict
-    <Verdict.COMPANION: 'companion'>
-    >>> classify_name(".DS_Store").verdict
-    <Verdict.DESCRIBER: 'describer'>
     >>> classify_name("main.rs").verdict
     <Verdict.UNLISTED: 'unlisted'>
+
+    Protected on macOS alone, where only the Finder reads them:
+
+    >>> on_macos = sys.platform == "darwin"
+    >>> (classify_name("._photo.jpg").verdict is Verdict.COMPANION) == on_macos
+    True
+    >>> (classify_name(".DS_Store").verdict is Verdict.DESCRIBER) == on_macos
+    True
+    >>> classify_name(".DS_Store").is_junk != on_macos
+    True
     """
-    return _classify_bytes(os.fsencode(name))
+    return _classify_bytes(os.fsencode(name), _host())
 
 
 def classify_directory_name(name: str | bytes) -> NameVerdict:
@@ -551,7 +637,7 @@ def classify_directory_name(name: str | bytes) -> NameVerdict:
     >>> classify_directory_name(".Trash-1001").rule.key
     '.Trash-*'
     """
-    return _classify_directory_bytes(os.fsencode(name))
+    return _classify_directory_bytes(os.fsencode(name), _host())
 
 
 def is_junk_name(name: str | bytes, *, unsafe: bool = False) -> bool:
@@ -570,7 +656,7 @@ def is_junk_name(name: str | bytes, *, unsafe: bool = False) -> bool:
     >>> is_junk_name(".#report.bak", unsafe=True)  # An Emacs lock: never overridable.
     False
     """
-    return _classify_bytes_with(os.fsencode(name), unsafe=unsafe).is_junk
+    return _classify_bytes_with(os.fsencode(name), _Judge.here(unsafe=unsafe)).is_junk
 
 
 # --- Files on disk ------------------------------------------------------------------
@@ -620,8 +706,8 @@ def _stored_exactly(folder: bytes, name: bytes) -> bool:
     return entries is not None and any(stored == name for stored, _kind in entries)
 
 
-def _resolve_companion(path: bytes, rule: Rule, *, unsafe: bool) -> NameVerdict:
-    """Settle a companion by looking beside it for the file it accompanies.
+def _resolve_companion(path: bytes, rule: Rule, judge: _Judge) -> NameVerdict:
+    """Settle a companion by looking beside it for the file it accompanies, as ``judge`` judges.
 
     The companion is junk if that file is gone, or is a junk regular file
     (its own companion or describer settled in turn; an overridable one with
@@ -645,11 +731,11 @@ def _resolve_companion(path: bytes, rule: Rule, *, unsafe: bool) -> NameVerdict:
         return kept  # Present but unreadable: nothing can be known; keep it.
     kind = _kind_of(status)
     if kind is FileKind.REGULAR_FILE:
-        disposable = is_junk_file(own, unsafe=unsafe)
+        disposable = _is_junk(own, judge)
     else:
         # The metadata of a junk or describer folder is no more worth keeping
         # than the folder; anything else (a link, a pipe) keeps it.
-        disposable = _disposable_by_name(target, kind, unsafe=unsafe)
+        disposable = _disposable_by_name(target, kind, judge)
     # The file found must be stored under exactly the name the companion
     # implies: on a case-insensitive volume "._desktop.ini" finds
     # "Desktop.ini", which the rules do not call junk.
@@ -658,8 +744,8 @@ def _resolve_companion(path: bytes, rule: Rule, *, unsafe: bool) -> NameVerdict:
     return kept
 
 
-def _resolve_describer(path: bytes, rule: Rule, *, unsafe: bool) -> NameVerdict:
-    """Settle a describer by listing its folder.
+def _resolve_describer(path: bytes, rule: Rule, judge: _Judge) -> NameVerdict:
+    """Settle a describer by listing its folder, as ``judge`` judges.
 
     The describer is junk if every other entry is another describer, a junk
     regular file (an overridable one with the unsafe option), a junk
@@ -677,7 +763,7 @@ def _resolve_describer(path: bytes, rule: Rule, *, unsafe: bool) -> NameVerdict:
     for name, kind in entries:
         if name == own:
             continue
-        verdict = _classify_bytes_with(name, unsafe=unsafe)
+        verdict = _classify_bytes_with(name, judge)
         if kind is FileKind.REGULAR_FILE and verdict.verdict is Verdict.COMPANION:
             # A companion counts if what it accompanies is this describer, is
             # gone, or is itself disposable.
@@ -685,10 +771,10 @@ def _resolve_describer(path: bytes, rule: Rule, *, unsafe: bool) -> NameVerdict:
             disposable = target is not None and (
                 target == own
                 or target not in kinds
-                or _disposable_by_name(target, kinds[target], unsafe=unsafe)
+                or _disposable_by_name(target, kinds[target], judge)
             )
         else:
-            disposable = _disposable_by_name(name, kind, unsafe=unsafe)
+            disposable = _disposable_by_name(name, kind, judge)
         if not disposable:
             return kept
     return NameVerdict(Verdict.JUNK, rule)
@@ -722,7 +808,9 @@ def classify(path: PathArg) -> NameVerdict:
     accompanies, and a describer by listing its folder. The classification
     takes no option: it reports the verdict of the rules alone, and the rule
     that decided it, which says whether it is overridable;
-    :func:`is_junk_file` applies the unsafe option.
+    :func:`is_junk_file` applies the unsafe option. It judges for the
+    platform the package runs on: off macOS a ``.DS_Store`` and a ``._NAME``
+    are junk whatever lies beside them.
 
     Raises:
         PathNotFoundError: Nothing exists at ``path``.
@@ -730,17 +818,17 @@ def classify(path: PathArg) -> NameVerdict:
         JunkCleanerIOError: The file system cannot be asked, for example for
             lack of permission.
     """
-    return _classify(path, unsafe=False)
+    return _classify(path, _Judge.here())
 
 
-def _classify(path: PathArg, *, unsafe: bool) -> NameVerdict:
-    """Classify the file at ``path`` as :func:`classify` does, with or without the unsafe option.
+def _classify(path: PathArg, judge: _Judge) -> NameVerdict:
+    """Classify the file at ``path`` as :func:`classify` does, as ``judge`` judges.
 
-    A name that the option makes junk is junk (see
-    :func:`_classify_bytes_with`), and companions and describers are settled
-    with the same option, so that an overridable file beside a describer
-    counts as junk there too. What :func:`is_junk_file` answers; as the Rust
-    crate's ``classify_with``.
+    A name that the unsafe option makes junk is junk (see
+    :func:`_classify_bytes_with`), a ``.DS_Store`` or a ``._NAME`` off macOS
+    is junk, and companions and describers are settled by the same judge,
+    so that an overridable file beside a describer counts as junk there too.
+    What :func:`is_junk_file` answers; as the Rust crate's ``classify_with``.
 
     Raises:
         As :func:`classify`.
@@ -763,12 +851,20 @@ def _classify(path: PathArg, *, unsafe: bool) -> NameVerdict:
         return _UNLISTED
     # Settling looks beside the file under the name it is judged by.
     judged = os.path.join(os.path.dirname(raw), name)
-    verdict = _classify_bytes_with(name, unsafe=unsafe)
+    verdict = _classify_bytes_with(name, judge)
     if verdict.verdict is Verdict.COMPANION and verdict.rule is not None:
-        return _resolve_companion(judged, verdict.rule, unsafe=unsafe)
+        return _resolve_companion(judged, verdict.rule, judge)
     if verdict.verdict is Verdict.DESCRIBER and verdict.rule is not None:
-        return _resolve_describer(judged, verdict.rule, unsafe=unsafe)
+        return _resolve_describer(judged, verdict.rule, judge)
     return verdict
+
+
+def _is_junk(path: PathArg, judge: _Judge) -> bool:
+    """Whether the file at ``path`` is junk as ``judge`` judges; any failure answers False."""
+    try:
+        return _classify(path, judge).is_junk
+    except (PathNotFoundError, NotAFileError, JunkCleanerIOError):
+        return False
 
 
 def is_junk_file(path: PathArg, *, unsafe: bool = False) -> bool:
@@ -784,12 +880,11 @@ def is_junk_file(path: PathArg, *, unsafe: bool = False) -> bool:
 
     With ``unsafe``, a file whose name only overridable unsafe rules match
     is junk too (see :func:`is_junk_name`), and counts as junk beside a
-    companion or a describer.
+    companion or a describer. The file is judged for the platform the
+    package runs on: off macOS a ``.DS_Store`` and a ``._NAME`` are junk
+    whatever lies beside them.
 
     The name is judged as given; on a case-insensitive volume, give it as
     the volume stores it (from a directory listing, for example).
     """
-    try:
-        return _classify(path, unsafe=unsafe).is_junk
-    except (PathNotFoundError, NotAFileError, JunkCleanerIOError):
-        return False
+    return _is_junk(path, _Judge.here(unsafe=unsafe))

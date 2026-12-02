@@ -29,6 +29,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import errno
 import ntpath
 import os
@@ -47,6 +48,7 @@ from junk_cleaner import (
     NameVerdict,
     NotAFileError,
     PathNotFoundError,
+    Platform,
     Rule,
     RuleKind,
     Verdict,
@@ -55,11 +57,51 @@ from junk_cleaner import (
     classify,
     classify_directory_name,
     classify_name,
+    find_filename,
     is_junk_file,
     is_junk_name,
 )
 
 POSIX = os.name == "posix"
+
+#: Whether these tests run on macOS, where ``.DS_Store`` and ``._NAME`` keep
+#: their protection; on every other platform they are plain junk, whatever
+#: lies beside them (the owner's decision 7 of 2nd December 2026). The
+#: package judges each platform's case on every platform through its
+#: internal input; the public functions tested here judge for the one they
+#: run on.
+MAC = sys.platform == "darwin"
+
+
+def mac(*, unsafe: bool = False) -> _is_junk._Judge:
+    """The judgement on macOS, where ``.DS_Store`` and ``._NAME`` are protected."""
+    return _is_junk._Judge(unsafe=unsafe, host=Platform.MACOS)
+
+
+def elsewhere(*, unsafe: bool = False) -> _is_junk._Judge:
+    """The judgement on every other platform, where they are plain junk."""
+    return _is_junk._Judge(unsafe=unsafe, host=None)
+
+
+def name_mac(name: str | bytes) -> NameVerdict:
+    """The verdict on a file name alone, as on macOS, where companions and describers are kept."""
+    return _is_junk._classify_bytes(os.fsencode(name), Platform.MACOS)
+
+
+def junk_name_mac(name: str | bytes) -> bool:
+    """Whether a file name alone is junk, as on macOS."""
+    return name_mac(name).is_junk
+
+
+def classify_mac(path: Any, *, unsafe: bool = False) -> NameVerdict:
+    """The verdict on a file on disk, as on macOS (the scenarios of 0.3.x, on every platform)."""
+    return _is_junk._classify(path, mac(unsafe=unsafe))
+
+
+def junk_mac(path: Any, *, unsafe: bool = False) -> bool:
+    """Whether a file on disk is junk, as on macOS; any failure answers False."""
+    return _is_junk._is_junk(path, mac(unsafe=unsafe))
+
 
 #: Whether this process runs as the superuser (never on Windows, which has no
 #: user numbers). A test of sys.platform, which mypy follows: checking as
@@ -460,14 +502,14 @@ def test_ties_between_safe_patterns_go_to_the_first(monkeypatch: pytest.MonkeyPa
 
 def test_companion_names() -> None:
     """The companion pattern yields to unsafe rules, and needs a real name after its prefix."""
-    verdict = classify_name("._photo.jpg")
+    verdict = name_mac("._photo.jpg")
     assert verdict.verdict is Verdict.COMPANION
     assert verdict.rule is not None
     assert verdict.rule.key == "._*"
     assert not verdict.is_junk
-    assert classify_name("._notes.swp").verdict is Verdict.UNSAFE
+    assert name_mac("._notes.swp").verdict is Verdict.UNSAFE
     for name in ["._", "._.", "._.."]:
-        assert classify_name(name).verdict is Verdict.UNLISTED, name
+        assert name_mac(name).verdict is Verdict.UNLISTED, name
     assert _is_junk._companion_target(verdict.rule, b"._a.b") == b"a.b"
     assert _is_junk._companion_target(verdict.rule, b"x._a") is None
 
@@ -475,7 +517,7 @@ def test_companion_names() -> None:
 def test_describer_names() -> None:
     """Describers are conditional by name, as files and as directories."""
     for verdict in [
-        classify_name(".DS_Store"),
+        name_mac(".DS_Store"),
         classify_directory_name(".AppleDouble"),
         classify_directory_name(b"@eaDir"),
     ]:
@@ -483,7 +525,7 @@ def test_describer_names() -> None:
         assert not verdict.is_junk
         assert verdict.rule is not None
         assert verdict.rule.describer
-    assert not is_junk_name(".DS_Store")
+    assert not junk_name_mac(".DS_Store")
 
 
 def test_directory_names_are_classified() -> None:
@@ -561,16 +603,28 @@ def test_a_safe_directory_pattern_decides_nothing(monkeypatch: pytest.MonkeyPatc
     assert unsafe.rule.key == ".Trash-*"
 
 
-def test_disposable_neighbours() -> None:
-    """What a companion or a describer may count as beside it."""
+@pytest.mark.parametrize(
+    "judge",
+    [mac(), mac(unsafe=True), elsewhere(), elsewhere(unsafe=True)],
+    ids=["mac", "mac-unsafe", "elsewhere", "elsewhere-unsafe"],
+)
+def test_disposable_neighbours(judge: _is_junk._Judge) -> None:
+    """What a companion or a describer may count as beside it, on macOS and elsewhere."""
     disposable = _is_junk._disposable_by_name
-    assert disposable(b"a.temp", FileKind.REGULAR_FILE)
-    assert disposable(b".DS_Store", FileKind.REGULAR_FILE)
-    assert disposable(b"@eaDir", FileKind.DIRECTORY)
-    assert not disposable(b"a.temp", FileKind.DIRECTORY)
-    assert not disposable(b"main.rs", FileKind.REGULAR_FILE)
-    assert not disposable(b"._x", FileKind.REGULAR_FILE)
-    assert not disposable(b"a.temp", FileKind.SYMLINK)
+    assert disposable(b"a.temp", FileKind.REGULAR_FILE, judge)
+    assert disposable(b".DS_Store", FileKind.REGULAR_FILE, judge)
+    assert disposable(b"@eaDir", FileKind.DIRECTORY, judge)
+    assert disposable(b".AppleDouble", FileKind.DIRECTORY, judge)
+    assert not disposable(b"a.temp", FileKind.DIRECTORY, judge)
+    assert not disposable(b".Trashes", FileKind.DIRECTORY, judge)
+    assert not disposable(b"main.rs", FileKind.REGULAR_FILE, judge)
+    assert not disposable(b"a.tmp", FileKind.REGULAR_FILE, judge)
+    assert not disposable(b"a.temp", FileKind.SYMLINK, judge)
+    assert not disposable(b"a.bak", FileKind.DIRECTORY, judge)
+    # A companion counts by its name only off macOS, where it is junk.
+    assert disposable(b"._x", FileKind.REGULAR_FILE, judge) is (judge.host is None)
+    # An overridable file counts with the unsafe option alone.
+    assert disposable(b"a.bak", FileKind.REGULAR_FILE, judge) is judge.unsafe
 
 
 def test_verdicts_report_their_rule() -> None:
@@ -659,12 +713,12 @@ def test_kinds_have_names() -> None:
 def test_companions_resolve_against_their_files(tmp_path: Path) -> None:
     """A companion is junk once its file is gone, and kept while it is there."""
     companion = touch(tmp_path, "._photo.jpg")
-    assert classify_name("._photo.jpg").verdict is Verdict.COMPANION
-    assert not is_junk_name("._photo.jpg")
-    assert is_junk_file(companion)
+    assert name_mac("._photo.jpg").verdict is Verdict.COMPANION
+    assert not junk_name_mac("._photo.jpg")
+    assert junk_mac(companion)
     touch(tmp_path, "photo.jpg")
-    assert classify(companion).verdict is Verdict.COMPANION
-    assert not is_junk_file(companion)
+    assert classify_mac(companion).verdict is Verdict.COMPANION
+    assert not junk_mac(companion)
 
 
 def test_unreadable_neighbours_keep_companions(
@@ -686,7 +740,7 @@ def test_unreadable_neighbours_keep_companions(
         return real_lstat(path)
 
     monkeypatch.setattr(os, "lstat", lstat)
-    assert classify(companion).verdict is Verdict.COMPANION
+    assert classify_mac(companion).verdict is Verdict.COMPANION
 
 
 @pytest.mark.skipif(not POSIX, reason="needs POSIX links and pipes")
@@ -698,7 +752,7 @@ def test_companions_of_special_files_are_kept(tmp_path: Path) -> None:
     (tmp_path / "@eaDir").mkdir()
     (tmp_path / "Photos").mkdir()
     for name, junk in [("link", False), ("pipe", False), ("@eaDir", True), ("Photos", False)]:
-        assert is_junk_file(touch(tmp_path, f"._{name}")) is junk, name
+        assert junk_mac(touch(tmp_path, f"._{name}")) is junk, name
 
 
 def test_companions_are_judged_by_the_stored_name(tmp_path: Path) -> None:
@@ -712,11 +766,11 @@ def test_companions_are_judged_by_the_stored_name(tmp_path: Path) -> None:
     touch(tmp_path, "Desktop.ini")
     (tmp_path / "@EaDir").mkdir()
     expected = Verdict.COMPANION if case_insensitive(tmp_path) else Verdict.JUNK
-    assert classify(touch(tmp_path, "._desktop.ini")).verdict is expected
-    assert classify(touch(tmp_path, "._@eaDir")).verdict is expected
+    assert classify_mac(touch(tmp_path, "._desktop.ini")).verdict is expected
+    assert classify_mac(touch(tmp_path, "._@eaDir")).verdict is expected
     # Under its own stored name, the junk file releases its companion.
     touch(tmp_path, "Thumbs.db")
-    assert classify(touch(tmp_path, "._Thumbs.db")).verdict is Verdict.JUNK
+    assert classify_mac(touch(tmp_path, "._Thumbs.db")).verdict is Verdict.JUNK
 
 
 def test_companions_are_kept_when_their_folder_cannot_be_listed(
@@ -725,23 +779,23 @@ def test_companions_are_kept_when_their_folder_cannot_be_listed(
     """If the stored name cannot be read back, the companion is kept (the safe outcome)."""
     touch(tmp_path, "a.temp")
     companion = touch(tmp_path, "._a.temp")
-    assert classify(companion).verdict is Verdict.JUNK
+    assert classify_mac(companion).verdict is Verdict.JUNK
 
     def listdir(_path: Any) -> list[bytes]:
         """Refuse every listing, as a folder without read permission would."""
         raise PermissionError(errno.EACCES, "Permission denied")
 
     monkeypatch.setattr(os, "listdir", listdir)
-    assert classify(companion).verdict is Verdict.COMPANION
+    assert classify_mac(companion).verdict is Verdict.COMPANION
 
 
 def test_companions_of_companions_and_describers(tmp_path: Path) -> None:
     """A companion of a junk companion or of a junk describer is junk; of a kept one, kept."""
     touch(tmp_path, ".DS_Store")
     companion = touch(tmp_path, "._.DS_Store")
-    assert classify(companion).verdict is Verdict.JUNK
+    assert classify_mac(companion).verdict is Verdict.JUNK
     touch(tmp_path, "notes.txt")
-    assert classify(companion).verdict is Verdict.COMPANION
+    assert classify_mac(companion).verdict is Verdict.COMPANION
 
 
 # --- Describers on disk -----------------------------------------------------------------
@@ -750,16 +804,16 @@ def test_companions_of_companions_and_describers(tmp_path: Path) -> None:
 def test_describers_are_settled_by_their_folder(tmp_path: Path) -> None:
     """A describer is junk alone or beside junk, and kept beside anything it may describe."""
     store = touch(tmp_path, ".DS_Store")
-    assert is_junk_file(store), "alone, it describes nothing"
+    assert junk_mac(store), "alone, it describes nothing"
     touch(tmp_path, "a.temp")
     touch(tmp_path, "._gone.jpg")
     (tmp_path / "@eaDir").mkdir()
-    assert is_junk_file(store), "beside junk only, it describes nothing worth keeping"
+    assert junk_mac(store), "beside junk only, it describes nothing worth keeping"
     photo = touch(tmp_path, "photo.jpg")
-    assert classify(store).verdict is Verdict.DESCRIBER, "it may hold the photo's comment"
+    assert classify_mac(store).verdict is Verdict.DESCRIBER, "it may hold the photo's comment"
     photo.unlink()
     (tmp_path / "sub").mkdir()
-    assert not is_junk_file(store), "a subdirectory is described too"
+    assert not junk_mac(store), "a subdirectory is described too"
 
 
 @pytest.mark.parametrize(
@@ -784,7 +838,7 @@ def test_describer_neighbours(tmp_path: Path, entries: list[str], verdict: Verdi
             (tmp_path / entry.rstrip("/")).mkdir()
         else:
             touch(tmp_path, entry)
-    assert classify(touch(tmp_path, ".DS_Store")).verdict is verdict
+    assert classify_mac(touch(tmp_path, ".DS_Store")).verdict is verdict
 
 
 def test_describers_are_kept_when_their_folder_cannot_be_read(
@@ -803,7 +857,7 @@ def test_describers_are_kept_when_their_folder_cannot_be_read(
         return [*real_listdir(path), b"vanished.py"]
 
     monkeypatch.setattr(os, "listdir", listdir)
-    assert classify(store).verdict is Verdict.JUNK
+    assert classify_mac(store).verdict is Verdict.JUNK
     refused = os.fsencode(tmp_path / "vanished.py")
 
     def lstat(path: Any) -> os.stat_result:
@@ -813,7 +867,7 @@ def test_describers_are_kept_when_their_folder_cannot_be_read(
         return real_lstat(path)
 
     monkeypatch.setattr(os, "lstat", lstat)
-    assert classify(store).verdict is Verdict.DESCRIBER
+    assert classify_mac(store).verdict is Verdict.DESCRIBER
 
 
 # --- Windows --------------------------------------------------------------------------
@@ -910,7 +964,7 @@ def test_paths_are_handed_to_the_system_unchanged_except_on_windows() -> None:
 )
 def test_the_unsafe_option_makes_overridable_names_junk(name: str, key: str) -> None:
     """A name that only overridable unsafe rules match is junk with the option alone."""
-    verdict = _is_junk._classify_bytes_with(name.encode(), unsafe=True)
+    verdict = _is_junk._classify_bytes_with(name.encode(), mac(unsafe=True))
     assert verdict.verdict is Verdict.JUNK
     assert verdict.rule is not None
     assert verdict.rule.key == key
@@ -938,7 +992,7 @@ def test_the_unsafe_option_makes_overridable_names_junk(name: str, key: str) -> 
 )
 def test_the_unsafe_option_fails_closed(name: str, key: str) -> None:
     """A name that any rule that is not overridable matches stays refused, named by that rule."""
-    verdict = _is_junk._classify_bytes_with(name.encode(), unsafe=True)
+    verdict = _is_junk._classify_bytes_with(name.encode(), mac(unsafe=True))
     assert verdict.verdict is Verdict.UNSAFE
     assert verdict.rule is not None
     assert verdict.rule.key == key
@@ -947,9 +1001,13 @@ def test_the_unsafe_option_fails_closed(name: str, key: str) -> None:
 
 
 @pytest.mark.parametrize("name", ["x.temp", "._photo.jpg", ".DS_Store", "main.rs", ""])
-def test_the_unsafe_option_changes_nothing_else(name: str) -> None:
+@pytest.mark.parametrize("host", [Platform.MACOS, None], ids=["mac", "elsewhere"])
+def test_the_unsafe_option_changes_nothing_else(name: str, host: Platform | None) -> None:
     """Junk, companions, describers and unlisted names are as the classification has them."""
-    assert _is_junk._classify_bytes_with(name.encode(), unsafe=True) == classify_name(name)
+    judge = _is_junk._Judge(unsafe=True, host=host)
+    assert _is_junk._classify_bytes_with(name.encode(), judge) == _is_junk._classify_bytes(
+        name.encode(), host
+    )
 
 
 def test_refusing_rules_are_found_among_the_matches() -> None:
@@ -973,39 +1031,113 @@ def test_refusing_rules_are_found_among_the_matches() -> None:
     assert refusing(safe, [shut], shut) is None
 
 
-def test_disposable_neighbours_with_the_unsafe_option() -> None:
-    """An overridable file counts beside its neighbours with the option; a folder never does."""
-    for unsafe in (False, True):
-        assert _is_junk._disposable_by_name(b"a.temp", FileKind.REGULAR_FILE, unsafe=unsafe)
-        assert not _is_junk._disposable_by_name(b"a.tmp", FileKind.REGULAR_FILE, unsafe=unsafe)
-        assert not _is_junk._disposable_by_name(b".Trashes", FileKind.DIRECTORY, unsafe=unsafe)
-    assert not _is_junk._disposable_by_name(b"a.bak", FileKind.REGULAR_FILE)
-    assert _is_junk._disposable_by_name(b"a.bak", FileKind.REGULAR_FILE, unsafe=True)
-    assert not _is_junk._disposable_by_name(b"a.bak", FileKind.DIRECTORY, unsafe=True)
-
-
 def test_the_unsafe_option_judges_files_and_their_neighbours(tmp_path: Path) -> None:
     """An overridable file is junk with the option, and counts as junk beside a describer."""
     backup = tmp_path / "report.bak"
     backup.touch()
-    assert not is_junk_file(backup)
-    assert is_junk_file(backup, unsafe=True)
-    verdict = classify(backup)
+    assert not junk_mac(backup)
+    assert junk_mac(backup, unsafe=True)
+    verdict = classify_mac(backup)
     assert verdict.verdict is Verdict.UNSAFE
     assert verdict.rule is not None
     assert verdict.rule.overridable
     store = tmp_path / ".DS_Store"
     store.touch()
-    assert not is_junk_file(store)
-    assert is_junk_file(store, unsafe=True)
+    assert not junk_mac(store)
+    assert junk_mac(store, unsafe=True)
     # A companion of the backup is junk once the backup is (its own name ends
     # in .bak too, so the option decides it by its name already).
     companion = tmp_path / "._report.bak"
     companion.touch()
-    assert is_junk_file(companion, unsafe=True)
+    assert junk_mac(companion, unsafe=True)
     # Fail closed: an Emacs lock beside them is not overridable, and keeps the
     # describer with the option too.
     lock = tmp_path / ".#report.bak"
     lock.touch()
-    assert not is_junk_file(lock, unsafe=True)
-    assert not is_junk_file(store, unsafe=True)
+    assert not junk_mac(lock, unsafe=True)
+    assert not junk_mac(store, unsafe=True)
+
+
+# --- The platform rule (decision 7) --------------------------------------------------
+
+
+def test_the_running_platform_is_read_in_one_place() -> None:
+    """_host names macOS for darwin alone; the public judge is made for it."""
+    assert _is_junk._host("darwin") is Platform.MACOS
+    for platform in ("linux", "win32", "freebsd14", "cygwin"):
+        assert _is_junk._host(platform) is None
+    assert _is_junk._host() is (Platform.MACOS if MAC else None)
+    assert _is_junk._Judge.here() == _is_junk._Judge(unsafe=False, host=_is_junk._host())
+    assert _is_junk._Judge.here(unsafe=True).unsafe
+
+
+def test_protection_applies_where_the_rule_says() -> None:
+    """A rule naming no platform is protected everywhere; one naming macOS, there alone."""
+    describer = find_filename(".DS_Store")
+    assert describer is not None
+    everywhere = dataclasses.replace(describer, protected_on=None)
+    assert _is_junk._protected_here(everywhere, None)
+    assert _is_junk._protected_here(everywhere, Platform.MACOS)
+    assert _is_junk._protected_here(describer, Platform.MACOS)
+    assert not _is_junk._protected_here(describer, None)
+
+
+@pytest.mark.parametrize(
+    ("name", "kept"), [(".DS_Store", Verdict.DESCRIBER), ("._photo.jpg", Verdict.COMPANION)]
+)
+def test_the_macos_metadata_is_protected_on_macos_alone(name: str, kept: Verdict) -> None:
+    """On macOS a describer or a companion by name; elsewhere plain junk, by the same rule."""
+    protected = _is_junk._classify_bytes(name.encode(), Platform.MACOS)
+    assert protected.verdict is kept
+    elsewhere_verdict = _is_junk._classify_bytes(name.encode(), None)
+    assert elsewhere_verdict.verdict is Verdict.JUNK
+    assert elsewhere_verdict.rule is protected.rule
+    assert protected.rule is not None
+    assert protected.rule.protected_on is Platform.MACOS
+    # The public classification is that of the platform it runs on.
+    assert classify_name(name) == (protected if MAC else elsewhere_verdict)
+    assert is_junk_name(name) is not MAC
+
+
+@pytest.mark.parametrize("name", [b".AppleDouble", b"@eaDir"])
+@pytest.mark.parametrize("host", [Platform.MACOS, None], ids=["mac", "elsewhere"])
+def test_folder_describers_are_protected_everywhere(name: bytes, host: Platform | None) -> None:
+    """Netatalk and Synology DSM read .AppleDouble and @eaDir on Linux: protected on every host."""
+    verdict = _is_junk._classify_directory_bytes(name, host)
+    assert verdict.verdict is Verdict.DESCRIBER
+    assert verdict.rule is not None
+    assert verdict.rule.protected_on is None
+
+
+@pytest.mark.parametrize("host", [Platform.MACOS, None], ids=["mac", "elsewhere"])
+def test_unsafe_names_are_unsafe_on_every_platform(host: Platform | None) -> None:
+    """A companion's guard and every unsafe rule refuse alike on every platform."""
+    verdict = _is_junk._classify_bytes(b"._notes.swn", host)
+    assert verdict.verdict is Verdict.UNSAFE
+    assert verdict.rule is not None
+    assert verdict.rule.key == "swn"
+    assert _is_junk._unsafe_directory_rule(b".trashes") is not None
+
+
+def test_files_on_disk_are_judged_for_the_platform_given(tmp_path: Path) -> None:
+    """Beside a file that stays, macOS keeps .DS_Store and ._NAME; elsewhere they are junk."""
+    touch(tmp_path, "notes.txt")
+    store = touch(tmp_path, ".DS_Store")
+    companion = touch(tmp_path, "._notes.txt")
+    assert _is_junk._classify(store, mac()).verdict is Verdict.DESCRIBER
+    assert _is_junk._classify(companion, mac()).verdict is Verdict.COMPANION
+    assert _is_junk._classify(store, elsewhere()).verdict is Verdict.JUNK
+    assert _is_junk._classify(companion, elsewhere()).verdict is Verdict.JUNK
+    assert not _is_junk._is_junk(store, mac())
+    assert _is_junk._is_junk(store, elsewhere())
+    # The public functions judge for the platform they run on.
+    assert is_junk_file(store) is not MAC
+    assert is_junk_file(companion) is not MAC
+    assert classify(store).is_junk is not MAC
+    # A companion of a .DS_Store that is kept on macOS is kept there too, and
+    # elsewhere is junk with it.
+    of_store = touch(tmp_path, "._.DS_Store")
+    assert _is_junk._classify(of_store, mac()).verdict is Verdict.COMPANION
+    assert _is_junk._classify(of_store, elsewhere()).verdict is Verdict.JUNK
+    # A failure to look answers False whatever the platform.
+    assert not _is_junk._is_junk(tmp_path / "missing", elsewhere())

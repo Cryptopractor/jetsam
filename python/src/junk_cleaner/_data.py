@@ -43,6 +43,15 @@ of a temporary or backup copy, so that the ``unsafe`` option of the package
 (``unsafe=True``) may delete it. It is refused on a safe rule, which is junk
 without it, and on every rule for folders, which the option never removes.
 
+A companion or a describer rule may also carry ``protected-on``, added in
+schema 5 too, whose one value is ``"macos"`` (:class:`Platform`): the
+rule's protection (a companion kept while its file stays, a describer kept
+while anything it may describe stays) applies only when the package runs on
+that platform, and on every other platform a name the rule matches is plain
+junk (the owner's decision 7 of 2nd December 2026, for ``.DS_Store`` and
+``._*``, which only macOS reads). It is refused on every other rule, and so
+is any other value.
+
 There are five kinds of rule (see :class:`RuleKind`): extensions and exact
 names of regular files, exact names of directories, patterns for the names
 of regular files, and patterns for the names of directories (the table
@@ -114,6 +123,12 @@ OVERRIDABLE_ON_SAFE: Final = (
 OVERRIDABLE_ON_FOLDER: Final = (
     "a folder rule is never overridable: the unsafe option never removes a folder, so drop the key"
 )
+#: The refusal of ``protected-on`` on a rule that is neither a companion nor
+#: a describer (the words of ``PROTECTED_ON_MISPLACED`` in ``src/schema.rs``).
+PROTECTED_ON_MISPLACED: Final = (
+    "protected-on belongs to companion and describer rules only: it limits their "
+    "protection to one platform, and this rule has none"
+)
 
 
 class Category(enum.StrEnum):
@@ -135,6 +150,23 @@ class Category(enum.StrEnum):
     """Incomplete downloads."""
     BUILD_ARTIFACT = "build-artifact"
     """Intermediate files of compilers and development tools."""
+
+
+class Platform(enum.StrEnum):
+    """A platform that a rule can name in ``protected-on`` (data schema 5).
+
+    The one on which the protection of a companion or a describer applies.
+    ``.DS_Store`` and ``._NAME`` are written and read by macOS alone, so they
+    keep their protection when the package runs on macOS, and are plain junk
+    on every other platform, where nothing reads them (the owner's decision
+    7 of 2nd December 2026). ``.AppleDouble`` and ``@eaDir`` name no
+    platform: Linux servers that serve Macs (Netatalk, Synology DSM) write
+    and read them, so they are protected everywhere. As the Rust crate's
+    ``data::Platform``; the value is the name the data files write.
+    """
+
+    MACOS = "macos"
+    """macOS, the only platform that reads ``.DS_Store`` and ``._NAME``."""
 
 
 class RuleKind(enum.StrEnum):
@@ -207,6 +239,15 @@ class Rule:
     the data; a safe rule and every rule for folders never are. A name that
     several unsafe rules match counts as junk with the option only if every
     one of them is overridable.
+    """
+    protected_on: Platform | None = None
+    """The one platform on which the protection of a companion or a describer applies.
+
+    The key ``protected-on`` of the data: on every other platform a name the
+    rule matches is plain junk, whatever lies beside it. ``Platform.MACOS``
+    for ``.DS_Store`` and ``._*`` alone; None for every other rule,
+    ``.AppleDouble`` and ``@eaDir`` included, whose protection applies
+    everywhere.
     """
 
     def __str__(self) -> str:
@@ -426,6 +467,34 @@ def _check_overridable(kind: RuleKind, *, safe: bool, overridable: bool | None) 
     return OVERRIDABLE_MISSING if overridable is None else None
 
 
+#: The platforms that ``protected-on`` may name, as written in the data.
+_PLATFORM_VALUES: Final = frozenset(member.value for member in Platform)
+
+
+def _check_protected_on(*, companion: bool, describer: bool, protected_on: object) -> str | None:
+    """Return why the key ``protected-on`` of a rule is wrong, or None (schema 5).
+
+    It limits the protection of a companion or a describer to one platform
+    (the owner's decision 7 of 2nd December 2026), so it means nothing on any
+    other rule, and is refused there first; its value must then be a
+    platform that this schema knows. As ``check_protected_on`` in
+    ``src/schema.rs``, in its words (a value that is not a string, which the
+    Rust crate's parser refuses before any check, is refused here too).
+    """
+    if protected_on is None:
+        return None
+    if not (companion or describer):
+        return PROTECTED_ON_MISPLACED
+    if not isinstance(protected_on, str):
+        return f"protected-on must be a string, not {protected_on!r}"
+    if protected_on in _PLATFORM_VALUES:
+        return None
+    return (
+        f"protected-on = {_quote(protected_on)} names no platform that this schema knows: "
+        'the only value is "macos"'
+    )
+
+
 #: The key field of each kind of table.
 _KEYS: Final = {
     RuleKind.EXTENSION: "ext",
@@ -484,12 +553,14 @@ def _parse_rule(place: str, kind: RuleKind, raw: dict[str, Any]) -> Rule:
     key_name = _KEYS[kind]
     # Every rule needs its key, a category and safe; a pattern must also say
     # whether it is a companion, and an exact name whether it is a describer.
-    # Two keys are optional to the parser: note, and overridable, which the
-    # checks below require or refuse by the kind of the rule and its safe
-    # (read on a folder rule too, so that it is refused in the words of the
-    # Rust crate, which reads it there for the same reason).
+    # Three keys are optional to the parser: note; overridable, which the
+    # checks below require or refuse by the kind of the rule and its safe;
+    # and protected-on, which they refuse on a rule that is neither a
+    # companion nor a describer (both read on every table, so that they are
+    # refused in the words of the Rust crate, which reads them there for
+    # the same reason).
     required = {key_name, "category", "safe"} | _FLAGS[kind]
-    unknown = sorted(set(raw) - required - {"note", "overridable"})
+    unknown = sorted(set(raw) - required - {"note", "overridable", "protected-on"})
     if unknown:
         raise DataError(f"{place}: unknown field(s) {unknown}")
     missing = sorted(required - set(raw))
@@ -508,9 +579,11 @@ def _parse_rule(place: str, kind: RuleKind, raw: dict[str, Any]) -> Rule:
     if overridable is not None and not isinstance(overridable, bool):
         raise DataError(f"{place}: overridable must be true or false, not {overridable!r}")
     safe = raw["safe"]
+    protected_on = raw.get("protected-on")
     # The checks run in the order of validate_record in src/schema.rs: the
     # key (with the form of a companion, and for a directory pattern that it
-    # is unsafe), the shared fields, the flags, then overridable.
+    # is unsafe), the shared fields, the flags, overridable, then
+    # protected-on.
     problem = (
         _CHECKS[kind](key)
         or (_check_companion(key) if flags["companion"] else None)
@@ -518,6 +591,9 @@ def _parse_rule(place: str, kind: RuleKind, raw: dict[str, Any]) -> Rule:
         or _check_common(raw["category"], safe, raw.get("note"))
         or _check_flags(safe=safe, companion=flags["companion"], describer=flags["describer"])
         or _check_overridable(kind, safe=safe, overridable=overridable)
+        or _check_protected_on(
+            companion=flags["companion"], describer=flags["describer"], protected_on=protected_on
+        )
     )
     if problem is not None:
         raise DataError(f"{place}: {problem}")
@@ -530,6 +606,7 @@ def _parse_rule(place: str, kind: RuleKind, raw: dict[str, Any]) -> Rule:
         companion=flags["companion"],
         describer=flags["describer"],
         overridable=bool(overridable),
+        protected_on=None if protected_on is None else Platform(protected_on),
     )
 
 

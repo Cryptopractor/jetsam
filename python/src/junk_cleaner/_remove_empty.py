@@ -257,7 +257,7 @@ from ._backend import (
     NamedStreamsError,
     RefusalError,
 )
-from ._data import Rule, directories
+from ._data import Platform, Rule, directories
 from ._is_junk import (
     FileKind,
     PathArg,
@@ -267,6 +267,8 @@ from ._is_junk import (
     _classify_directory_bytes,
     _companion_target,
     _disposable_by_name,
+    _host,
+    _Judge,
     _kind_of,
     _os_path,
     _unsafe_directory_rule,
@@ -1210,12 +1212,17 @@ class _Group(enum.IntEnum):
     """A describer such as ``.DS_Store`` or ``.AppleDouble``."""
 
 
-def _group(name: str) -> _Group:
-    """The group of the entry ``name``, by its name alone (as a file or as a directory)."""
+def _group(name: str, host: Platform | None) -> _Group:
+    """The group of the entry ``name``, by its name alone (as a file or as a directory).
+
+    Judged for ``host``, the platform the removal is made for: off macOS a
+    ``.DS_Store`` and a ``._NAME`` are plain junk, and so ordinary entries.
+    As the Rust crate's ``group``.
+    """
     encoded = os.fsencode(name)
-    if _classify_directory_bytes(encoded).verdict is Verdict.DESCRIBER:
+    if _classify_directory_bytes(encoded, host).verdict is Verdict.DESCRIBER:
         return _Group.DESCRIBER
-    verdict = _classify_bytes(encoded).verdict
+    verdict = _classify_bytes(encoded, host).verdict
     if verdict is Verdict.COMPANION:
         return _Group.COMPANION
     if verdict is Verdict.DESCRIBER:
@@ -1334,8 +1341,11 @@ class _Walk(Generic[D]):
     by a backend that does not pin its folders (see :class:`_Place`)."""
     euid: int | None = field(default=None)
     """The effective user of the process, for the sticky rule."""
-    unsafe: bool = field(default=False)
-    """Whether a regular file whose name only overridable unsafe rules match is junk."""
+    judge: _Judge = field(default_factory=_Judge.here)
+    """How the removal judges names: its unsafe option, and the platform it judges for.
+
+    By default, nothing unsafe allowed, on the platform the package runs on.
+    """
 
     def _shown(self, relative: str) -> str:
         """The path to show for an entry of the tree."""
@@ -1350,7 +1360,7 @@ class _Walk(Generic[D]):
         names = sorted(self.backend.list(directory), key=os.fsencode)
         if phase is _Phase.REMOVE and not junk:
             # A stable sort keeps the bytewise order within each group.
-            names.sort(key=_group)
+            names.sort(key=lambda name: _group(name, self.judge.host))
         return names
 
     def _in_place(self, container: D, frame: _Frame[D]) -> bool:
@@ -1483,7 +1493,7 @@ class _Walk(Generic[D]):
         # docstring), a companion being looked at once more just before it is
         # unlinked.
         if not frame.junk:
-            verdict = _classify_bytes_with(os.fsencode(name), unsafe=self.unsafe)
+            verdict = _classify_bytes_with(os.fsencode(name), self.judge)
             if (
                 verdict.verdict is Verdict.COMPANION
                 and phase is _Phase.REMOVE
@@ -1553,10 +1563,10 @@ class _Walk(Generic[D]):
         # A companion of a companion counts with the files that will go;
         # anything else must be disposable by its own name.
         disposable = stored and (
-            _disposable_by_name(target, meta.kind, unsafe=self.unsafe)
+            _disposable_by_name(target, meta.kind, self.judge)
             or (
                 meta.kind is FileKind.REGULAR_FILE
-                and _classify_bytes(target).verdict is Verdict.COMPANION
+                and _classify_bytes(target, self.judge.host).verdict is Verdict.COMPANION
             )
         )
         if not disposable:
@@ -1584,7 +1594,7 @@ class _Walk(Generic[D]):
             entries = self._list_ordered(frame.directory, _Phase.REMOVE, junk=False)
         except OSError as error:
             raise _io_error(shown, error) from error
-        if all(_group(name) is _Group.DESCRIBER for name in entries):
+        if all(_group(name, self.judge.host) is _Group.DESCRIBER for name in entries):
             frame.gated = True
             return
         if frame.relists >= MAX_RELISTS:
@@ -1609,7 +1619,7 @@ class _Walk(Generic[D]):
         # entered only by a recursive removal.
         junk = frame.junk
         if not junk:
-            verdict = _classify_directory_bytes(os.fsencode(name))
+            verdict = _classify_directory_bytes(os.fsencode(name), self.judge.host)
             if verdict.verdict is Verdict.UNSAFE:
                 raise ContainsNonJunkError(shown, NonJunkReason.UNSAFE, rule=verdict.rule)
             junk = verdict.verdict in (Verdict.JUNK, Verdict.DESCRIBER)
@@ -1804,7 +1814,11 @@ class _Walk(Generic[D]):
         """
         frame = stack[-1]
         name = frame.entries[frame.next]
-        describer = phase is _Phase.REMOVE and not frame.junk and _group(name) is _Group.DESCRIBER
+        describer = (
+            phase is _Phase.REMOVE
+            and not frame.junk
+            and _group(name, self.judge.host) is _Group.DESCRIBER
+        )
         if describer and not frame.gated:
             self._gate(parent, stack)
             return
@@ -2016,19 +2030,32 @@ def _walk_root(  # noqa: PLR0913, PLR0917 - a phase, and everything it is run on
             walk.backend.close(frame.directory)
 
 
-def _run(
+class _Running(enum.Enum):
+    """The platform the package runs on, as a default read when a removal starts."""
+
+    PLATFORM = enum.auto()
+    """Judge for the platform that :func:`~junk_cleaner._is_junk._host` reads."""
+
+
+def _run(  # noqa: PLR0913 - a tree, a phase, and how it is judged
     backend: Backend[D],
     path: PathArg,
     recursive: bool,  # noqa: FBT001
     remove: bool,  # noqa: FBT001
     *,
     unsafe: bool = False,
+    host: Platform | _Running | None = _Running.PLATFORM,
 ) -> RemoveOutcome:
     """Check the tree at ``path`` and, if ``remove`` is set, remove it.
 
     ``unsafe`` makes a regular file whose name only overridable unsafe rules
-    match count as junk.
+    match count as junk. ``host`` is the platform the removal judges for
+    (off macOS a ``.DS_Store`` and a ``._NAME`` are plain junk): by default
+    the platform the package runs on, which only the public functions use;
+    the tests give it, so that every platform's judgement is tested on
+    every platform.
     """
+    judge = _Judge(unsafe=unsafe, host=_host() if host is _Running.PLATFORM else host)
     shown = os.fsdecode(os.fspath(path))
     # Find and open the target; every refusal here happens before anything in
     # the tree has been looked at, let alone changed.
@@ -2046,7 +2073,7 @@ def _run(
     try:
         parent_meta, root_meta, location = _open_target(backend, shown, parent_path, parent, name)
         place = _Place(location, parent_meta.device, parent_meta.inode, parent_path)
-        walk = _Walk(backend, shown, recursive, place, backend.effective_uid(), unsafe=unsafe)
+        walk = _Walk(backend, shown, recursive, place, backend.effective_uid(), judge=judge)
         # Phase 1: the target itself must be removable from its parent, and
         # then the whole tree is checked. The flags come first: a parent marked
         # immutable is reported as such, in the words of the Rust crate,

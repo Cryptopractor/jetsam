@@ -78,11 +78,11 @@ from junk_cleaner import (
     JunkCleanerError,
     JunkCleanerIOError,
     NonJunkReason,
+    Platform,
     RemoveOutcome,
     _is_junk,
     _windows,
     check_removable,
-    classify,
     remove_empty_dir,
 )
 from junk_cleaner._backend import (
@@ -5770,21 +5770,31 @@ def test_companions_of_names_that_are_not_valid_utf16(tmp_path: Path) -> None:
     the empty name, and so took the companion for junk alone even beside its
     file. NTFS allows such names. Alone, the companion is junk, and a tree
     holding it goes whole; beside its junk file, both go. As the Rust
-    crate's test of the same name.
+    crate's test of the same name, judged as on macOS (through the internal
+    input of the platform), where companions keep their protection: on
+    Windows itself a ``._NAME`` is plain junk (the owner's decision 7 of 2nd
+    December 2026), and the look for its file would not be made.
     """
+    on_macos = _is_junk._Judge(unsafe=False, host=Platform.MACOS)
+    backend = WindowsBackend(real_system())
     companion = "._\ud800x.jpg"
     root = tree(tmp_path / "1", ["a.temp"])
     (root / companion).write_bytes(b"metadata")
     # Alone, it is junk, as classify finds it beside nothing it accompanies.
-    assert classify(root / companion).is_junk
-    assert counts(check_removable(root)) == (1, 2)
-    assert counts(remove_empty_dir(root)) == (1, 2)
+    assert _is_junk._classify(root / companion, on_macos).is_junk
+    assert counts(_run(backend, root, False, remove=False, host=Platform.MACOS)) == (1, 2)
+    assert counts(_run(backend, root, False, remove=True, host=Platform.MACOS)) == (1, 2)
     assert not root.exists()
 
     root = tree(tmp_path / "2", ["a.temp"])
     (root / "._\ud800x.temp").write_bytes(b"metadata")
     (root / "\ud800x.temp").write_bytes(b"junk")
-    assert counts(remove_empty_dir(root)) == (1, 3)
+    assert counts(_run(backend, root, False, remove=True, host=Platform.MACOS)) == (1, 3)
+    # Beside a file that stays, the companion is kept, as on macOS.
+    root = tree(tmp_path / "3", [])
+    (root / companion).write_bytes(b"metadata")
+    (root / "\ud800x.jpg").write_bytes(b"photo")
+    assert _is_junk._classify(root / companion, on_macos).verdict.value == "companion"
 
 
 @windows_only
