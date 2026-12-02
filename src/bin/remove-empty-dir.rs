@@ -30,6 +30,11 @@
 //! (nothing is removed), 2 on any other error (nothing is removed), and 3
 //! when a removal began and stopped part-way (only junk was removed).
 //!
+//! Every path printed, in a refusal or an error on standard error, is
+//! escaped by `cli::escape_path`: a control character in a name, or
+//! whatever in it is not valid text, never reaches the terminal as it is,
+//! so that no name can forge a line of a message or drive the terminal.
+//!
 //! The exit status is that of the removal: if the result cannot be written
 //! to standard output (a closed pipe, a full disk), that is reported on
 //! standard error, with the result, and the status does not change, since
@@ -117,6 +122,9 @@ Exit status:
   3  the removal began and stopped part-way; only junk was removed
 
 The result goes to standard output, refusals and errors to standard error.
+In every path printed, control characters and whatever is not valid text are
+escaped (\\n, \\r, \\t, \\xHH, \\u{...}), and a backslash that would begin an
+escape is doubled, so that no name can break a line or drive the terminal.
 If the result cannot be written (a closed pipe, a full disk), that is said
 on standard error, with the result, and the exit status is still that of
 the removal.";

@@ -28,6 +28,11 @@
 //! regular file, or cannot be examined. With `--unsafe`, a file whose name
 //! only overridable unsafe rules match is junk too.
 //!
+//! The path in an error on standard error is escaped by
+//! `cli::escape_path`: a control character in a name, or whatever in it is
+//! not valid text, never reaches the terminal as it is, so that no name
+//! can forge a line of a message or drive the terminal.
+//!
 //! The exit status is the answer: if the answer cannot be written to
 //! standard output (a closed pipe, a full disk), that is reported on
 //! standard error, with the answer, and the status stays that of the
@@ -105,9 +110,13 @@ Exit status:
   2  PATH does not exist, is not a regular file or cannot be examined, or a
      usage error
 
-The answer goes to standard output, errors to standard error. If the answer
-cannot be written (a closed pipe, a full disk), that is said on standard
-error, with the answer, and the exit status is still that of the answer.";
+The answer goes to standard output, errors to standard error. In every path
+printed, control characters and whatever is not valid text are escaped (\\n,
+\\r, \\t, \\xHH, \\u{...}), and a backslash that would begin an escape is
+doubled, so that no name can break a line or drive the terminal. If the
+answer cannot be written (a closed pipe, a full disk), that is said on
+standard error, with the answer, and the exit status is still that of the
+answer.";
 
 // The help of --explain. clap is built without its wrap_help feature, so it
 // prints these as they are: the short one fits beside the option names in

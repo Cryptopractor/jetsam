@@ -32,6 +32,12 @@
 //! removed), and 3 when the cleaning met failures and carried on (every
 //! failure is printed on standard error; only junk was removed).
 //!
+//! Every path printed, on standard output or in a message on standard
+//! error, is escaped by `cli::escape_path`: a control character in a name,
+//! or whatever in it is not valid text, never reaches the terminal as it
+//! is, so that no name can forge a line of the report or drive the
+//! terminal.
+//!
 //! The exit status is that of the cleaning: if the result cannot be
 //! written to standard output (a closed pipe, a full disk), that is
 //! reported on standard error, with the result, and the status does not
@@ -136,9 +142,12 @@ Exit status:
      junk was removed; with --dry-run, failures are foreseen
 
 Each file removed, and then their count, goes to standard output; failures,
-refusals and errors to standard error. If the result cannot be written (a
-closed pipe, a full disk), that is said on standard error, with the result,
-and the exit status is still that of the cleaning.";
+refusals and errors to standard error. In every path printed, control
+characters and whatever is not valid text are escaped (\\n, \\r, \\t, \\xHH,
+\\u{...}), and a backslash that would begin an escape is doubled, so that no
+name can break a line or drive the terminal. If the result cannot be written
+(a closed pipe, a full disk), that is said on standard error, with the
+result, and the exit status is still that of the cleaning.";
 
 // The help of the options. clap is built without its wrap_help feature, so
 // it prints these as they are: the short ones fit beside the option names

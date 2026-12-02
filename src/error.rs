@@ -31,7 +31,7 @@
 
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
@@ -154,11 +154,15 @@ impl fmt::Display for NonJunkReason {
 /// Every variant names the path concerned, as the caller gave it (joined
 /// with the entry's path within the tree, for entries of a tree), so that a
 /// message can be acted on without further context.
+///
+/// The messages are written by hand rather than by `thiserror`'s attributes,
+/// which derive the [`source`](std::error::Error::source) alone, so that
+/// each template exists once and can write its path in two ways: as
+/// [`Path::display`] does, here, and escaped, in the command-line programs.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum JetsamError {
     /// An operating-system error on `path`; the cause is the source.
-    #[error("I/O error on '{}'", path.display())]
     Io {
         /// The path the operation concerned.
         path: PathBuf,
@@ -168,7 +172,6 @@ pub enum JetsamError {
     },
 
     /// The path does not exist.
-    #[error("path does not exist: '{}'", .0.display())]
     NotFound(
         /// The path given.
         PathBuf,
@@ -176,7 +179,6 @@ pub enum JetsamError {
 
     /// The path exists but is not a directory (a symbolic link to a
     /// directory is not a directory: links are never followed).
-    #[error("not a directory: '{}' is a {kind}", path.display())]
     NotADirectory {
         /// The path given.
         path: PathBuf,
@@ -185,7 +187,6 @@ pub enum JetsamError {
     },
 
     /// The path exists but is not a regular file.
-    #[error("not a regular file: '{}' is a {kind}", path.display())]
     NotAFile {
         /// The path given.
         path: PathBuf,
@@ -195,7 +196,6 @@ pub enum JetsamError {
 
     /// A directory tree holds an entry that is not junk, so it was not
     /// removed.
-    #[error("found non-junk entry '{}': {reason}", path.display())]
     ContainsNonJunk {
         /// The entry, as the path given joined with the entry's path within
         /// the tree.
@@ -207,7 +207,6 @@ pub enum JetsamError {
     /// A removal began and stopped before it finished, because the tree
     /// changed or the system refused an operation that could not be
     /// predicted. Only junk was removed; the source says why it stopped.
-    #[error("removal stopped after removing {removed}")]
     Incomplete {
         /// What had been removed when the removal stopped.
         removed: RemoveOutcome,
@@ -221,11 +220,6 @@ pub enum JetsamError {
     /// it removed every other junk file it could (or, from the check, would
     /// remove them), and each failure says what failed and why. Each file
     /// was removed or left untouched; no directory was removed.
-    #[error(
-        "cleaning met {} {}",
-        failures.len(),
-        if failures.len() == 1 { "failure" } else { "failures" }
-    )]
     IncompleteClean {
         /// What was removed (or, from the check, would be).
         cleaned: CleanOutcome,
@@ -235,6 +229,59 @@ pub enum JetsamError {
         /// moved or was replaced while the cleaning was inside it).
         failures: Vec<JetsamError>,
     },
+}
+
+impl JetsamError {
+    /// The message of the error, with the path it names written by `show`.
+    ///
+    /// The templates of the messages exist here alone, and serve two
+    /// readers: the library's [`Display`](fmt::Display), which writes a
+    /// path with [`Path::display`], as it always has, and the command-line
+    /// programs, which write it with their escaping (`cli::escape_path`),
+    /// so that a name holding a line feed or an escape sequence can neither
+    /// forge a line of their output nor drive the terminal. Nothing else in
+    /// a message comes from outside the crate: the reasons and the kinds
+    /// are its own words. A message does not repeat its source: the cause
+    /// of an I/O error is a message of the system (or of the crate) that
+    /// names no path, and the error that stopped a removal is an error of
+    /// this type, which the programs render in its turn, its path written
+    /// in the same way.
+    pub(crate) fn describe(&self, show: &dyn Fn(&Path) -> String) -> String {
+        match self {
+            Self::Io { path, .. } => format!("I/O error on '{}'", show(path)),
+            Self::NotFound(path) => format!("path does not exist: '{}'", show(path)),
+            Self::NotADirectory { path, kind } => {
+                format!("not a directory: '{}' is a {kind}", show(path))
+            }
+            Self::NotAFile { path, kind } => {
+                format!("not a regular file: '{}' is a {kind}", show(path))
+            }
+            Self::ContainsNonJunk { path, reason } => {
+                format!("found non-junk entry '{}': {reason}", show(path))
+            }
+            Self::Incomplete { removed, .. } => {
+                format!("removal stopped after removing {removed}")
+            }
+            Self::IncompleteClean { failures, .. } => format!(
+                "cleaning met {} {}",
+                failures.len(),
+                if failures.len() == 1 {
+                    "failure"
+                } else {
+                    "failures"
+                }
+            ),
+        }
+    }
+}
+
+impl fmt::Display for JetsamError {
+    /// The message of the error, its path written by [`Path::display`]: a
+    /// path that is not valid Unicode is shown with its invalid parts
+    /// replaced by U+FFFD, and every other character as it is.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.describe(&|path| path.display().to_string()))
+    }
 }
 
 /// The result type of this crate.
@@ -369,6 +416,58 @@ mod tests {
             };
             assert_eq!(incomplete.to_string(), words);
             assert!(std::error::Error::source(&incomplete).is_none());
+        }
+    }
+
+    /// Every path of a message is written by the function given, and by
+    /// nothing else; with `Path::display` the message is the error's own
+    /// `Display`, byte for byte.
+    #[test]
+    fn messages_write_their_paths_as_asked() {
+        // A writer of paths that no message could produce by itself.
+        let marked = |path: &Path| format!("<{}>", path.display());
+        let display = |path: &Path| path.display().to_string();
+        let errors = [
+            JetsamError::Io {
+                path: PathBuf::from("a/b"),
+                source: io::Error::from(io::ErrorKind::PermissionDenied),
+            },
+            JetsamError::NotFound(PathBuf::from("x")),
+            JetsamError::NotADirectory {
+                path: PathBuf::from("l"),
+                kind: FileKind::Symlink,
+            },
+            JetsamError::NotAFile {
+                path: PathBuf::from("d"),
+                kind: FileKind::Directory,
+            },
+            JetsamError::ContainsNonJunk {
+                path: PathBuf::from("d/x.py"),
+                reason: NonJunkReason::Unlisted,
+            },
+        ];
+        let expected = [
+            "I/O error on '<a/b>'",
+            "path does not exist: '<x>'",
+            "not a directory: '<l>' is a symbolic link",
+            "not a regular file: '<d>' is a directory",
+            "found non-junk entry '<d/x.py>': its name matches no junk rule",
+        ];
+        for (error, words) in errors.iter().zip(expected) {
+            assert_eq!(error.describe(&marked), words);
+            assert_eq!(error.describe(&display), error.to_string());
+        }
+        // The messages that name no path are the same whatever writes one.
+        let stopped = JetsamError::Incomplete {
+            removed: RemoveOutcome::default(),
+            source: Box::new(JetsamError::NotFound(PathBuf::from("x"))),
+        };
+        let incomplete = JetsamError::IncompleteClean {
+            cleaned: CleanOutcome::default(),
+            failures: Vec::new(),
+        };
+        for error in [stopped, incomplete] {
+            assert_eq!(error.describe(&marked), error.to_string());
         }
     }
 }

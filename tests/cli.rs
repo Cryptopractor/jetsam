@@ -2,9 +2,10 @@
  * jetsam — detect junk and temporary files by name, and remove directory
  * trees that contain nothing else
  *
- * Integration tests of the command-line programs is-junk-file and
- * remove-empty-dir: output, exit statuses, options, help, formatting, and
- * what happens when the output cannot be written.
+ * Integration tests of the command-line programs is-junk-file,
+ * remove-empty-dir and clean-dir: output, exit statuses, options, help,
+ * formatting, the escaping of the paths they print, and what happens when
+ * the output cannot be written.
  *
  * Authors: Chris Morrison
  *
@@ -35,7 +36,7 @@
 
 use std::fs;
 use std::io::PipeWriter;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{self, Output};
 
 use assert_cmd::Command;
@@ -80,6 +81,17 @@ fn broken_pipe() -> PipeWriter {
 /// Standard error of a finished program, as text.
 fn errors_of(output: &Output) -> String {
     String::from_utf8(output.stderr.clone()).expect("UTF-8 on standard error")
+}
+
+/// `path` as the programs print it, escaped by `jetsam::cli::escape_path`.
+///
+/// The temporary paths of these tests are printed unchanged on Unix; on
+/// Windows a backslash that stands before `n`, `r`, `t`, `x` or `u` is
+/// doubled (`...\.tmpAbC\t\a.temp` is printed `...\.tmpAbC\\t\a.temp`). The
+/// escaping itself is tested exactly by the unit tests of the module, and
+/// here, on Unix, against names written out by hand.
+fn printed(path: &Path) -> String {
+    jetsam::cli::escape_path(path)
 }
 
 /// A temporary directory with an empty directory `t` inside.
@@ -494,7 +506,7 @@ fn unsafe_folders_in_another_spelling_are_refused_in_a_walk() {
         .stdout("")
         .stderr(format!(
             "remove-empty-dir: not removed: found non-junk entry '{}': directory name \".Trash\" lists it as os-metadata, but not as safe to delete: Trash folder of macOS (~/.Trash) and of Linux desktops at a volume root; it holds trashed files.\n",
-            trash.display()
+            printed(&trash)
         ));
     assert!(trash.join(".DS_Store").exists(), "nothing may be removed");
     // The per-user trash of another user of a Linux desktop, by its pattern.
@@ -509,7 +521,7 @@ fn unsafe_folders_in_another_spelling_are_refused_in_a_walk() {
         .stdout("")
         .stderr(format!(
             "remove-empty-dir: not removed: found non-junk entry '{}': directory pattern \".Trash-*\" lists it as os-metadata, but not as safe to delete: Per-user Trash of Linux desktops on a removable or secondary volume, named .Trash-<user number> ($topdir/.Trash-$uid); it holds trashed files that may still be restored.\n",
-            per_user.display()
+            printed(&per_user)
         ));
     assert!(per_user.join("files").exists(), "nothing may be removed");
 }
@@ -822,7 +834,7 @@ fn access_control_lists_are_refused_before_anything_is_removed() {
         assert!(acl("-a"), "{rule}");
         let expected = format!(
             "remove-empty-dir: error: I/O error on '{}': the system denies its deletion",
-            named.display()
+            printed(&named)
         );
         for output in [&dry, &real] {
             let errors = errors_of(output);
@@ -907,7 +919,7 @@ fn unsafe_removes_overridable_files_and_never_folders() {
         .stdout("")
         .stderr(format!(
             "remove-empty-dir: not removed: found non-junk entry '{}': pattern \"*.*~\" lists it as backup, but not as safe to delete: Editor backup of a file's previous version (NAME~, written by Vim, Emacs, gedit and Kate); it may be the only copy of that version.\n",
-            shown.display()
+            printed(&shown)
         ));
     program("remove-empty-dir")
         .arg("--unsafe")
@@ -936,7 +948,7 @@ fn unsafe_removes_overridable_files_and_never_folders() {
         .code(1)
         .stderr(format!(
             "remove-empty-dir: not removed: found non-junk entry '{}': pattern \".#*\" lists it as lock, but not as safe to delete: {EMACS_LOCK_NOTE}\n",
-            shown.display()
+            printed(&shown)
         ));
     assert!(root.join("report.bak").exists(), "nothing removed");
 
@@ -986,7 +998,7 @@ fn cleaning_report(verb: &str, paths: &[PathBuf]) -> String {
     let unit = if paths.len() == 1 { "file" } else { "files" };
     paths
         .iter()
-        .map(|path| format!("{verb} {}\n", path.display()))
+        .map(|path| format!("{verb} {}\n", printed(path)))
         .chain(std::iter::once(format!("{verb} {} {unit}\n", paths.len())))
         .collect()
 }
@@ -1124,7 +1136,7 @@ fn clean_dir_carries_on_past_failures() {
     }
     let failure = format!(
         "I/O error on '{}': Permission denied (os error 13)",
-        locked.join("b.temp").display()
+        printed(&locked.join("b.temp"))
     );
     assert_eq!(check.status.code(), Some(3), "{}", errors_of(&check));
     assert_eq!(
@@ -1138,7 +1150,7 @@ fn clean_dir_carries_on_past_failures() {
     assert!(
         foreseen.starts_with(&format!(
             "clean-dir: incomplete: 1 failure\nclean-dir: would fail: I/O error on '{}': ",
-            locked.join("b.temp").display()
+            printed(&locked.join("b.temp"))
         )) && foreseen.lines().count() == 2,
         "{foreseen}"
     );
@@ -1193,7 +1205,7 @@ fn clean_dir_carries_on_past_a_file_held_open() {
         assert!(
             errors.starts_with(&format!(
                 "clean-dir: incomplete: 1 failure\nclean-dir: {failed}: I/O error on '{}': ",
-                root.join("b.temp").display()
+                printed(&root.join("b.temp"))
             )) && errors.lines().count() == 2,
             "{errors}"
         );
@@ -1308,4 +1320,108 @@ fn clean_dir_counts_follow_the_locale() {
     let report = String::from_utf8(output.stdout).expect("UTF-8");
     assert!(report.ends_with("\nwould remove 1,234 files\n"), "{report}");
     assert_eq!(report.lines().count(), 1_235);
+}
+
+/// A junk file whose name holds a line feed is printed on one line, the
+/// line feed escaped, so that it cannot forge a second line of the report;
+/// a carriage return and an escape sequence (ESC [ 2 J clears the screen)
+/// are escaped too, and never reach the terminal.
+#[cfg(unix)]
+#[test]
+fn clean_dir_escapes_control_characters_in_names() {
+    let (_guard, root) = fresh();
+    fs::write(root.join("a\nb.temp"), b"").expect("create a file");
+    let output = program("clean-dir").arg(&root).output().expect("run");
+    assert_eq!(output.status.code(), Some(0), "{}", errors_of(&output));
+    let report = String::from_utf8(output.stdout).expect("UTF-8");
+    assert_eq!(
+        report,
+        format!("removed {}/a\\nb.temp\nremoved 1 file\n", printed(&root))
+    );
+    assert_eq!(report.lines().count(), 2, "{report}");
+    assert!(!root.join("a\nb.temp").exists(), "the file was removed");
+    fs::write(root.join("\x1b[2J\r.temp"), b"").expect("create a file");
+    program("clean-dir")
+        .arg("--dry-run")
+        .arg(&root)
+        .assert()
+        .code(0)
+        .stdout(format!(
+            "would remove {}/\\x1b[2J\\r.temp\nwould remove 1 file\n",
+            printed(&root)
+        ))
+        .stderr("");
+}
+
+/// A path named on standard error, by a refusal or an error, is escaped
+/// there too, on its one line, by every program: a refused entry whose name
+/// holds an escape sequence and a line feed; a refused target below a
+/// folder whose name holds a line feed; and a path that holds a byte that
+/// is not valid text, which is never shown as U+FFFD (a path that does not
+/// exist, since macOS refuses to create such a name).
+#[cfg(unix)]
+#[test]
+fn refusals_and_errors_escape_their_paths() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let (_guard, root) = fresh();
+    let tree = root.join("tree");
+    fs::create_dir(&tree).expect("create a folder");
+    fs::write(tree.join("keep\x1b[2J\n.txt"), b"").expect("create a file");
+    program("remove-empty-dir")
+        .arg(&tree)
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(format!(
+            "remove-empty-dir: not removed: found non-junk entry '{}/keep\\x1b[2J\\n.txt': its name matches no junk rule\n",
+            printed(&tree)
+        ));
+    let trashes = root.join("x\ny").join(".Trashes");
+    fs::create_dir_all(&trashes).expect("create the folders");
+    let output = program("clean-dir")
+        .arg("-r")
+        .arg(&trashes)
+        .output()
+        .expect("run");
+    let errors = errors_of(&output);
+    assert_eq!(output.status.code(), Some(1), "{errors}");
+    assert!(
+        errors.starts_with(&format!(
+            "clean-dir: not cleaned: found non-junk entry '{}/x\\ny/.Trashes': directory name \".Trashes\" ",
+            printed(&root)
+        )),
+        "{errors}"
+    );
+    assert_eq!(errors.lines().count(), 1, "{errors}");
+    let absent = root.join(OsStr::from_bytes(b"absent\xff\n"));
+    for name in PROGRAMS {
+        program(name)
+            .arg(&absent)
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(format!(
+                "{name}: error: path does not exist: '{}/absent\\xff\\n'\n",
+                printed(&root)
+            ));
+    }
+}
+
+/// Every program says in --help that the paths it prints are escaped, and
+/// how, in the same words.
+#[test]
+fn help_says_that_paths_are_escaped() {
+    for name in PROGRAMS {
+        let output = program(name).arg("--help").output().expect("run");
+        let text = String::from_utf8(output.stdout).expect("UTF-8 output");
+        // The words, whatever the lines they are wrapped on.
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            words.contains(
+                r"In every path printed, control characters and whatever is not valid text are escaped (\n, \r, \t, \xHH, \u{...}), and a backslash that would begin an escape is doubled, so that no name can break a line or drive the terminal."
+            ),
+            "{name}: {text}"
+        );
+    }
 }
