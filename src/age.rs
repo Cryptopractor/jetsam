@@ -237,9 +237,17 @@ mod tests {
     /// time is one.
     #[test]
     fn times_of_windows_begin_after_1601() {
-        let epoch = UNIX_EPOCH - Duration::from_secs(FILETIME_EPOCH_SECONDS);
+        // Built with checked arithmetic: Windows' own times cannot lie
+        // before 1601, and a moment before it is tested where it can be.
+        let epoch = UNIX_EPOCH
+            .checked_sub(Duration::from_secs(FILETIME_EPOCH_SECONDS))
+            .expect("1st January 1601 is a time of every platform");
         assert!(!after_1601(epoch));
-        assert!(!after_1601(epoch - Duration::from_secs(1)));
+        assert!(
+            epoch
+                .checked_sub(Duration::from_secs(1))
+                .is_none_or(|before| !after_1601(before))
+        );
         assert!(after_1601(epoch + Duration::from_nanos(100)));
         assert!(after_1601(UNIX_EPOCH));
         assert_eq!(known(None), None);

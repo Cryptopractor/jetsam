@@ -708,11 +708,19 @@ mod tests {
             .expect("BootExecute is read")
             .read()
             .expect("BootExecute fits in 4 KiB");
-        // Too small a buffer: the size that the value needs, reported.
-        assert_eq!(
-            session_value(&present, 2).expect("asked"),
-            Reading::Needs(size)
-        );
+        // Too small a buffer: the size that the value needs, reported; for a
+        // multi-string it may be more than the data (room for terminators
+        // that the call may add), and a reading at that size gives the data.
+        let reported = session_value(&present, 2)
+            .expect("asked")
+            .needs()
+            .expect("too small");
+        assert!(reported >= size, "{reported} {size}");
+        let (again, read) = session_value(&present, reported)
+            .expect("read at the size reported")
+            .read()
+            .expect("it fits");
+        assert_eq!(read[..again / 2], buffer[..size / 2]);
         // The call reports the bytes it wrote: whole UTF-16 units, within
         // the buffer, and at least the NUL that ends every multi-string.
         assert_eq!(size % 2, 0, "{size}");

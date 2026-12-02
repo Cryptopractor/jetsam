@@ -139,22 +139,41 @@ def test_the_multi_string_is_parsed() -> None:
         ("\\Device\\", None),
         ("\\Device\\HarddiskVolume9\\a.tmp", None),
         ("\\Device\\HarddiskVolume33\\a.tmp", None),
-        ("C:\\Temp\\a.tmp", None),
+        ("C:\\Temp\\a.tmp", "\\\\?\\C:\\Temp\\a.tmp"),
+        ("z:\\a.tmp", "\\\\?\\z:\\a.tmp"),
+        ("\\\\?\\C:\\a.tmp", "\\\\?\\C:\\a.tmp"),
+        ("\\\\.\\C:\\a.tmp", "\\\\?\\C:\\a.tmp"),
+        ("\\\\?\\UNC\\server\\share", "\\\\?\\UNC\\server\\share"),
+        ("\\\\server\\share\\a.tmp", "\\\\?\\UNC\\server\\share\\a.tmp"),
+        ("\\\\server\\share", "\\\\?\\UNC\\server\\share"),
         ("Temp\\a.tmp", None),
-        ("\\\\?\\C:\\a.tmp", None),
+        ("C:Temp\\a.tmp", None),
+        ("1:\\a.tmp", None),
+        ("\u00e9:\\a.tmp", None),
+        ("C;\\a.tmp", None),
+        ("C:/a.tmp", None),
+        ("\\\\?\\", None),
+        ("\\\\.\\", None),
+        ("\\\\?\\UNC\\", None),
+        ("\\\\server", None),
+        ("\\\\server\\", None),
+        ("\\\\\\share\\a.tmp", None),
         ("*x\\??\\C:\\a.tmp", None),
     ],
 )
 def test_listed_paths_are_read_as_the_session_manager_reads_them(
     listed: str, openable: str | None
 ) -> None:
-    """Each NT form becomes the Win32 path by which it is examined; anything else is unreadable.
+    """Each NT or Win32 form becomes the Win32 path by which it is examined; anything else not.
 
     ``\\??\\``, ``\\DosDevices\\`` and ``\\GLOBAL??\\`` (in any ASCII case),
     a share through ``UNC`` or ``\\Device\\Mup``, a device through the drive
-    or volume that names it; a device that none names, a Win32 or relative
-    path, or a prefix with nothing after it, cannot be read. As the Rust
-    crate's ``listed_paths_are_read_as_the_session_manager_reads_them``.
+    or volume that names it; a Win32 path (a drive's, a verbatim or a device
+    path, a share's) names its file too. A device that none names, a
+    relative path, a drive's relative path, a share without a server or a
+    share, or a prefix with nothing after it,
+    cannot be read. As the Rust crate's
+    ``every_form_of_an_entry_is_resolved_or_refused``.
     """
     assert _openable(listed, lambda: DEVICES, windows=True) == openable
     assert _openable(listed, lambda: DEVICES, windows=False) == openable
@@ -335,8 +354,8 @@ def test_lists_are_prepared_or_fall_back(tmp_path: Path) -> None:
 def test_lists_that_cannot_be_read_fail_closed() -> None:
     """One entry that cannot be read makes the whole list unreadable, as a registry failure does.
 
-    A Win32 path, a relative one, a device that no drive names, devices that
-    cannot be listed: the list names nothing, and the call's ages fall back
+    A drive's relative path, a relative one, a device that no drive names,
+    devices that cannot be listed: the list names nothing, and the call's ages fall back
     to the newest time (with the unsafe option suspended). The devices are
     asked for once, and only where a path needs them. As the Rust crate's
     ``lists_that_cannot_be_read_fail_closed``.
@@ -344,7 +363,7 @@ def test_lists_that_cannot_be_read_fail_closed() -> None:
     backend = PathBackend()
     unreadable = (_NO_PENDING, "newest")
     good = "*1\\??\\C:\\Temp\\a.tmp"
-    assert _prepare(backend, [good, "C:\\Temp\\b.tmp"], no_devices, windows=True) == unreadable
+    assert _prepare(backend, [good, "C:Temp\\b.tmp"], no_devices, windows=True) == unreadable
     assert _prepare(backend, [good, "Temp\\b.tmp"], no_devices, windows=True) == unreadable
     unmapped = "\\Device\\HarddiskVolume9\\x.tmp"
     assert _prepare(backend, [good, unmapped], lambda: DEVICES, windows=True) == unreadable

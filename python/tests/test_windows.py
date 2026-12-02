@@ -98,6 +98,7 @@ from junk_cleaner._backend import (
     SHARE_DENIED,
     UNANSWERED,
     UNREAD,
+    UNTIMED,
     WAITED,
     WRITE_PROTECTED,
     BeingDeletedError,
@@ -561,9 +562,10 @@ class Node:
     """The directory that holds it."""
     name: str = ""
     """Its name there."""
-    times: tuple[int, int, int, int] = (0, 0, 0, 0)
+    times: tuple[int, int, int, int] = field(default_factory=lambda: (made_now(),) * 4)
     """Its creation, last access, last write and change times (``FILETIME``; 0 is none),
-    which ``FileBasicInfo`` reports."""
+    which ``FileBasicInfo`` reports: by default the moment it was made, as a file
+    system that keeps times (NTFS) reports them for an object just made."""
     content: bytes = b""
     """A file's data, which ``ReadFile`` reads and ``GetFileInformationByHandle`` sizes."""
 
@@ -5997,6 +5999,11 @@ def test_removals_over_smb(tmp_path: Path) -> None:
 HOUR = 3_600 * 1_000_000_000
 
 
+def made_now() -> int:
+    """The ``FILETIME`` of now, which an object made now carries (see ``Node.times``)."""
+    return filetime(time.time_ns())
+
+
 def filetime(nanoseconds: int) -> int:
     """The ``FILETIME`` (100 ns since 1601) of a moment given in nanoseconds since 1970."""
     return nanoseconds // 100 + _windows._FILETIME_UNIX_EPOCH
@@ -6077,12 +6084,12 @@ def test_deletions_by_age_refuse_files_changed_since(model: Model) -> None:
         assert changed.value.errno is None
         assert "b.tmp" in children
         judged = backend.stat_at(parent, "c.tmp")
-        with pytest.raises(OSError, match=CHANGED):
+        with pytest.raises(OSError, match=UNTIMED):
             backend.unlink_aged(parent, "c.tmp", judged, None)
         assert "c.tmp" in children
         judged = backend.stat_at(parent, "d.tmp")
         children["d.tmp"].times = (0, 0, 0, 0)
-        with pytest.raises(OSError, match=CHANGED):
+        with pytest.raises(OSError, match=UNTIMED):
             backend.unlink_aged(parent, "d.tmp", judged, judged.newest)
         assert "d.tmp" in children
         backend.close(parent)

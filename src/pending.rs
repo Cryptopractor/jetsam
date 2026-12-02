@@ -56,7 +56,12 @@
 //!   thing (`\??\UNC\server\share` a share); `\Device\Mup\server\share` a
 //!   share; `\Device\NAME\…` a device, which is mapped to the drive or the
 //!   volume that names it (`QueryDosDeviceW`: drives first, then volume
-//!   names `Volume{…}`), asked for only where an entry needs it.
+//!   names `Volume{…}`), asked for only where an entry needs it. A Win32
+//!   path, which no program that asks the system to queue an operation
+//!   writes, names its file all the same, and is recognised, so that the
+//!   file it names is kept: `C:\…`, `\\?\…`, `\\.\…` and a share's
+//!   `\\server\share\…`. Off Windows, where no system keeps the list and
+//!   only the tests give one, an absolute path (`/…`) is taken as written.
 //! - **Anything else cannot be resolved**, and makes the whole list
 //!   unreadable for the call (it fails closed): a file it might name could
 //!   not be recognised.
@@ -344,14 +349,10 @@ fn names_a_device(entry: &[u16]) -> bool {
 /// entry needed it; see the module docs); an entry of no form that can be
 /// resolved is an error.
 fn win32_path(entry: &[u16], devices: &Devices) -> io::Result<Vec<u16>> {
-    // A namespace's path, or a share's, must name something after it.
-    let verbatim = |rest: &[u16]| -> io::Result<Vec<u16>> {
-        match strip_ascii_prefix(rest, r"UNC\") {
-            Some(share) if !share.is_empty() => Ok([units(r"\\?\UNC\").as_slice(), share].concat()),
-            None if !rest.is_empty() => Ok([units(r"\\?\").as_slice(), rest].concat()),
-            _ => Err(unresolvable(entry)),
-        }
-    };
+    if let Some(path) = written_path(entry) {
+        return Ok(path);
+    }
+    let verbatim = |rest: &[u16]| verbatim_of(rest).ok_or_else(|| unresolvable(entry));
     for namespace in [r"\??\", r"\DosDevices\", r"\GLOBAL??\"] {
         if let Some(rest) = strip_ascii_prefix(entry, namespace) {
             return verbatim(rest);
@@ -379,6 +380,45 @@ fn win32_path(entry: &[u16], devices: &Devices) -> io::Result<Vec<u16>> {
         }
     }
     Err(unresolvable(entry))
+}
+
+/// The verbatim Win32 path (`\\?\…`) of what follows a namespace's prefix
+/// (`rest`): a share where `UNC\` begins it, anything else as it is; `None`
+/// where nothing follows, which names nothing.
+fn verbatim_of(rest: &[u16]) -> Option<Vec<u16>> {
+    match strip_ascii_prefix(rest, r"UNC\") {
+        Some(share) if !share.is_empty() => Some([units(r"\\?\UNC\").as_slice(), share].concat()),
+        None if !rest.is_empty() => Some([units(r"\\?\").as_slice(), rest].concat()),
+        _ => None,
+    }
+}
+
+/// The verbatim Win32 path of an entry that is already a path of Win32,
+/// absolute (see the module docs): `X:\…` (a drive, its letter ASCII),
+/// `\\?\…` and `\\.\…` (a verbatim or a device path), `\\server\share\…`
+/// (a share, its server and share named); off Windows, an absolute path
+/// (`/…`) as written. `None` for anything else.
+fn written_path(entry: &[u16]) -> Option<Vec<u16>> {
+    let letter = |unit: &u16| u8::try_from(*unit).is_ok_and(|byte| byte.is_ascii_alphabetic());
+    if let [drive, colon, separator, ..] = entry
+        && letter(drive)
+        && *colon == u16::from(b':')
+        && *separator == BACKSLASH
+    {
+        return Some([units(r"\\?\").as_slice(), entry].concat());
+    }
+    for prefix in [r"\\?\", r"\\.\"] {
+        if let Some(rest) = strip_ascii_prefix(entry, prefix) {
+            return verbatim_of(rest);
+        }
+    }
+    if let Some(share) = strip_ascii_prefix(entry, r"\\") {
+        let mut parts = share.split(|&unit| unit == BACKSLASH);
+        let named = parts.next().is_some_and(|server| !server.is_empty())
+            && parts.next().is_some_and(|name| !name.is_empty());
+        return named.then(|| [units(r"\\?\UNC\").as_slice(), share].concat());
+    }
+    (!cfg!(windows) && entry.first() == Some(&u16::from(b'/'))).then(|| entry.to_vec())
 }
 
 /// The Win32 paths of the entries of the multi-string `multi` (see
@@ -659,6 +699,17 @@ mod tests {
             one(r"@\Device\HarddiskVolume7\a.tmp"),
             r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\a.tmp"
         );
+        // Win32 paths name their files too.
+        assert_eq!(one(r"C:\Temp\a.tmp"), r"\\?\C:\Temp\a.tmp");
+        assert_eq!(one(r"*1z:\a.tmp"), r"\\?\z:\a.tmp");
+        assert_eq!(one(r"\\?\C:\Temp\a.tmp"), r"\\?\C:\Temp\a.tmp");
+        assert_eq!(one(r"\\.\C:\Temp\a.tmp"), r"\\?\C:\Temp\a.tmp");
+        assert_eq!(one(r"\\server\share\a.tmp"), r"\\?\UNC\server\share\a.tmp");
+        assert_eq!(one(r"\\server\share"), r"\\?\UNC\server\share");
+        #[cfg(not(windows))]
+        assert_eq!(one("/tmp/a.tmp"), "/tmp/a.tmp");
+        #[cfg(windows)]
+        assert!(resolved("/tmp/a.tmp").is_err());
         for unresolvable in [
             r"\Device\HarddiskVolume9\a.tmp",
             r"\Device\",
@@ -666,9 +717,20 @@ mod tests {
             r"\??\",
             r"\Device\Mup\",
             r"\??\UNC\",
-            r"C:\Temp\a.tmp",
+            r"C:Temp\a.tmp",
+            r"1:\Temp\a.tmp",
+            r"é:\Temp\a.tmp",
+            r"C;\a.tmp",
+            r"C:/a.tmp",
+            r"\\?\",
+            r"\\.\",
+            r"\\?\UNC\",
+            r"\\server",
+            r"\\server\",
+            r"\\\share\a.tmp",
             r"*\??\C:\a.tmp",
             r"\Windows\a.tmp",
+            "relative.tmp",
         ] {
             let refused = resolved(unresolvable).expect_err(unresolvable);
             assert_eq!(refused.kind(), io::ErrorKind::InvalidData, "{unresolvable}");

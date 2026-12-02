@@ -638,6 +638,7 @@ from ._backend import (
     SHARE_DENIED,
     UNANSWERED,
     UNREAD,
+    UNTIMED,
     WAITED,
     WRITE_PROTECTED,
     BeingDeletedError,
@@ -1409,15 +1410,20 @@ def _basic_modified(raw: bytes) -> int | None:
     return _file_time(written)
 
 
-def _unchanged(examined: int | None, newest: int | None) -> bool:
-    """Whether a file, its newest time read through its deleting handle ``examined``, is unchanged.
+def _unchanged(examined: int | None, newest: int | None) -> str | None:
+    """Why a file, its newest time read through its deleting handle ``examined``, stays, if it does.
 
-    It must still be ``newest``, the time the walk judged it by; where
-    either is unknown, the file cannot be shown unchanged, and is kept
-    (finding F7 of the review of 0.4.0: it fails closed). As the Rust
-    crate's ``windows_info::unchanged``.
+    It must still be ``newest``, the time the walk judged it by: another
+    time means that it was changed since, and is young again
+    (:data:`~junk_cleaner._backend.CHANGED`); where either is unknown, the
+    file cannot be shown unchanged, and is kept in words of its own
+    (:data:`~junk_cleaner._backend.UNTIMED`; finding F7 of the review of
+    0.4.0: it fails closed). None where it is unchanged. As the Rust crate's
+    ``windows_info::unchanged``.
     """
-    return examined is not None and newest is not None and examined == newest
+    if examined is None or newest is None:
+        return UNTIMED
+    return None if examined == newest else CHANGED
 
 
 @dataclass(frozen=True, slots=True)
@@ -2617,8 +2623,8 @@ class WindowsBackend:
             # A file judged by its age that has changed since is young again,
             # and one whose times cannot be compared is kept (the Rust crate's
             # windows_info::unchanged).
-            if bound and not _unchanged(examined.newest, newest):
-                raise OSError(None, CHANGED, name)
+            if bound and (stays := _unchanged(examined.newest, newest)) is not None:
+                raise OSError(None, stays, name)
             if self._pending(handle, name):
                 # Someone else's deletion: gone, and never counted as ours.
                 raise BeingDeletedError(errno.ENOENT, BEING_DELETED, name)

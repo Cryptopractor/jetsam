@@ -71,6 +71,13 @@ MOVED_CLEANING: Final = "it was moved or replaced while it was being cleaned"
 #: immediately before its unlink (finding U1 of the hostile review of 0.4.0).
 #: The same words as the Rust crate's ``CHANGED``.
 CHANGED: Final = "it was changed while it was being removed, and is young again"
+#: The message of a file judged by its age or its contents of which no time is
+#: known, by the walk or through the handle that would delete it: it cannot be
+#: shown unchanged since it was judged, and stays (finding F7 of the review of
+#: 0.4.0: it fails closed). The same words as the Rust crate's ``UNTIMED``.
+UNTIMED: Final = (
+    "its times are not known, so it cannot be shown unchanged since it was judged, and it stays"
+)
 
 # --- The reasons of the refusals ----------------------------------------------------
 #

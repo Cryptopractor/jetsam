@@ -194,11 +194,12 @@ def _openable(
     share. Any other ``\Device\NAME`` is mapped to the DOS device that names
     that device (``devices``, asked only here: the upper-case device paths
     that each drive and volume names, as ``QueryDosDeviceW`` gives them);
-    one that no drive or volume names cannot be read. Off Windows
-    (``windows`` false), where only the tests give a list, an absolute POSIX
-    path is taken as written. Anything else cannot be read, which makes the
-    whole list unreadable (see :func:`_prepare`). As the Rust crate's
-    ``openable``.
+    one that no drive or volume names cannot be read. A Win32 path names its
+    file too (see :func:`_written_path`), and off Windows (``windows``
+    false), where only the tests give a list, an absolute POSIX path is
+    taken as written. Anything else cannot be read, which makes the whole
+    list unreadable (see :func:`_prepare`). As the Rust crate's
+    ``win32_path``.
     """
     rest = _after(path, _DOS_PREFIXES)
     if rest is not None:
@@ -209,6 +210,29 @@ def _openable(
     rest = _after(path, (_DEVICE_PREFIX,))
     if rest is not None:
         return _device_path(rest, devices)
+    return _written_path(path, windows=windows)
+
+
+def _written_path(path: str, *, windows: bool) -> str | None:
+    r"""The verbatim Win32 path of a listed path that is already a path of Win32, or None.
+
+    No program that asks the system to queue an operation writes one, but it
+    names its file all the same, and is recognised, so that the file it
+    names is kept: ``X:\...`` (a drive, its letter ASCII), ``\\?\...`` and
+    ``\\.\...`` (a verbatim or a device path), ``\\server\share\...`` (a
+    share, its server and share named). Off Windows (``windows`` false),
+    where only the tests give a list, an absolute POSIX path is taken as
+    written. As the Rust crate's ``written_path``.
+    """
+    if path[:1].isascii() and path[:1].isalpha() and path[1:3] == ":\\":
+        return _VERBATIM + path
+    rest = _after(path, (_VERBATIM, "\\\\.\\"))
+    if rest is not None:
+        return _dos_path(rest)
+    if path.startswith("\\\\"):
+        server, _, tail = path[2:].partition("\\")
+        share = tail.partition("\\")[0]
+        return _VERBATIM + "UNC\\" + path[2:] if server and share else None
     return path if not windows and path.startswith("/") else None
 
 
