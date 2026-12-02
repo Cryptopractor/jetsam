@@ -69,7 +69,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::backend::{
     CHANGED, DENIED, IN_USE, Identity, LINGERING, LOADED, MOVED, Meta, READ_ONLY, Refusal,
-    SHARE_DENIED, UNANSWERED, UNREAD, WAITED, WRITE_PROTECTED, being_deleted, refusal, refused,
+    SHARE_DENIED, UNANSWERED, UNREAD, UNTIMED, WAITED, WRITE_PROTECTED, being_deleted, refusal,
+    refused,
 };
 use crate::is_junk::{FileKind, windows_kind};
 
@@ -812,9 +813,12 @@ pub(crate) fn basic_modified(raw: &[u8]) -> io::Result<Option<SystemTime>> {
 /// Another time means that the file was written to, or otherwise changed,
 /// in between: it is young again, and stays ([`CHANGED`]); and so does a
 /// file of which either reading knows no time, which nothing can show
-/// unchanged (review finding F7: it fails closed).
+/// unchanged ([`UNTIMED`]; review finding F7: it fails closed).
 pub(crate) fn unchanged(examined: &Examined, newest: Option<SystemTime>) -> io::Result<()> {
-    if newest.is_none() || examined.newest != newest {
+    if newest.is_none() || examined.newest.is_none() {
+        return Err(io::Error::other(UNTIMED));
+    }
+    if examined.newest != newest {
         return Err(io::Error::other(CHANGED));
     }
     Ok(())
@@ -1414,6 +1418,14 @@ impl Reading {
         match self {
             Self::Read(written, units) => Some((written, units)),
             Self::Needs(_) => None,
+        }
+    }
+
+    /// The size reported, where the buffer was too small.
+    pub(crate) const fn needs(&self) -> Option<usize> {
+        match self {
+            Self::Needs(size) => Some(*size),
+            Self::Read(..) => None,
         }
     }
 }
@@ -2412,6 +2424,8 @@ mod tests {
         assert_eq!(exact, Some(vec![0x43]));
         assert_eq!(Reading::Read(2, vec![7]).read(), Some((2, vec![7])));
         assert_eq!(Reading::Needs(9).read(), None);
+        assert_eq!(Reading::Needs(9).needs(), Some(9));
+        assert_eq!(Reading::Read(2, vec![7]).needs(), None);
         let huge = pending_value(|_| Ok(Reading::Needs(PENDING_VALUE_CAP + 1)))
             .expect_err("beyond the cap");
         assert!(huge.to_string().contains("too large"), "{huge}");
@@ -3303,15 +3317,18 @@ mod tests {
         let changed = unchanged(&examined, Some(UNIX_EPOCH)).expect_err("changed");
         assert_eq!(changed.to_string(), CHANGED);
         // No time known, by the walk or through the deleting handle: nothing
-        // shows the file unchanged, and it stays (finding F7).
+        // shows the file unchanged, and it stays, in words of its own
+        // (finding F7).
         let unknown = unchanged(&examined, None).expect_err("no time judged");
-        assert_eq!(unknown.to_string(), CHANGED);
+        assert_eq!(unknown.to_string(), UNTIMED);
         let timeless = Examined {
             newest: None,
             ..examined
         };
-        assert!(unchanged(&timeless, None).is_err());
-        assert!(unchanged(&timeless, examined.newest).is_err());
+        for judged in [None, examined.newest] {
+            let untimed = unchanged(&timeless, judged).expect_err("no time read");
+            assert_eq!(untimed.to_string(), UNTIMED);
+        }
         assert_eq!(entry_meta(&examined).newest, examined.newest);
     }
 

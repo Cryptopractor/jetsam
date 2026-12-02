@@ -56,6 +56,16 @@ pub(crate) const MOVED: &str = "it was moved or replaced while it was being remo
 #[cfg(any(windows, test))]
 pub(crate) const CHANGED: &str = "it was changed while it was being removed, and is young again";
 
+/// The words of a file judged by its age or its contents of which no time
+/// is known, by the walk or through the handle that would delete it: it
+/// cannot be shown unchanged since it was judged, and stays (review finding
+/// F7 of 0.4.0: it fails closed). The Python package reports the same
+/// words. Only the Windows backend, which deletes through a handle, can see
+/// it.
+#[cfg(any(windows, test))]
+pub(crate) const UNTIMED: &str =
+    "its times are not known, so it cannot be shown unchanged since it was judged, and it stays";
+
 // --- The reasons of the refusals --------------------------------------------------
 //
 // Each is the whole reason that a refusal gives, in the same words as the
