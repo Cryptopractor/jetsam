@@ -185,12 +185,16 @@ impl fmt::Display for RemoveOutcome {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn remove_empty_dir(path: impl AsRef<Path>, options: &Options) -> Result<RemoveOutcome> {
-    walk::run(
-        &DefaultBackend::default(),
-        path.as_ref(),
-        Judge::here(*options),
-        true,
-    )
+    remove(path.as_ref(), Judge::here(*options), true)
+}
+
+/// Removes the directory at `path` (or, unless `remove`, checks whether it
+/// would be removed), as `judge` judges, through the backend of this
+/// platform: the walk of [`remove_empty_dir`] and [`check_removable`], with
+/// the platform, the options and the clock given rather than read from the
+/// machine (the conformance tests run every platform's judgement so).
+pub(crate) fn remove(path: &Path, judge: Judge, remove: bool) -> Result<RemoveOutcome> {
+    walk::run(&DefaultBackend::default(), path, judge, remove)
 }
 
 /// Cleans the directory at `path` (or, unless `remove`, checks what a
@@ -211,10 +215,5 @@ pub(crate) fn clean(path: &Path, judge: Judge, remove: bool) -> Result<crate::Cl
 /// As [`remove_empty_dir`], except that the error is never
 /// [`Incomplete`](crate::JetsamError::Incomplete).
 pub fn check_removable(path: impl AsRef<Path>, options: &Options) -> Result<RemoveOutcome> {
-    walk::run(
-        &DefaultBackend::default(),
-        path.as_ref(),
-        Judge::here(*options),
-        false,
-    )
+    remove(path.as_ref(), Judge::here(*options), false)
 }

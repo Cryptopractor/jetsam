@@ -157,6 +157,11 @@ mod remove_empty;
 #[cfg(test)]
 mod schema;
 
+/// The tests that span the modules of the crate: the conformance cases
+/// shared with the Python package.
+#[cfg(test)]
+mod tests;
+
 pub use clean::{CleanOutcome, check_clean, clean_dir};
 pub use error::{JetsamError, NonJunkReason, Result};
 pub use is_junk::{

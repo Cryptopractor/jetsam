@@ -24,7 +24,7 @@
 # along with this program.  If not, see https://www.gnu.org/licenses/.
 # ***************************************************************************
 #
-# Schema version 4 (jetsam 0.3.1), the version of the data files. Four kinds
+# Schema version 5 (jetsam 0.4.0), the version of the data files. Five kinds
 # of case:
 #
 # [[name]]     the classification of a FILE name by the rules alone:
@@ -46,9 +46,35 @@
 #                file         the file to classify
 #                verdict      junk | unsafe | companion | describer | unlisted
 # [[tree]]     the removal of a directory tree (see below)
+# [[clean]]    the cleaning of a directory tree (see below; schema 5)
+#
+# Since schema 5 every case may also say what it is judged under:
+#
+#   platform   "macos" or "other": the platform the case holds on, where
+#              .DS_Store and ._NAME keep their protection (macOS) or not
+#              (every other platform; see THE PLATFORM RULE in
+#              filenames.toml). A case without it holds on both, and each
+#              runner runs it under each, whatever it runs on: both
+#              implementations take the platform as an input of the
+#              judgement, which their public functions read from the
+#              machine.
+#   unsafe     true to give the unsafe option (false when absent): a name
+#              that only overridable unsafe rules match is then junk.
+#   age-hours  the age of every file of the case, in whole hours: the
+#              runner judges with a clock set that far ahead of the times of
+#              the files it has just made. On a [[name]] case it is the age
+#              of the name's file; absent there, the name has no age, and a
+#              rule of age (.tmp) cannot let it go.
+#
+# and a case of files on disk ([[file]], [[tree]], [[clean]]) may give the
+# bytes of some of its files:
+#
+#   contents   a table from an entry to its bytes, in hexadecimal (every
+#              other file is empty). The ._NAME files of the cases of the
+#              owner's decision 14 are AppleDouble files so.
 
 [meta]
-schema = 4
+schema = 5
 kind = "conformance"
 
 # --- Extensions: matched case-insensitively after the last dot -------------
@@ -185,6 +211,14 @@ name = ".DS_Store"
 verdict = "describer"
 rule = "filename"
 key = ".DS_Store"
+platform = "macos"
+
+[[name]]
+name = ".DS_Store"
+verdict = "junk"
+rule = "filename"
+key = ".DS_Store"
+platform = "other"
 
 [[name]]
 name = "Thumbs.db"
@@ -855,6 +889,7 @@ description = "A describer beside a file that is not junk is kept."
 entries = [".DS_Store", "notes.txt"]
 file = ".DS_Store"
 verdict = "describer"
+platform = "macos"
 
 [[file]]
 description = "A describer beside nothing but junk is junk."
@@ -867,6 +902,14 @@ description = "A describer beside a subdirectory, which it describes, is kept."
 entries = [".DS_Store", "sub/"]
 file = ".DS_Store"
 verdict = "describer"
+platform = "macos"
+
+[[file]]
+description = "Off macOS a .DS_Store beside a subdirectory is plain junk."
+entries = [".DS_Store", "sub/"]
+file = ".DS_Store"
+verdict = "junk"
+platform = "other"
 
 [[file]]
 description = "A describer beside junk and describer folders is junk."
@@ -879,6 +922,7 @@ description = "A describer beside an unsafe file is kept."
 entries = [".DS_Store", "Cargo.lock"]
 file = ".DS_Store"
 verdict = "describer"
+platform = "macos"
 
 [[file]]
 description = "A describer beside the companion of a junk file is junk."
@@ -897,6 +941,14 @@ description = "The companion of a describer that is kept is kept."
 entries = [".DS_Store", "._.DS_Store", "notes.txt"]
 file = "._.DS_Store"
 verdict = "companion"
+platform = "macos"
+
+[[file]]
+description = "Off macOS the companion of a .DS_Store goes with it, the .DS_Store being plain junk there."
+entries = [".DS_Store", "._.DS_Store", "notes.txt"]
+file = "._.DS_Store"
+verdict = "junk"
+platform = "other"
 
 [[tree]]
 description = "A folder of describers and junk is removed whole."
@@ -1186,3 +1238,632 @@ recursive = false
 expect = "removed"
 directories = 4
 files = 1
+
+# --- Added in 0.4.0 (schema 5): the unsafe option -----------------------------
+#
+# With the unsafe option a name is junk only if every unsafe rule that
+# matches it is overridable (it fails closed); an exact file name decides
+# alone; folders are never affected (the owner's decisions of 2nd December
+# 2026).
+
+[[name]]
+name = "report.bak"
+verdict = "unsafe"
+rule = "extension"
+key = "bak"
+
+[[name]]
+name = "report.bak"
+verdict = "junk"
+rule = "extension"
+key = "bak"
+unsafe = true
+
+[[name]]
+name = "REPORT.BAK"
+verdict = "junk"
+rule = "extension"
+key = "bak"
+unsafe = true
+
+[[name]]
+name = "#notes.txt#"
+verdict = "junk"
+rule = "pattern"
+key = "#*#"
+unsafe = true
+
+[[name]]
+name = ".swp"
+verdict = "junk"
+rule = "filename"
+key = ".swp"
+unsafe = true
+
+# Fail closed: the Emacs lock pattern .#* is not overridable.
+[[name]]
+name = ".#report.bak"
+verdict = "unsafe"
+rule = "pattern"
+key = ".#*"
+unsafe = true
+
+# Decision 8: .*.swp is overridable, but *.swp is not, so the swap file of
+# Vim for a hidden name stays refused with the option.
+[[name]]
+name = ".notes.swp"
+verdict = "unsafe"
+rule = "pattern"
+key = "*.swp"
+unsafe = true
+
+[[name]]
+name = "notes.txt.swp"
+verdict = "unsafe"
+rule = "pattern"
+key = "*.swp"
+unsafe = true
+
+# An exact name that is not overridable decides alone.
+[[name]]
+name = ".VolumeIcon.icns"
+verdict = "unsafe"
+rule = "filename"
+key = ".VolumeIcon.icns"
+unsafe = true
+
+[[name]]
+name = "Cargo.lock"
+verdict = "unsafe"
+rule = "extension"
+key = "lock"
+unsafe = true
+
+[[name]]
+name = "notes.temp"
+verdict = "junk"
+rule = "extension"
+key = "temp"
+unsafe = true
+
+[[dirname]]
+name = ".Trashes"
+verdict = "unsafe"
+rule = "directory"
+key = ".Trashes"
+unsafe = true
+
+# --- Added in 0.4.0 (schema 5): .tmp judged by its age (decision 9) -----------
+#
+# junk-after-hours = 720 (30 days), overridable-after-hours = 48 (2 days,
+# with the unsafe option); a file must be older than the threshold, not as
+# old; the age is that of the newest of its modification, change and birth
+# times.
+
+[[name]]
+name = "report.tmp"
+verdict = "unsafe"
+rule = "extension"
+key = "tmp"
+age-hours = 720
+
+[[name]]
+name = "report.tmp"
+verdict = "junk"
+rule = "extension"
+key = "tmp"
+age-hours = 721
+
+[[name]]
+name = "report.tmp"
+verdict = "unsafe"
+rule = "extension"
+key = "tmp"
+age-hours = 49
+
+[[name]]
+name = "report.tmp"
+verdict = "junk"
+rule = "extension"
+key = "tmp"
+age-hours = 49
+unsafe = true
+
+[[name]]
+name = "report.tmp"
+verdict = "unsafe"
+rule = "extension"
+key = "tmp"
+age-hours = 48
+unsafe = true
+
+[[name]]
+name = "report.tmp"
+verdict = "unsafe"
+rule = "extension"
+key = "tmp"
+unsafe = true
+
+# The owner file of Word is refused at any age by its own pattern.
+[[name]]
+name = "~$report.tmp"
+verdict = "unsafe"
+rule = "pattern"
+key = "~$*"
+age-hours = 100000
+unsafe = true
+
+[[file]]
+description = "A .tmp file just made is young, and kept."
+entries = ["report.tmp"]
+file = "report.tmp"
+verdict = "unsafe"
+
+[[file]]
+description = "A .tmp file older than 30 days is junk."
+entries = ["report.tmp"]
+file = "report.tmp"
+verdict = "junk"
+age-hours = 721
+
+[[file]]
+description = "A .tmp file older than 2 days is junk with the unsafe option."
+entries = ["report.tmp"]
+file = "report.tmp"
+verdict = "junk"
+age-hours = 49
+unsafe = true
+
+[[file]]
+description = "A backup is junk with the unsafe option."
+entries = ["report.bak"]
+file = "report.bak"
+verdict = "junk"
+unsafe = true
+
+[[file]]
+description = "The unsafe extension of a backup outranks the companion pattern: ._report.bak is refused without the unsafe option."
+entries = ["._report.bak", "report.bak"]
+file = "._report.bak"
+verdict = "unsafe"
+
+[[file]]
+description = "With the unsafe option ._report.bak is junk: the overridable extension is the only unsafe rule that matches it."
+entries = ["._report.bak", "report.bak"]
+file = "._report.bak"
+verdict = "junk"
+unsafe = true
+
+[[tree]]
+description = "A backup refuses a removal without the unsafe option."
+entries = ["a.temp", "report.bak"]
+recursive = false
+expect = "contains-non-junk"
+entry = "report.bak"
+reason = "unsafe"
+
+[[tree]]
+description = "A backup is removed with the unsafe option."
+entries = ["a.temp", "report.bak"]
+recursive = false
+expect = "removed"
+directories = 1
+files = 2
+unsafe = true
+
+[[tree]]
+description = "Fail closed: an Emacs lock refuses a removal with the unsafe option."
+entries = [".#report.bak", "report.bak"]
+recursive = false
+expect = "contains-non-junk"
+entry = ".#report.bak"
+reason = "unsafe"
+unsafe = true
+
+[[tree]]
+description = "Folders are never overridable: a volume's Trash refuses a removal with the unsafe option."
+entries = [".Trashes/"]
+recursive = true
+expect = "contains-non-junk"
+entry = ".Trashes"
+reason = "unsafe"
+unsafe = true
+
+[[tree]]
+description = "A young .tmp file refuses a removal."
+entries = ["report.tmp"]
+recursive = false
+expect = "contains-non-junk"
+entry = "report.tmp"
+reason = "unsafe"
+
+[[tree]]
+description = "An old .tmp file is removed."
+entries = ["report.tmp", "sub/", "sub/notes.tmp"]
+recursive = true
+expect = "removed"
+directories = 2
+files = 2
+age-hours = 721
+
+[[tree]]
+description = "A .tmp file older than 2 days refuses a removal without the unsafe option."
+entries = ["report.tmp"]
+recursive = false
+expect = "contains-non-junk"
+entry = "report.tmp"
+reason = "unsafe"
+age-hours = 49
+
+[[tree]]
+description = "A .tmp file older than 2 days is removed with the unsafe option."
+entries = ["report.tmp"]
+recursive = false
+expect = "removed"
+directories = 1
+files = 1
+age-hours = 49
+unsafe = true
+
+# --- Added in 0.4.0 (schema 5): the platform rule (decisions 7 and 14) ---------
+#
+# Off macOS a .DS_Store is plain junk; a ._NAME beside a file that stays is
+# junk only if it is read with certainty as an AppleDouble file without a
+# resource fork with content: no entry 2 (the file of NOFORK below: Finder
+# information alone), an entry 2 of length 0, or the 286-byte placeholder
+# "This resource fork intentionally left blank". An empty file is no
+# AppleDouble file read with certainty, and is kept. On macOS a ._NAME is
+# never read.
+
+[[file]]
+description = "Off macOS, a ._NAME without a resource fork beside a file that stays is junk."
+entries = ["._photo.jpg", "photo.jpg"]
+contents = { "._photo.jpg" = """\
+00051607000200004d6163204f53205820202020202020200001000000090000\
+0026000000200000000000000000000000000000000000000000000000000000\
+000000000000""" }
+file = "._photo.jpg"
+verdict = "junk"
+platform = "other"
+
+[[file]]
+description = "On macOS, a ._NAME beside a file that stays is kept, whatever it holds."
+entries = ["._photo.jpg", "photo.jpg"]
+contents = { "._photo.jpg" = """\
+00051607000200004d6163204f53205820202020202020200001000000090000\
+0026000000200000000000000000000000000000000000000000000000000000\
+000000000000""" }
+file = "._photo.jpg"
+verdict = "companion"
+platform = "macos"
+
+[[file]]
+description = "Off macOS, a ._NAME holding the placeholder fork beside a file that stays is junk."
+entries = ["._photo.jpg", "photo.jpg"]
+contents = { "._photo.jpg" = """\
+00051607000200004d6163204f53205820202020202020200001000000020000\
+00260000011e0000010000000100000000000000001e54686973207265736f75\
+72636520666f726b20696e74656e74696f6e616c6c79206c65667420626c616e\
+6b20202000000000000000000000000000000000000000000000000000000000\
+0000000000000000000000000000000000000000000000000000000000000000\
+0000000000000000000000000000000000000000000000000000000000000000\
+0000000000000000000000000000000000000000000000000000000000000000\
+0000000000000000000000000000000000000000000000000000000000000000\
+0000000000000000000000000000000000000000000000000000000000000000\
+0000000000000000010000000100000000000000001e0000000000000000001c\
+001effff""" }
+file = "._photo.jpg"
+verdict = "junk"
+platform = "other"
+
+[[file]]
+description = "A ._NAME holding a resource fork with content beside a file that stays is kept on every platform."
+entries = ["._photo.jpg", "photo.jpg"]
+contents = { "._photo.jpg" = """\
+00051607000200004d6163204f53205820202020202020200001000000020000\
+00260000000b61207265616c20666f726b""" }
+file = "._photo.jpg"
+verdict = "companion"
+
+[[file]]
+description = "A ._NAME that is not an AppleDouble file beside a file that stays is kept on every platform."
+entries = ["._photo.jpg", "photo.jpg"]
+contents = { "._photo.jpg" = "4e6f74204170706c65446f75626c65" }
+file = "._photo.jpg"
+verdict = "companion"
+
+[[file]]
+description = "A ._NAME holding a resource fork is junk on every platform once its file is gone, without being read."
+entries = ["._photo.jpg"]
+contents = { "._photo.jpg" = """\
+00051607000200004d6163204f53205820202020202020200001000000020000\
+00260000000b61207265616c20666f726b""" }
+file = "._photo.jpg"
+verdict = "junk"
+
+[[file]]
+description = "Off macOS, a .DS_Store beside a file that stays is plain junk."
+entries = [".DS_Store", "notes.txt"]
+file = ".DS_Store"
+verdict = "junk"
+platform = "other"
+
+[[tree]]
+description = "Off macOS, a tree of a .DS_Store and a ._NAME without a fork beside a junk file is removed; on macOS too."
+entries = [".DS_Store", "._a.temp", "a.temp"]
+contents = { "._a.temp" = """\
+00051607000200004d6163204f53205820202020202020200001000000090000\
+0026000000200000000000000000000000000000000000000000000000000000\
+000000000000""" }
+recursive = false
+expect = "removed"
+directories = 1
+files = 3
+
+[[tree]]
+description = "A ._NAME with a resource fork beside a file that stays: the file refuses the removal on every platform."
+entries = ["._photo.jpg", "photo.jpg"]
+contents = { "._photo.jpg" = """\
+00051607000200004d6163204f53205820202020202020200001000000020000\
+00260000000b61207265616c20666f726b""" }
+recursive = false
+expect = "contains-non-junk"
+entry = "photo.jpg"
+reason = "unlisted"
+
+# --- Added in 0.4.0 (schema 5): the cleaning ----------------------------------
+#
+# [[clean]]  the cleaning of a directory tree built from "entries", as for
+#            [[tree]]; the runner runs the check first, which must report
+#            the same and remove nothing, then the cleaning:
+#              description  what the case shows
+#              target       optional: the path of the directory to clean,
+#                           relative to a fresh folder (default "t")
+#              entries      the tree, below the directory to clean
+#              contents     optional: the bytes of some files (see above)
+#              recursive    whether the cleaning descends into subfolders
+#              expect       cleaned | contains-non-junk (the target refused)
+#              removed      when cleaned: the files removed, with "/"
+#                           between components, in the order met (depth
+#                           first, in bytewise order, ordinary entries
+#                           before companions and describers in each
+#                           folder); every other entry, every folder
+#                           included, must be left
+#              entry        when refused: the offending entry ("" for the
+#                           target itself)
+#              reason       when refused: unsafe | inside-unsafe
+#            plus platform, unsafe and age-hours as above.
+
+[[clean]]
+description = "Without recursion only the target's own junk files go; no folder is entered, junk folders included."
+entries = ["a.temp", "keep.txt", "sub/", "sub/b.temp", "__pycache__/", "__pycache__/x.pyc"]
+recursive = false
+expect = "cleaned"
+removed = ["a.temp"]
+
+[[clean]]
+description = "With recursion every file of a junk folder goes, and every folder stays."
+entries = ["a.temp", "keep.txt", "sub/", "sub/b.temp", "__pycache__/", "__pycache__/x.pyc", "__pycache__/deep/", "__pycache__/deep/notes.md"]
+recursive = true
+expect = "cleaned"
+removed = ["__pycache__/deep/notes.md", "__pycache__/x.pyc", "a.temp", "sub/b.temp"]
+
+[[clean]]
+description = "An empty tree: nothing goes, and the target stays."
+entries = ["empty/"]
+recursive = true
+expect = "cleaned"
+removed = []
+
+[[clean]]
+description = "An unsafe folder is never entered, in any ASCII case or by a pattern."
+entries = [".Trashes/", ".Trashes/a.temp", ".trash/", ".trash/b.temp", ".Trash-1001/", ".Trash-1001/c.temp", "d.temp"]
+recursive = true
+expect = "cleaned"
+removed = ["d.temp"]
+
+[[clean]]
+description = "An unsafe-named folder inside a junk folder is emptied with it (the owner's decision of 2nd December 2026)."
+entries = ["__pycache__/", "__pycache__/.Trashes/", "__pycache__/.Trashes/a.txt"]
+recursive = true
+expect = "cleaned"
+removed = ["__pycache__/.Trashes/a.txt"]
+
+[[clean]]
+description = "An unsafe folder is refused as the target."
+target = ".Trashes"
+entries = ["a.temp"]
+recursive = true
+expect = "contains-non-junk"
+entry = ""
+reason = "unsafe"
+
+[[clean]]
+description = "An unsafe folder in another spelling is refused as the target."
+target = ".trashes"
+entries = ["a.temp"]
+recursive = false
+expect = "contains-non-junk"
+entry = ""
+reason = "unsafe"
+
+[[clean]]
+description = "A folder inside an unsafe folder is refused as the target."
+target = ".Trash-1001/files"
+entries = ["a.temp"]
+recursive = true
+expect = "contains-non-junk"
+entry = ""
+reason = "inside-unsafe"
+
+[[clean]]
+description = "A junk folder named as the target is judged entry by entry."
+target = "__pycache__"
+entries = ["x.pyc", "a.temp"]
+recursive = false
+expect = "cleaned"
+removed = ["a.temp"]
+
+[[clean]]
+description = "Without the unsafe option no unsafe file goes."
+entries = ["report.bak", ".#report.bak", ".notes.swp"]
+recursive = false
+expect = "cleaned"
+removed = []
+
+[[clean]]
+description = "With the unsafe option only the files that overridable rules alone match go."
+entries = ["report.bak", ".#report.bak", ".notes.swp", "draft.txt~"]
+recursive = false
+expect = "cleaned"
+removed = ["draft.txt~", "report.bak"]
+unsafe = true
+
+[[clean]]
+description = "With the unsafe option an unsafe folder is still never entered."
+entries = [".Trashes/", ".Trashes/old.bak", "new.bak"]
+recursive = true
+expect = "cleaned"
+removed = ["new.bak"]
+unsafe = true
+
+[[clean]]
+description = "A young .tmp file stays."
+entries = ["report.tmp"]
+recursive = false
+expect = "cleaned"
+removed = []
+
+[[clean]]
+description = "A .tmp file older than 30 days goes; an Office owner file never."
+entries = ["report.tmp", "~$report.tmp"]
+recursive = false
+expect = "cleaned"
+removed = ["report.tmp"]
+age-hours = 721
+
+[[clean]]
+description = "A .tmp file older than 2 days goes with the unsafe option alone."
+entries = ["report.tmp"]
+recursive = false
+expect = "cleaned"
+removed = ["report.tmp"]
+age-hours = 49
+unsafe = true
+
+[[clean]]
+description = "A .tmp file older than 2 days stays without the unsafe option."
+entries = ["report.tmp"]
+recursive = false
+expect = "cleaned"
+removed = []
+age-hours = 49
+
+[[clean]]
+description = "On macOS a .DS_Store beside a file that stays is kept (it holds the only copy of the Finder comments that the Finder reads)."
+entries = [".DS_Store", "photo.jpg"]
+recursive = false
+expect = "cleaned"
+removed = []
+platform = "macos"
+
+[[clean]]
+description = "Off macOS a .DS_Store beside a file that stays goes."
+entries = [".DS_Store", "photo.jpg"]
+recursive = false
+expect = "cleaned"
+removed = [".DS_Store"]
+platform = "other"
+
+[[clean]]
+description = "On macOS a .DS_Store goes, last, once everything else in its folder goes."
+entries = [".DS_Store", "a.temp", "Thumbs.db"]
+recursive = false
+expect = "cleaned"
+removed = ["Thumbs.db", "a.temp", ".DS_Store"]
+platform = "macos"
+
+[[clean]]
+description = "Off macOS a .DS_Store is an ordinary junk file."
+entries = [".DS_Store", "a.temp", "Thumbs.db"]
+recursive = false
+expect = "cleaned"
+removed = [".DS_Store", "Thumbs.db", "a.temp"]
+platform = "other"
+
+[[clean]]
+description = "On macOS a .DS_Store beside a subfolder is kept: every subfolder stays, and may be described (decision 6)."
+entries = [".DS_Store", "a.temp", "sub/"]
+recursive = true
+expect = "cleaned"
+removed = ["a.temp"]
+platform = "macos"
+
+[[clean]]
+description = "A describer folder is emptied and kept once everything else beside it goes, on every platform."
+entries = ["@eaDir/", "@eaDir/photo.jpg/", "@eaDir/photo.jpg/SYNOPHOTO_THUMB_M.jpg", "a.temp"]
+recursive = true
+expect = "cleaned"
+removed = ["a.temp", "@eaDir/photo.jpg/SYNOPHOTO_THUMB_M.jpg"]
+
+[[clean]]
+description = "A describer folder beside a file that stays is not entered, on every platform (Netatalk and Synology DSM read them on Linux)."
+entries = [".AppleDouble/", ".AppleDouble/photo.jpg", "photo.jpg"]
+recursive = true
+expect = "cleaned"
+removed = []
+
+[[clean]]
+description = "A describer folder is never entered without recursion."
+entries = ["@eaDir/", "@eaDir/thumb.jpg"]
+recursive = false
+expect = "cleaned"
+removed = []
+
+[[clean]]
+description = "A companion goes once its file is gone, on every platform."
+entries = ["._gone.jpg", "._a.temp", "a.temp"]
+recursive = false
+expect = "cleaned"
+removed = ["a.temp", "._a.temp", "._gone.jpg"]
+
+[[clean]]
+description = "Off macOS a ._NAME without a resource fork goes beside a file that stays."
+entries = ["._photo.jpg", "photo.jpg"]
+contents = { "._photo.jpg" = """\
+00051607000200004d6163204f53205820202020202020200001000000090000\
+0026000000200000000000000000000000000000000000000000000000000000\
+000000000000""" }
+recursive = false
+expect = "cleaned"
+removed = ["._photo.jpg"]
+platform = "other"
+
+[[clean]]
+description = "On macOS a ._NAME beside a file that stays is kept, whatever it holds."
+entries = ["._photo.jpg", "photo.jpg"]
+contents = { "._photo.jpg" = """\
+00051607000200004d6163204f53205820202020202020200001000000090000\
+0026000000200000000000000000000000000000000000000000000000000000\
+000000000000""" }
+recursive = false
+expect = "cleaned"
+removed = []
+platform = "macos"
+
+[[clean]]
+description = "A ._NAME holding a resource fork beside a file that stays is kept on every platform."
+entries = ["._photo.jpg", "photo.jpg"]
+contents = { "._photo.jpg" = """\
+00051607000200004d6163204f53205820202020202020200001000000020000\
+00260000000b61207265616c20666f726b""" }
+recursive = false
+expect = "cleaned"
+removed = []
+
+[[clean]]
+description = "An empty ._NAME beside a file that stays is kept on every platform: it is no AppleDouble file read with certainty."
+entries = ["._photo.jpg", "photo.jpg"]
+recursive = false
+expect = "cleaned"
+removed = []
