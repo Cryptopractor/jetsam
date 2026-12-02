@@ -318,9 +318,9 @@ fn help_prints_usage_and_licence() {
     }
 }
 
-/// --help says in full what remove-empty-dir removes: junk folders whole,
-/// companions and describers with their folder, and that a .tmp file is
-/// not junk; -h stays short and points to it.
+/// --help says in full what remove-empty-dir removes: junk and describer
+/// folders whole, companions and describers with their folder, and that a
+/// .tmp file is not junk; -h stays short and points to it.
 #[test]
 fn help_of_remove_empty_dir_says_what_is_removed() {
     program("remove-empty-dir")
@@ -328,7 +328,7 @@ fn help_of_remove_empty_dir_says_what_is_removed() {
         .assert()
         .code(0)
         .stdout(
-            predicate::str::contains("A junk folder, .AppleDouble or @eaDir, met inside the tree")
+            predicate::str::contains("A junk folder (__pycache__, .mypy_cache) or a describer folder")
                 .and(predicate::str::contains(
                     "removed whole, with everything in it",
                 ))
@@ -974,7 +974,7 @@ fn help_documents_unsafe() {
     for name in PROGRAMS {
         program(name).arg("-h").assert().code(0).stdout(
             predicate::str::is_match(
-                r"\n      --unsafe +Count overridable unsafe files \(\*\.bak, NAME~\) as junk\n",
+                r"\n      --unsafe +Count overridable unsafe files \(\*\.bak, NAME\.EXT~\) as junk\n",
             )
             .expect("a pattern"),
         );

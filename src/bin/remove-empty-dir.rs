@@ -47,8 +47,9 @@ use clap::{ArgAction, Parser};
 use jetsam::Options;
 use jetsam::cli::{self, Grouping, exit};
 
-/// The name of the program, which every message on standard error begins
-/// with.
+/// The name of the program, which every message of its own on standard
+/// error begins with (a usage error, which clap reports, begins with
+/// `error:` instead).
 const PROGRAM: &str = "remove-empty-dir";
 
 /// What `-h` prints above the usage.
@@ -86,23 +87,28 @@ junk:
     goes too. On every other platform, where only a Mac would read them, a
     .DS_Store is plain junk, and a ._NAME goes with its NAME, or alone if
     it holds no resource fork with content (none, an empty one, or the
-    blank one that macOS writes).
-  - A junk folder, .AppleDouble or @eaDir, met inside the tree. It is
-    removed whole, with everything in it whatever the names, with or
-    without --recursive: only a symbolic link, a special file or a mount
-    point inside it stops the removal. Named as PATH itself, such a folder
-    is judged entry by entry like any other.
+    blank one that macOS writes) and nothing has touched it for more than
+    ten minutes, since Samba writes a fork after the header.
+  - A junk folder (__pycache__, .mypy_cache) or a describer folder
+    (.AppleDouble, @eaDir) met inside the tree. Such a folder is
+    removed whole, with everything in it whatever the names, a folder
+    named like an unsafe one included, with or without --recursive: only
+    a symbolic link, a special file or a mount point inside it stops the
+    removal. Named as PATH itself, such a folder is judged entry by entry
+    like any other.
   - With --unsafe, a file whose name only overridable unsafe rules match:
-    a temporary or backup copy (*.bak, NAME~), whose loss is that of the
-    copy alone. A name that any other unsafe rule also matches still stops
-    the removal, and so does every unsafe folder.
+    a temporary or backup copy (*.bak, NAME.EXT~), whose loss is that of
+    the copy alone. A name that any other unsafe rule also matches still
+    stops the removal, and so does every unsafe folder but one inside a
+    junk folder, which goes with it, with or without --unsafe.
 
 Anything else stops the removal, and then nothing is removed: a file that is
 not junk; without --recursive, any other subdirectory, even an empty one; a
 folder listed as not safe (.Trashes, .Spotlight-V100, the Linux Trash of any
 user, .Trash-1001), in any ASCII case of its name (.trashes), whether it
-lies in the tree, is PATH itself or holds PATH; a symbolic link, which is
-never followed; a special file; the mount point of another file system.
+lies in the tree (but inside a junk folder, as above), is PATH itself or
+holds PATH; a symbolic link, which is never followed; a special file; the
+mount point of another file system.
 
 The whole tree is checked before anything is removed, and each entry is
 checked again as it is removed, so a tree that does not change is removed
@@ -142,9 +148,9 @@ const RECURSIVE_LONG_HELP: &str = "\
 Descend into subdirectories: remove the whole tree if every
 directory in it holds nothing but junk.
 
-Without it, any subdirectory other than a junk folder (.AppleDouble,
-@eaDir) stops the removal, even an empty one; junk folders are
-removed whole either way.";
+Without it, any subdirectory other than a junk or a describer folder
+(__pycache__, .AppleDouble, @eaDir) stops the removal, even an empty
+one; those folders are removed whole either way.";
 
 /// What `-h` says of `--dry-run`.
 const DRY_RUN_HELP: &str = "Check only: report what would be removed, and remove nothing";
@@ -159,16 +165,21 @@ tree changes in between or the system refuses something that could
 not be foreseen.";
 
 /// What `-h` says of `--unsafe`.
-const UNSAFE_HELP: &str = "Count overridable unsafe files (*.bak, NAME~) as junk";
+const UNSAFE_HELP: &str = "Count overridable unsafe files (*.bak, NAME.EXT~) as junk";
 
 /// What `--help` says of `--unsafe`.
 const UNSAFE_LONG_HELP: &str = "\
 Also count as junk a file whose name only overridable unsafe rules
-match: a temporary or backup copy (*.bak, NAME~), whose loss is that
-of the copy alone. A name that any unsafe rule that is not
-overridable also matches still stops the removal, and so does every
-unsafe folder (.Trashes, snapshots, version stores), whatever this
-option says.";
+match: a temporary or backup copy (*.bak, NAME.EXT~), whose loss is
+that of the copy alone, and a .tmp file older than 2 days. A name
+that any unsafe rule that is not overridable also matches still
+stops the removal (.notes.txt.un~, the undo history of Vim), and so
+does every unsafe folder (.Trashes, snapshots, version stores),
+whatever this option says, but one inside a junk folder, which goes
+with it. On Windows, while the list of files to
+rename or delete at the next restart cannot be read, the option is
+suspended, and a file that it alone would let go stops the removal,
+which says so.";
 
 /// The arguments of `remove-empty-dir`. The help texts are the constants
 /// [`ABOUT`], [`LONG_ABOUT`] and [`EXIT_STATUS`] rather than this comment,
@@ -189,7 +200,8 @@ struct Arguments {
 
     /// Descend into subdirectories (see [`RECURSIVE_HELP`] and
     /// [`RECURSIVE_LONG_HELP`]: without it, any subdirectory other than a
-    /// junk folder such as `.AppleDouble` stops the removal).
+    /// junk folder such as `__pycache__` or a describer folder such as
+    /// `.AppleDouble` stops the removal).
     #[arg(short, long, help = RECURSIVE_HELP, long_help = RECURSIVE_LONG_HELP)]
     recursive: bool,
 
