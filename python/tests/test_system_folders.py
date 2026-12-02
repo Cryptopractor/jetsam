@@ -58,6 +58,7 @@ from junk_cleaner._system_folders import (
     WINDOWS_VARIABLES,
     Guarded,
     Protected,
+    _canonical,
     _listed,
     examine,
     folder_words,
@@ -250,6 +251,24 @@ def test_folders_are_seen_as_they_are(tmp_path: Path) -> None:
     assert Protected.seen([odd], [], lambda _path: (1, 2)).folders[0].key == key_of(
         odd, windows=WINDOWS
     )
+
+
+def test_paths_without_a_canonical_form_are_kept_as_given(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A path whose canonical form the system cannot give is kept as it was given.
+
+    On macOS and Linux a NUL in the path is enough, but Windows' realpath
+    answers for it, so the failure is staged, alike on every platform.
+    """
+    for failure in (OSError(errno.EIO, "unresolvable"), ValueError("embedded null character")):
+
+        def failing(path: str, *, failure: Exception = failure) -> str:
+            """Fail to resolve ``path``, as the system may."""
+            raise failure
+
+        monkeypatch.setattr(os.path, "realpath", failing)
+        assert _canonical(os.path.join(os.sep, "some", "where")) == os.path.join(
+            os.sep, "some", "where"
+        )
 
 
 def test_identities_unknown_hold_nothing(tmp_path: Path) -> None:
