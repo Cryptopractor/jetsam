@@ -62,6 +62,15 @@ junk (the owner's decision 7 of 2nd December 2026, for ``.DS_Store`` and
 ``._*``, which only macOS reads). It is refused on every other rule, and so
 is any other value.
 
+A companion rule that names ``protected-on`` may also carry ``fork-check``,
+added in schema 5 too (the owner's decision 14 of 2nd December 2026), whose
+one value is ``"appledouble"`` (:class:`ForkCheck`): where the platform's
+protection does not apply, a companion beside a file that stays is still
+kept if reading it as an AppleDouble file finds a resource fork with content
+(Samba's ``vfs_fruit`` keeps the resource forks of a Linux server's files in
+such ``._NAME`` files). It is refused on every other rule, and so is any
+other value.
+
 There are five kinds of rule (see :class:`RuleKind`): extensions and exact
 names of regular files, exact names of directories, patterns for the names
 of regular files, and patterns for the names of directories (the table
@@ -139,6 +148,12 @@ PROTECTED_ON_MISPLACED: Final = (
     "protected-on belongs to companion and describer rules only: it limits their "
     "protection to one platform, and this rule has none"
 )
+#: The refusal of ``fork-check`` on a rule that is not a companion naming
+#: ``protected-on`` (the words of ``FORK_CHECK_MISPLACED`` in ``src/schema.rs``).
+FORK_CHECK_MISPLACED: Final = (
+    "fork-check belongs to a companion rule that names protected-on: it reads the "
+    "companion where the platform's protection does not apply, so drop the key"
+)
 
 
 class Category(enum.StrEnum):
@@ -177,6 +192,23 @@ class Platform(enum.StrEnum):
 
     MACOS = "macos"
     """macOS, the only platform that reads ``.DS_Store`` and ``._NAME``."""
+
+
+class ForkCheck(enum.StrEnum):
+    """A format in which a companion is read where the protection of its rule does not apply.
+
+    The key ``fork-check`` of data schema 5 (the owner's decision 14 of 2nd
+    December 2026). As the Rust crate's ``data::ForkCheck``; the value is
+    the name the data files write.
+    """
+
+    APPLEDOUBLE = "appledouble"
+    """AppleDouble (Apple's AppleSingle and AppleDouble formats, RFC 1740 for version 1).
+
+    A ``._NAME`` is kept if it holds a resource fork with content, which
+    Samba's ``vfs_fruit`` keeps there for the files of a Linux server that
+    serves Macs.
+    """
 
 
 class RuleKind(enum.StrEnum):
@@ -275,6 +307,17 @@ class Rule:
 
     The key ``overridable-after-hours`` of the data: 48 hours (2 days) for
     ``tmp``, and smaller than :attr:`junk_after_hours` where both are given.
+    """
+    fork_check: ForkCheck | None = None
+    """How a companion that this rule names is read where :attr:`protected_on` does not apply.
+
+    The key ``fork-check`` of the data: ``ForkCheck.APPLEDOUBLE`` for ``._*``
+    alone. Off macOS a ``._NAME`` beside a file that stays is then kept
+    unless reading it shows, with certainty, that it holds no resource fork
+    with content (the owner's decision 14 of 2nd December 2026: Samba's
+    ``vfs_fruit`` keeps the resource forks of a Linux server's files in
+    ``._NAME`` files). A name alone cannot be read: to the judgement of a
+    name, such a file is a companion on every platform.
     """
 
     def __str__(self) -> str:
@@ -574,6 +617,35 @@ def _check_protected_on(*, companion: bool, describer: bool, protected_on: objec
     )
 
 
+#: The formats that ``fork-check`` may name, as written in the data.
+_FORK_FORMATS: Final = frozenset(member.value for member in ForkCheck)
+
+
+def _check_fork_check(*, companion: bool, protected_on: object, fork_check: object) -> str | None:
+    """Return why the key ``fork-check`` of a rule is wrong, or None (schema 5).
+
+    It says how a companion is read off the one platform its rule names in
+    ``protected-on`` (the owner's decision 14 of 2nd December 2026), so it
+    belongs to a companion rule that names one, and is refused on every
+    other rule first; its value must then be a format that this schema
+    knows. As ``check_fork_check`` in ``src/schema.rs``, in its words (a
+    value that is not a string, which the Rust crate's parser refuses before
+    any check, is refused here too).
+    """
+    if fork_check is None:
+        return None
+    if not companion or protected_on is None:
+        return FORK_CHECK_MISPLACED
+    if not isinstance(fork_check, str):
+        return f"fork-check must be a string, not {fork_check!r}"
+    if fork_check in _FORK_FORMATS:
+        return None
+    return (
+        f"fork-check = {_quote(fork_check)} names no format that this schema knows: "
+        'the only value is "appledouble"'
+    )
+
+
 #: The key field of each kind of table.
 _KEYS: Final = {
     RuleKind.EXTENSION: "ext",
@@ -632,15 +704,16 @@ def _parse_rule(place: str, kind: RuleKind, raw: dict[str, Any]) -> Rule:
     key_name = _KEYS[kind]
     # Every rule needs its key, a category and safe; a pattern must also say
     # whether it is a companion, and an exact name whether it is a describer.
-    # Five keys are optional to the parser: note; overridable, which the
+    # Six keys are optional to the parser: note; overridable, which the
     # checks below require or refuse by the kind of the rule and its safe;
     # the two keys of age, which they refuse but on an unsafe file rule
-    # that is not overridable; and protected-on, which they refuse on a
-    # rule that is neither a companion nor a describer (all read on every
-    # table, so that they are refused in the words of the Rust crate, which
-    # reads them there for the same reason).
+    # that is not overridable; protected-on, which they refuse on a rule
+    # that is neither a companion nor a describer; and fork-check, which
+    # they refuse but on a companion that names protected-on (all read on
+    # every table, so that they are refused in the words of the Rust crate,
+    # which reads them there for the same reason).
     required = {key_name, "category", "safe"} | _FLAGS[kind]
-    optional = {"note", "overridable", "protected-on", *_AGE_KEYS}
+    optional = {"note", "overridable", "protected-on", "fork-check", *_AGE_KEYS}
     unknown = sorted(set(raw) - required - optional)
     if unknown:
         raise DataError(f"{place}: unknown field(s) {unknown}")
@@ -661,11 +734,12 @@ def _parse_rule(place: str, kind: RuleKind, raw: dict[str, Any]) -> Rule:
         raise DataError(f"{place}: overridable must be true or false, not {overridable!r}")
     safe = raw["safe"]
     protected_on = raw.get("protected-on")
+    fork_check = raw.get("fork-check")
     ages = (raw.get(_AGE_KEYS[0]), raw.get(_AGE_KEYS[1]))
     # The checks run in the order of validate_record in src/schema.rs: the
     # key (with the form of a companion, and for a directory pattern that it
-    # is unsafe), the shared fields, the flags, overridable, the ages, then
-    # protected-on.
+    # is unsafe), the shared fields, the flags, overridable, the ages,
+    # protected-on, then fork-check.
     problem = (
         _CHECKS[kind](key)
         or (_check_companion(key) if flags["companion"] else None)
@@ -676,6 +750,9 @@ def _parse_rule(place: str, kind: RuleKind, raw: dict[str, Any]) -> Rule:
         or _check_age(kind, safe=safe, overridable=overridable, ages=ages)
         or _check_protected_on(
             companion=flags["companion"], describer=flags["describer"], protected_on=protected_on
+        )
+        or _check_fork_check(
+            companion=flags["companion"], protected_on=protected_on, fork_check=fork_check
         )
     )
     if problem is not None:
@@ -693,6 +770,7 @@ def _parse_rule(place: str, kind: RuleKind, raw: dict[str, Any]) -> Rule:
         # Checked above: whole numbers, or absent.
         junk_after_hours=ages[0] if type(ages[0]) is int else None,
         overridable_after_hours=ages[1] if type(ages[1]) is int else None,
+        fork_check=None if fork_check is None else ForkCheck(fork_check),
     )
 
 

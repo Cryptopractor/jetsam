@@ -1,0 +1,819 @@
+# ***************************************************************************
+# junk-cleaner — detect junk and temporary files by name, and remove directory
+# trees that contain nothing else
+#
+# The cleaning of a directory: clean_dir and check_clean, which remove the
+# junk files of a tree and nothing else, written once for every backend with
+# the machinery of the removal.
+#
+# Authors: Chris Morrison
+#
+# Copyright (C) 2026 Xanagobe Development Operations
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see https://www.gnu.org/licenses/.
+# ***************************************************************************
+
+"""The cleaning of a directory, written once for every backend.
+
+A cleaning removes the junk files of a directory and nothing else: no
+directory is ever removed, the target included, even an empty one (the
+owner's decisions of 2nd December 2026, section 5 of the design note of
+0.4.0). It mirrors the Rust crate's ``src/remove_empty/clean.rs`` step for
+step, and reuses the machinery of the removal
+(:mod:`junk_cleaner._remove_empty`): the target is resolved and opened as a
+removal opens it, and refused as a removal refuses it (an unsafe folder in
+any ASCII spelling or by a folder pattern, by its identity, or a folder
+inside an unsafe folder); every entry is examined relative to its folder's
+handle or descriptor and never followed; every folder entered is opened
+relative to its parent's handle, held (pinned, on Windows) while it is
+walked, and compared with what was examined; and, where the backend does
+not pin its folders, the whole chain from the parent of the target down is
+looked at before every deletion, so that nothing is ever deleted in a
+folder that has left the tree.
+
+What is entered:
+
+- Without ``recursive``, the target's own entries alone: no subfolder is
+  entered, junk folders included.
+- With it, every subfolder, except an unsafe folder (never entered, in any
+  spelling or by pattern), a folder on another device or mount (never
+  crossed into), and a link or a junction (never followed). A describer
+  folder (``.AppleDouble``, ``@eaDir``) is entered only once it is junk
+  (below).
+
+What is removed:
+
+- In a **junk folder** (``__pycache__``, ``.mypy_cache``; met inside the
+  target), every regular file, at any depth, whatever its name, and an
+  unsafe-named folder inside it is entered like any other; every folder is
+  kept (the owner's decision 2).
+- Elsewhere, a regular file that the judgement calls junk: by its name (and
+  its age, where a rule judges age; with the unsafe option, an overridable
+  one); a **companion** (``._NAME``) once the file it accompanies is gone or
+  is junk itself, as in 0.3.1 (and off macOS, by decision 14, a ``._NAME``
+  read with certainty as holding no resource fork with content); a
+  **describer** judged whole (decision 6): only once every other entry of
+  its folder is gone or junk and the folder holds no other subfolder, since
+  every subfolder stays and may be described. A describer folder that is
+  junk so is emptied of its files and kept, as a junk folder is; one that is
+  not is not entered.
+
+Within each folder, ordinary entries go first, then companions, then
+describers, as in a removal, so that a companion is judged after what it
+accompanies and a describer after everything else; each describer is
+judged on a fresh listing of its folder.
+
+On failure: a cleaning carries on (decision 3). Every deletion is a single
+unlink, so a file is removed or untouched; a file that cannot be removed is
+skipped and its failure recorded; a folder that cannot be opened or listed
+is skipped and recorded; a folder that moved or was replaced while the walk
+was inside it is never entered again, its failure recorded (and if the
+parent of the target moved, the walk stops there, as nothing below it is the
+cleaning's any more). The result is then an
+:class:`~junk_cleaner.exceptions.IncompleteCleanError` that holds what was
+removed and every failure. A failure before the walk began (the target not
+found, not a directory, refused, or unreadable) is an error of its own, and
+nothing has been removed. This is the deliberate difference from the
+removal, which stops at its first unforeseen failure (decision 5).
+
+The check (:func:`check_clean`) walks the same way, removes nothing, and
+reports what would be removed and every failure that can be predicted
+(flags, sticky directories, access control lists and, on Windows, the
+refusals that the check of a removal predicts).
+"""
+
+from __future__ import annotations
+
+import enum
+import os
+from dataclasses import dataclass, field, replace
+from typing import Final, Generic, TypeAlias
+
+from ._backend import Backend, D, Meta
+from ._data import Platform, Rule
+from ._is_junk import (
+    FileKind,
+    PathArg,
+    Verdict,
+    _classify_aged,
+    _classify_directory_bytes,
+    _companion_target,
+    _describer_released,
+    _disposable_by_name,
+    _fork_checked,
+    _Judge,
+    _junk_by_age,
+    _Neighbour,
+)
+from ._remove_empty import (
+    _MOVED,
+    _REPLACED,
+    _blocked,
+    _crosses,
+    _default_backend,
+    _deletion_denied,
+    _differ,
+    _Frame,
+    _io_error,
+    _open_target,
+    _opening_error,
+    _Phase,
+    _Place,
+    _removal_blocker,
+    _resolve,
+    _Running,
+    _Walk,
+)
+from .exceptions import (
+    IncompleteCleanError,
+    JunkCleanerError,
+    JunkCleanerIOError,
+    PathNotFoundError,
+)
+
+#: The refusal of the root of a file system as the directory to clean (the
+#: same words as the Rust crate's).
+_ROOT_CLEANED: Final = (
+    "the root of a file system cannot be cleaned; clean a folder inside it instead"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CleanOutcome:
+    """What a cleaning removed (or, from :func:`check_clean`, would remove).
+
+    The junk files, each named as the path given joined with its path within
+    the tree, in the order in which the cleaning met them (depth first, in
+    the bytewise order of the names, ordinary entries before companions and
+    describers in each folder). No directory is ever removed. As the Rust
+    crate's ``CleanOutcome``.
+    """
+
+    removed: tuple[str, ...] = ()
+    """The files removed (or that would be)."""
+
+    @property
+    def files_removed(self) -> int:
+        """The number of files removed (or that would be)."""
+        return len(self.removed)
+
+    def __str__(self) -> str:
+        """Describe the count in words, such as ``1 file`` or ``3 files``."""
+        count = self.files_removed
+        return f"{count} {'file' if count == 1 else 'files'}"
+
+
+@dataclass(frozen=True, slots=True)
+class _Abandon:
+    """Abandon the folder at ``level`` of the chain (from the target down), and those below it.
+
+    It has left its place: the walk goes on with the folder that holds it.
+    """
+
+    level: int
+    """The position of the folder in the chain, the target being 0."""
+
+
+class _Stop(enum.Enum):
+    """Stop the walk: the parent of the target has left its place."""
+
+    STOP = enum.auto()
+    """The one value."""
+
+
+#: What the walk does after an entry: go on with the next entry of the same
+#: folder (None), enter a folder and come back to the same one after it (its
+#: frame), abandon a folder that has left its place, or stop. As the Rust
+#: crate's ``Step``.
+_Step: TypeAlias = "_Frame[D] | _Abandon | _Stop | None"
+
+
+@dataclass
+class _Cleaning(Generic[D]):
+    """One cleaning of one tree."""
+
+    walk: _Walk[D]
+    """The machinery of the removal, with the judge and the place of the parent."""
+    remove: bool
+    """Whether files are removed (:func:`clean_dir`) or only counted (:func:`check_clean`)."""
+    removed: list[str] = field(default_factory=list)
+    """The files removed, or that would be."""
+    failures: list[JunkCleanerError] = field(default_factory=list)
+    """Every failure, in the order met."""
+
+    @property
+    def _judge(self) -> _Judge:
+        """The judge of the cleaning."""
+        return self.walk.judge
+
+    @property
+    def _backend(self) -> Backend[D]:
+        """The backend of the cleaning."""
+        return self.walk.backend
+
+    def _fail(self, failure: JunkCleanerError) -> None:
+        """Record a failure, and go on."""
+        self.failures.append(failure)
+
+    # --- The walk ------------------------------------------------------------------
+
+    def walk_tree(self, parent: D, root: _Frame[D]) -> None:
+        """Walk the tree from ``root``, held in ``parent``.
+
+        Each turn takes the deepest open folder and deals with its next
+        entry; a folder whose entries are all dealt with is left (its handle
+        closed), never removed. An explicit stack keeps a deep tree off the
+        call stack. ``root`` is its caller's to close; every folder opened
+        below it is held by the stack from the instruction that follows its
+        frame's return, and closed when its frame is done with or abandoned,
+        or, on anything raised, by the ``finally`` clause.
+        """
+        stack = [root]
+        try:
+            while stack:
+                frame = stack[-1]
+                if frame.next >= len(frame.entries):
+                    self._release(stack)
+                    continue
+                name = frame.entries[frame.next]
+                frame.next += 1
+                step = self._visit(parent, stack[:-1], frame, name)
+                if isinstance(step, _Frame):
+                    stack.append(step)
+                elif isinstance(step, _Abandon):
+                    # The folder at that level and everything below it are
+                    # given up; the walk goes on with the folder that holds
+                    # it.
+                    while len(stack) > step.level:
+                        self._release(stack)
+                elif step is _Stop.STOP:
+                    return
+        finally:
+            # Every folder still held below the root, whatever happened.
+            for frame in stack[1:]:
+                self._backend.close(frame.directory)
+
+    def _release(self, stack: list[_Frame[D]]) -> None:
+        """Take the deepest frame off the stack, and close its folder.
+
+        The root's folder, the bottom of the stack, is the caller's to
+        close. The frame leaves the stack before its folder is closed, and
+        the closing follows in ``finally``, so that, whatever interrupts
+        this, the folder is closed once (see "Interrupts" in
+        :mod:`junk_cleaner._remove_empty`).
+        """
+        finished = stack[-1]
+        try:
+            stack.pop()
+        finally:
+            if stack:
+                self._backend.close(finished.directory)
+
+    def _visit(self, parent: D, above: list[_Frame[D]], frame: _Frame[D], name: str) -> _Step[D]:
+        """Deal with the entry ``name`` of the folder of ``frame``.
+
+        The folders of ``above`` (from the target down) hold it, ``parent``
+        holding the first.
+        """
+        relative = os.path.join(frame.relative, name)
+        try:
+            meta = self._backend.stat_at(frame.directory, name)
+        except FileNotFoundError:
+            # Gone since it was listed (or being deleted by another program):
+            # nothing to clean, unless its folder has left the tree, which a
+            # backend that works through paths shows only so (every entry of
+            # a folder moved away is gone from its path).
+            return self._after_a_gone_entry(parent, above, frame)
+        except OSError as error:
+            self._fail(_io_error(self.walk._shown(relative), error))
+            return None
+        if meta.kind is FileKind.REGULAR_FILE:
+            return self._file(parent, above, frame, name, meta, relative)
+        if meta.kind is FileKind.DIRECTORY:
+            return self._folder(frame, name, meta, relative)
+        # Links, junctions, pipes, sockets, devices: never junk, never
+        # followed, kept.
+        return None
+
+    def _file(  # noqa: PLR0913, PLR0917 - the state of one step of the walk
+        self,
+        parent: D,
+        above: list[_Frame[D]],
+        frame: _Frame[D],
+        name: str,
+        meta: Meta,
+        relative: str,
+    ) -> _Abandon | _Stop | None:
+        """Deal with a regular file: remove it (or count it) if it is junk; keep it otherwise."""
+        judge = self._judge
+        encoded = os.fsencode(name)
+        age = judge.age_of(meta.newest)
+        # Inside a junk folder every file is junk; elsewhere the judgement
+        # decides, companions and describers by what lies beside them.
+        if not (frame.junk or self._judged_junk(frame, name, meta, relative, age)):
+            return None
+        shown = self.walk._shown(relative)
+        if not self.remove:
+            self._predict(frame, name, meta, shown)
+            return None
+        # Every folder from the parent of the target down must still be
+        # where the cleaning found it, unless the backend pins them.
+        if not self._backend.pins_folders():
+            step = self._left_its_place(parent, above, frame)
+            if step is not None:
+                return step
+        # A file judged by its age, or a companion judged by its content, is
+        # deleted only if it has not changed since (Backend.unlink_aged).
+        bound = not frame.junk and (
+            _junk_by_age(encoded, judge, age) or self.walk._read_companion(encoded)
+        )
+        try:
+            if bound:
+                self._backend.unlink_aged(frame.directory, name, meta, meta.newest)
+            else:
+                self._backend.unlink_at(frame.directory, name, meta)
+        except FileNotFoundError:
+            # Removed by someone else meanwhile, or held by another program
+            # and marked (Windows): not counted, nothing to report.
+            return None
+        except OSError as error:
+            self._fail(_io_error(shown, error))
+            return None
+        self.removed.append(shown)
+        return None
+
+    def _judged_junk(
+        self, frame: _Frame[D], name: str, meta: Meta, relative: str, age: int | None
+    ) -> bool:
+        """Whether the regular file ``name`` is junk as the judgement calls it, outside junk.
+
+        By its name and age; a companion by what it accompanies (and its
+        content, off macOS); a describer judged whole.
+        """
+        verdict = _classify_aged(os.fsencode(name), self._judge, age)
+        if verdict.verdict is Verdict.JUNK:
+            return True
+        if verdict.verdict is Verdict.COMPANION and verdict.rule is not None:
+            return self._companion_goes(frame, name, verdict.rule, meta, relative)
+        if verdict.verdict is Verdict.DESCRIBER:
+            return self._describer_goes(frame, name, relative)
+        return False
+
+    def _predict(self, frame: _Frame[D], name: str, meta: Meta, shown: str) -> None:
+        """Count a junk file for the check, or record the refusal of its deletion that is foreseen.
+
+        The refusals that can be predicted, as the check of a removal
+        predicts them for a file: flags and sticky directories, a denial of
+        the system, and a folder that cannot be written.
+        """
+        reason = _removal_blocker(frame.meta, meta, self.walk.euid)
+        if reason is not None:
+            self._fail(_blocked(shown, reason))
+            return
+        try:
+            _deletion_denied(self._backend, shown, frame.directory, name)
+        except JunkCleanerIOError as failure:
+            self._fail(failure)
+            return
+        try:
+            self._backend.check_writable(frame.directory)
+        except OSError as error:
+            self._fail(_io_error(shown, error))
+            return
+        self.removed.append(shown)
+
+    # --- The chain of folders --------------------------------------------------------
+
+    def _after_a_gone_entry(
+        self, parent: D, above: list[_Frame[D]], frame: _Frame[D]
+    ) -> _Abandon | _Stop | None:
+        """What the walk does after an entry of the folder of ``frame`` turned out to be gone.
+
+        Where the backend does not pin its folders, it looks at the chain,
+        so that a folder that left the tree is reported and never cleaned
+        again (see :meth:`_left_its_place`); otherwise, or if the chain is in
+        place, it goes on.
+        """
+        if self._backend.pins_folders():
+            return None
+        return self._left_its_place(parent, above, frame)
+
+    def _left_its_place(
+        self, parent: D, above: list[_Frame[D]], frame: _Frame[D]
+    ) -> _Abandon | _Stop | None:
+        """Look at the chain of folders that holds ``frame``; say what the walk does if it moved.
+
+        The parent of the target, by its path, then each folder of ``above``
+        and ``frame``, by its name in the folder above it (see
+        :meth:`~junk_cleaner._remove_empty._Walk._in_place`). Where it first
+        fails, the failure is recorded and the walk stops, if the parent of
+        the target moved, or abandons the folder that moved, and those below
+        it, otherwise. None if the chain is in place. As the Rust crate's
+        ``left_its_place`` and ``chain_in_place``.
+        """
+        try:
+            self.walk._parent_in_place()
+        except JunkCleanerIOError as failure:
+            self._fail(failure)
+            return _Stop.STOP
+        container = parent
+        for level, folder in enumerate([*above, frame]):
+            try:
+                in_place = self.walk._in_place(container, folder)
+            except JunkCleanerIOError as failure:
+                self._fail(failure)
+                return _Abandon(level)
+            if not in_place:
+                self._fail(JunkCleanerIOError(None, _MOVED, self.walk._shown(folder.relative)))
+                return _Abandon(level)
+            container = folder.directory
+        return None
+
+    # --- Companions and describers ------------------------------------------------------
+
+    def _companion_goes(
+        self, frame: _Frame[D], name: str, rule: Rule, own: Meta, relative: str
+    ) -> bool:
+        """Whether the companion ``name`` (of the rule ``rule``, examined as ``own``) goes.
+
+        Once the file it accompanies is gone, or is junk itself (judged as a
+        file of its folder is, its own companion or describer settled in
+        turn), or is a junk or describer folder, stored under exactly the
+        name the companion implies; off macOS, by decision 14, a companion
+        that reading shows to hold no resource fork with content. A failure
+        to look keeps it, and is recorded.
+        """
+        try:
+            released = self._accompanied_released(frame, name, rule)
+        except OSError as error:
+            self._fail(_io_error(self.walk._shown(relative), error))
+            return False
+        return released or (
+            _fork_checked(rule, self._judge.host) and self.walk._fork_is_empty_at(frame, name, own)
+        )
+
+    def _accompanied_released(self, frame: _Frame[D], name: str, rule: Rule) -> bool:
+        """Whether what the companion ``name`` of the rule ``rule`` accompanies lets it go.
+
+        Gone, or junk (see :meth:`_companion_goes`). Raises
+        :class:`OSError` where it cannot be looked at.
+        """
+        # _classify_aged gives a Companion verdict only to a name with a
+        # target, so the empty default never decides anything.
+        target = _companion_target(rule, os.fsencode(name)) or b""
+        accompanied = os.fsdecode(target)
+        try:
+            meta = self._backend.stat_at(frame.directory, accompanied)
+        except FileNotFoundError:
+            return True
+        # The file found must be stored under exactly that name: on a
+        # case-insensitive volume another spelling is another name.
+        if accompanied not in self._backend.list(frame.directory):
+            return False
+        if meta.kind is FileKind.REGULAR_FILE:
+            return self._file_is_junk(frame, accompanied, meta)
+        if meta.kind is FileKind.DIRECTORY:
+            return _disposable_by_name(target, meta.kind, None, self._judge)
+        return False
+
+    def _file_is_junk(self, frame: _Frame[D], name: str, meta: Meta) -> bool:
+        """Whether the regular file ``name`` of the folder of ``frame`` is junk to the cleaning.
+
+        For the companion that accompanies it: by its name and age (examined
+        as ``meta``), its own companion or describer settled in turn. Raises
+        :class:`OSError` where something cannot be looked at.
+        """
+        judge = self._judge
+        encoded = os.fsencode(name)
+        verdict = _classify_aged(encoded, judge, judge.age_of(meta.newest))
+        if verdict.verdict is Verdict.JUNK:
+            return True
+        if verdict.verdict is Verdict.COMPANION and verdict.rule is not None:
+            return self._accompanied_released(frame, name, verdict.rule) or (
+                _fork_checked(verdict.rule, judge.host)
+                and self.walk._fork_is_empty_at(frame, name, meta)
+            )
+        if verdict.verdict is Verdict.DESCRIBER:
+            return _describer_released(encoded, self._neighbours(frame), judge, folders_stay=True)
+        return False
+
+    def _describer_goes(self, frame: _Frame[D], name: str, relative: str) -> bool:
+        """Whether the describer ``name`` (a file, or a describer folder) of ``frame`` goes.
+
+        Judged whole on a fresh listing of its folder (see
+        :func:`~junk_cleaner._is_junk._describer_released`: every subfolder
+        stays and keeps it). A folder that cannot be listed keeps it, and is
+        recorded.
+        """
+        try:
+            entries = self._neighbours(frame)
+        except OSError as error:
+            self._fail(_io_error(self.walk._shown(relative), error))
+            return False
+        return _describer_released(os.fsencode(name), entries, self._judge, folders_stay=True)
+
+    def _neighbours(self, frame: _Frame[D]) -> list[_Neighbour]:
+        """Every entry of the folder of ``frame`` now, with its kind and times.
+
+        Read relative to its handle without following anything; an entry
+        gone since it was listed no longer counts. Raises :class:`OSError`
+        where the folder cannot be listed or an entry examined.
+        """
+        entries: list[_Neighbour] = []
+        for name in self._backend.list(frame.directory):
+            try:
+                meta = self._backend.stat_at(frame.directory, name)
+            except FileNotFoundError:
+                continue
+            entries.append(_Neighbour(os.fsencode(name), meta.kind, meta.newest))
+        return entries
+
+    # --- Folders -------------------------------------------------------------------
+
+    def _folder(self, frame: _Frame[D], name: str, meta: Meta, relative: str) -> _Frame[D] | None:
+        """Deal with a folder: enter it when the cleaning may (see the module docs); keep it."""
+        if not self.walk.recursive:
+            return None
+        # Inside a junk folder every folder is entered, as junk, whatever its
+        # name (the owner's decision 2: an unsafe-named folder inside a junk
+        # folder included). Elsewhere the one judgement of folder names
+        # decides.
+        junk = frame.junk
+        if not junk:
+            verdict = _classify_directory_bytes(os.fsencode(name), self._judge.host).verdict
+            if verdict is Verdict.UNSAFE:
+                return None
+            if verdict is Verdict.DESCRIBER and not self._describer_goes(frame, name, relative):
+                return None
+            junk = verdict in (Verdict.JUNK, Verdict.DESCRIBER)
+        return self._enter(frame, name, meta, relative, junk=junk)
+
+    def _enter(
+        self, frame: _Frame[D], name: str, meta: Meta, relative: str, *, junk: bool
+    ) -> _Frame[D] | None:
+        """Open the folder ``name`` of the folder of ``frame``, examined as ``meta``, to walk it.
+
+        Unless it lies on another file system (never crossed), cannot be
+        opened or listed (recorded), or was replaced between its examination
+        and its opening (recorded). The handle opened is closed on every
+        outcome but the frame returned, which holds it, an interrupt
+        included (finding PC4).
+        """
+        if _crosses(frame.meta, meta):
+            return None
+        shown = self.walk._shown(relative)
+        try:
+            child = self._backend.open_dir_at(frame.directory, name)
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            self._fail(_opening_error(shown, error))
+            return None
+        entered: _Frame[D] | None = None
+        try:
+            entered = self._opened(frame, child, name, meta, relative, junk=junk)
+        finally:
+            if entered is None:
+                self._backend.close(child)
+        return entered
+
+    def _opened(  # noqa: PLR0913 - the folder above, the folder opened, and what it was
+        self, frame: _Frame[D], child: D, name: str, meta: Meta, relative: str, *, junk: bool
+    ) -> _Frame[D] | None:
+        """Make sure of the folder just opened as ``child``, and list it into a frame.
+
+        What opened is compared with its parent again (a file system mounted
+        on it meanwhile is never crossed) and with what was examined (a
+        folder put in its place is not judged by a name that is not its
+        own). None, the failure recorded where there is one, if it is not to
+        be walked.
+        """
+        shown = self.walk._shown(relative)
+        try:
+            opened = self._backend.stat_dir(child)
+        except OSError as error:
+            self._fail(_io_error(shown, error))
+            return None
+        if _crosses(frame.meta, opened):
+            return None
+        if _differ(meta.inode, opened.inode):
+            self._fail(JunkCleanerIOError(None, _REPLACED, shown))
+            return None
+        try:
+            entries = self.walk._list_ordered(child, _Phase.REMOVE, junk=junk)
+        except OSError as error:
+            self._fail(_io_error(shown, error))
+            return None
+        return _Frame(child, opened, name, relative, entries, junk=junk)
+
+
+def _open_root(walk: _Walk[D], parent: D, name: str, examined: Meta) -> _Frame[D]:
+    """Open the directory to clean, never following a link, and return its frame.
+
+    The directory opened must be the one ``examined`` (a directory put in
+    its place in between is refused, not judged by a name that is not its
+    own); it is listed in the order of the walk. Unlike a removal's, it may
+    be the root of a mounted volume. The directory is closed on anything
+    raised before its frame is returned, an interrupt included; from then on
+    the caller holds it.
+    """
+    backend, shown = walk.backend, walk.display
+    try:
+        root = backend.open_dir_at(parent, name)
+    except FileNotFoundError as error:
+        raise PathNotFoundError(shown) from error
+    except OSError as error:
+        raise _opening_error(shown, error) from error
+    try:
+        return _root_frame(walk, root, name, examined)
+    except BaseException:
+        backend.close(root)
+        raise
+
+
+def _root_frame(walk: _Walk[D], root: D, name: str, examined: Meta) -> _Frame[D]:
+    """The frame of the directory to clean, just opened as ``root`` (see :func:`_open_root`)."""
+    shown = walk.display
+    try:
+        opened = walk.backend.stat_dir(root)
+    except OSError as error:
+        raise _io_error(shown, error) from error
+    if _differ(examined.inode, opened.inode):
+        raise JunkCleanerIOError(None, _REPLACED, shown)
+    try:
+        entries = walk._list_ordered(root, _Phase.REMOVE, junk=False)
+    except OSError as error:
+        raise _io_error(shown, error) from error
+    # The target is judged entry by entry, whatever its own name.
+    return _Frame(root, opened, name, "", entries)
+
+
+def _clean(  # noqa: PLR0913 - a tree, whether it is cleaned, and how it is judged
+    backend: Backend[D],
+    path: PathArg,
+    *,
+    recursive: bool,
+    unsafe: bool,
+    remove: bool,
+    host: Platform | _Running | None = _Running.PLATFORM,
+    now: int | None = None,
+) -> CleanOutcome:
+    """Clean the directory at ``path`` (or, unless ``remove``, check what a cleaning would remove).
+
+    Through ``backend``, as a judge of ``unsafe`` judges: ``host`` is the
+    platform judged for (by default the platform the package runs on, which
+    only the public functions use; the tests give it, so that every
+    platform's judgement is tested on every platform) and ``now``
+    (nanoseconds since the Unix epoch) the time against which the ages of
+    files are reckoned (by default the clock's, read once). As the Rust
+    crate's ``clean::run``.
+
+    Raises:
+        PathNotFoundError: Nothing exists at ``path``.
+        NotADirectoryError: ``path`` is not a directory.
+        ContainsNonJunkError: The target is, or lies inside, an unsafe folder;
+            nothing was removed.
+        JunkCleanerIOError: The target could not be opened or listed;
+            nothing was removed.
+        IncompleteCleanError: The cleaning met failures, and went on; it
+            holds what was removed (or would be) and every failure.
+    """
+    judge = _Judge.here(unsafe=unsafe)
+    if host is not _Running.PLATFORM:
+        judge = replace(judge, host=host)
+    if now is not None:
+        judge = replace(judge, now=now)
+    shown = os.fsdecode(os.fspath(path))
+    parent_path, name = _resolve(shown, _ROOT_CLEANED)
+    try:
+        parent = backend.open_dir(parent_path)
+    except (OSError, ValueError) as error:
+        # A parent that does not exist, or is not a directory, means the
+        # target cannot exist either; one that cannot be pinned is held by
+        # another program (see _opening_error).
+        if isinstance(error, (FileNotFoundError, NotADirectoryError)):
+            raise PathNotFoundError(shown) from error
+        raise _opening_error(parent_path, error) from error
+    # Held from the next instruction on (finding PC4).
+    try:
+        # Refused as a removal refuses its target, but for a mount point: the
+        # target is never removed, so the root of a mounted volume is cleaned.
+        parent_meta, root_meta, location = _open_target(
+            backend, shown, parent_path, parent, name, mounted=True
+        )
+        place = _Place(location, parent_meta.device, parent_meta.inode, parent_path)
+        walk = _Walk(backend, shown, recursive, place, backend.effective_uid(), judge=judge)
+        cleaning = _Cleaning(walk, remove)
+        root = _open_root(walk, parent, name, root_meta)
+        try:
+            cleaning.walk_tree(parent, root)
+        finally:
+            backend.close(root.directory)
+    finally:
+        backend.close(parent)
+    outcome = CleanOutcome(tuple(cleaning.removed))
+    if cleaning.failures:
+        raise IncompleteCleanError(outcome, tuple(cleaning.failures))
+    return outcome
+
+
+def clean_dir(path: PathArg, *, recursive: bool = False, unsafe: bool = False) -> CleanOutcome:
+    """Remove the junk files of the directory at ``path``, and nothing else.
+
+    **No directory is ever removed**, the target included, even an empty
+    one.
+
+    - The target must be a directory, and is refused as
+      :func:`~junk_cleaner.remove_empty_dir` refuses its target: an unsafe
+      folder in any ASCII spelling of its name or by a folder pattern, by its
+      identity, or a folder inside an unsafe folder. The root of a mounted
+      volume may be cleaned; the root of a file system cannot be named.
+    - Without ``recursive``, only the target's own entries are judged: no
+      subfolder is entered, junk folders included.
+    - With it, every subfolder is entered, except unsafe folders (never
+      entered), folders on another device or mount (never crossed into), and
+      links and junctions (never followed). Inside a junk folder
+      (``__pycache__``) every file is removed, at any depth, and every folder
+      kept. A describer (``.DS_Store``; the folders ``.AppleDouble`` and
+      ``@eaDir``) is judged whole: it goes only once every other entry of its
+      folder is gone or junk and the folder holds no other subfolder (which
+      stays, and may be described); a describer folder that goes so is
+      emptied of its files and kept.
+    - Elsewhere a file is judged as :func:`~junk_cleaner.is_junk_file`
+      judges it: by its name, its age where a rule judges age (``.tmp``), the
+      ``unsafe`` option, the file a companion accompanies, and the platform
+      (on macOS ``.DS_Store`` and ``._NAME`` keep their protection; on every
+      other platform ``.DS_Store`` is plain junk, and a ``._NAME`` beside a
+      file that stays goes only if it holds no resource fork with content).
+
+    On failure the cleaning carries on: a file that cannot be removed is
+    skipped, a folder that cannot be entered is skipped, a folder that moved
+    or was replaced while the cleaning was inside it is never entered again,
+    and the cleaning goes on everywhere else; each file is removed or
+    untouched, never half-removed. If anything failed,
+    :class:`~junk_cleaner.IncompleteCleanError` is raised, which holds what
+    was removed and every failure with its path and cause. This differs
+    deliberately from :func:`~junk_cleaner.remove_empty_dir`, which stops at
+    its first unforeseen failure.
+
+    Nothing that is not junk is ever removed, and no directory at all: every
+    entry is examined relative to its folder's handle, never following a
+    link, and judged again as it is removed; nothing is deleted in a folder
+    that has left the tree. See the README for the remaining window.
+
+    Args:
+        path: The directory to clean.
+        recursive: Whether to enter subfolders (keyword only).
+        unsafe: Whether overridable unsafe files count as junk (keyword
+            only).
+
+    Returns:
+        The files removed.
+
+    Raises:
+        PathNotFoundError: Nothing exists at ``path``.
+        NotADirectoryError: ``path`` is not a directory (a symbolic link to
+            one is not one).
+        ContainsNonJunkError: The target is, or lies inside, a folder listed
+            as unsafe; nothing was removed.
+        JunkCleanerIOError: The target could not be opened or listed;
+            nothing was removed.
+        IncompleteCleanError: The cleaning met failures, and went on.
+    """
+    return _clean(_default_backend(), path, recursive=recursive, unsafe=unsafe, remove=True)
+
+
+def check_clean(path: PathArg, *, recursive: bool = False, unsafe: bool = False) -> CleanOutcome:
+    """Check what :func:`clean_dir` would remove from the directory at ``path``, removing nothing.
+
+    It walks the same way, and reports the files that would be removed and
+    every failure that can be predicted (flags, sticky directories, access
+    control lists, and on Windows the refusals that the check of a removal
+    predicts). It opens, reads and closes, and never asks the system to
+    delete, mark or write anything.
+
+    Args:
+        path: The directory to check.
+        recursive: Whether to enter subfolders (keyword only).
+        unsafe: Whether overridable unsafe files count as junk (keyword
+            only).
+
+    Returns:
+        The files that would be removed.
+
+    Raises:
+        As :func:`clean_dir`; :class:`~junk_cleaner.IncompleteCleanError`
+        holds the files that would be removed and the failures predicted.
+    """
+    return _clean(_default_backend(), path, recursive=recursive, unsafe=unsafe, remove=False)

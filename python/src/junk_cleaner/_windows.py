@@ -277,6 +277,8 @@ Operation           Access                    Sharing                Options
 ``open_dir_at``     list, read attributes,    read, write            directory, synchronous I/O,
                     ``SYNCHRONIZE``                                  complete if oplocked
 ``stat_at``         read attributes           read, write, delete    none
+``read_at``         read data, read attr.,    read, write, delete    not a directory,
+                    ``SYNCHRONIZE``                                  synchronous I/O
 ``stat_path``       read attributes           read, write, delete    by path, following links
 ``unlink_at``       ``DELETE``, read attr.    read, write            not a directory,
                                                                      complete if oplocked
@@ -298,16 +300,26 @@ Every relative open (all but ``open_dir`` and ``stat_path``) adds
   ``NotADirectoryError``; ``STATUS_FILE_IS_A_DIRECTORY``, reported as
   ``IsADirectoryError``, as the POSIX ``unlinkat`` reports ``EISDIR``), so
   no file is ever opened with ``FILE_LIST_DIRECTORY`` (which for a file is
-  the right to read its data, and would draw an antivirus scan) and no
-  directory is ever unlinked. A directory link or junction is a directory
-  to both.
+  the right to read its data, and would draw an antivirus scan) but by
+  ``read_at``, and no directory is ever unlinked. A directory link or
+  junction is a directory to both.
+- ``FILE_READ_DATA`` on ``read_at`` alone, which reads a companion
+  ``._NAME`` off macOS (the owner's decision 14 of 2nd December 2026: it is
+  junk there only if it holds no resource fork with content). It shares
+  everything, as every look does, and is synchronous, so that each read
+  waits for its bytes. Unlike an open for attributes alone, an open for
+  data may break another program's opportunistic lock, and waits until
+  that program acknowledges the break (no ``FILE_COMPLETE_IF_OPLOCKED``,
+  as the Rust crate's ``read_at`` asks none); the read is a look, and a
+  failure of any kind keeps the companion.
 - ``FILE_READ_ATTRIBUTES`` alone for examining: no data access, so no
   sharing conflict with any other program, no scan, and no oplock broken
   (measured: an open for attributes alone never waits on one).
 - ``SYNCHRONIZE`` and ``FILE_SYNCHRONOUS_IO_NONALERT`` **only on the handles
-  that are listed**: listing a directory through its handle is the one
-  operation that needs synchronous I/O. Queries and the disposition do not
-  (the system completes them before returning, on any handle), and
+  that are listed or read**: listing a directory through its handle, and
+  reading a file's data, are the operations that need synchronous I/O.
+  Queries and the disposition do not (the system completes them before
+  returning, on any handle), and
   ``SYNCHRONIZE`` is a right that only the entry's own access control list
   can grant, where ``FILE_READ_ATTRIBUTES`` is granted by the folder's
   ``FILE_LIST_DIRECTORY`` and ``DELETE`` by its ``FILE_DELETE_CHILD``. So a
@@ -626,6 +638,7 @@ from ._backend import (
     WAITED,
     WRITE_PROTECTED,
     BeingDeletedError,
+    Excerpt,
     HeldOpenError,
     Meta,
     NamedStreamsError,
@@ -644,20 +657,27 @@ Handle = NewType("Handle", int)
 # module.
 
 #: ``FILE_LIST_DIRECTORY``: the right to list a directory (for a file, the
-#: right to read its data, which is why files are never opened with it).
+#: right to read its data, which is why files are opened with it only to be
+#: read, by ``read_at``).
 _FILE_LIST_DIRECTORY: Final = 0x0000_0001
+#: ``FILE_READ_DATA``: the right to read a file's content, the same bit (with
+#: which a companion ``._NAME`` is read off macOS: the owner's decision 14).
+_FILE_READ_DATA: Final = 0x0000_0001
 #: ``FILE_READ_ATTRIBUTES``: the right to read an object's attributes.
 _FILE_READ_ATTRIBUTES: Final = 0x0000_0080
 #: ``DELETE``: the right to delete (or rename) an object.
 _DELETE: Final = 0x0001_0000
 #: ``SYNCHRONIZE``: the right that synchronous I/O needs; asked for only on
-#: the handles that are listed (see the module docs).
+#: the handles that are listed or read (see the module docs).
 _SYNCHRONIZE: Final = 0x0010_0000
 #: The access with which a directory is held open to be listed: listing its
 #: entries, reading its attributes and identity, and synchronous I/O.
 _DIRECTORY_ACCESS: Final = _FILE_LIST_DIRECTORY | _FILE_READ_ATTRIBUTES | _SYNCHRONIZE
 #: The access with which an entry is opened to be examined and deleted.
 _DELETE_ACCESS: Final = _DELETE | _FILE_READ_ATTRIBUTES
+#: The access with which a file's content is read: its data and its
+#: attributes, and synchronisation, which a synchronous read needs.
+_READING_ACCESS: Final = _FILE_READ_DATA | _FILE_READ_ATTRIBUTES | _SYNCHRONIZE
 
 #: ``FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE``: the sharing of
 #: every open that only examines or lists.
@@ -686,6 +706,9 @@ _FILE_COMPLETE_IF_OPLOCKED: Final = 0x0000_0100
 _FILE_OPEN_REPARSE_POINT: Final = 0x0020_0000
 #: The options of a handle that is listed: a directory, with synchronous I/O.
 _LISTED: Final = _FILE_DIRECTORY_FILE | _FILE_SYNCHRONOUS_IO_NONALERT
+#: The options with which a file's content is read: not a directory, with
+#: synchronous I/O.
+_READ: Final = _FILE_NON_DIRECTORY_FILE | _FILE_SYNCHRONOUS_IO_NONALERT
 #: The options of the check's last open of a file on a classic volume (see
 #: :meth:`WindowsBackend._lingering`): not a directory, never followed, and
 #: completing at once on an oplock.
@@ -1382,6 +1405,13 @@ class _Native(Protocol):
     def query_classic(self, handle: int) -> bytes:
         """``GetFileInformationByHandle``: the bytes of a ``BY_HANDLE_FILE_INFORMATION``."""
 
+    def read(self, handle: int, offset: int, size: int) -> bytes:
+        """``ReadFile`` of up to ``size`` bytes from ``offset``, on a synchronous handle.
+
+        Fewer bytes where the file ends first; past its end the system
+        answers ``ERROR_HANDLE_EOF``, raised as every other failure.
+        """
+
     def query_volume(self, handle: int, info_class: int, size: int) -> bytes:
         """``NtQueryVolumeInformationFile``: the ``size`` bytes of ``info_class``."""
 
@@ -1986,6 +2016,42 @@ class WindowsBackend:
             return serial, int.from_bytes(file_id, "little")
         return self._index(handle, shown)
 
+    def _size(self, handle: int, shown: str) -> int:
+        """The size in bytes of the file of ``handle``, as ``GetFileInformationByHandle`` gives it.
+
+        As the Rust standard library's ``metadata().len()`` reads it.
+        """
+        try:
+            raw = self._native.query_classic(handle)
+        except _SystemError as failure:
+            raise _os_error(failure, shown) from None
+        _attributes, _serial, high, low, _links, _index_high, _index_low = _BY_HANDLE.unpack(raw)
+        size: int = (high << 32) | low
+        return size
+
+    def _read(self, handle: int, offset: int, length: int, shown: str) -> bytes:
+        """Up to ``length`` bytes of the file of ``handle`` from ``offset``, fewer where it ends.
+
+        Each read is repeated until the bytes asked for are read or the file
+        ends: a read of nothing, or ``ERROR_HANDLE_EOF``, which a positioned
+        read past the end of a file answers (the Rust standard library's
+        ``seek_read`` reads it as the end too).
+        """
+        chunks: list[bytes] = []
+        at, wanted = offset, length
+        while wanted > 0:
+            try:
+                chunk = self._native.read(handle, at, wanted)
+            except _SystemError as failure:
+                if failure.code != _ERROR_HANDLE_EOF:
+                    raise _os_error(failure, shown) from None
+                chunk = b""
+            if not chunk:
+                break
+            chunks.append(chunk)
+            at, wanted = at + len(chunk), wanted - len(chunk)
+        return b"".join(chunks)
+
     def _kind_of(self, handle: int, shown: str | None) -> tuple[FileKind, int]:
         """The kind and the attributes of the object of ``handle``.
 
@@ -2412,6 +2478,28 @@ class WindowsBackend:
         finally:
             self._native.close(handle)
 
+    def read_at(self, directory: _Directory, name: str, offset: int, length: int) -> Excerpt:
+        """Read part of a plain file relative to its folder's handle: a look, not a hold.
+
+        Opened relative to the folder's handle, never following a reparse
+        point, a plain file alone, synchronous, sharing everything; on a
+        remote volume it must be the object the listing gave for the name.
+        The identity and the times come from the same handle, and the size
+        from ``GetFileInformationByHandle``, as the Rust crate's ``read_at``
+        reads them.
+        """
+        handle = self._open(directory, _single_name(name), _READING_ACCESS, _SHARE_ALL, _READ, name)
+        try:
+            self._verify_listed(directory, name, handle)
+            examined = self._examine(handle, name)
+            if examined.kind is not FileKind.REGULAR_FILE:
+                raise _not_plain(FileKind.REGULAR_FILE, examined.kind, name)
+            size = self._size(handle, name)
+            data = self._read(handle, offset, length, name)
+        finally:
+            self._native.close(handle)
+        return Excerpt(data, size, examined.device, examined.inode, examined.newest)
+
     def stat_dir(self, directory: _Directory) -> Meta:
         """Read the metadata of an open directory: the very one its handle holds."""
         return _directory_meta(self._examine(directory, None))
@@ -2671,6 +2759,17 @@ if sys.platform == "win32":  # pragma: windows only
 
         _fields_ = (("Status", ctypes.c_void_p), ("Information", ctypes.c_size_t))
 
+    class _Overlapped(ctypes.Structure):
+        """``OVERLAPPED``: here, the offset from which a synchronous ``ReadFile`` reads."""
+
+        _fields_ = (
+            ("Internal", ctypes.c_size_t),
+            ("InternalHigh", ctypes.c_size_t),
+            ("Offset", ctypes.c_uint32),
+            ("OffsetHigh", ctypes.c_uint32),
+            ("hEvent", ctypes.c_void_p),
+        )
+
     class _ClientId(ctypes.Structure):
         """``CLIENT_ID``: a process and a thread, by their identifiers (``NtOpenThread``)."""
 
@@ -2719,6 +2818,9 @@ if sys.platform == "win32":  # pragma: windows only
             self._get_information = kernel32.GetFileInformationByHandle
             self._get_information.argtypes = (pointer, pointer)
             self._get_information.restype = ctypes.c_int
+            self._read_file = kernel32.ReadFile
+            self._read_file.argtypes = (pointer, pointer, u32, pointer, pointer)
+            self._read_file.restype = ctypes.c_int
             self._get_file_type = kernel32.GetFileType
             self._get_file_type.argtypes = (pointer,)
             self._get_file_type.restype = u32
@@ -2870,6 +2972,27 @@ if sys.platform == "win32":  # pragma: windows only
             if not self._get_information(handle, ctypes.addressof(buffer)):
                 raise self._last_failure()
             return buffer.raw
+
+        def read(self, handle: int, offset: int, size: int) -> bytes:
+            """``ReadFile`` into a buffer of ``size`` bytes, from the offset of an ``OVERLAPPED``.
+
+            On a handle opened for synchronous I/O, ``ReadFile`` reads from
+            the offset that the ``OVERLAPPED`` gives and returns once the
+            bytes are read; past the end of the file it fails with
+            ``ERROR_HANDLE_EOF``, which is raised as every other failure.
+            """
+            buffer = ctypes.create_string_buffer(size)
+            count = ctypes.c_uint32()
+            overlapped = _Overlapped(0, 0, offset & 0xFFFF_FFFF, offset >> 32, None)
+            if not self._read_file(
+                handle,
+                ctypes.addressof(buffer),
+                size,
+                ctypes.addressof(count),
+                ctypes.addressof(overlapped),
+            ):
+                raise self._last_failure()
+            return buffer.raw[: count.value]
 
         def query_volume(self, handle: int, info_class: int, size: int) -> bytes:
             """``NtQueryVolumeInformationFile`` into a buffer of ``size`` bytes."""

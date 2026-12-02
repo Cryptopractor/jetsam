@@ -46,6 +46,7 @@ import os
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from ._clean_dir import CleanOutcome
     from ._data import Rule
     from ._is_junk import FileKind
     from ._remove_empty import RemoveOutcome
@@ -279,3 +280,37 @@ class IncompleteRemovalError(JunkCleanerError):
     def __reduce__(self) -> tuple[Any, ...]:
         """Rebuild from the counts, as the constructor takes them."""
         return (type(self), (self.removed,), self.__dict__)
+
+
+class IncompleteCleanError(JunkCleanerError):
+    """A cleaning met failures, and carried on.
+
+    Raised by :func:`~junk_cleaner.clean_dir` and, for the failures it
+    predicts, by :func:`~junk_cleaner.check_clean`: the cleaning removed
+    every other junk file it could (or, from the check, would remove them),
+    and each failure says what failed and why. Each file was removed or left
+    untouched; no directory was removed. This differs deliberately from
+    :func:`~junk_cleaner.remove_empty_dir`, which stops at its first failure
+    that its check could not foresee (the owner's decisions 3 and 5 of 2nd
+    December 2026). As the Rust crate's ``JetsamError::IncompleteClean``,
+    in its words: ``cleaning met 1 failure``, ``cleaning met 2 failures``.
+
+    Attributes:
+        cleaned: What was removed (or, from the check, would be).
+        failures: Every failure, in the order met, each an exception of its
+            own with the path concerned and its cause
+            (:class:`JunkCleanerIOError` for a file that could not be
+            removed, a folder that could not be entered, or one that moved
+            or was replaced while the cleaning was inside it).
+    """
+
+    def __init__(self, cleaned: CleanOutcome, failures: tuple[JunkCleanerError, ...]) -> None:
+        """Record what was removed, and every failure."""
+        self.cleaned = cleaned
+        self.failures = tuple(failures)
+        count = len(self.failures)
+        super().__init__(f"cleaning met {count} {'failure' if count == 1 else 'failures'}")
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Rebuild from the outcome and the failures, as the constructor takes them."""
+        return (type(self), (self.cleaned, self.failures), self.__dict__)

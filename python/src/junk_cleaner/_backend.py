@@ -218,6 +218,29 @@ class Meta:
     (see the age of files in :mod:`junk_cleaner._is_junk`)."""
 
 
+@dataclass(frozen=True, slots=True)
+class Excerpt:
+    """Bytes read from a regular file through a handle or descriptor relative to its folder.
+
+    With what that very handle or descriptor says of the file (see
+    :meth:`Backend.read_at`). As the Rust crate's ``Excerpt``.
+    """
+
+    data: bytes
+    """The bytes read, as many as were asked for unless the file ends first."""
+    size: int
+    """The size of the file, in bytes."""
+    device: int | None
+    """The device (volume) that holds the file read, where the backend says, so that
+    the caller can hold it to the file it examined."""
+    inode: int | None
+    """The identity of the file read on that device, where the backend says."""
+    newest: int | None
+    """The newest of its modification, change and creation times (nanoseconds since the
+    Unix epoch), as the handle read them, so that the caller can tell a file changed
+    since it was examined."""
+
+
 #: The type of an open directory, which each backend chooses: a descriptor, a
 #: handle, or a path with what is known about it.
 D = TypeVar("D")
@@ -318,6 +341,19 @@ class Backend(Protocol[D]):
         file whose newest time is another; every other backend examined the
         name just before, and deletes as :meth:`unlink_at` does. As the Rust
         crate's ``unlink_aged``.
+        """
+
+    def read_at(self, directory: D, name: str, offset: int, length: int) -> Excerpt:
+        """Read up to ``length`` bytes of the file ``name`` in ``directory``, from ``offset``.
+
+        Through a handle or descriptor opened relative to ``directory`` that
+        never follows a link and fails on anything but a regular file, and
+        returns them with what that handle says of the file (see
+        :class:`Excerpt`). Used to read the content of a companion ``._NAME``
+        off macOS (the owner's decision 14 of 2nd December 2026: it is junk
+        there only if it holds no resource fork with content). Changes
+        nothing; the time it was last read may change, which no judgement
+        looks at. As the Rust crate's ``read_at``.
         """
 
     def rmdir_at(self, directory: D, name: str, expected: Meta | None = None) -> None:

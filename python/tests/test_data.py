@@ -40,7 +40,7 @@ from pathlib import Path
 import pytest
 
 import junk_cleaner
-from junk_cleaner import Category, DataError, Platform, Rule, RuleKind, _data
+from junk_cleaner import Category, DataError, ForkCheck, Platform, Rule, RuleKind, _data
 
 #: The data folder of the repository, when the tests run from a checkout.
 REPOSITORY_DATA = Path(__file__).resolve().parents[2] / "data"
@@ -1194,6 +1194,125 @@ def test_only_the_macos_metadata_is_protected_on_macos_alone() -> None:
     assert Platform.MACOS.value == "macos"
     assert str(Platform.MACOS) == "macos"
     assert "Platform" in junk_cleaner.__all__
+
+
+# --- fork-check (schema 5, decision 14) -------------------------------------------------
+
+#: The refusal of fork-check on a rule that is not a companion naming
+#: protected-on, in the words of the Rust crate.
+FORK_CHECK_MISPLACED = (
+    "fork-check belongs to a companion rule that names protected-on: it reads the "
+    "companion where the platform's protection does not apply, so drop the key"
+)
+
+
+def read_companion(extra: str) -> str:
+    """A filenames file of the companion ``._*``, with ``extra`` keys."""
+    return filenames_file(pattern("._*", companion="true", extra=extra))
+
+
+def test_fork_check_is_kept_on_a_companion_that_names_a_platform() -> None:
+    """Allowed on a companion that names protected-on, with the one value appledouble."""
+    tables = _data.parse_filenames(
+        "f.toml", read_companion('protected-on = "macos"\nfork-check = "appledouble"\n')
+    )
+    assert tables.patterns[0].fork_check is ForkCheck.APPLEDOUBLE
+    plain = _data.parse_filenames("f.toml", read_companion('protected-on = "macos"\n'))
+    assert plain.patterns[0].fork_check is None
+
+
+@pytest.mark.parametrize(
+    ("text", "filenames", "place"),
+    [
+        (
+            read_companion('fork-check = "appledouble"\n'),
+            True,
+            '[[pattern]] number 1 ("._*")',
+        ),
+        (
+            filenames_file(
+                name_table(
+                    "entry",
+                    ".DS_Store",
+                    'protected-on = "macos"\nfork-check = "appledouble"\n',
+                    describer="true",
+                )
+            ),
+            True,
+            '[[entry]] number 1 (".DS_Store")',
+        ),
+        (
+            filenames_file(pattern("ab*", extra='fork-check = "appledouble"\n')),
+            True,
+            '[[pattern]] number 1 ("ab*")',
+        ),
+        (
+            filenames_file(name_table("directory", "x", 'fork-check = "appledouble"\n')),
+            True,
+            '[[directory]] number 1 ("x")',
+        ),
+        (
+            filenames_file(directory_pattern(".x-*", extra='fork-check = "appledouble"\n')),
+            True,
+            '[[directory-pattern]] number 1 (".x-*")',
+        ),
+        (
+            extensions_file(entry(extra='fork-check = "appledouble"\n')),
+            False,
+            '[[entry]] number 1 ("temp")',
+        ),
+    ],
+    ids=["companion", "describer", "pattern", "directory", "directory-pattern", "extension"],
+)
+def test_fork_check_is_refused_on_every_other_rule(text: str, filenames: bool, place: str) -> None:
+    """Only a companion that names protected-on has a companion to read where unprotected."""
+    name = "f.toml" if filenames else "x.toml"
+    assert rejected(text, filenames=filenames) == f"{name}: {place}: {FORK_CHECK_MISPLACED}"
+
+
+@pytest.mark.parametrize("value", ["applesingle", "AppleDouble", ""])
+def test_fork_check_names_known_formats_only(value: str) -> None:
+    """Any other value than "appledouble" is refused, in the words of the Rust crate."""
+    text = read_companion(f'protected-on = "macos"\nfork-check = "{value}"\n')
+    assert rejected(text, filenames=True) == (
+        f'f.toml: [[pattern]] number 1 ("._*"): fork-check = "{value}" names no format '
+        'that this schema knows: the only value is "appledouble"'
+    )
+
+
+def test_fork_check_is_checked_last_and_must_be_text() -> None:
+    """protected-on comes first, as in the Rust crate; a value that is not a string is refused."""
+    linux = read_companion('protected-on = "linux"\nfork-check = "x"\n')
+    assert 'protected-on = "linux"' in rejected(linux, filenames=True)
+    number = read_companion('protected-on = "macos"\nfork-check = 1\n')
+    assert rejected(number, filenames=True) == (
+        'f.toml: [[pattern]] number 1 ("._*"): fork-check must be a string, not 1'
+    )
+    check = _data._check_fork_check
+    assert check(companion=False, protected_on=None, fork_check=None) is None
+    assert check(companion=True, protected_on="macos", fork_check="appledouble") is None
+    assert check(companion=True, protected_on=None, fork_check="appledouble") == (
+        FORK_CHECK_MISPLACED
+    )
+    assert check(companion=False, protected_on="macos", fork_check="appledouble") == (
+        FORK_CHECK_MISPLACED
+    )
+
+
+def test_only_the_appledouble_companion_is_read() -> None:
+    """Only ._* carries fork-check, appledouble, as the Rust crate's data test says."""
+    every = (
+        *_data.extensions(),
+        *_data.filenames(),
+        *_data.directories(),
+        *_data.patterns(),
+        *_data.directory_patterns(),
+    )
+    read = [(rule.key, rule.fork_check) for rule in every if rule.fork_check is not None]
+    assert read == [("._*", ForkCheck.APPLEDOUBLE)]
+    assert ForkCheck.APPLEDOUBLE.value == "appledouble"
+    assert str(ForkCheck.APPLEDOUBLE) == "appledouble"
+    assert "ForkCheck" in junk_cleaner.__all__
 
 
 # --- The keys of age (schema 5, decision 9) -------------------------------------------

@@ -69,7 +69,15 @@ from junk_cleaner import (
     find_directory,
     remove_empty_dir,
 )
-from junk_cleaner._backend import BEING_DELETED, IN_USE, BeingDeletedError, HeldOpenError, Meta
+from junk_cleaner._appledouble import BLANK_FORK
+from junk_cleaner._backend import (
+    BEING_DELETED,
+    IN_USE,
+    BeingDeletedError,
+    Excerpt,
+    HeldOpenError,
+    Meta,
+)
 from junk_cleaner._remove_empty import (
     MAX_RELISTS,
     FdBackend,
@@ -91,6 +99,7 @@ from junk_cleaner._remove_empty import (
     _Walk,
     _without_verbatim,
 )
+from test_is_junk import appledouble_file
 
 POSIX = os.name == "posix"
 
@@ -369,6 +378,11 @@ class Faulty:
         """Remove a file judged junk by its age, once the hook (of an unlink) has run."""
         self._before("unlink", name)
         self.inner.unlink_aged(directory, name, expected, newest)
+
+    def read_at(self, directory: Any, name: str, offset: int, length: int) -> Excerpt:
+        """Read part of a file, once the hook has run."""
+        self._before("read", name)
+        return self.inner.read_at(directory, name, offset, length)  # type: ignore[no-any-return]
 
     def rmdir_at(self, directory: Any, name: str, expected: Meta | None = None) -> None:
         """Remove an empty directory, once the hook has run."""
@@ -3231,12 +3245,16 @@ def test_the_platform_rule_holds_in_a_removal(backend: Any, tmp_path: Path) -> N
 
 
 def test_the_groups_of_a_removal_follow_the_platform() -> None:
-    """Off macOS a .DS_Store and a ._NAME are ordinary entries; the folder describers are not."""
+    """Off macOS a .DS_Store is an ordinary entry; a ._NAME and the folder describers are not.
+
+    A ._NAME is a companion by its name everywhere: off macOS it is read
+    before it goes (decision 14), after what it accompanies.
+    """
     group = _remove_empty._group
     assert group(".DS_Store", Platform.MACOS) is _remove_empty._Group.DESCRIBER
     assert group(".DS_Store", None) is _remove_empty._Group.ORDINARY
     assert group("._x", Platform.MACOS) is _remove_empty._Group.COMPANION
-    assert group("._x", None) is _remove_empty._Group.ORDINARY
+    assert group("._x", None) is _remove_empty._Group.COMPANION
     for host in (Platform.MACOS, None):
         assert group("@eaDir", host) is _remove_empty._Group.DESCRIBER
         assert group(".AppleDouble", host) is _remove_empty._Group.DESCRIBER
@@ -3377,3 +3395,83 @@ def test_public_removals_judge_ages_by_the_clock(tmp_path: Path) -> None:
     with pytest.raises(ContainsNonJunkError):
         check_removable(root, unsafe=True)
     assert (root / "setup.tmp").exists()
+
+
+# --- Reading a companion off macOS (decision 14) --------------------------------------
+
+
+def test_files_are_read_through_their_folders(backend: Any, tmp_path: Path) -> None:
+    """Every backend reads part of a regular file through its folder, and refuses anything else.
+
+    The bytes asked for from an offset, fewer at the end of the file, none
+    past it, with the file's size, identity and newest time as its status
+    gives them; a folder, or a name that is not there, is refused. As the
+    Rust crate's ``files_are_read_through_their_folders``.
+    """
+    root = tree(tmp_path, ["sub/"])
+    (root / "f").write_bytes(b"0123456789")
+    directory = backend.open_dir(str(root))
+    try:
+        status = backend.stat_at(directory, "f")
+        excerpt = backend.read_at(directory, "f", 2, 4)
+        assert (excerpt.data, excerpt.size) == (b"2345", 10)
+        assert (excerpt.device, excerpt.inode, excerpt.newest) == (
+            status.device,
+            status.inode,
+            status.newest,
+        )
+        assert backend.read_at(directory, "f", 8, 100).data == b"89"
+        assert backend.read_at(directory, "f", 50, 4).data == b""
+        for name in ("sub", "missing"):
+            with pytest.raises(OSError):  # noqa: PT011 - each platform's own refusal
+                backend.read_at(directory, name, 0, 4)
+    finally:
+        backend.close(directory)
+
+
+@pytest.mark.parametrize(
+    ("content", "host", "goes"),
+    [
+        (appledouble_file(None), None, True),
+        (appledouble_file(BLANK_FORK), None, True),
+        (appledouble_file(b"a real fork"), None, False),
+        (b"garbage", None, False),
+        (appledouble_file(None), Platform.MACOS, False),
+    ],
+    ids=["no-fork", "placeholder", "real-fork", "garbage", "macos"],
+)
+def test_companions_are_read_again_before_they_go(
+    backend: Any, tmp_path: Path, content: bytes, host: Platform | None, goes: bool
+) -> None:
+    """The removal re-checks a companion just before it is unlinked, reading it off macOS.
+
+    A ._NAME whose file arrived after the check goes, off macOS, if it holds
+    no resource fork with content, and the removal then stops at the file;
+    one that holds a fork, or cannot be read with certainty, stops the
+    removal, as it does on macOS whatever it holds. As the Rust crate's
+    ``rechecks``.
+    """
+    root = tree(tmp_path, [])
+    (root / "._photo.jpg").write_bytes(content)
+    arrived: list[int] = []
+
+    def arrival(op: str, name: str) -> OSError | None:
+        """Let photo.jpg arrive as the removal first looks for it."""
+        if op == "stat_at" and name == "photo.jpg" and not arrived:
+            arrived.append(1)
+            (root / "photo.jpg").write_bytes(b"")
+        return None
+
+    if goes:
+        with pytest.raises(IncompleteRemovalError) as stopped:
+            _run(Faulty(backend, arrival), root, False, remove=True, host=host)
+        assert counts(stopped.value.removed) == (0, 1)
+        cause = stopped.value.__cause__
+        assert isinstance(cause, ContainsNonJunkError)
+        assert cause.reason is NonJunkReason.UNLISTED
+        assert not (root / "._photo.jpg").exists()
+    else:
+        with pytest.raises(ContainsNonJunkError) as kept:
+            _run(Faulty(backend, arrival), root, False, remove=True, host=host)
+        assert kept.value.reason is NonJunkReason.ACCOMPANIES
+        assert (root / "._photo.jpg").exists()

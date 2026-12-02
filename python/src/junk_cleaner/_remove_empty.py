@@ -136,7 +136,14 @@ group as it goes:
   ``._Thumbs.db`` finds a ``THUMBS.DB``, which is not junk; finding WALK-6
   of the final review); if it is there and is not junk (it arrived after
   the check), the companion stays and the removal stops
-  (:attr:`NonJunkReason.ACCOMPANIES`);
+  (:attr:`NonJunkReason.ACCOMPANIES`), unless the removal judges for a
+  platform other than macOS and reading the ``._NAME`` shows, with
+  certainty, that it holds no resource fork with content (the owner's
+  decision 14 of 2nd December 2026): it is read through a descriptor or
+  handle opened relative to its folder (``Backend.read_at``), what is read
+  must be the file examined, unchanged since, and its deletion is bound to
+  it (``unlink_aged``), so that a companion changed after its reading is
+  not deleted unseen;
 - before each describer is removed, the directory is listed again, and
   anything that arrived meanwhile is dealt with first, so a describer goes
   only when nothing it could describe is left (finding WALK-2 of the final
@@ -253,6 +260,7 @@ from ._backend import (
     Backend,
     BeingDeletedError,
     D,
+    Excerpt,
     Meta,
     NamedStreamsError,
     RefusalError,
@@ -267,11 +275,15 @@ from ._is_junk import (
     _classify_directory_bytes,
     _companion_target,
     _disposable_by_name,
+    _fork_checked,
+    _fork_is_empty,
     _Judge,
     _junk_by_age,
     _kind_of,
     _newest_of_status,
     _os_path,
+    _read_span,
+    _regular,
     _unsafe_directory_rule,
 )
 from .exceptions import (
@@ -320,6 +332,8 @@ _UNLOCATED: Final = (
 )
 #: The message of a target, or a subdirectory, on another file system.
 _MOUNTED: Final = "it is the mount point of another file system"
+#: The refusal of the root of a file system as the directory to remove.
+_ROOT_REMOVED: Final = "the root of a file system cannot be removed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -661,6 +675,32 @@ class FdBackend:  # pragma: not windows
         del newest
         self.unlink_at(directory, name, expected)
 
+    def read_at(self, directory: int, name: str, offset: int, length: int) -> Excerpt:
+        """Read part of a regular file relative to its folder's descriptor, never followed.
+
+        ``O_NOFOLLOW`` refuses a link, ``O_NONBLOCK`` never waits on a pipe
+        put in the file's place, and what opens must then be a regular file,
+        which ``fstat`` tells. The identity and the times come from that
+        status, and the size from the descriptor once the bytes are read,
+        as the Rust crate's ``read_at`` reads them.
+        """
+        # The test of sys.platform is one that mypy follows (see open_dir).
+        if sys.platform != "win32":
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            descriptor = os.open(name, flags, dir_fd=directory)
+            try:
+                status = os.fstat(descriptor)
+                _regular(status, name)
+                meta = _meta_of(status)
+                data = _read_span(descriptor, offset, length)
+                size = os.fstat(descriptor).st_size
+            finally:
+                os.close(descriptor)
+            return Excerpt(data, size, meta.device, meta.inode, meta.newest)
+        # Never run anywhere: the class is never built on Windows, and this
+        # is the only line that mypy, checking as Windows, sees.
+        raise OSError(errno.ENOSYS, _NO_DESCRIPTORS, name)  # pragma: no cover
+
     def rmdir_at(self, directory: int, name: str, expected: Meta | None = None) -> None:
         """Remove an empty directory."""
         # The walk has compared what holds the name with the directory it
@@ -793,6 +833,15 @@ def _verify_identity(identity: _Identity, *, follow: bool) -> None:
         raise _replaced(identity)
 
 
+#: How the path backend opens a file to read it: following a link, as the
+#: Rust crate's ``File::open`` does (the caller compares identities), never
+#: waiting on a pipe where the system can be told so (``O_NONBLOCK``, POSIX),
+#: and in binary mode (``O_BINARY``, Windows).
+_READ_FOLLOWING: Final[int] = (
+    os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+)
+
+
 class PathBackend:
     """The portable backend: paths and the os functions that take them.
 
@@ -879,6 +928,26 @@ class PathBackend:
         """
         del newest
         self.unlink_at(directory, name, expected)
+
+    def read_at(self, directory: _PathDir, name: str, offset: int, length: int) -> Excerpt:
+        """Read part of a regular file by its path: the stop-gap of this backend.
+
+        The path is opened as it lies (a link followed, as the Rust crate's
+        ``File::open`` follows it, never waiting on a pipe where the system
+        can be told so); the status is read from the open file, anything but
+        a regular file is refused, and the caller compares the identity
+        returned with the status it examined, so that a link put in the
+        file's place is not read as the file.
+        """
+        descriptor = os.open(_os_path(os.path.join(directory.path, name)), _READ_FOLLOWING)
+        try:
+            status = os.fstat(descriptor)
+            _regular(status, name)
+            meta = _meta_of(status)
+            data = _read_span(descriptor, offset, length)
+        finally:
+            os.close(descriptor)
+        return Excerpt(data, status.st_size, meta.device, meta.inode, meta.newest)
 
     def rmdir_at(self, directory: _PathDir, name: str, expected: Meta | None = None) -> None:
         """Remove an empty directory, once its directory is verified to be the one opened."""
@@ -987,8 +1056,12 @@ def _as_win32_names(path: str, full_path: Callable[[str], str]) -> str:
     return full_path(path)
 
 
-def _resolve(path: str) -> tuple[str, str]:
-    """Resolve the path given into the parent and name of the directory to remove.
+def _resolve(path: str, root_refusal: str = _ROOT_REMOVED) -> tuple[str, str]:
+    """Resolve the path given into the parent and name of the directory to work on.
+
+    The directory to remove, or to clean: the root of a file system is
+    refused, in the words ``root_refusal``, since the target is always
+    opened through its parent, which a root does not have.
 
     On Windows the path is first named as Win32 names it (see
     :func:`_as_win32_names`). A path that ends in ``.``, ``..`` or a root
@@ -1022,7 +1095,7 @@ def _resolve(path: str) -> tuple[str, str]:
         raise _not_found_or_io(path, error) from error
     target = _split(canonical)
     if target is None:
-        raise JunkCleanerIOError(errno.EINVAL, "the root of a file system cannot be removed", path)
+        raise JunkCleanerIOError(errno.EINVAL, root_refusal, path)
     return target
 
 
@@ -1246,7 +1319,9 @@ def _group(name: str, host: Platform | None) -> _Group:
     """The group of the entry ``name``, by its name alone (as a file or as a directory).
 
     Judged for ``host``, the platform the removal is made for: off macOS a
-    ``.DS_Store`` and a ``._NAME`` are plain junk, and so ordinary entries.
+    ``.DS_Store`` is plain junk, and so an ordinary entry; a ``._NAME`` is a
+    companion by its name everywhere (off macOS it is read before it is
+    kept: the owner's decision 14).
     As the Rust crate's ``group``.
     """
     encoded = os.fsencode(name)
@@ -1534,7 +1609,7 @@ class _Walk(Generic[D]):
                 and phase is _Phase.REMOVE
                 and verdict.rule is not None
             ):
-                self._accompanied(frame, name, verdict.rule, shown)
+                self._accompanied(frame, name, verdict.rule, meta, shown)
             elif verdict.verdict is Verdict.UNSAFE:
                 raise ContainsNonJunkError(shown, NonJunkReason.UNSAFE, rule=verdict.rule)
             elif verdict.verdict is Verdict.UNLISTED:
@@ -1555,11 +1630,15 @@ class _Walk(Generic[D]):
         if not self.backend.pins_folders():
             confirm()
         # The file must be the one just judged (the backend compares it with
-        # ``meta`` where it can), and, where the verdict rested on its age,
-        # one that has not changed since (its newest time is another: it is
-        # young again, and stays).
+        # ``meta`` where it can), and, where the verdict rested on its age or
+        # on its content (a companion read off macOS), one that has not
+        # changed since (its newest time is another: it stays).
+        encoded = os.fsencode(name)
+        bound = not frame.junk and (
+            _junk_by_age(encoded, self.judge, age) or self._read_companion(encoded)
+        )
         try:
-            if not frame.junk and _junk_by_age(os.fsencode(name), self.judge, age):
+            if bound:
                 self.backend.unlink_aged(frame.directory, name, meta, meta.newest)
             else:
                 self.backend.unlink_at(frame.directory, name, meta)
@@ -1573,7 +1652,7 @@ class _Walk(Generic[D]):
             raise _io_error(shown, error) from error
         counts.files += 1
 
-    def _accompanied(self, frame: _Frame[D], name: str, rule: Rule, shown: str) -> None:
+    def _accompanied(self, frame: _Frame[D], name: str, rule: Rule, own: Meta, shown: str) -> None:
         """Refuse the companion ``name`` if the file it accompanies is there and is not junk.
 
         Called just before the companion is unlinked: such a file arrived after
@@ -1583,8 +1662,11 @@ class _Walk(Generic[D]):
         (``THUMBS.DB`` for ``._Thumbs.db``), which the rules judge on its own,
         so a file found that the folder does not store under exactly that
         name keeps the companion (finding WALK-6 of the final review), as
-        :func:`~junk_cleaner.is_junk_file` keeps it. As the Rust crate's
-        ``accompanied``.
+        :func:`~junk_cleaner.is_junk_file` keeps it. Off macOS a ``._NAME``
+        beside a file that stays goes all the same if it holds no resource
+        fork with content (the owner's decision 14), read now through the
+        backend (see :meth:`_fork_is_empty_at`); ``own`` is the companion's
+        status, examined just before. As the Rust crate's ``accompanied``.
         """
         # A Companion verdict always has a target, so the empty default never
         # decides anything.
@@ -1609,8 +1691,56 @@ class _Walk(Generic[D]):
                 and _classify_bytes(target, self.judge.host).verdict is Verdict.COMPANION
             )
         )
-        if not disposable:
+        # Off macOS a ._NAME beside a file that stays goes only if it holds
+        # no resource fork with content (decision 14), read now, through a
+        # descriptor or handle opened relative to its folder; the file read
+        # must be the one examined, unchanged, or it is kept.
+        released = disposable or (
+            _fork_checked(rule, self.judge.host) and self._fork_is_empty_at(frame, name, own)
+        )
+        if not released:
             raise ContainsNonJunkError(shown, NonJunkReason.ACCOMPANIES, rule=rule)
+
+    def _fork_is_empty_at(self, frame: _Frame[D], name: str, own: Meta) -> bool:
+        """Whether the companion ``name`` of the directory of ``frame`` holds no resource fork.
+
+        Read through the backend (see
+        :func:`~junk_cleaner._is_junk._fork_is_empty`): what is read must be
+        the file examined, whose status is ``own`` (its identity), unchanged
+        since (its newest time), or nothing is certain and the companion is
+        kept, as it is when the reading fails. As the Rust crate's
+        ``Walk::fork_is_empty``.
+        """
+
+        def read(offset: int, length: int) -> tuple[bytes, int]:
+            """Read through the folder, holding what is read to the file examined."""
+            excerpt = self.backend.read_at(frame.directory, name, offset, length)
+            if (
+                _differ(excerpt.device, own.device)
+                or _differ(excerpt.inode, own.inode)
+                or excerpt.newest != own.newest
+            ):
+                raise OSError(None, _MOVED, name)
+            return excerpt.data, excerpt.size
+
+        try:
+            return _fork_is_empty(read)
+        except OSError:
+            return False
+
+    def _read_companion(self, name: bytes) -> bool:
+        """Whether the regular file ``name`` is a companion that the judgement reads.
+
+        See :func:`~junk_cleaner._is_junk._fork_checked`: its deletion is
+        then bound to the file as it was read (``unlink_aged``). As the Rust
+        crate's ``read_companion``.
+        """
+        verdict = _classify_bytes(name, self.judge.host)
+        return (
+            verdict.verdict is Verdict.COMPANION
+            and verdict.rule is not None
+            and _fork_checked(verdict.rule, self.judge.host)
+        )
 
     def _gate(self, parent: D, stack: list[_Frame[D]]) -> None:
         """List the deepest directory again before its next describer is removed.
@@ -1948,8 +2078,14 @@ class _Walk(Generic[D]):
 # --- The entry points --------------------------------------------------------------
 
 
-def _open_target(
-    backend: Backend[D], shown: str, parent_path: str, parent: D, name: str
+def _open_target(  # noqa: PLR0913 - the target, where it lies, and what it may be
+    backend: Backend[D],
+    shown: str,
+    parent_path: str,
+    parent: D,
+    name: str,
+    *,
+    mounted: bool = False,
 ) -> tuple[Meta, Meta, str]:
     """Read the status of the parent and of the target, refusing a target that must not go.
 
@@ -1958,9 +2094,11 @@ def _open_target(
     rule in any ASCII case of its name, or an unsafe directory pattern) or
     that is by its identity the directory an unsafe rule names, one inside
     such a directory (decided on where the parent that was opened lies: see
-    :func:`_parent_location`), and one on another device than its parent.
-    Returns the status of the parent and of the target, and where the
-    parent lies.
+    :func:`_parent_location`), and, unless ``mounted`` allows it, one on
+    another device than its parent (a removal refuses one, whose ``rmdir``
+    would fail after its contents were gone; a cleaning, which never removes
+    its target, cleans the root of a mounted volume). Returns the status of
+    the parent and of the target, and where the parent lies.
     """
     try:
         parent_meta = backend.stat_dir(parent)
@@ -1994,8 +2132,9 @@ def _open_target(
             shown, NonJunkReason.INSIDE_UNSAFE, rule=enclosing, entry_name=name
         )
     # A target on another device than its parent is a mount point: rmdir would
-    # fail (EBUSY) after its contents were gone, so it is refused up front.
-    if _differ(parent_meta.device, root_meta.device):
+    # fail (EBUSY) after its contents were gone, so a removal refuses it up
+    # front.
+    if not mounted and _differ(parent_meta.device, root_meta.device):
         raise JunkCleanerIOError(errno.EBUSY, _MOUNTED, shown)
     return parent_meta, root_meta, location
 
@@ -2091,7 +2230,7 @@ def _run(  # noqa: PLR0913 - a tree, a phase, and how it is judged
 
     ``unsafe`` makes a regular file whose name only overridable unsafe rules
     match count as junk. ``host`` is the platform the removal judges for
-    (off macOS a ``.DS_Store`` and a ``._NAME`` are plain junk): by default
+    (off macOS a ``.DS_Store`` is plain junk, and a ``._NAME`` is read): by default
     the platform the package runs on, which only the public functions use;
     the tests give it, so that every platform's judgement is tested on
     every platform. ``now`` (nanoseconds since the Unix epoch) is the time

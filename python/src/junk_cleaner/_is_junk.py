@@ -79,6 +79,18 @@ platform as an input of its own (a :class:`_Judge`); only the public
 functions supply the platform the package runs on (:func:`_host`), so that
 the judgement of every platform is tested on every platform.
 
+Reading a companion off macOS: a companion rule that names a platform may
+also say how its companion is read elsewhere
+(:attr:`~junk_cleaner.Rule.fork_check`): off macOS a ``._NAME`` beside a
+file that stays, which the platform rule alone would make plain junk, is
+kept unless reading it as an AppleDouble file shows, with certainty, that it
+holds no resource fork with content (the owner's decision 14 of 2nd
+December 2026: Samba's ``vfs_fruit`` keeps the resource forks of a Linux
+server's files in ``._NAME`` files; see :mod:`junk_cleaner._appledouble`).
+The name alone cannot be read, so to the judgement of a name such a file is
+a companion on every platform; an orphaned one is junk everywhere without
+being read.
+
 Files judged by their age: an unsafe rule that is not overridable may name
 the age after which a file it matches is junk
 (:attr:`~junk_cleaner.Rule.junk_after_hours`), and the age after which it
@@ -142,6 +154,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import AnyStr, Final, TypeAlias
 
+from ._appledouble import BLANK_FORK, HEAD_LIMIT, ForkKind, examine, is_blank
 from ._data import (
     Platform,
     Rule,
@@ -463,13 +476,136 @@ def _protected_here(rule: Rule, host: Platform | None) -> bool:
     return rule.protected_on is None or rule.protected_on is host
 
 
+def _fork_checked(rule: Rule, host: Platform | None) -> bool:
+    """Whether a companion of ``rule`` is read before it is kept, judged for ``host``.
+
+    Where the rule's protection does not apply and the rule says how
+    (``fork-check``; the owner's decision 14 of 2nd December 2026), a
+    companion beside a file that stays is kept only if it holds a resource
+    fork with content (see :func:`_fork_is_empty`). As the Rust crate's
+    ``fork_checked``.
+    """
+    return rule.companion and rule.fork_check is not None and not _protected_here(rule, host)
+
+
+def _fork_is_empty(read: Callable[[int, int], tuple[bytes, int]]) -> bool:
+    """Whether a companion ``._NAME``, whose content ``read`` gives, holds no resource fork.
+
+    Read with certainty (the owner's decision 14): ``read(offset, length)``
+    returns up to ``length`` bytes from ``offset``, and the file's size. The
+    head of the file is read first, and, where its resource fork is exactly
+    as long as the placeholder that macOS writes, those bytes too, every one
+    compared (see :mod:`junk_cleaner._appledouble`). False for anything that
+    is not certain; an :class:`OSError` of the reading is raised, and the
+    caller keeps the companion. As the Rust crate's ``fork_is_empty``.
+    """
+    head, size = read(0, HEAD_LIMIT)
+    fork = examine(head, size)
+    if fork.kind is ForkKind.EMPTY:
+        return True
+    if fork.kind is ForkKind.KEPT:
+        return False
+    data, now = read(fork.offset, len(BLANK_FORK))
+    # The same file, of the same size, holding the placeholder.
+    return now == size and is_blank(data)
+
+
+#: The refusal of an object read as a companion that is not a regular file (the
+#: same words as the Rust crate's).
+NOT_REGULAR: Final = "it is not a regular file"
+#: The refusal of a path whose file, once opened, is not the object the path
+#: names: a link, followed where the system cannot be told not to (Windows),
+#: or another file put in its place.
+_NOT_NAMED: Final = "it is not the file that its path names"
+
+#: How a companion is opened to be read by path: never following a link where
+#: the system can be told so (``O_NOFOLLOW``, POSIX), never waiting on a pipe
+#: put in its place (``O_NONBLOCK``, POSIX), and in binary mode (``O_BINARY``,
+#: Windows); Python opens every descriptor non-inheritable (PEP 446).
+_READ_FLAGS: Final[int] = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_BINARY", 0)
+)
+
+
+def _regular(status: os.stat_result, name: str | bytes) -> None:
+    """Refuse an open object whose status ``status`` is not that of a regular file.
+
+    The one test of every reading of a companion (by path, and through each
+    backend), in the words of the Rust crate's.
+    """
+    if not stat.S_ISREG(status.st_mode):
+        raise OSError(None, NOT_REGULAR, os.fsdecode(name))
+
+
+def _read_span(descriptor: int, offset: int, length: int) -> bytes:
+    """Read up to ``length`` bytes of the open file ``descriptor`` from ``offset``.
+
+    Fewer only where the file ends first, and none past its end: each read
+    is repeated until the bytes asked for are read or a read returns
+    nothing, as the Rust crate's positioned reads are.
+    """
+    os.lseek(descriptor, offset, os.SEEK_SET)
+    chunks: list[bytes] = []
+    wanted = length
+    while wanted > 0:
+        chunk = os.read(descriptor, wanted)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        wanted -= len(chunk)
+    return b"".join(chunks)
+
+
+def _read_file(
+    path: bytes, offset: int, length: int, flags: int = _READ_FLAGS
+) -> tuple[bytes, int]:
+    """Read up to ``length`` bytes of the regular file at ``path`` from ``offset``, and its size.
+
+    The reading of a companion by :func:`classify`, which works through
+    paths, as the Rust crate's ``read_file``: never following a link (and on
+    POSIX never waiting on a pipe put in its place). What opens must be a
+    regular file, and the very object that ``path`` names, read again
+    without following it once the file is open: where the system follows a
+    link that it cannot be told not to follow (Windows, where ``os.open``
+    takes no ``FILE_FLAG_OPEN_REPARSE_POINT``), the link and the file it
+    leads to differ, and the reading is refused. ``flags`` are the tests'
+    to change. Raises :class:`OSError` on any failure.
+    """
+    descriptor = os.open(_os_path(path), flags)
+    try:
+        status = os.fstat(descriptor)
+        _regular(status, path)
+        named = os.lstat(_os_path(path))
+        if (named.st_dev, named.st_ino) != (status.st_dev, status.st_ino):
+            raise OSError(None, _NOT_NAMED, os.fsdecode(path))
+        return _read_span(descriptor, offset, length), status.st_size
+    finally:
+        os.close(descriptor)
+
+
+def _fork_read_is_empty(path: bytes) -> bool:
+    """Whether the companion at ``path``, read by path, holds no resource fork (see above).
+
+    Anything not certain, a failure to read included, is False: the
+    companion is kept.
+    """
+    try:
+        return _fork_is_empty(lambda offset, length: _read_file(path, offset, length))
+    except OSError:
+        return False
+
+
 @dataclass(frozen=True, slots=True)
 class _Judge:
     """How names are judged: the caller's unsafe option, and the platform judged for.
 
     The platform is an input of its own, so that the judgement of every
     platform (macOS, where ``.DS_Store`` and ``._NAME`` are protected, and
-    every other, where they are plain junk) is tested on every platform;
+    every other, where a ``.DS_Store`` is plain junk and a ``._NAME`` is read
+    before it is kept) is tested on every platform;
     only the public functions make a judge for the platform the package
     runs on (:meth:`here`). As the Rust crate's ``Judge``.
     """
@@ -504,11 +640,13 @@ def _of_rule(rule: Rule, host: Platform | None) -> NameVerdict:
 
     ``host`` is the platform the judgement is made for: a companion or a
     describer whose protection applies on another platform alone is plain
-    junk (see :func:`_protected_here`).
+    junk (see :func:`_protected_here`), unless it is a companion that is read
+    there (``fork-check``, the owner's decision 14), which stays a companion
+    by name: only its content, which a name does not have, can make it junk.
     """
     if not rule.safe:
         return NameVerdict(Verdict.UNSAFE, rule)
-    if not _protected_here(rule, host):
+    if not _protected_here(rule, host) and rule.fork_check is None:
         return NameVerdict(Verdict.JUNK, rule)
     if rule.companion:
         return NameVerdict(Verdict.COMPANION, rule)
@@ -735,9 +873,11 @@ def classify_name(name: str | bytes) -> NameVerdict:
     """Classify a file name (the last component of a path) by the rules alone.
 
     The name is judged for the platform the package runs on: off macOS a
-    ``.DS_Store`` and a ``._NAME`` are plain junk (see the platform rule in
-    the documentation of this module, and
-    :attr:`~junk_cleaner.Rule.protected_on`).
+    ``.DS_Store`` is plain junk (see the platform rule in the documentation
+    of this module, and :attr:`~junk_cleaner.Rule.protected_on`), and a
+    ``._NAME`` is a companion everywhere: off macOS only its content, which
+    a name does not have, can make it junk beside a file that stays
+    (:attr:`~junk_cleaner.Rule.fork_check`).
 
     >>> classify_name("report.TEMP").is_junk
     True
@@ -748,11 +888,12 @@ def classify_name(name: str | bytes) -> NameVerdict:
     >>> classify_name("main.rs").verdict
     <Verdict.UNLISTED: 'unlisted'>
 
-    Protected on macOS alone, where only the Finder reads them:
+    A ``.DS_Store`` is protected on macOS alone, where only the Finder reads
+    it; a ``._NAME`` is a companion by its name everywhere:
 
     >>> on_macos = sys.platform == "darwin"
-    >>> (classify_name("._photo.jpg").verdict is Verdict.COMPANION) == on_macos
-    True
+    >>> classify_name("._photo.jpg").verdict
+    <Verdict.COMPANION: 'companion'>
     >>> (classify_name(".DS_Store").verdict is Verdict.DESCRIBER) == on_macos
     True
     >>> classify_name(".DS_Store").is_junk != on_macos
@@ -925,7 +1066,9 @@ def _resolve_companion(path: bytes, rule: Rule, judge: _Judge) -> NameVerdict:
     the unsafe option), a junk directory or a describer directory, stored
     under exactly the name the companion implies. Anything else that is
     there keeps the companion, which would otherwise lose that thing's
-    metadata.
+    metadata, unless the judgement reads the companion (off macOS, the
+    owner's decision 14) and finds, with certainty, no resource fork with
+    content in it. As the Rust crate's ``resolve_companion_with``.
     """
     kept = NameVerdict(Verdict.COMPANION, rule)
     head, name = os.path.split(path)
@@ -952,6 +1095,11 @@ def _resolve_companion(path: bytes, rule: Rule, judge: _Judge) -> NameVerdict:
     # implies: on a case-insensitive volume "._desktop.ini" finds
     # "Desktop.ini", which the rules do not call junk.
     if disposable and _stored_exactly(_folder_of(path), target):
+        return NameVerdict(Verdict.JUNK, rule)
+    # Off macOS a ._NAME beside a file that stays goes only if it holds no
+    # resource fork with content (decision 14); anything not certain, a
+    # failure to read included, keeps it.
+    if _fork_checked(rule, judge.host) and _fork_read_is_empty(path):
         return NameVerdict(Verdict.JUNK, rule)
     return kept
 
@@ -1006,8 +1154,10 @@ def classify(path: PathArg) -> NameVerdict:
     takes no option: it reports the verdict of the rules alone, and the rule
     that decided it, which says whether it is overridable;
     :func:`is_junk_file` applies the unsafe option. It judges for the
-    platform the package runs on: off macOS a ``.DS_Store`` and a ``._NAME``
-    are junk whatever lies beside them.
+    platform the package runs on: off macOS a ``.DS_Store`` is junk whatever
+    lies beside it, and a ``._NAME`` beside a file that stays is junk only if
+    reading it shows, with certainty, that it holds no resource fork with
+    content (an orphaned one is junk everywhere, without being read).
 
     Raises:
         PathNotFoundError: Nothing exists at ``path``.
@@ -1022,8 +1172,9 @@ def _classify(path: PathArg, judge: _Judge) -> NameVerdict:
     """Classify the file at ``path`` as :func:`classify` does, as ``judge`` judges.
 
     A name that the unsafe option makes junk is junk (see
-    :func:`_classify_bytes_with`), a ``.DS_Store`` or a ``._NAME`` off macOS
-    is junk, and companions and describers are settled by the same judge,
+    :func:`_classify_bytes_with`), a ``.DS_Store`` off macOS is junk, a
+    ``._NAME`` off macOS is read before it is kept, and companions and
+    describers are settled by the same judge,
     so that an overridable file beside a describer counts as junk there too.
     What :func:`is_junk_file` answers; as the Rust crate's ``classify_with``.
 
@@ -1079,8 +1230,11 @@ def is_junk_file(path: PathArg, *, unsafe: bool = False) -> bool:
     With ``unsafe``, a file whose name only overridable unsafe rules match
     is junk too (see :func:`is_junk_name`), and counts as junk beside a
     companion or a describer. The file is judged for the platform the
-    package runs on: off macOS a ``.DS_Store`` and a ``._NAME`` are junk
-    whatever lies beside them.
+    package runs on: off macOS a ``.DS_Store`` is junk whatever lies beside
+    it, and a ``._NAME`` beside a file that stays is junk only if reading it
+    shows, with certainty, that it holds no resource fork with content (the
+    owner's decision 14 of 2nd December 2026: Samba keeps the resource forks
+    of a Linux server's files in such files).
 
     The name is judged as given; on a case-insensitive volume, give it as
     the volume stores it (from a directory listing, for example).

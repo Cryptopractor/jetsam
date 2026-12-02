@@ -74,6 +74,7 @@ import pytest
 from junk_cleaner import (
     ContainsNonJunkError,
     FileKind,
+    IncompleteCleanError,
     IncompleteRemovalError,
     JunkCleanerError,
     JunkCleanerIOError,
@@ -98,11 +99,13 @@ from junk_cleaner._backend import (
     WAITED,
     WRITE_PROTECTED,
     BeingDeletedError,
+    Excerpt,
     HeldOpenError,
     Meta,
     NamedStreamsError,
     RefusalError,
 )
+from junk_cleaner._clean_dir import _clean
 from junk_cleaner._remove_empty import MAX_RELISTS, PathBackend, _resolve, _run
 from junk_cleaner._windows import (
     Handle,
@@ -119,7 +122,7 @@ from junk_cleaner._windows import (
     _single_name,
     _SystemError,
 )
-from test_is_junk import fake_status
+from test_is_junk import appledouble_file, fake_status
 from test_remove_empty import Faulty, counts, inject, mounted_at, tree
 
 if sys.platform == "win32":
@@ -559,6 +562,8 @@ class Node:
     times: tuple[int, int, int, int] = (0, 0, 0, 0)
     """Its creation, last access, last write and change times (``FILETIME``; 0 is none),
     which ``FileBasicInfo`` reports."""
+    content: bytes = b""
+    """A file's data, which ``ReadFile`` reads and ``GetFileInformationByHandle`` sizes."""
 
 
 #: What a model's hook is called with: the method and its arguments.
@@ -719,17 +724,24 @@ class Model:
     def _check_flags(access: int, share: int, options: int) -> None:
         """Check an open against the backend's design (see "The flags" in its module docs).
 
-        SYNCHRONIZE and synchronous I/O on the handles that are listed, and
-        on no other (finding PC3); the deletion's own sharing, without
-        deletion (findings RA4), or none at all (the check's last look at a
-        file on a classic volume); the same sharing on every folder held to
-        be listed, which pins it; FILE_COMPLETE_IF_OPLOCKED on every open
-        that shares no deletion (findings RS3 and PW2); every other open
-        shares everything.
+        SYNCHRONIZE and synchronous I/O on the handles that are listed or
+        read, and on no other (finding PC3); a file read for its data only as
+        a file (``read_at``, decision 14), sharing everything; the deletion's
+        own sharing, without deletion (findings RA4), or none at all (the
+        check's last look at a file on a classic volume); the same sharing on
+        every folder held to be listed, which pins it;
+        FILE_COMPLETE_IF_OPLOCKED on every open that shares no deletion
+        (findings RS3 and PW2); every other open shares everything.
         """
-        listed = bool(access & _windows._FILE_LIST_DIRECTORY)
+        # FILE_LIST_DIRECTORY of a folder is FILE_READ_DATA of a file: the
+        # same bit, which only a listing or a reading asks for.
+        data = bool(access & _windows._FILE_LIST_DIRECTORY)
         synchronous = bool(access & _windows._SYNCHRONIZE)
-        assert listed == synchronous == bool(options & _windows._FILE_SYNCHRONOUS_IO_NONALERT)
+        assert data == synchronous == bool(options & _windows._FILE_SYNCHRONOUS_IO_NONALERT)
+        read = data and bool(options & _windows._FILE_NON_DIRECTORY_FILE)
+        listed = data and not read
+        if read:
+            assert access == _windows._READING_ACCESS
         if listed:
             assert options & _windows._FILE_DIRECTORY_FILE
         if not share & _windows._FILE_SHARE_DELETE:
@@ -863,13 +875,34 @@ class Model:
         return entries(names, 104, ids) if id_both else entries(names, 68)
 
     def query_classic(self, handle: int) -> bytes:
-        """GetFileInformationByHandle: the 32-bit serial number and the 64-bit index."""
+        """GetFileInformationByHandle: the 32-bit serial number, the size and the 64-bit index."""
         self.hook("query_classic", (handle,))
         node = self._node(handle)
         index = node.identity & LOW_64
+        size = len(node.content)
         return struct.pack(
-            "<I24xIIIIII", node.attributes, SERIAL & 0xFFFF_FFFF, 0, 0, 1, index >> 32, index
+            "<I24xIIIIII",
+            node.attributes,
+            SERIAL & 0xFFFF_FFFF,
+            size >> 32,
+            size & 0xFFFF_FFFF,
+            1,
+            index >> 32,
+            index & 0xFFFF_FFFF,
         )
+
+    def read(self, handle: int, offset: int, size: int) -> bytes:
+        """ReadFile from an offset, on a synchronous handle opened for the file's data.
+
+        As a positioned read answers on Windows: fewer bytes where the file
+        ends first, and ``ERROR_HANDLE_EOF`` from its end on.
+        """
+        self.hook("read", (handle, offset, size))
+        node = self._node(handle)
+        assert self.modes[handle][0] & _windows._FILE_READ_DATA, "read through a handle that may"
+        if offset >= len(node.content):
+            raise _SystemError(ERROR_HANDLE_EOF, "Reached the end of the file.", 0xC000_0011)
+        return node.content[offset : offset + size]
 
     def query_volume(self, handle: int, info_class: int, size: int) -> bytes:
         """NtQueryVolumeInformationFile: FileFsDeviceInformation, or FileFsAttributeInformation.
@@ -3249,6 +3282,11 @@ class Proxy:
         """GetFileInformationByHandle."""
         self.hook("query_classic", (handle,))
         return self.inner.query_classic(handle)  # type: ignore[no-any-return]
+
+    def read(self, handle: int, offset: int, size: int) -> bytes:
+        """ReadFile."""
+        self.hook("read", (handle, offset, size))
+        return self.inner.read(handle, offset, size)  # type: ignore[no-any-return]
 
     def query_volume(self, handle: int, info_class: int, size: int) -> bytes:
         """NtQueryVolumeInformationFile."""
@@ -6008,6 +6046,152 @@ def test_deletions_by_age_refuse_files_changed_since(model: Model) -> None:
         children["c.tmp"].times = (old[0], 0, filetime(moment + HOUR), old[3])
         backend.unlink_aged(parent, "c.tmp", judged, None)
         assert "c.tmp" not in children
+        backend.close(parent)
+
+
+def test_files_are_read_through_their_folders_against_the_model(model: Model) -> None:
+    """read_at opens a plain file relative to its folder, for its data, and reads part of it.
+
+    As the Rust crate's ``read_at`` of its Windows backend (decision 14):
+    opened for its data and attributes, synchronous, sharing everything,
+    never following a reparse point; the bytes asked for, fewer at the end,
+    none past it (``ERROR_HANDLE_EOF``), with the size, identity and times
+    that the same handle reports. A folder, a link, a name not there, a file
+    whose list grants nothing, and every failure of the reading are refused,
+    and no handle is left open.
+    """
+    backend = WindowsBackend(model)
+    moment = 1_700_000_000 * 1_000_000_000
+    file = model.file(model.root, "f")
+    file.content = b"0123456789"
+    file.times = (filetime(moment), 0, filetime(moment), 0)
+    model.folder(model.root, "sub")
+    model.add(model.root, "flink", Node(REPARSE, IO_REPARSE_TAG_SYMLINK))
+    model.file(model.root, "bare").bare = True
+    opens: list[tuple[Any, ...]] = []
+
+    def recorded(method: str, arguments: tuple[Any, ...]) -> None:
+        """Record the opens."""
+        if method == "open_at":
+            opens.append(arguments)
+
+    with no_leaks(model):
+        parent = opened(backend)
+        status = backend.stat_at(parent, "f")
+        model.hook = recorded
+        excerpt = backend.read_at(parent, "f", 2, 4)
+        assert excerpt == Excerpt(b"2345", 10, SERIAL, file.identity, moment)
+        assert (excerpt.device, excerpt.inode, excerpt.newest) == (
+            status.device,
+            status.inode,
+            status.newest,
+        )
+        _root, name, access, share, options = opens[0]
+        assert name == "f"
+        assert access == _windows._READING_ACCESS
+        assert share == _windows._SHARE_ALL
+        assert options == _windows._READ | _windows._FILE_OPEN_REPARSE_POINT
+        assert backend.read_at(parent, "f", 8, 100).data == b"89"
+        assert backend.read_at(parent, "f", 50, 4).data == b""
+        assert backend.read_at(parent, "f", 0, 0).data == b""
+        with pytest.raises(OSError):  # noqa: PT011 - the open's own refusal of a folder
+            backend.read_at(parent, "sub", 0, 4)
+        with pytest.raises(OSError, match="not a plain file"):
+            backend.read_at(parent, "flink", 0, 4)
+        with pytest.raises(FileNotFoundError):
+            backend.read_at(parent, "missing", 0, 4)
+        with pytest.raises(PermissionError):
+            backend.read_at(parent, "bare", 0, 4)
+        for method in ("read", "query_classic"):
+            model.hook = failing(method, ERROR_ACCESS_DENIED)
+            with pytest.raises(PermissionError):
+                backend.read_at(parent, "f", 0, 4)
+        model.hook = lambda _method, _arguments: None
+        backend.close(parent)
+
+
+def test_companions_are_read_through_the_model(model: Model) -> None:
+    """Off macOS a cleaning and a removal read a ._NAME through the Windows backend.
+
+    A ._NAME that holds no resource fork goes beside a file that stays,
+    deleted through unlink_aged with the times it was read with; one that
+    holds a fork stays; on macOS neither is read. A removal re-checks a
+    companion whose file arrived after its check, as the Rust crate's
+    ``rechecks``.
+    """
+    root = build(model, ["photo.jpg", "b.jpg"])
+    children = root.children or {}
+    model.file(root, "._photo.jpg").content = appledouble_file(None)
+    model.file(root, "._b.jpg").content = appledouble_file(b"a real resource fork")
+    backend = WindowsBackend(model)
+    with no_leaks(model):
+        for host in (Platform.MACOS, None):
+            checked = _clean(
+                backend, target(model), recursive=True, unsafe=False, remove=False, host=host
+            )
+            assert [os.path.basename(path) for path in checked.removed] == (
+                [] if host else ["._photo.jpg"]
+            )
+        cleaned = _clean(
+            backend, target(model), recursive=True, unsafe=False, remove=True, host=None
+        )
+    assert [os.path.basename(path) for path in cleaned.removed] == ["._photo.jpg"]
+    assert sorted(children) == ["._b.jpg", "b.jpg", "photo.jpg"]
+    # A removal: the file arrives after the check, the companion is read.
+    model.root.children = {}
+    root = build(model, [])
+    model.file(root, "._photo.jpg").content = appledouble_file(None)
+    arrived: list[int] = []
+
+    def arrival(method: str, arguments: tuple[Any, ...]) -> None:
+        """Let photo.jpg arrive as the removal looks for it, once."""
+        if method == "open_at" and arguments[1] == "photo.jpg" and not arrived:
+            arrived.append(1)
+            model.file(root, "photo.jpg")
+
+    model.hook = arrival
+    with no_leaks(model), pytest.raises(IncompleteRemovalError) as stopped:
+        _run(backend, target(model), False, remove=True, host=None)
+    assert counts(stopped.value.removed) == (0, 1)
+    assert sorted(root.children or {}) == ["photo.jpg"]
+
+
+def test_cleanings_against_the_model(model: Model) -> None:
+    """A cleaning through the Windows backend: junk files go, folders stay, failures are listed.
+
+    The folders it walks are pinned, so the chain is never looked at; a file
+    that the system refuses to delete is recorded, and the cleaning goes on.
+    """
+    build(model, ["a.temp", "b.temp", "keep.txt", "sub/", "sub/c.temp", "__pycache__/"])
+    root = (model.root.children or {})["t"]
+    (root.children or {})["b.temp"].attributes |= READONLY
+    backend = WindowsBackend(model)
+    with no_leaks(model), pytest.raises(IncompleteCleanError) as incomplete:
+        _clean(backend, target(model), recursive=True, unsafe=False, remove=True)
+    names = [os.path.basename(path) for path in incomplete.value.cleaned.removed]
+    assert names == ["a.temp", "c.temp"]
+    assert len(incomplete.value.failures) == 1
+    failure = incomplete.value.failures[0]
+    assert isinstance(failure, JunkCleanerIOError)
+    assert os.path.basename(str(failure.filename)) == "b.temp"
+    assert sorted(root.children or {}) == ["__pycache__", "b.temp", "keep.txt", "sub"]
+
+
+@windows_only
+def test_files_are_read_through_the_real_system(tmp_path: Path) -> None:
+    """read_at reads part of a real file through ReadFile, and the end of the file as nothing."""
+    (tmp_path / "f").write_bytes(b"0123456789")
+    (tmp_path / "sub").mkdir()
+    backend = real_backend()
+    parent = backend.open_dir(str(tmp_path))
+    try:
+        assert backend.read_at(parent, "f", 2, 4).data == b"2345"
+        tail = backend.read_at(parent, "f", 8, 100)
+        assert (tail.data, tail.size) == (b"89", 10)
+        assert backend.read_at(parent, "f", 50, 4).data == b""
+        with pytest.raises(OSError):  # noqa: PT011 - the system's own refusal of a folder
+            backend.read_at(parent, "sub", 0, 4)
+    finally:
         backend.close(parent)
 
 
