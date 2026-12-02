@@ -6558,6 +6558,22 @@ mod cleaning {
             let cleaned = clean(&backend, &root, mac(options), true).expect("cleaned");
             assert_eq!(cleaned, CleanOutcome::default());
         }
+        // On Windows a junction (which needs no privilege), met in the
+        // tree, is kept and never followed, and keeps its companion.
+        #[cfg(windows)]
+        {
+            let (guard, root) = tree(&["._link"]);
+            let elsewhere = guard.path().join("elsewhere");
+            fs::create_dir(&elsewhere).expect("create a folder outside the tree");
+            fs::write(elsewhere.join("a.temp"), b"").expect("create a file");
+            windows::junction(&root.join("link"), &elsewhere);
+            for remove in [false, true] {
+                let cleaned =
+                    clean(&backend, &root, mac(options.recursive(true)), remove).expect("cleaned");
+                assert_eq!(cleaned, CleanOutcome::default());
+            }
+            assert!(root.join("._link").exists() && elsewhere.join("a.temp").exists());
+        }
         // The check, which removes nothing, finds the junk file still there
         // when it judges its companion, and lets the companion go with it.
         let (_guard, root) = tree(&["a.temp", "._a.temp"]);

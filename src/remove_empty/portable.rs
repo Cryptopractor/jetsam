@@ -113,6 +113,20 @@ fn meta_of(metadata: &fs::Metadata) -> Meta {
     }
 }
 
+/// The status of the file that `metadata` describes, which must be a
+/// regular file: anything else is refused, as a reading refuses it (see
+/// [`PortableBackend::read_at`]). On Windows the standard library opens no
+/// folder, so nothing that the reading opens there is any other kind; the
+/// check is made all the same, and tested apart.
+fn regular(metadata: &fs::Metadata) -> io::Result<Meta> {
+    let meta = meta_of(metadata);
+    if meta.kind == FileKind::RegularFile {
+        Ok(meta)
+    } else {
+        Err(io::Error::other("it is not a regular file"))
+    }
+}
+
 impl Backend for PortableBackend {
     type Dir = PathBuf;
 
@@ -187,10 +201,7 @@ impl Backend for PortableBackend {
         // is refused.
         let mut file = fs::File::open(dir.join(name))?;
         let metadata = file.metadata()?;
-        let meta = meta_of(&metadata);
-        if meta.kind != FileKind::RegularFile {
-            return Err(io::Error::other("it is not a regular file"));
-        }
+        let meta = regular(&metadata)?;
         file.seek(SeekFrom::Start(offset))?;
         let mut bytes = Vec::new();
         file.take(len as u64).read_to_end(&mut bytes)?;
@@ -236,5 +247,28 @@ impl Backend for PortableBackend {
 
     fn effective_uid(&self) -> Option<u32> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Tests of the pieces of the path-based backend that the scenarios of
+    //! `super::super::tests` reach on some platforms alone.
+
+    use super::*;
+
+    /// A reading accepts a regular file and refuses anything else, here a
+    /// folder, on every platform (on Windows the standard library opens no
+    /// folder, so the reading itself never meets one there).
+    #[test]
+    fn only_regular_files_are_read() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let file = dir.path().join("f");
+        fs::write(&file, b"").expect("create a file");
+        let accepted = regular(&fs::metadata(&file).expect("its status")).expect("a file");
+        assert_eq!(accepted.kind, FileKind::RegularFile);
+        let refused =
+            regular(&fs::metadata(dir.path()).expect("its status")).expect_err("a folder");
+        assert_eq!(refused.to_string(), "it is not a regular file");
     }
 }

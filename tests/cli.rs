@@ -1154,6 +1154,53 @@ fn clean_dir_carries_on_past_failures() {
     assert!(locked.join("b.temp").exists() && !root.join("c.temp").exists());
 }
 
+/// On Windows, a cleaning that meets a junk file that another program holds
+/// without sharing its deletion carries on, prints what it removed, then
+/// the count of failures and the failure on standard error, and exits with
+/// 3; the dry run foresees the same failure.
+#[cfg(windows)]
+#[test]
+fn clean_dir_carries_on_past_a_file_held_open() {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// `FILE_SHARE_READ`: the holder shares reading alone, not deletion.
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    let (_guard, root) = fresh();
+    for name in ["a.temp", "b.temp", "c.temp"] {
+        fs::write(root.join(name), b"").expect("create a file");
+    }
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(root.join("b.temp"))
+        .expect("hold b.temp");
+    let check = program("clean-dir")
+        .arg("-n")
+        .arg(&root)
+        .output()
+        .expect("run");
+    let output = program("clean-dir").arg(&root).output().expect("run");
+    drop(held);
+    for (run, verb, failed) in [
+        (&check, "would remove", "would fail"),
+        (&output, "removed", "failed"),
+    ] {
+        assert_eq!(run.status.code(), Some(3), "{}", errors_of(run));
+        assert_eq!(
+            String::from_utf8(run.stdout.clone()).expect("UTF-8"),
+            cleaning_report(verb, &[root.join("a.temp"), root.join("c.temp")])
+        );
+        let errors = errors_of(run);
+        assert!(
+            errors.starts_with(&format!(
+                "clean-dir: incomplete: 1 failure\nclean-dir: {failed}: I/O error on '{}': ",
+                root.join("b.temp").display()
+            )) && errors.lines().count() == 2,
+            "{errors}"
+        );
+    }
+    assert!(root.join("b.temp").exists() && !root.join("c.temp").exists());
+}
+
 /// --unsafe makes clean-dir remove overridable files, and nothing that any
 /// other unsafe rule matches.
 #[test]

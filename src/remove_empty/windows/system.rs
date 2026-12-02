@@ -508,23 +508,36 @@ const fn utf16z<const N: usize>(text: &str) -> [u16; N] {
 /// `ERROR_MORE_DATA` where the buffer is too small);
 /// `windows_info::pending_value` decides on them.
 pub(super) fn pending_renames(capacity: usize) -> Result<(usize, Vec<u16>), Failure> {
+    session_value(&PENDING_FILE_RENAME_OPERATIONS, capacity)
+}
+
+/// Asks `RegGetValueW` for the value named `name` (UTF-16, with its NUL)
+/// of the key of the session manager, a multi-string, into a buffer of at
+/// least `capacity` bytes, as [`pending_renames`] describes. The name is a
+/// parameter so that the tests can ask for a value that cannot be read;
+/// nothing else asks for any value but that list.
+fn session_value(name: &[u16], capacity: usize) -> Result<(usize, Vec<u16>), Failure> {
     #[cfg(test)]
     journal::note(journal::Call::Query);
+    // The call reads the name up to its NUL, and no further.
+    assert!(name.last() == Some(&0), "a name with its NUL");
     let mut buffer = vec![0_u16; capacity.div_ceil(2)];
     let mut size = u32::try_from(buffer.len().saturating_mul(2)).unwrap_or(u32::MAX);
-    // SAFETY: the key and the value's name are NUL-terminated UTF-16
-    // constants of this module, which live for the whole program; `buffer`
-    // is a live, writable buffer of at least `size` bytes, owned by this
-    // frame, and `size` is a live u32 of this frame, through which the call
-    // reads the buffer's size and writes the size it wrote (or needs); the
-    // call writes at most `size` bytes into `buffer`, and nothing after it
-    // returns. The type is not asked for (a null pointer, which the call
-    // allows): RRF_RT_REG_MULTI_SZ restricts the value to a multi-string.
+    // SAFETY: the key is a NUL-terminated UTF-16 constant of this module,
+    // which lives for the whole program, and the value's name `name` is
+    // borrowed for the whole call and ends with a NUL (asserted above), so
+    // the call reads nothing beyond either; `buffer` is a live, writable
+    // buffer of at least `size` bytes, owned by this frame, and `size` is a
+    // live u32 of this frame, through which the call reads the buffer's
+    // size and writes the size it wrote (or needs); the call writes at most
+    // `size` bytes into `buffer`, and nothing after it returns. The type is
+    // not asked for (a null pointer, which the call allows):
+    // RRF_RT_REG_MULTI_SZ restricts the value to a multi-string.
     let status = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
             SESSION_MANAGER.as_ptr(),
-            PENDING_FILE_RENAME_OPERATIONS.as_ptr(),
+            name.as_ptr(),
             RRF_RT_REG_MULTI_SZ,
             ptr::null_mut(),
             buffer.as_mut_ptr().cast(),
@@ -535,6 +548,47 @@ pub(super) fn pending_renames(capacity: usize) -> Result<(usize, Vec<u16>), Fail
         return Err(Failure::win32(status));
     }
     Ok((usize::try_from(size).unwrap_or(usize::MAX), buffer))
+}
+
+#[cfg(test)]
+mod tests {
+    //! Tests of what this module computes itself, at run time as well as
+    //! at compile time, and of a reading of the registry that fails.
+
+    use super::*;
+
+    /// The texts in UTF-16 are made at run time as at compile time: each
+    /// unit of the ASCII text, then a NUL; the constants passed to the
+    /// system are those texts.
+    #[test]
+    fn texts_are_made_in_utf16_with_their_nul() {
+        assert_eq!(utf16z::<4>("abc"), [0x61, 0x62, 0x63, 0]);
+        assert_eq!(utf16z::<1>(""), [0]);
+        let key: [u16; 49] = utf16z(r"SYSTEM\CurrentControlSet\Control\Session Manager");
+        assert_eq!(key, SESSION_MANAGER);
+        assert_eq!(
+            String::from_utf16(&key[..48]).expect("UTF-16"),
+            r"SYSTEM\CurrentControlSet\Control\Session Manager"
+        );
+        let value: [u16; 28] = utf16z("PendingFileRenameOperations");
+        assert_eq!(value, PENDING_FILE_RENAME_OPERATIONS);
+    }
+
+    /// A value of the session manager that cannot be read (here, one that
+    /// the key does not hold) is the call's failure, as the system reported
+    /// it; the reading of the list answers it absent, as it answers the
+    /// list's own absence. Nothing is written to the registry.
+    #[test]
+    fn values_that_cannot_be_read_are_failures() {
+        let absent: [u16; 26] = utf16z("JetsamNoSuchValueAnywhere");
+        let failure = session_value(&absent, 4096).expect_err("no such value");
+        assert_eq!(failure.code, info::ERROR_FILE_NOT_FOUND);
+        assert_eq!(failure.status, None);
+        assert_eq!(
+            info::pending_value(|capacity| session_value(&absent, capacity)).expect("read"),
+            None
+        );
+    }
 }
 
 // --- The values of windows_info, proven equal to the bindings' own ----------------

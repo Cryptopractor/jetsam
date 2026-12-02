@@ -633,9 +633,20 @@ pub(crate) fn pending_value() -> io::Result<Option<Vec<u16>>> {
 /// (`GetSystemWindowsDirectoryW`), and the drive that the variable
 /// `SystemDrive` names, each that can be had, never a letter written here.
 pub(crate) fn system_roots() -> Vec<PathBuf> {
+    roots_of(
+        info::final_path(system::windows_directory).map(|folder| OsString::from_wide(&folder)),
+        std::env::var_os("SystemDrive"),
+    )
+}
+
+/// The roots of the system from the folder of Windows `windows` and the
+/// value of `SystemDrive` `drive`, each where it could be had: the root of
+/// that folder, where its path has one, and that drive's root. Apart from
+/// [`system_roots`] so that the tests give what the system may fail to.
+fn roots_of(windows: Option<OsString>, drive: Option<OsString>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Some(folder) = info::final_path(system::windows_directory) {
-        let folder = PathBuf::from(OsString::from_wide(&folder));
+    if let Some(folder) = windows {
+        let folder = PathBuf::from(folder);
         let root: PathBuf = folder
             .components()
             .take_while(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
@@ -644,7 +655,7 @@ pub(crate) fn system_roots() -> Vec<PathBuf> {
             roots.push(root);
         }
     }
-    if let Some(mut drive) = std::env::var_os("SystemDrive") {
+    if let Some(mut drive) = drive {
         drive.push("\\");
         roots.push(PathBuf::from(drive));
     }
@@ -1295,6 +1306,75 @@ mod tests {
             .unlink_at(&dir, OsStr::new("c.temp"), unknown)
             .expect("deleted");
         assert!(!root.join("c.temp").exists());
+    }
+
+    /// On a classic volume (staged on NTFS, as above), the deletion of a
+    /// file judged by its age (`unlink_aged`) looks at its name again once
+    /// its handle has closed, as `unlink_at` does: a file that nobody holds
+    /// is deleted and looked at gone; one that another program holds for
+    /// its attributes stays, marked, until that program closes it, and is
+    /// not counted.
+    #[test]
+    fn classic_volumes_look_again_after_aged_deletions() {
+        let guard = tempfile::tempdir().expect("a temporary directory");
+        let root = guard.path();
+        for name in ["a.tmp", "b.tmp"] {
+            fs::write(root.join(name), b"junk").expect("create a file");
+        }
+        let mut dir = WindowsBackend.open_dir(root).expect("open");
+        dir.classic = true;
+        let a = WindowsBackend
+            .stat_at(&dir, OsStr::new("a.tmp"))
+            .expect("its status");
+        WindowsBackend
+            .unlink_aged(&dir, OsStr::new("a.tmp"), a.identity(), a.newest)
+            .expect("deleted");
+        assert!(!root.join("a.tmp").exists(), "looked at gone");
+        let b = WindowsBackend
+            .stat_at(&dir, OsStr::new("b.tmp"))
+            .expect("its status");
+        let looker = holder(&root.join("b.tmp"), info::FILE_READ_ATTRIBUTES);
+        let lingers = WindowsBackend
+            .unlink_aged(&dir, OsStr::new("b.tmp"), b.identity(), b.newest)
+            .expect_err("it lingers");
+        assert_eq!(lingers.kind(), io::ErrorKind::NotFound);
+        assert!(refusal(&lingers).is_some(), "{lingers}");
+        drop(looker);
+        assert!(!root.join("b.tmp").exists(), "gone with its last handle");
+    }
+
+    /// The roots of the system, as this system reports them: the drive that
+    /// `SystemDrive` names, and the root of the folder of Windows, each a
+    /// root that exists; and from what the system may fail to give: nothing
+    /// from nothing, nothing from a folder whose path has no root, and each
+    /// root from a path that has one.
+    #[test]
+    fn the_roots_of_the_system_are_those_the_system_reports() {
+        let roots = system_roots();
+        let drive = std::env::var_os("SystemDrive").expect("Windows sets SystemDrive");
+        let mut root_of_drive = drive.clone();
+        root_of_drive.push("\\");
+        assert_eq!(roots.len(), 2, "{roots:?}");
+        assert_eq!(roots[1], PathBuf::from(root_of_drive));
+        assert!(
+            roots
+                .iter()
+                .all(|root| root.is_dir() && root.parent().is_none()),
+            "{roots:?}"
+        );
+        assert_eq!(roots_of(None, None), Vec::<PathBuf>::new());
+        assert_eq!(
+            roots_of(Some(OsString::from("Windows")), None),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            roots_of(
+                Some(OsString::from(r"\\?\D:\Windows")),
+                Some(OsString::from("E:"))
+            ),
+            [PathBuf::from(r"\\?\D:\"), PathBuf::from(r"E:\")]
+        );
+        assert_eq!(roots_of(None, Some(drive)), roots[1..]);
     }
 
     /// The waiter's thread makes every disposition, so that a stall on
