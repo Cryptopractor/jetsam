@@ -152,7 +152,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
-use std::io::{self, Read as _, Seek as _, SeekFrom};
+use std::io;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -288,35 +288,11 @@ pub(crate) fn fork_is_empty(
     })
 }
 
-/// Reads up to `len` bytes of the regular file at `path` from `offset`, never
-/// following a link (and on Unix never waiting on a pipe put in its place),
-/// and returns them with the file's size: the reading of a companion by
-/// [`classify`], which works through paths.
+/// Reads up to `len` bytes of the regular file at `path` from `offset`, with
+/// the file's size: the reading of a companion by [`classify`], through the
+/// backend of the platform (see `remove_empty::read_beside`).
 fn read_file(path: &Path, offset: u64, len: usize) -> io::Result<(Vec<u8>, u64)> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
-        options.custom_flags(flags.bits().cast_signed());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        /// `FILE_FLAG_OPEN_REPARSE_POINT`: the link itself, never its target.
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let mut file = options.open(path)?;
-    let metadata = file.metadata()?;
-    if FileKind::of(&metadata) != FileKind::RegularFile {
-        return Err(io::Error::other("it is not a regular file"));
-    }
-    file.seek(SeekFrom::Start(offset))?;
-    let mut bytes = Vec::new();
-    file.take(len as u64).read_to_end(&mut bytes)?;
-    Ok((bytes, metadata.len()))
+    crate::remove_empty::read_beside(path, offset, len)
 }
 
 /// How names are judged: the options of the caller, and the platform the
@@ -338,6 +314,25 @@ pub(crate) struct Judge {
     /// The current time, from which the age of a file is reckoned (see
     /// the module docs).
     pub(crate) now: SystemTime,
+    /// Which time of a file its age is reckoned from (see [`AgeBy`]).
+    pub(crate) age_by: AgeBy,
+}
+
+/// Which time of a file its age is reckoned from (the owner's decision 15
+/// of 2nd December 2026; see `crate::age`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum AgeBy {
+    /// Its last modification time: copying tools keep it, so a copied old
+    /// file is old, and a file still being written is young however long
+    /// ago it was created.
+    Modified,
+    /// The newest of its modification, change and creation times: where
+    /// the list of reboot operations of Windows cannot be read (see
+    /// `crate::pending`), a library that an installer staged, which keeps
+    /// its build date as its modification time but whose change and
+    /// creation times are the moment it was staged, stays young (it fails
+    /// closed).
+    Newest,
 }
 
 impl Judge {
@@ -349,13 +344,36 @@ impl Judge {
             options,
             host: Platform::current(),
             now: SystemTime::now(),
+            age_by: AgeBy::Modified,
         }
     }
 
-    /// The age of a file whose newest time is `newest`, now (see
-    /// [`age::age`]).
-    pub(crate) fn age_of(self, newest: Option<SystemTime>) -> Option<Duration> {
-        age::age(newest, self.now)
+    /// The same judgement, its ages reckoned by `age_by` where that is the
+    /// newest of the times (an unreadable list of reboot operations: see
+    /// `crate::pending`), as it is: the fallback only ever makes files
+    /// younger.
+    pub(crate) fn reckoning(self, age_by: AgeBy) -> Self {
+        if age_by == AgeBy::Newest {
+            Self {
+                age_by: AgeBy::Newest,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
+    /// The age, now, of a file whose last modification time is `modified`
+    /// and whose newest time is `newest` (see [`AgeBy`] and [`age::age`]).
+    pub(crate) fn age_of(
+        self,
+        modified: Option<SystemTime>,
+        newest: Option<SystemTime>,
+    ) -> Option<Duration> {
+        match self.age_by {
+            AgeBy::Modified => age::age(modified, self.now),
+            AgeBy::Newest => age::age(newest, self.now),
+        }
     }
 }
 
@@ -901,8 +919,8 @@ fn folder_of(path: &Path) -> &Path {
 }
 
 /// An entry of a folder, as the judgement of a companion or a describer
-/// beside it sees it: its stored name, its kind, and the newest of its
-/// times (its age; see the private module `age`).
+/// beside it sees it: its stored name, its kind, and its times (its age;
+/// see the private module `age`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Neighbour {
     /// The name the folder stores for it (encoded bytes).
@@ -912,6 +930,12 @@ pub(crate) struct Neighbour {
     /// The newest of its modification, change and creation times, where
     /// known.
     pub(crate) newest: Option<SystemTime>,
+    /// Its last modification time, where known.
+    pub(crate) modified: Option<SystemTime>,
+    /// Whether it stays whatever its name: a file on the list of reboot
+    /// operations of Windows (see `crate::pending`), which a cleaning looks
+    /// for; a describer is then kept beside it.
+    pub(crate) kept: bool,
 }
 
 /// The entries of the folder `dir`, read without following symbolic links,
@@ -945,6 +969,8 @@ fn collect_listing(
             name: name.as_encoded_bytes().to_vec(),
             kind: FileKind::of(&metadata),
             newest: age::of_metadata(&metadata),
+            modified: metadata.modified().ok(),
+            kept: false,
         });
     }
     Some(listed)
@@ -984,10 +1010,15 @@ pub(crate) fn describer_released(
         .map(|entry| (entry.name.as_slice(), entry))
         .collect();
     let disposable = |entry: &Neighbour| {
-        if folders_stay && entry.kind == FileKind::Directory {
+        if entry.kept || (folders_stay && entry.kind == FileKind::Directory) {
             return false;
         }
-        disposable_by_name(&entry.name, entry.kind, judge.age_of(entry.newest), judge)
+        disposable_by_name(
+            &entry.name,
+            entry.kind,
+            judge.age_of(entry.modified, entry.newest),
+            judge,
+        )
     };
     entries.iter().all(|entry| {
         if entry.name == own {
@@ -1153,7 +1184,10 @@ fn judged_name(path: &Path) -> Option<OsString> {
 /// - [`JetsamError::Io`] if the file system cannot be asked, for example for
 ///   lack of permission.
 pub fn classify(path: impl AsRef<Path>) -> Result<NameVerdict> {
-    classify_with(path.as_ref(), Judge::here(Options::new()))
+    // The list of reboot operations decides how ages are reckoned (see
+    // crate::pending); whether the file is on it, is_junk_file asks.
+    let (_, age_by) = crate::remove_empty::pending_here();
+    classify_with(path.as_ref(), Judge::here(Options::new()).reckoning(age_by))
 }
 
 /// Classifies the file at `path` as [`classify`] does, as `judge` judges: a
@@ -1179,7 +1213,7 @@ pub(crate) fn classify_with(path: &Path, judge: Judge) -> Result<NameVerdict> {
             let name = judged_name(path);
             #[cfg(not(windows))]
             let name = Some(path.file_name().unwrap_or_default().to_owned());
-            let age = judge.age_of(age::of_metadata(&metadata));
+            let age = judge.age_of(metadata.modified().ok(), age::of_metadata(&metadata));
             Ok(classify_stored(path, name.as_deref(), judge, age))
         }
         kind => Err(JetsamError::NotAFile {
@@ -1247,7 +1281,21 @@ fn classify_stored(
 /// ```
 #[must_use]
 pub fn is_junk_file(path: impl AsRef<Path>, options: &Options) -> bool {
-    classify_with(path.as_ref(), Judge::here(*options)).is_ok_and(NameVerdict::is_junk)
+    let path = path.as_ref();
+    let (pending, age_by) = crate::remove_empty::pending_here();
+    classify_with(path, Judge::here(*options).reckoning(age_by)).is_ok_and(NameVerdict::is_junk)
+        && !held_for_restart(&pending, path)
+}
+
+/// Whether the file at `path` is on the list of reboot operations of
+/// Windows `pending` (see `crate::pending`): by its identity, or by its
+/// final path. Never, where the list is empty, and nothing is then read.
+fn held_for_restart(pending: &crate::pending::Pending, path: &Path) -> bool {
+    !pending.is_empty()
+        && pending.holds(
+            crate::remove_empty::identity_at(path).unwrap_or(crate::pending::UNKNOWN),
+            || fs::canonicalize(path).ok(),
+        )
 }
 
 #[cfg(test)]
@@ -1265,6 +1313,7 @@ mod tests {
             options,
             host: Some(Platform::MacOs),
             now: SystemTime::now(),
+            age_by: AgeBy::Modified,
         }
     }
 
@@ -1275,6 +1324,7 @@ mod tests {
             options,
             host: None,
             now: SystemTime::now(),
+            age_by: AgeBy::Modified,
         }
     }
 
@@ -1587,6 +1637,7 @@ mod tests {
                             options: allowing,
                             host,
                             now: SystemTime::now(),
+                            age_by: AgeBy::Modified,
                         }
                     ),
                     classify_bytes(name.as_bytes(), host),
@@ -1705,6 +1756,80 @@ mod tests {
         );
     }
 
+    /// A file on the list of reboot operations of Windows is found there by
+    /// its identity, or by its final path; not where the list is empty, nor
+    /// where neither matches.
+    #[test]
+    fn files_on_the_reboot_list_are_found() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let file = dir.path().join("nsa1.tmp");
+        fs::write(&file, b"").expect("create a file");
+        let identity = crate::remove_empty::identity_at(&file).expect("its identity");
+        let marker = [vec![u16::from(b'x')]];
+        let by_identity = crate::pending::Pending::of(&marker, |_| Some(identity));
+        assert!(held_for_restart(&by_identity, &file));
+        let canonical: Vec<u16> = fs::canonicalize(&file)
+            .expect("its final path")
+            .to_string_lossy()
+            .encode_utf16()
+            .collect();
+        let by_path = crate::pending::Pending::of(&[canonical], |_| None);
+        assert!(held_for_restart(&by_path, &file));
+        let elsewhere_listed = crate::pending::Pending::of(&marker, |_| None);
+        assert!(!held_for_restart(&elsewhere_listed, &file));
+        assert!(!held_for_restart(&crate::pending::Pending::none(), &file));
+        // A file that cannot be examined is compared by its path alone.
+        assert!(!held_for_restart(&by_identity, &dir.path().join("missing")));
+        // The reading of a companion by path: a path without a name is
+        // refused; a bare name is looked for in the current folder.
+        assert!(read_file(Path::new("/"), 0, 4).is_err());
+        assert!(read_file(Path::new("no-such-file.jetsam"), 0, 4).is_err());
+    }
+
+    /// A file's age is that of its last modification (the owner's decision
+    /// 15), but where the list of reboot operations of Windows cannot be
+    /// read, when the newest of its times decides; a time in the future,
+    /// or none, is young.
+    #[test]
+    fn ages_are_reckoned_from_the_last_modification() {
+        // Decision 15: the modification time alone, unless the list of
+        // reboot operations of Windows could not be read, when the newest
+        // of the times decides (it fails closed), never the other way.
+        let judge = mac(Options::new());
+        let old = judge.now - hours(1_000);
+        assert_eq!(judge.age_of(Some(old), Some(judge.now)), Some(hours(1_000)));
+        let fallen_back = judge.reckoning(AgeBy::Newest);
+        assert_eq!(
+            fallen_back.age_of(Some(old), Some(judge.now)),
+            Some(hours(0))
+        );
+        assert_eq!(fallen_back.reckoning(AgeBy::Modified).age_by, AgeBy::Newest);
+        assert_eq!(judge.reckoning(AgeBy::Modified), judge);
+        // A modification in the future is young; none known, too.
+        assert_eq!(judge.age_of(Some(judge.now + hours(1)), None), None);
+        assert_eq!(judge.age_of(None, Some(old)), None);
+    }
+
+    /// A file last modified long ago is old, though it was created and
+    /// changed just now (a copy keeps the modification time): judged on
+    /// disk, its age is that of its modification alone.
+    #[test]
+    fn copies_keep_their_age() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let copy = dir.path().join("report.tmp");
+        let file = fs::File::create(&copy).expect("create a file");
+        file.set_modified(SystemTime::now() - hours(721))
+            .expect("set its modification time");
+        drop(file);
+        let judge = Judge::here(Options::new());
+        assert!(classify_with(&copy, judge).expect("classified").is_junk());
+        assert!(
+            !classify_with(&copy, judge.reckoning(AgeBy::Newest))
+                .expect("classified")
+                .is_junk()
+        );
+    }
+
     /// A .tmp file is unsafe by its name alone, and junk once it is old
     /// enough: 720 hours without the unsafe option, 48 with it; an Office
     /// owner file of the same extension never; whether the verdict rested
@@ -1749,7 +1874,7 @@ mod tests {
         // A name that is junk without an age does not rest on it.
         assert!(!junk_by_age(b"a.temp", plain, Some(hours(721))));
         assert!(!junk_by_age(b"a.bak", allowing, Some(hours(721))));
-        assert_eq!(plain.age_of(None), None);
+        assert_eq!(plain.age_of(None, None), None);
     }
 
     /// Verdicts report their rule and whether they are junk.
@@ -1843,13 +1968,19 @@ mod tests {
         assert_eq!(collect_listing([failed].into_iter()), None);
         let metadata = fs::symlink_metadata(".");
         let newest = metadata.as_ref().ok().and_then(age::of_metadata);
+        let modified = metadata
+            .as_ref()
+            .ok()
+            .and_then(|found| found.modified().ok());
         let here = (OsString::from("here"), metadata);
         assert_eq!(
             collect_listing([Ok(here)].into_iter()),
             Some(vec![Neighbour {
                 name: b"here".to_vec(),
                 kind: FileKind::Directory,
-                newest
+                newest,
+                modified,
+                kept: false
             }])
         );
     }

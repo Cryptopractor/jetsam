@@ -57,8 +57,19 @@ from junk_cleaner import (
 )
 from junk_cleaner._appledouble import BLANK_FORK
 from junk_cleaner._backend import MOVED, Meta
-from junk_cleaner._clean_dir import _ROOT_CLEANED, _clean
-from junk_cleaner._remove_empty import _USE_FD, FdBackend, PathBackend
+from junk_cleaner._clean_dir import (
+    _ROOT_CLEANED,
+    _clean,
+    _clean_root,
+    _is_system_root,
+    _root_key,
+    _system_root_paths,
+    _system_roots,
+    _SystemRoot,
+)
+from junk_cleaner._is_junk import _Judge
+from junk_cleaner._pending import _NO_PENDING
+from junk_cleaner._remove_empty import PathBackend
 from test_is_junk import appledouble_file, case_insensitive
 from test_remove_empty import (
     BACKENDS,
@@ -474,8 +485,9 @@ def test_cleanings_refuse_their_targets_as_removals_do(backend: Any, tmp_path: P
     with pytest.raises(JunkCleanerIOError) as top:
         clean(backend, Path(os.path.abspath(os.sep)), remove=False)
     assert top.value.strerror == _ROOT_CLEANED
-    assert _ROOT_CLEANED == (
-        "the root of a file system cannot be cleaned; clean a folder inside it instead"
+    assert (
+        _ROOT_CLEANED
+        == "the root of the system cannot be cleaned; clean a folder inside it instead"
     )
     # The target itself must open, be examined, and be listed.
     root = tree(tmp_path / "b", ["a.temp"])
@@ -751,17 +763,20 @@ def test_cleanings_record_folders_they_cannot_enter(backend: Any, tmp_path: Path
     assert (root / "sub" / "a.temp").exists()
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="needs the Mac's own volume")
+@pytest.mark.skipif(
+    sys.platform not in ("darwin", "win32"), reason="needs the Mac's own volume, or NTFS"
+)
 def test_unsafe_folders_in_another_spelling_on_the_macs_own_volume(tmp_path: Path) -> None:
-    """On the Mac's own volume, which ignores case, a folder named .trash is the unsafe .Trash.
+    """On a volume that ignores case (the Mac's own, NTFS), a folder named .trash is .Trash.
 
     A cleaning neither enters it nor accepts it, nor .TRASHES, as its target;
     a companion that spells its file otherwise than the folder stores it is
-    kept, as the classification keeps it.
+    kept, as the classification keeps it. Run on Windows too, whose volumes
+    ignore case as the Mac's does, against every backend of the platform.
     """
     if not case_insensitive(tmp_path):
         pytest.skip("the volume of the temporary folder does not ignore case")
-    for index, backend in enumerate([PathBackend(), *([FdBackend()] if _USE_FD else [])]):
+    for index, backend in enumerate(BACKENDS):
         root = tree(tmp_path / str(index), [".trash/", ".trash/a.temp", "b.temp"])
         assert files(root, clean(backend, root, recursive=True)) == ["b.temp"]
         assert (root / ".Trash" / "a.temp").exists(), "the volume ignores case"
@@ -820,3 +835,279 @@ def test_incomplete_cleanings_survive_pickle_and_copy() -> None:
         assert copied.cleaned == error.cleaned
         assert [str(each) for each in copied.failures] == [str(each) for each in failures]
         assert str(copied) == "cleaning met 2 failures"
+
+
+# --- Roots ---------------------------------------------------------------------------------
+
+
+def test_roots_are_told_from_the_systems() -> None:
+    """The key of a root, and whether a root is a root of the system: pure, with injected values.
+
+    The Rust crate's ``roots_are_told_from_the_systems``, case for case.
+    """
+    for path, key in [
+        ("/", "/"),
+        ("//", "/"),
+        ("C:\\", "c:"),
+        ("c:\\Windows", "c:"),
+        ("C:", "c:"),
+        ("C:/x", "c:"),
+        ("\\\\?\\C:\\", "c:"),
+        ("\\??\\D:\\", "d:"),
+        ("\\\\Server\\Share\\", "\\\\server\\share"),
+        ("\\\\?\\UNC\\Server\\Share\\x", "\\\\server\\share"),
+        ("//server/share", "\\\\server\\share"),
+        ("\\\\?\\Volume{0123-ABCD}\\", "volume{0123-abcd}"),
+        ("\\\\server", None),
+        ("\\\\server\\", None),
+        ("\\\\?\\", None),
+        ("/var/folders", None),
+        ("relative", None),
+        ("", None),
+    ]:
+        assert _root_key(path) == key, path
+        assert _root_key(os.fsencode(path)) == key, path
+
+    def system(key: str, device: int | None, inode: int | None) -> _SystemRoot:
+        """A root of the system written ``key``, of that identity."""
+        return _SystemRoot(_root_key(key), device, inode)
+
+    drive = [system("C:\\", 1, 5)]
+    # Its spelling, in any form, whatever the identity says.
+    assert _is_system_root("c:\\", (9, 9), drive)
+    assert _is_system_root("\\\\?\\C:\\", (9, 9), drive)
+    # Another drive: another device, whatever its identity on it.
+    assert not _is_system_root("E:\\", (2, 5), drive)
+    assert not _is_system_root("E:\\", (2, None), drive)
+    # The same directory under another name: a subst drive, the administrative share.
+    assert _is_system_root("X:\\", (1, 5), drive)
+    assert _is_system_root("\\\\localhost\\C$\\", (1, 5), drive)
+    # Another directory of the same volume (a subst drive of a folder).
+    assert not _is_system_root("Q:\\", (1, 6), drive)
+    # Failing closed: a device unknown on either side, an identity unknown on
+    # the same device, no root of the system known.
+    assert _is_system_root("E:\\", (None, 5), drive)
+    assert _is_system_root("E:\\", (2, 5), [system("C:\\", None, None)])
+    assert _is_system_root("Q:\\", (1, None), drive)
+    assert _is_system_root("Q:\\", (1, 6), [system("C:\\", 1, None)])
+    assert _is_system_root("E:\\", (2, 5), [])
+    # POSIX: "/", by its spelling and by its identity.
+    slash = [system("/", 7, 2)]
+    assert _is_system_root("/", (7, 2), slash)
+    assert not _is_system_root("/Volumes/USB", (8, 2), slash)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the root of POSIX")
+def test_the_root_of_posix_is_the_systems(backend: Any) -> None:
+    """On POSIX the one root of the system is "/", with its identity as the backend sees it."""
+    assert _system_root_paths() == ["/"]
+    status = os.stat("/")
+    (root,) = _system_roots(backend)
+    assert root.key == "/"
+    assert (root.device, root.inode) == (status.st_dev, status.st_ino)
+    unreadable = Faulty(backend, lambda op, _name: denied() if op == "stat_path" else None)
+    assert _system_roots(unreadable) == [_SystemRoot("/", None, None)]
+
+
+#: A root of the system that is not the root of these tests' tree: the key of
+#: "/", on a device that nothing is on.
+NOT_THIS_TREE = [_SystemRoot("/", ELSEWHERE, 1)]
+
+
+def clean_root(
+    backend: Any,
+    root: Path,
+    systems: list[_SystemRoot],
+    *,
+    remove: bool = True,
+    recursive: bool = True,
+) -> CleanOutcome:
+    """Clean (or check) the folder ``root``, taken for the root of a file system, as on macOS."""
+    judge = _Judge(unsafe=False, host=Platform.MACOS, now=time.time_ns())
+    return _clean_root(
+        backend,
+        str(root),
+        str(root),
+        judge=judge,
+        recursive=recursive,
+        remove=remove,
+        systems=systems,
+        pending=_NO_PENDING,
+    )
+
+
+def identity_of(backend: Any, root: Path) -> tuple[int | None, int | None]:
+    """The identity of the folder ``root``, as ``backend`` sees it, opened."""
+    directory = backend.open_dir(str(root))
+    try:
+        meta = backend.stat_dir(directory)
+    finally:
+        backend.close(directory)
+    return meta.device, meta.inode
+
+
+def test_roots_of_file_systems_are_cleaned_but_the_systems(backend: Any, tmp_path: Path) -> None:
+    """A root, which has no parent, is cleaned opened directly; a root of the system is refused.
+
+    Staged with a folder taken for a root, and a root of the system that is
+    not it: cleaned as any target, the look before each deletion being at
+    the root itself; a root of the system, or any root where no root of the
+    system is known, is refused, and nothing is removed. As the Rust crate's
+    ``roots``.
+    """
+    root = tree(tmp_path / "a", ["a.temp", "keep.txt", "sub/", "sub/b.temp"])
+    cleaned = clean_root(backend, root, NOT_THIS_TREE)
+    assert files(root, cleaned) == ["a.temp", "sub/b.temp"]
+    assert (root / "keep.txt").exists()
+    assert (root / "sub").is_dir()
+    for index, own in enumerate((True, False)):
+        root = tree(tmp_path / f"b{index}", ["a.temp"])
+        device, inode = identity_of(backend, root)
+        systems = [_SystemRoot(None, device, inode)] if own else []
+        for remove in (False, True):
+            with pytest.raises(JunkCleanerIOError) as refused:
+                clean_root(backend, root, systems, remove=remove)
+            assert (refused.value.strerror, refused.value.filename) == (_ROOT_CLEANED, str(root))
+        assert (root / "a.temp").exists()
+    with pytest.raises(PathNotFoundError):
+        clean_root(backend, tmp_path / "missing", NOT_THIS_TREE)
+    # The root, found replaced by its path before a deletion, stops the
+    # cleaning, having removed nothing, naming the root.
+    root = tree(tmp_path / "c", ["a.temp", "b.temp"])
+
+    def lying(op: str, _name: str, meta: Meta) -> Meta:
+        """Report the root, by its path, as a file."""
+        if op == "stat_path":
+            return dataclasses.replace(meta, kind=FileKind.REGULAR_FILE)
+        return meta
+
+    with pytest.raises(IncompleteCleanError) as stopped:
+        clean_root(NotPinning(backend, meta_hook=lying), root, NOT_THIS_TREE)
+    assert stopped.value.cleaned == CleanOutcome()
+    (only,) = stopped.value.failures
+    assert isinstance(only, JunkCleanerIOError)
+    assert (only.filename, only.strerror) == (str(root), MOVED)
+    assert (root / "a.temp").exists()
+    assert (root / "b.temp").exists()
+
+
+def test_roots_that_cannot_be_opened_or_read_are_refused(backend: Any, tmp_path: Path) -> None:
+    """A root that cannot be opened, examined or listed is an error of its own; nothing goes."""
+    root = tree(tmp_path, ["a.temp"])
+    for op in ("open_dir", "stat_dir", "list"):
+
+        def refuse(called: str, _name: str, op: str = op) -> PermissionError | None:
+            """Deny the operation ``op``, and no other."""
+            return denied() if called == op else None
+
+        failing = Faulty(backend, refuse)
+        with pytest.raises(JunkCleanerIOError) as refused:
+            clean_root(failing, root, NOT_THIS_TREE)
+        assert refused.value.filename == str(root), op
+    assert (root / "a.temp").exists()
+
+
+def test_folders_moved_out_of_roots_are_never_cleaned_again(unpinned: Any, tmp_path: Path) -> None:
+    """A folder moved out of a root being cleaned is never cleaned again, and is reported.
+
+    The chain below the root is looked at by names from the root down, on
+    the backends that do not pin their folders. As the Rust crate's
+    ``moved_from_roots``.
+    """
+    root = tree(tmp_path, ["a/", "a/x.temp", "a/y.temp", "b/", "b/z.temp"])
+    away = tmp_path / "away"
+    moved: list[int] = []
+
+    def relocating(op: str, name: str) -> OSError | None:
+        """Move the folder away as its second file is examined."""
+        if op == "stat_at" and name == "y.temp" and not moved:
+            moved.append(1)
+            (root / "a").rename(away)
+        return None
+
+    with pytest.raises(IncompleteCleanError) as failure:
+        clean_root(Faulty(unpinned, relocating), root, NOT_THIS_TREE)
+    assert files(root, failure.value.cleaned) == ["a/x.temp", "b/z.temp"]
+    (only,) = failure.value.failures
+    assert isinstance(only, JunkCleanerIOError)
+    assert (only.filename, only.strerror) == (str(root / "a"), MOVED)
+    assert (away / "y.temp").exists(), "never cleaned where it went"
+
+
+# --- Windows' list of pending reboot operations, and readings that fail ------------------------
+
+
+def test_files_on_the_reboot_list_are_kept(backend: Any, tmp_path: Path) -> None:
+    """A junk file that Windows' list of pending reboot operations names is kept, without a failure.
+
+    Given by its path, examined to its identity, with or without the "!" of
+    replace-existing; the list is injected, as the tests inject the
+    platform and the clock. A listed file stays, so what describes it stays
+    too: its companion, and on macOS the describer of its folder.
+    """
+    root = tree(tmp_path, ["a.temp", "b.temp", "x.temp", "._x.temp"])
+    listed = [str(root / "b.temp"), f"!{root / 'x.temp'}", ""]
+    cleaned = _clean(
+        backend, root, recursive=False, unsafe=False, remove=True, host=None, reboot=listed
+    )
+    assert files(root, cleaned) == ["a.temp"]
+    assert sorted(os.listdir(root)) == ["._x.temp", "b.temp", "x.temp"]
+    root = tree(tmp_path / "mac", ["x.temp", "._x.temp", ".DS_Store", "a.temp"])
+    cleaned = _clean(
+        backend,
+        root,
+        recursive=False,
+        unsafe=False,
+        remove=True,
+        host=Platform.MACOS,
+        reboot=[str(root / "x.temp")],
+    )
+    assert files(root, cleaned) == ["a.temp"]
+    assert sorted(os.listdir(root)) == [".DS_Store", "._x.temp", "x.temp"]
+
+
+def test_ages_fall_back_where_the_reboot_list_cannot_be_read(tmp_path: Path) -> None:
+    """Old by its modification time, new by its change time: junk, unless the list is unreadable.
+
+    The age of a file is the time since its last modification (decision
+    15): its creation and change times no longer matter. Where Windows' list
+    of pending reboot operations cannot be read, every age of the call is
+    reckoned from the newest of the times, as before.
+    """
+    root = tree(tmp_path, ["old.tmp"])
+    long_ago = time.time() - 721 * 3_600
+    os.utime(root / "old.tmp", (long_ago, long_ago))
+    backend = PathBackend()
+    checked = _clean(backend, root, recursive=False, unsafe=False, remove=False, reboot=[])
+    assert files(root, checked) == ["old.tmp"]
+    kept = _clean(backend, root, recursive=False, unsafe=False, remove=False, reboot=None)
+    assert kept == CleanOutcome()
+
+
+def test_companions_that_cannot_be_read_are_kept_and_reported(backend: Any, tmp_path: Path) -> None:
+    """Off macOS a ._NAME whose reading fails is kept, and the cleaning reports it.
+
+    A reading that finds the file changed since its status, or gone, keeps
+    it without a failure; any other failure of the reading (of the system,
+    or a reading that another program's oplock held beyond the limits) is a
+    failure, as the Rust crate's ``kept_failing``.
+    """
+    root = tree(tmp_path, ["photo.jpg"])
+    (root / "._photo.jpg").write_bytes(appledouble_file(None))
+    failing = Faulty(
+        backend, lambda op, _name: OSError(errno.EIO, "unreadable") if op == "read" else None
+    )
+    with pytest.raises(IncompleteCleanError) as reported:
+        clean(failing, root, host=None)
+    (only,) = reported.value.failures
+    assert isinstance(only, JunkCleanerIOError)
+    assert (only.filename, only.errno) == (str(root / "._photo.jpg"), errno.EIO)
+    assert (root / "._photo.jpg").exists()
+
+    def vanished(op: str, name: str) -> OSError | None:
+        """Take the companion away as it is to be read."""
+        if op == "read" and (root / name).exists():
+            (root / name).unlink()
+        return None
+
+    assert clean(Faulty(backend, vanished), root, host=None) == CleanOutcome()

@@ -24,7 +24,7 @@
 # along with this program.  If not, see https://www.gnu.org/licenses/.
 # ***************************************************************************
 
-"""The cleaning of a directory, written once for every backend.
+r"""The cleaning of a directory, written once for every backend.
 
 A cleaning removes the junk files of a directory and nothing else: no
 directory is ever removed, the target included, even an empty one (the
@@ -34,13 +34,32 @@ step, and reuses the machinery of the removal
 (:mod:`junk_cleaner._remove_empty`): the target is resolved and opened as a
 removal opens it, and refused as a removal refuses it (an unsafe folder in
 any ASCII spelling or by a folder pattern, by its identity, or a folder
-inside an unsafe folder); every entry is examined relative to its folder's
+inside an unsafe folder), but for a root (see "Roots" below); every entry
+is examined relative to its folder's
 handle or descriptor and never followed; every folder entered is opened
 relative to its parent's handle, held (pinned, on Windows) while it is
 walked, and compared with what was examined; and, where the backend does
 not pin its folders, the whole chain from the parent of the target down is
 looked at before every deletion, so that nothing is ever deleted in a
 folder that has left the tree.
+
+Roots: a removal opens its target through its parent, which a root does
+not have, so it refuses every root. A cleaning never removes its target,
+and a root cannot be moved or renamed, so it cleans a root, opened
+directly: another drive (``E:\``, a USB stick, the main use of cleaning on
+Windows), the root of a share (``\\server\share\``), a volume mounted
+without a folder, with the rules that hold for any target (a share whose
+listings identify nothing is refused as a removal refuses it). It refuses
+only **the root of the system** (``/`` on POSIX; on Windows the root of the
+drive that holds Windows, as the system reports it,
+``GetSystemWindowsDirectoryW`` and the variable ``SystemDrive``, never a
+letter written here), where a recursive cleaning would sweep the operating
+system: by its spelling, and by its identity (a ``subst`` drive of ``C:\``,
+or a share of it, is the system's root all the same), failing closed where
+either cannot be told (see :func:`_is_system_root`). Where folders are not
+pinned, the look that a cleaning takes at the parent of its target before
+each deletion is taken at the root itself, by its path. As the Rust
+crate's.
 
 What is entered:
 
@@ -96,7 +115,10 @@ refusals that the check of a removal predicts).
 from __future__ import annotations
 
 import enum
+import errno
 import os
+import sys
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Final, Generic, TypeAlias
 
@@ -116,6 +138,7 @@ from ._is_junk import (
     _junk_by_age,
     _Neighbour,
 )
+from ._pending import _Pending, _prepare
 from ._remove_empty import (
     _MOVED,
     _REPLACED,
@@ -130,8 +153,9 @@ from ._remove_empty import (
     _opening_error,
     _Phase,
     _Place,
+    _reboot_values,
     _removal_blocker,
-    _resolve,
+    _resolve_target,
     _Running,
     _Walk,
 )
@@ -142,11 +166,9 @@ from .exceptions import (
     PathNotFoundError,
 )
 
-#: The refusal of the root of a file system as the directory to clean (the
-#: same words as the Rust crate's).
-_ROOT_CLEANED: Final = (
-    "the root of a file system cannot be cleaned; clean a folder inside it instead"
-)
+#: The refusal of the root of the system as the directory to clean (the same
+#: words as the Rust crate's; see "Roots" in the module docs).
+_ROOT_CLEANED: Final = "the root of the system cannot be cleaned; clean a folder inside it instead"
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,8 +250,8 @@ class _Cleaning(Generic[D]):
 
     # --- The walk ------------------------------------------------------------------
 
-    def walk_tree(self, parent: D, root: _Frame[D]) -> None:
-        """Walk the tree from ``root``, held in ``parent``.
+    def walk_tree(self, parent: D | None, root: _Frame[D]) -> None:
+        """Walk the tree from ``root``, held in ``parent`` (None for a root, which has none).
 
         Each turn takes the deepest open folder and deals with its next
         entry; a folder whose entries are all dealt with is left (its handle
@@ -280,7 +302,9 @@ class _Cleaning(Generic[D]):
             if stack:
                 self._backend.close(finished.directory)
 
-    def _visit(self, parent: D, above: list[_Frame[D]], frame: _Frame[D], name: str) -> _Step[D]:
+    def _visit(
+        self, parent: D | None, above: list[_Frame[D]], frame: _Frame[D], name: str
+    ) -> _Step[D]:
         """Deal with the entry ``name`` of the folder of ``frame``.
 
         The folders of ``above`` (from the target down) hold it, ``parent``
@@ -308,7 +332,7 @@ class _Cleaning(Generic[D]):
 
     def _file(  # noqa: PLR0913, PLR0917 - the state of one step of the walk
         self,
-        parent: D,
+        parent: D | None,
         above: list[_Frame[D]],
         frame: _Frame[D],
         name: str,
@@ -318,10 +342,15 @@ class _Cleaning(Generic[D]):
         """Deal with a regular file: remove it (or count it) if it is junk; keep it otherwise."""
         judge = self._judge
         encoded = os.fsencode(name)
-        age = judge.age_of(meta.newest)
+        age = judge.age_from(meta.modified, meta.newest)
         # Inside a junk folder every file is junk; elsewhere the judgement
         # decides, companions and describers by what lies beside them.
-        if not (frame.junk or self._judged_junk(frame, name, meta, relative, age)):
+        # A file that Windows' list of operations pending at the next restart
+        # names is never junk, whatever its name or age (the owner's decision
+        # 15): kept, which is no failure.
+        if not (
+            frame.junk or self._judged_junk(frame, name, meta, relative, age)
+        ) or self.walk._held_for_restart(frame, name, meta):
             return None
         shown = self.walk._shown(relative)
         if not self.remove:
@@ -396,7 +425,7 @@ class _Cleaning(Generic[D]):
     # --- The chain of folders --------------------------------------------------------
 
     def _after_a_gone_entry(
-        self, parent: D, above: list[_Frame[D]], frame: _Frame[D]
+        self, parent: D | None, above: list[_Frame[D]], frame: _Frame[D]
     ) -> _Abandon | _Stop | None:
         """What the walk does after an entry of the folder of ``frame`` turned out to be gone.
 
@@ -410,16 +439,18 @@ class _Cleaning(Generic[D]):
         return self._left_its_place(parent, above, frame)
 
     def _left_its_place(
-        self, parent: D, above: list[_Frame[D]], frame: _Frame[D]
+        self, parent: D | None, above: list[_Frame[D]], frame: _Frame[D]
     ) -> _Abandon | _Stop | None:
         """Look at the chain of folders that holds ``frame``; say what the walk does if it moved.
 
         The parent of the target, by its path, then each folder of ``above``
         and ``frame``, by its name in the folder above it (see
-        :meth:`~junk_cleaner._remove_empty._Walk._in_place`). Where it first
-        fails, the failure is recorded and the walk stops, if the parent of
-        the target moved, or abandons the folder that moved, and those below
-        it, otherwise. None if the chain is in place. As the Rust crate's
+        :meth:`~junk_cleaner._remove_empty._Walk._in_place`); for a root,
+        which has no parent (``parent`` None), the root itself by its path,
+        then the folders below it. Where it first fails, the failure is
+        recorded and the walk stops, if the parent of the target (or the
+        root) moved, or abandons the folder that moved, and those below it,
+        otherwise. None if the chain is in place. As the Rust crate's
         ``left_its_place`` and ``chain_in_place``.
         """
         try:
@@ -427,8 +458,12 @@ class _Cleaning(Generic[D]):
         except JunkCleanerIOError as failure:
             self._fail(failure)
             return _Stop.STOP
-        container = parent
-        for level, folder in enumerate([*above, frame]):
+        chain = [*above, frame]
+        # A root was looked at by its path, as a parent is: the chain by names
+        # begins in it.
+        first = 0 if parent is not None else 1
+        container = parent if parent is not None else chain[0].directory
+        for level, folder in enumerate(chain[first:], start=first):
             try:
                 in_place = self.walk._in_place(container, folder)
             except JunkCleanerIOError as failure:
@@ -452,16 +487,18 @@ class _Cleaning(Generic[D]):
         turn), or is a junk or describer folder, stored under exactly the
         name the companion implies; off macOS, by decision 14, a companion
         that reading shows to hold no resource fork with content. A failure
-        to look keeps it, and is recorded.
+        to look, or to read it, keeps it, and is recorded (the Rust crate's
+        ``kept_failing``).
         """
         try:
-            released = self._accompanied_released(frame, name, rule)
+            if self._accompanied_released(frame, name, rule):
+                return True
+            # A reading that failed, or that another program held beyond the
+            # limits (see Backend.read_at): kept, and reported.
+            return _fork_checked(rule, self._judge.host) and self.walk._read_fork(frame, name, own)
         except OSError as error:
             self._fail(_io_error(self.walk._shown(relative), error))
             return False
-        return released or (
-            _fork_checked(rule, self._judge.host) and self.walk._fork_is_empty_at(frame, name, own)
-        )
 
     def _accompanied_released(self, frame: _Frame[D], name: str, rule: Rule) -> bool:
         """Whether what the companion ``name`` of the rule ``rule`` accompanies lets it go.
@@ -495,8 +532,12 @@ class _Cleaning(Generic[D]):
         :class:`OSError` where something cannot be looked at.
         """
         judge = self._judge
+        # A file on the list of reboot operations of Windows stays, so it
+        # keeps its companion (see junk_cleaner._pending).
+        if self.walk._held_for_restart(frame, name, meta):
+            return False
         encoded = os.fsencode(name)
-        verdict = _classify_aged(encoded, judge, judge.age_of(meta.newest))
+        verdict = _classify_aged(encoded, judge, judge.age_from(meta.modified, meta.newest))
         if verdict.verdict is Verdict.JUNK:
             return True
         if verdict.verdict is Verdict.COMPANION and verdict.rule is not None:
@@ -536,7 +577,12 @@ class _Cleaning(Generic[D]):
                 meta = self._backend.stat_at(frame.directory, name)
             except FileNotFoundError:
                 continue
-            entries.append(_Neighbour(os.fsencode(name), meta.kind, meta.newest))
+            kept = meta.kind is FileKind.REGULAR_FILE and self.walk._held_for_restart(
+                frame, name, meta
+            )
+            entries.append(
+                _Neighbour(os.fsencode(name), meta.kind, meta.newest, meta.modified, kept)
+            )
         return entries
 
     # --- Folders -------------------------------------------------------------------
@@ -618,6 +664,189 @@ class _Cleaning(Generic[D]):
         return _Frame(child, opened, name, relative, entries, junk=junk)
 
 
+# --- Roots ------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _SystemRoot:
+    """A root of the system, as a cleaning compares a root with it (see :func:`_is_system_root`).
+
+    As the Rust crate's ``SystemRoot``.
+    """
+
+    key: str | None
+    """Its key (see :func:`_root_key`)."""
+    device: int | None
+    """Its device, as the backend sees it, where known."""
+    inode: int | None
+    """Its identity on that device, as the backend sees it, where known."""
+
+
+def _root_key(path: str | bytes) -> str | None:
+    r"""The key that the root of a file system is compared by, from a path on it.
+
+    ASCII letters in lower case: ``/`` for the root of POSIX; a drive's
+    letter and colon (``c:``) for a path on a drive, written plainly,
+    verbatim (``\\?\C:\``) or in the form of the NT namespace (``\??\C:\``);
+    ``\\server\share`` for a path on a share, written plainly or verbatim
+    (``\\?\UNC\server\share``); and the volume's name for a verbatim path of
+    a volume (``volume{…}``). None for any other path, which no root of the
+    system is compared equal with by its spelling. Both separators are read,
+    on every platform, so that the decision is tested everywhere. As the
+    Rust crate's ``root_key``.
+    """
+    text = os.fsdecode(path)
+    if text and all(character == "/" for character in text):
+        return "/"
+    lowered = "".join(
+        "\\" if character == "/" else character.lower() if character.isascii() else character
+        for character in text
+    )
+    verbatim = next(
+        (lowered[len(prefix) :] for prefix in ("\\\\?\\", "\\??\\") if lowered.startswith(prefix)),
+        None,
+    )
+    if verbatim is not None:
+        unc = verbatim.startswith("unc\\")
+        rest = verbatim[4:] if unc else verbatim
+    else:
+        unc = lowered.startswith("\\\\")
+        rest = lowered[2:] if unc else lowered
+    if unc:
+        server, _, below = rest.partition("\\")
+        share = below.split("\\")[0]
+        if not (server and share):
+            return None
+        return f"\\\\{server}\\{share}"
+    drive = rest[:2]
+    if drive[1:] == ":" and drive[:1].isascii() and drive[:1].isalpha():
+        return drive
+    if verbatim is not None:
+        return rest.split("\\")[0] or None
+    return None
+
+
+def _is_system_root(
+    root: str | bytes, identity: tuple[int | None, int | None], systems: Sequence[_SystemRoot]
+) -> bool:
+    r"""Whether the root of a file system written ``root``, of ``identity``, is the system's.
+
+    ``identity`` is its device and its identity on that device; ``systems``
+    the roots of the system. It is, if its key is a system root's (see
+    :func:`_root_key`), or if it is the same directory: on the same device,
+    with the same identity on it (``subst X: C:\``, or the share
+    ``\\localhost\C$\``, is the root of ``C:``; ``subst Q: C:\stuff``, the
+    same volume but another directory, is not). A root on another device is
+    not. It fails closed: a root is taken for the system's where its device
+    or the system root's is unknown, or, on the same device, either identity
+    on it is; and every root is, where no root of the system is known. As
+    the Rust crate's ``is_system_root``.
+    """
+    key = _root_key(root)
+    device, inode = identity
+
+    def same(system: _SystemRoot) -> bool:
+        """Whether ``root`` is the root ``system``."""
+        if key is not None and key == system.key:
+            return True
+        if device is None or system.device is None:
+            return True
+        return device == system.device and (
+            inode is None or system.inode is None or inode == system.inode
+        )
+
+    return not systems or any(same(system) for system in systems)
+
+
+if sys.platform == "win32":  # pragma: windows only
+
+    def _system_root_paths() -> list[str]:
+        """The roots of the system on Windows, as it reports them (see ``_windows_roots``)."""
+        from ._windows import _windows_roots, native  # noqa: PLC0415 - Windows alone
+
+        return _windows_roots(native().windows_directory, os.environ)
+
+else:  # pragma: not windows
+
+    def _system_root_paths() -> list[str]:
+        """The root of the system on POSIX: ``/``."""
+        return ["/"]
+
+
+def _system_roots(backend: Backend[D]) -> list[_SystemRoot]:
+    """The roots of the system, each with its key and its identity as ``backend`` sees it.
+
+    The identity is unknown where the root cannot be examined, which
+    :func:`_is_system_root` takes for the system's (it fails closed).
+    """
+    roots: list[_SystemRoot] = []
+    for path in _system_root_paths():
+        try:
+            meta = backend.stat_path(path)
+        except (OSError, ValueError):
+            roots.append(_SystemRoot(_root_key(path), None, None))
+        else:
+            roots.append(_SystemRoot(_root_key(path), meta.device, meta.inode))
+    return roots
+
+
+def _clean_root(  # noqa: PLR0913 - a root, how it is judged, and the roots of the system
+    backend: Backend[D],
+    shown: str,
+    root: str,
+    *,
+    judge: _Judge,
+    recursive: bool,
+    remove: bool,
+    systems: Sequence[_SystemRoot],
+    pending: _Pending,
+) -> CleanOutcome:
+    """Clean the root of a file system ``root`` (named ``shown``), which has no parent.
+
+    Opened directly, refused if it is a root of the system (one of
+    ``systems``; see "Roots" in the module docs), and walked with the root
+    itself in the place of a parent, the files of ``pending`` kept. As the
+    Rust crate's ``run_root``.
+    """
+    try:
+        directory = backend.open_dir(root)
+    except (OSError, ValueError) as error:
+        if isinstance(error, (FileNotFoundError, NotADirectoryError)):
+            raise PathNotFoundError(shown) from error
+        raise _opening_error(shown, error) from error
+    # Held from the next instruction on (finding PC4).
+    try:
+        try:
+            opened = backend.stat_dir(directory)
+        except OSError as error:
+            raise _io_error(shown, error) from error
+        if _is_system_root(root, (opened.device, opened.inode), systems):
+            raise JunkCleanerIOError(errno.EINVAL, _ROOT_CLEANED, shown)
+        # Where folders are not pinned, the root is looked at by its path
+        # before each deletion, as a parent would be.
+        place = _Place(root, opened.device, opened.inode, shown)
+        walk = _Walk(
+            backend, shown, recursive, place, backend.effective_uid(), judge=judge, pending=pending
+        )
+        cleaning = _Cleaning(walk, remove)
+        try:
+            entries = walk._list_ordered(directory, _Phase.REMOVE, junk=False)
+        except OSError as error:
+            raise _io_error(shown, error) from error
+        cleaning.walk_tree(None, _Frame(directory, opened, "", "", entries))
+    finally:
+        backend.close(directory)
+    return _outcome(cleaning)
+
+
+def _outcome(cleaning: _Cleaning[D]) -> CleanOutcome:
+    """What ``cleaning`` removed, or the failure that holds it and every failure it met."""
+    outcome = CleanOutcome(tuple(cleaning.removed))
+    if cleaning.failures:
+        raise IncompleteCleanError(outcome, tuple(cleaning.failures))
+    return outcome
+
+
 def _open_root(walk: _Walk[D], parent: D, name: str, examined: Meta) -> _Frame[D]:
     """Open the directory to clean, never following a link, and return its frame.
 
@@ -668,6 +897,8 @@ def _clean(  # noqa: PLR0913 - a tree, whether it is cleaned, and how it is judg
     remove: bool,
     host: Platform | _Running | None = _Running.PLATFORM,
     now: int | None = None,
+    reboot: Sequence[str] | _Running | None = _Running.PLATFORM,
+    systems: Sequence[_SystemRoot] | None = None,
 ) -> CleanOutcome:
     """Clean the directory at ``path`` (or, unless ``remove``, check what a cleaning would remove).
 
@@ -676,16 +907,19 @@ def _clean(  # noqa: PLR0913 - a tree, whether it is cleaned, and how it is judg
     only the public functions use; the tests give it, so that every
     platform's judgement is tested on every platform) and ``now``
     (nanoseconds since the Unix epoch) the time against which the ages of
-    files are reckoned (by default the clock's, read once). As the Rust
-    crate's ``clean::run``.
+    files are reckoned (by default the clock's, read once). ``reboot`` is
+    Windows' list of operations pending at the next restart (see
+    :mod:`junk_cleaner._pending`), read once, through ``backend``, and ``systems`` the
+    roots of the system (by default the system's own; see
+    :func:`_system_roots`). As the Rust crate's ``clean::run``.
 
     Raises:
         PathNotFoundError: Nothing exists at ``path``.
         NotADirectoryError: ``path`` is not a directory.
         ContainsNonJunkError: The target is, or lies inside, an unsafe folder;
             nothing was removed.
-        JunkCleanerIOError: The target could not be opened or listed;
-            nothing was removed.
+        JunkCleanerIOError: The target is the root of the system, or could
+            not be opened or listed; nothing was removed.
         IncompleteCleanError: The cleaning met failures, and went on; it
             holds what was removed (or would be) and every failure.
     """
@@ -694,8 +928,22 @@ def _clean(  # noqa: PLR0913 - a tree, whether it is cleaned, and how it is judg
         judge = replace(judge, host=host)
     if now is not None:
         judge = replace(judge, now=now)
+    pending, age_by = _prepare(backend, _reboot_values(reboot))
+    judge = judge.reckoning(age_by)
     shown = os.fsdecode(os.fspath(path))
-    parent_path, name = _resolve(shown, _ROOT_CLEANED)
+    target = _resolve_target(shown)
+    if isinstance(target, str):
+        return _clean_root(
+            backend,
+            shown,
+            target,
+            judge=judge,
+            recursive=recursive,
+            remove=remove,
+            systems=_system_roots(backend) if systems is None else systems,
+            pending=pending,
+        )
+    parent_path, name = target
     try:
         parent = backend.open_dir(parent_path)
     except (OSError, ValueError) as error:
@@ -713,7 +961,9 @@ def _clean(  # noqa: PLR0913 - a tree, whether it is cleaned, and how it is judg
             backend, shown, parent_path, parent, name, mounted=True
         )
         place = _Place(location, parent_meta.device, parent_meta.inode, parent_path)
-        walk = _Walk(backend, shown, recursive, place, backend.effective_uid(), judge=judge)
+        walk = _Walk(
+            backend, shown, recursive, place, backend.effective_uid(), judge=judge, pending=pending
+        )
         cleaning = _Cleaning(walk, remove)
         root = _open_root(walk, parent, name, root_meta)
         try:
@@ -722,14 +972,11 @@ def _clean(  # noqa: PLR0913 - a tree, whether it is cleaned, and how it is judg
             backend.close(root.directory)
     finally:
         backend.close(parent)
-    outcome = CleanOutcome(tuple(cleaning.removed))
-    if cleaning.failures:
-        raise IncompleteCleanError(outcome, tuple(cleaning.failures))
-    return outcome
+    return _outcome(cleaning)
 
 
 def clean_dir(path: PathArg, *, recursive: bool = False, unsafe: bool = False) -> CleanOutcome:
-    """Remove the junk files of the directory at ``path``, and nothing else.
+    r"""Remove the junk files of the directory at ``path``, and nothing else.
 
     **No directory is ever removed**, the target included, even an empty
     one.
@@ -737,8 +984,11 @@ def clean_dir(path: PathArg, *, recursive: bool = False, unsafe: bool = False) -
     - The target must be a directory, and is refused as
       :func:`~junk_cleaner.remove_empty_dir` refuses its target: an unsafe
       folder in any ASCII spelling of its name or by a folder pattern, by its
-      identity, or a folder inside an unsafe folder. The root of a mounted
-      volume may be cleaned; the root of a file system cannot be named.
+      identity, or a folder inside an unsafe folder. The root of a drive, a
+      share or a volume (``E:\``, ``\\server\share\``) is cleaned like any
+      folder; only the root of the system is refused (``/`` on POSIX, and
+      the root of the drive that holds Windows), where a recursive cleaning
+      would sweep the operating system.
     - Without ``recursive``, only the target's own entries are judged: no
       subfolder is entered, junk folders included.
     - With it, every subfolder is entered, except unsafe folders (never
@@ -787,8 +1037,8 @@ def clean_dir(path: PathArg, *, recursive: bool = False, unsafe: bool = False) -
             one is not one).
         ContainsNonJunkError: The target is, or lies inside, a folder listed
             as unsafe; nothing was removed.
-        JunkCleanerIOError: The target could not be opened or listed;
-            nothing was removed.
+        JunkCleanerIOError: The target is the root of the system, or could
+            not be opened or listed; nothing was removed.
         IncompleteCleanError: The cleaning met failures, and went on.
     """
     return _clean(_default_backend(), path, recursive=recursive, unsafe=unsafe, remove=True)

@@ -86,8 +86,10 @@ canonical data of jetsam:
   - A .tmp file older than 30 days (2 days with --unsafe). A younger one
     may be the working file of a running program, a library that an
     installer staged, or after a crash the only copy of a document. Its
-    age is the time since the newest of its modification, change and
-    creation times; the time it was last read does not count.
+    age is the time since it was last modified (a copy keeps that time);
+    the time it was last read does not count. On Windows a file on the
+    system's list of files to rename or delete at the next restart is
+    never junk, whatever its name or age.
   - A companion, ._NAME, which macOS writes beside NAME to hold its
     extended attributes and resource fork, once NAME is gone or is junk.
     On every other platform it goes beside a NAME that stays too, if it
@@ -108,8 +110,13 @@ file goes, whatever its name, at any depth, and every folder stays. A
 describer folder (.AppleDouble, @eaDir) is emptied, and kept, only once
 everything else beside it goes and its folder holds no other subfolder;
 otherwise it is not entered. PATH itself is refused if it is, or lies
-inside, a folder listed as not safe; the root of a mounted volume may be
-cleaned.
+inside, a folder listed as not safe.
+
+PATH may be the root of a drive, a share or a volume (E:\\, a USB stick,
+\\\\server\\share\\), which is cleaned like any folder and never removed. Only
+the root of the system is refused: / on Unix, and on Windows the root of
+the drive that holds Windows, however it is written, where a recursive
+cleaning would sweep the operating system.
 
 Each file is examined through its folder, never following a link, and judged
 again as it is removed, and nothing is removed in a folder that has left the
@@ -123,8 +130,8 @@ Exit status:
   0  cleaned, with no failure; with --dry-run, it would be
   1  not cleaned: PATH is, or lies inside, a folder listed as not safe;
      nothing was removed
-  2  PATH does not exist, is not a directory or cannot be read, or a usage
-     error; nothing was removed
+  2  PATH does not exist, is not a directory, is the root of the system or
+     cannot be read, or a usage error; nothing was removed
   3  the cleaning met failures and carried on: each is printed, and only
      junk was removed; with --dry-run, failures are foreseen
 

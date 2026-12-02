@@ -228,6 +228,7 @@ use crate::is_junk::{
     classify_directory_bytes, disposable_by_name, fork_checked, fork_is_empty, junk_by_age,
     lstat_error, unsafe_directory_rule,
 };
+use crate::pending::Pending;
 
 /// The group of an entry in the order of the removal: ordinary entries
 /// first, then companions, then describers (see the module docs).
@@ -382,30 +383,34 @@ fn as_windows_reads(path: &Path) -> io::Result<Cow<'_, Path>> {
 pub(crate) const ROOT_REMOVED: &str = "the root of a file system cannot be removed";
 
 /// Resolves the path given into the directory to remove (see
-/// [`resolve_as`]), refusing the root of a file system as one that cannot
-/// be removed.
+/// [`resolve_target`]), refusing the root of a file system as one that
+/// cannot be removed, since a removal opens its target through its parent,
+/// which a root does not have.
 pub(crate) fn resolve(path: &Path) -> Result<Target> {
-    resolve_as(path, ROOT_REMOVED)
+    resolve_target(path)?.map_err(|_| JetsamError::Io {
+        path: path.to_path_buf(),
+        source: io::Error::new(io::ErrorKind::InvalidInput, ROOT_REMOVED.to_owned()),
+    })
 }
 
 /// Resolves the path given into the directory to work on: to remove, or
-/// to clean.
+/// to clean: `Ok` its parent and its name, or `Err` the canonical path of a
+/// root, which has no parent (`/`; on Windows a drive's root, `E:\`, a
+/// share's, `\\server\share\`, or a volume's, `\\?\Volume{…}\`).
 ///
 /// The last component is not followed if it is a symbolic link (a link is
 /// not a directory). On Windows the path is first read as Windows reads it
 /// (see [`as_windows_reads`]). A path that ends in `.`, `..` or a root is
 /// then made canonical, because those components name a directory only
-/// through another one; the root of a file system is refused, with the
-/// words `root_refusal`, since the target is always opened through its
-/// parent, which a root does not have.
-pub(crate) fn resolve_as(path: &Path, root_refusal: &str) -> Result<Target> {
+/// through another one.
+pub(crate) fn resolve_target(path: &Path) -> Result<std::result::Result<Target, PathBuf>> {
     if path.as_os_str().is_empty() {
         return Err(JetsamError::NotFound(path.to_path_buf()));
     }
     let path = as_windows_reads(path).map_err(|cause| lstat_error(path, cause))?;
     let path = path.as_ref();
     if let Some(target) = split(path) {
-        return Ok(target);
+        return Ok(Ok(target));
     }
     // "x/..", "." and the like name a directory only through another one.
     // The system is asked first, following links, whether the path names a
@@ -417,10 +422,7 @@ pub(crate) fn resolve_as(path: &Path, root_refusal: &str) -> Result<Target> {
     // open_target, which examines the target itself.
     fs::metadata(path).map_err(|cause| lstat_error(path, cause))?;
     let canonical = fs::canonicalize(path).map_err(|cause| lstat_error(path, cause))?;
-    split(&canonical).ok_or_else(|| JetsamError::Io {
-        path: path.to_path_buf(),
-        source: io::Error::new(io::ErrorKind::InvalidInput, root_refusal.to_owned()),
-    })
+    Ok(split(&canonical).ok_or(canonical))
 }
 
 /// Whether an error from `rmdir` means that the directory was not empty
@@ -591,9 +593,29 @@ pub(super) struct Walk<'a, B: Backend> {
     /// chain; `None` for a backend that pins its folders, which holds the
     /// parent in its place.
     pub(super) place: Option<Place>,
+    /// The files that Windows renames or deletes at its next start, which
+    /// are never junk (see `crate::pending`); empty elsewhere.
+    pub(super) pending: Pending,
 }
 
 impl<B: Backend> Walk<'_, B> {
+    /// Whether the regular file `name` of the folder of `frame`, examined
+    /// as `meta`, is on the list of reboot operations of Windows (see
+    /// `crate::pending`): by its identity, or by its final path, read back
+    /// from its folder's handle.
+    pub(super) fn held_for_restart(
+        &self,
+        frame: &Frame<B::Dir>,
+        name: &OsStr,
+        meta: &Meta,
+    ) -> bool {
+        self.pending.holds(meta.identity(), || {
+            self.backend
+                .dir_path(&frame.dir)
+                .map(|folder| folder.join(name))
+        })
+    }
+
     /// The path to show for an entry of the tree.
     pub(super) fn shown(&self, relative: &Path) -> PathBuf {
         // Joining an empty path would add a trailing separator.
@@ -701,7 +723,7 @@ impl<B: Backend> Walk<'_, B> {
         // The file's age, from the status just read through its folder's
         // handle: a rule that judges by age (.tmp) is judged by it here, in
         // each phase, as the name is.
-        let age = self.judge.age_of(meta.newest);
+        let age = self.judge.age_of(meta.modified, meta.newest);
         // Inside a junk directory every file is junk; elsewhere the name
         // decides (an overridable one too, with the unsafe option; one old
         // enough, where a rule judges by age), and companions and
@@ -725,6 +747,14 @@ impl<B: Backend> Walk<'_, B> {
                     reason,
                 });
             }
+        }
+        // A file on the list of reboot operations of Windows is never junk,
+        // whatever its name or age, in a junk folder too.
+        if self.held_for_restart(frame, name, meta) {
+            return Err(JetsamError::ContainsNonJunk {
+                path: self.shown(relative),
+                reason: NonJunkReason::PendingReboot,
+            });
         }
         if phase == Phase::Check {
             // Predict the refusals that flags, sticky directories and access
@@ -824,12 +854,16 @@ impl<B: Backend> Walk<'_, B> {
         // file with the unsafe option).
         let bytes = target.as_encoded_bytes();
         let disposable = stored
-            && (disposable_by_name(bytes, meta.kind, self.judge.age_of(meta.newest), self.judge)
-                || (meta.kind == FileKind::RegularFile
-                    && matches!(
-                        classify_bytes(bytes, self.judge.host),
-                        NameVerdict::Companion(_)
-                    )));
+            && (disposable_by_name(
+                bytes,
+                meta.kind,
+                self.judge.age_of(meta.modified, meta.newest),
+                self.judge,
+            ) || (meta.kind == FileKind::RegularFile
+                && matches!(
+                    classify_bytes(bytes, self.judge.host),
+                    NameVerdict::Companion(_)
+                )));
         // Off macOS a ._NAME beside a file that stays goes only if it holds
         // no resource fork with content (decision 14), read now, through a
         // descriptor or handle opened relative to its folder; the file read
@@ -846,14 +880,35 @@ impl<B: Backend> Walk<'_, B> {
     /// or nothing is certain and the companion is kept, as it is when the
     /// reading fails.
     pub(super) fn fork_is_empty(&self, frame: &Frame<B::Dir>, name: &OsStr, own: &Meta) -> bool {
-        fork_is_empty(|offset, len| {
+        self.read_fork(frame, name, own).unwrap_or(false)
+    }
+
+    /// As [`Self::fork_is_empty`], telling a reading that failed (an error
+    /// of the system, a reading that another program's oplock held beyond
+    /// the limits: see `Backend::read_at`) from one that read with
+    /// certainty, or found the file changed, or gone, which is no failure
+    /// (`Ok(false)`: the companion is kept, or is no longer there): the
+    /// cleaning reports the failures (see `clean.rs`).
+    pub(super) fn read_fork(
+        &self,
+        frame: &Frame<B::Dir>,
+        name: &OsStr,
+        own: &Meta,
+    ) -> io::Result<bool> {
+        let mut changed = false;
+        let read = fork_is_empty(|offset, len| {
             let excerpt = self.backend.read_at(&frame.dir, name, offset, len)?;
             if excerpt.identity.differs(own.identity()) || excerpt.newest != own.newest {
+                changed = true;
                 return Err(io::Error::other(MOVED));
             }
             Ok((excerpt.bytes, excerpt.size))
-        })
-        .unwrap_or(false)
+        });
+        match read {
+            Err(_) if changed => Ok(false),
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => Ok(false),
+            other => other,
+        }
     }
 
     /// Whether the regular file `name` is a companion that the judgement
@@ -1611,12 +1666,28 @@ fn open_root<B: Backend>(
 
 /// Checks the tree at `path` and, if `remove` is set, removes it, as
 /// `judge` judges (whether the removal is recursive, whether overridable
-/// unsafe files count as junk, and the platform it judges for).
+/// unsafe files count as junk, and the platform it judges for), with the
+/// list of reboot operations of this system, read once (see
+/// `crate::pending`: one that cannot be read makes ages be reckoned by the
+/// newest of a file's times).
 pub(crate) fn run<B: Backend>(
     backend: &B,
     path: &Path,
     judge: Judge,
     remove: bool,
+) -> Result<RemoveOutcome> {
+    let (pending, age_by) = crate::pending::prepare(backend, crate::pending::read_here);
+    run_listed(backend, path, judge.reckoning(age_by), remove, pending)
+}
+
+/// [`run`], with the list of reboot operations `pending` given (the tests
+/// give their own).
+pub(crate) fn run_listed<B: Backend>(
+    backend: &B,
+    path: &Path,
+    judge: Judge,
+    remove: bool,
+    pending: Pending,
 ) -> Result<RemoveOutcome> {
     // Find and open the target; every refusal here happens before anything
     // in the tree has been looked at, let alone changed.
@@ -1639,6 +1710,7 @@ pub(crate) fn run<B: Backend>(
             identity: parent_meta.identity(),
             shown: target.parent.clone(),
         }),
+        pending,
     };
 
     // Phase 1: the target itself must be removable from its parent, and

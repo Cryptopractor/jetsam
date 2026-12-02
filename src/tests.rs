@@ -47,7 +47,9 @@ use serde::Deserialize;
 
 use crate::data::Platform;
 use crate::error::{JetsamError, NonJunkReason};
-use crate::is_junk::{Judge, NameVerdict, classify_aged, classify_directory_bytes, classify_with};
+use crate::is_junk::{
+    AgeBy, Judge, NameVerdict, classify_aged, classify_directory_bytes, classify_with,
+};
 use crate::options::Options;
 
 /// The `[meta]` table of the conformance file.
@@ -80,10 +82,12 @@ struct Under {
     /// Whether the unsafe option is given (false when absent).
     #[serde(default, rename = "unsafe")]
     allow_unsafe: bool,
-    /// The age of every file of the case, in hours (the clock is set that
-    /// far ahead of the files' times); for a name case, the age of the
-    /// name's file. Absent: the files are as old as they are (seconds),
-    /// and a name has no age.
+    /// The age of every file of the case, in hours: the runner sets the
+    /// modification time of each file it makes that far back, its change
+    /// and creation times staying those of now (the owner's decision 15:
+    /// they no longer matter); for a name case, the age of the name's file.
+    /// Absent: the files are as old as they are (seconds), and a name has
+    /// no age.
     #[serde(rename = "age-hours")]
     age_hours: Option<u64>,
 }
@@ -105,7 +109,8 @@ impl Under {
                 .recursive(recursive)
                 .allow_unsafe(self.allow_unsafe),
             host,
-            now: SystemTime::now() + self.age(),
+            now: SystemTime::now(),
+            age_by: AgeBy::Modified,
         }
     }
 
@@ -282,6 +287,9 @@ const fn reason_name(reason: NonJunkReason) -> &'static str {
         // them portably; the word is in the vocabulary all the same, so that
         // both implementations name the reason alike.
         NonJunkReason::NamedStreams => "named-streams",
+        // Only Windows has a list of reboot operations, which no case can
+        // stage portably; the word is in the vocabulary all the same.
+        NonJunkReason::PendingReboot => "pending-reboot",
     }
 }
 
@@ -298,8 +306,9 @@ fn unhex(text: &str) -> Vec<u8> {
 }
 
 /// Builds `entries` (names ending in "/" are folders) inside `root`, the
-/// files with their `contents` (empty when none is given).
-fn build(root: &Path, entries: &[String], contents: &BTreeMap<String, String>) {
+/// files with their `contents` (empty when none is given), each last
+/// modified `age` ago.
+fn build(root: &Path, entries: &[String], contents: &BTreeMap<String, String>, age: Duration) {
     for name in contents.keys() {
         assert!(
             entries.contains(name),
@@ -316,6 +325,11 @@ fn build(root: &Path, entries: &[String], contents: &BTreeMap<String, String>) {
                 .map(|text| unhex(text))
                 .unwrap_or_default();
             fs::write(&path, bytes).expect("create a file");
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(SystemTime::now() - age))
+                .expect("set the modification time");
         }
     }
 }
@@ -337,11 +351,12 @@ fn fresh(
     target: Option<&str>,
     entries: &[String],
     contents: &BTreeMap<String, String>,
+    age: Duration,
 ) -> (tempfile::TempDir, std::path::PathBuf) {
     let guard = tempfile::tempdir().expect("a temporary directory");
     let root = guard.path().join(Path::new(target.unwrap_or("t")));
     fs::create_dir_all(&root).expect("create the tree root");
-    build(&root, entries, contents);
+    build(&root, entries, contents, age);
     (guard, root)
 }
 
@@ -420,7 +435,12 @@ fn files_classify_as_specified() {
         for host in case.under.hosts() {
             // A fresh folder per case, so that cases cannot see each other.
             let guard = tempfile::tempdir().expect("a temporary directory");
-            build(guard.path(), &case.entries, &case.contents);
+            build(
+                guard.path(),
+                &case.entries,
+                &case.contents,
+                case.under.age(),
+            );
             let actual = classify_with(
                 &guard.path().join(&case.file),
                 case.under.judge(host, false),
@@ -444,7 +464,12 @@ fn files_classify_as_specified() {
 
 /// Runs one tree case on `host`, returning a description of any mismatch.
 fn run_tree_case(case: &TreeCase, host: Option<Platform>) -> Option<String> {
-    let (_guard, root) = fresh(case.target.as_deref(), &case.entries, &case.contents);
+    let (_guard, root) = fresh(
+        case.target.as_deref(),
+        &case.entries,
+        &case.contents,
+        case.under.age(),
+    );
     let result = crate::remove_empty::remove(&root, case.under.judge(host, case.recursive), true);
     let actual = match &result {
         Ok(outcome) => format!(
@@ -521,7 +546,12 @@ fn trees_remove_as_specified() {
 /// cleaning, which must remove those files alone, in that order, and keep
 /// every folder; returns a description of any mismatch.
 fn run_clean_case(case: &CleanCase, host: Option<Platform>) -> Option<String> {
-    let (_guard, root) = fresh(case.target.as_deref(), &case.entries, &case.contents);
+    let (_guard, root) = fresh(
+        case.target.as_deref(),
+        &case.entries,
+        &case.contents,
+        case.under.age(),
+    );
     let judge = case.under.judge(host, case.recursive);
     let render = |result: &crate::error::Result<crate::clean::CleanOutcome>| match result {
         Ok(cleaned) => format!(

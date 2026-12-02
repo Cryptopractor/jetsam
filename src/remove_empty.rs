@@ -29,13 +29,14 @@
 //! private module `walk` for the algorithm.
 
 use std::fmt;
+use std::io;
 use std::path::Path;
 
 use crate::error::Result;
 use crate::is_junk::Judge;
 use crate::options::Options;
 
-mod backend;
+pub(crate) mod backend;
 mod clean;
 #[cfg(unix)]
 mod fd;
@@ -43,7 +44,7 @@ mod fd;
 // backend; on Unix and Windows it is compiled for the tests alone, which run
 // every scenario against it as well.
 #[cfg(any(not(any(unix, windows)), test))]
-mod portable;
+pub(crate) mod portable;
 #[cfg(test)]
 mod tests;
 mod walk;
@@ -186,6 +187,49 @@ impl fmt::Display for RemoveOutcome {
 /// ```
 pub fn remove_empty_dir(path: impl AsRef<Path>, options: &Options) -> Result<RemoveOutcome> {
     remove(path.as_ref(), Judge::here(*options), true)
+}
+
+/// Reads up to `len` bytes of the regular file at `path` from `offset`, with
+/// the file's size, through the backend of this platform: its folder
+/// opened by path, and the file relative to it, never following a link (on
+/// Unix never waiting on a pipe put in its place; on Windows through the
+/// engine, whose reading another program's oplock holds only within the
+/// limits of a deletion's wait). The reading of a companion by
+/// [`classify`](crate::classify), which works through paths.
+pub(crate) fn read_beside(path: &Path, offset: u64, len: usize) -> io::Result<(Vec<u8>, u64)> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let folder = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let backend = DefaultBackend::default();
+    let dir = backend::Backend::open_dir(&backend, folder)?;
+    let excerpt = backend::Backend::read_at(&backend, &dir, name, offset, len)?;
+    Ok((excerpt.bytes, excerpt.size))
+}
+
+/// The list of reboot operations of this system, read once, through the
+/// backend of this platform, and how ages are reckoned for the call (see
+/// `crate::pending`).
+pub(crate) fn pending_here() -> (crate::pending::Pending, crate::is_junk::AgeBy) {
+    crate::pending::prepare(&DefaultBackend::default(), crate::pending::read_here)
+}
+
+/// The identity of what `path` names, through the backend of this
+/// platform; `None` if it cannot be examined.
+pub(crate) fn identity_at(path: &Path) -> Option<backend::Identity> {
+    backend::Backend::stat_path(&DefaultBackend::default(), path)
+        .ok()
+        .map(|meta| meta.identity())
+}
+
+/// The value `PendingFileRenameOperations` of Windows' registry, `None` if
+/// it is absent (see `crate::pending`).
+#[cfg(windows)]
+pub(crate) fn pending_value() -> io::Result<Option<Vec<u16>>> {
+    windows::pending_value()
 }
 
 /// Removes the directory at `path` (or, unless `remove`, checks whether it

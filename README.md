@@ -169,7 +169,8 @@ except IncompleteCleanError as error:
 ```
 
 The options of the Python functions are keyword arguments (`unsafe` only
-by keyword), so no caller of 0.3 has to change anything.
+by keyword), so no Python call of 0.3 breaks; but what is deleted by
+default changes (see [Changes](#changes)), in both libraries.
 
 ## The command-line programs
 
@@ -337,7 +338,7 @@ everything else in `project/docs` went with it (`Thumbs.db`, and
 |-------------|--------------------------------------------------------|------------------------------------------------------------------------|-------------|
 | 0           | the file is junk                                       | removed (with `--dry-run`: would be removed)                           | cleaned, with no failure (with `--dry-run`: none foreseen) |
 | 1           | the file is not junk                                   | refused: the tree holds something that is not junk; nothing removed    | refused: `PATH` is, or lies inside, a folder listed as unsafe; nothing removed |
-| 2           | not found, not a regular file, I/O error, usage error  | not found, not a directory, I/O or permission error (a refusal the check predicts included), usage error; nothing removed | not found, not a directory, `PATH` cannot be opened or listed, usage error; nothing removed |
+| 2           | not found, not a regular file, I/O error, usage error  | not found, not a directory, I/O or permission error (a refusal the check predicts included), usage error; nothing removed | not found, not a directory, the root of the system, `PATH` cannot be opened or listed, usage error; nothing removed |
 | 3           | —                                                      | the removal began and stopped part-way; only junk was removed          | the cleaning met failures and carried on: each is printed, and only junk was removed (with `--dry-run`: failures foreseen) |
 
 The status is always that of what the program did. If the answer cannot be
@@ -380,8 +381,10 @@ Errors: Rust's `JetsamError` has the variants `NotFound`, `NotADirectory`,
 (a cleaning that met failures and carried on: what it removed, and every
 failure, each an error with its path and cause); a `NonJunkReason` is `Unlisted`,
 `Unsafe(rule)`, `NotRegular(kind)`, `Subdirectory`, `MountPoint`,
-`Accompanies(rule)` (a companion whose file arrived during the removal) or
-`InsideUnsafe(rule)` (a target inside a folder such as `.Trashes`). Python
+`Accompanies(rule)` (a companion whose file arrived during the removal),
+`InsideUnsafe(rule)` (a target inside a folder such as `.Trashes`),
+`NamedStreams` or `PendingReboot` (on Windows, a file on the list of
+files to rename or delete at the next restart). Python
 raises `PathNotFoundError` (also a `FileNotFoundError`),
 `junk_cleaner.exceptions.NotADirectoryError` (also the built-in of that
 name, and no longer exported by `from junk_cleaner import *`, so that it
@@ -498,7 +501,7 @@ matches is the loss of a temporary or backup copy: `overridable = true` or
 `false`, with no default, each reviewed with evidence, as every rule is
 (see [What "safe" means](#what-safe-means) for the 34 that are). With the
 unsafe option a regular file whose name only overridable rules match counts
-as junk; without it, nothing changes from 0.3. The judgement **fails
+as junk; without it, they are refused, as in 0.3. The judgement **fails
 closed**: a name that an overridable rule and any rule that is not
 overridable both match stays refused. So `report.bak` goes with the option
 and `.#report.bak`, an Emacs lock that the pattern `.#*` matches, does not;
@@ -529,15 +532,37 @@ decision 9 of 2nd December 2026):
 - a younger one is refused as unsafe, as is any `.tmp` that another unsafe
   rule also matches (`~$report.tmp`, the owner file of Word, at any age).
 
-A file's age is the time since the **newest** of its modification time, its
-status-change time (Unix `ctime`; Windows' change time) and its creation
-time where the system records it, so a file is old only if all of them are.
-This catches the case that made `.tmp` unsafe: NSIS stages a library whose
-modification time is its build date, years ago, but whose change and
-creation times are the moment it was staged. The time a file was last read
-does not count: backups, indexers and virus scanners read files, and no
-`.tmp` on a backed-up disk would ever age. A time in the future makes a file
-young. Every function that looks at a file on disk judges its age;
+A file's age is the time since its **last modification** (the owner's
+decision 15 of 2nd December 2026). Copying tools (Explorer, the Finder,
+`rsync -a`) keep the modification time and give the copy new change and
+creation times, so an old `.tmp` copied onto a USB stick is still old;
+and a file still being written is young, however long ago it was
+created. The time a file was last read does not count: backups, indexers
+and virus scanners read files, and no `.tmp` on a backed-up disk would
+ever age. A time in the future makes a file young.
+
+The case that made `.tmp` unsafe is met by Windows itself: NSIS stages a
+library that is in use as a `.tmp` file whose modification time is the
+library's build date, years ago, and has Windows rename it into place at
+the next restart. Windows keeps the list of those renames, and of the
+deletions it makes at its next start, in the registry value
+`PendingFileRenameOperations` (`HKLM\SYSTEM\CurrentControlSet\Control\Session
+Manager`), where `MoveFileEx` with `MOVEFILE_DELAY_UNTIL_REBOOT` writes
+them, as NSIS and Windows Update do. **On Windows a file named there, as
+the source or the destination of an operation, is never junk**, whatever
+its name or age: it is compared as Windows compares paths (without regard
+to case, after its `\??\` prefix), by its identity where it can be
+examined (which catches 8.3 short names and links) and by the final path
+of the file through its handle. The list is read once on each call (it
+changes over time). Where it cannot be read (other than being absent,
+which is an empty list), every age of that call is reckoned instead from
+the **newest** of the file's modification, change and creation times,
+which a staged library's fresh change and creation times keep young: the
+judgement fails closed. A removal refuses such a file
+(`PendingReboot`), a cleaning keeps it, and with it its companion and the
+describer of its folder, `is_junk_file` answers `false`,
+and `classify`, which reports the verdict of the rules, does not look at
+the list. Every function that looks at a file on disk judges its age;
 `is_junk_name` and `classify_name`, which see a name alone, cannot, so to
 them a `.tmp` is unsafe. A removal or a cleaning reads the age again at the
 moment it deletes the file, through the handle or descriptor it deletes
@@ -875,9 +900,23 @@ will be left intact, even empty directories").
 
 **The target** must be a directory, and is refused as a removal refuses its
 target: a folder listed as unsafe, in any ASCII spelling of its name or by
-a folder pattern, or by its identity, and a folder inside one. The root of
-a file system cannot be named (the program says so, in words of its own);
-the root of a mounted volume can, since it is never removed.
+a folder pattern, or by its identity, and a folder inside one. **Roots**,
+which a removal refuses, since it opens its target through a parent that a
+root does not have, are cleaned, opened directly: the root of another drive
+(`E:\`, the USB stick that is the main use of `clean-dir` on Windows), of a
+share (`\\server\share\`) or of a volume mounted without a folder, with the
+rules that hold for any target (a share whose listings identify nothing is
+refused, as a removal refuses it); a cleaning never removes its target, and
+a root cannot be moved or renamed. **Only the root of the system is
+refused** ("the root of the system cannot be cleaned; clean a folder inside
+it instead"), where a recursive cleaning would sweep the operating system:
+`/` on Unix, and on Windows the root of the drive that holds Windows, as the
+system reports it (`GetSystemWindowsDirectoryW`, and the variable
+`SystemDrive`), never a letter written into jetsam. It is recognised by its
+spelling, in any form (`C:\`, `\\?\C:\`), and by its identity (a `subst`
+drive of `C:\`, or the administrative share `\\localhost\C$\`, is the
+same directory; a `subst` drive of a folder of `C:` is not), failing closed
+where an identity cannot be read.
 
 **Without `recursive`** each entry directly in the target is judged, and
 junk files are removed; **no folder is entered**, junk folders included.
@@ -1116,7 +1155,8 @@ jetsam/
 │   ├── matching.rs           extensions and patterns (shared with build.rs)
 │   ├── data.rs               the rule types and the generated tables
 │   ├── options.rs            Options
-│   ├── age.rs                the age of a file (the newest of its times)
+│   ├── age.rs                the age of a file (since its last modification)
+│   ├── pending.rs            Windows' list of reboot operations, never junk
 │   ├── appledouble.rs        the reading of an AppleDouble file, pure
 │   ├── is_junk.rs            classification of names and files; companions,
 │   │                         describers, ages, the platform rule
@@ -1302,7 +1342,7 @@ Python package with its tools: `python3 -m pip install -e 'python[dev]'`.
 |----------------------------|--------------|
 | `make check`               | every gate below, in this order: `toolchain`, `check-data`, `fmt-check`, `lint`, `test`, `coverage`, `doc`, `msrv`, `publish-check`; what a release must pass |
 | `make toolchain`           | fails unless cargo is Rust 1.100 (current stable) or later |
-| `make test`                | both test suites (Rust: 337 tests on macOS, 6 of which run only there, and those of the Windows module, which run only on Windows; Python: 1,989 on macOS, 18 of which run only there, 91 more that run only on Windows, 1 only on Linux, and 1 that macOS file systems cannot hold) |
+| `make test`                | both test suites (Rust: 354 tests on macOS, 6 of which run only there, and those of the Windows module, which run only on Windows; Python: 2,055 on macOS, 17 of which run only there and 1 only there and on Windows, 93 more that run only on Windows, 1 only on Linux, and 1 that macOS file systems cannot hold) |
 | `make coverage`            | coverage of both, each with a floor: Rust fails if any line is run by no test; Python fails below 100% of statements and branches |
 | `make lint`                | Clippy (pedantic, warnings as errors, with and without the `cli` feature), ruff, mypy (strict) |
 | `make fmt` / `fmt-check`   | rustfmt and ruff format |
@@ -1401,6 +1441,54 @@ one, the minimum supported Rust included.
 
 ### 0.4.0 (not yet released)
 
+#### What is deleted by default changes
+
+**With no option set, 0.4.0 deletes files that 0.3.x kept, and keeps files
+that 0.3.x deleted.** No call breaks in Python, and in Rust only the way
+the options are passed changes (below), but anyone whose scripts defer to
+jetsam or junk-cleaner should read this before upgrading.
+
+**Deleted by default now, which 0.3.x kept:**
+
+- **`.tmp` files not modified for more than 30 days** (their age is the
+  time since their last modification, the owner's decision 15). So
+  `remove_empty_dir` (`remove-empty-dir`) now removes folders that it used
+  to refuse because of an old `.tmp` file in them, and `is_junk_file`
+  answers `true` for such a file. On Windows a file on the system's list
+  of files to rename or delete at the next restart is never junk.
+- **Off macOS** (Linux, Windows and every other platform):
+  - **a `.DS_Store` beside files that stay**, which 0.3.x kept as long as
+    anything else was in its folder;
+  - **a `._NAME` that holds no resource fork with content, beside the file
+    `NAME` that it accompanies** (one with a resource fork, or one that
+    cannot be read with certainty, is still kept).
+
+  `is_junk_file` and `classify` answer that they are junk, a removal takes
+  them with their folder, and a cleaning removes them. On macOS nothing
+  changes for them.
+
+**Kept by default now, which 0.3.x deleted:**
+
+- **`*.!ut`, `*.!bt` and `*.bc!`**, the partial downloads of uTorrent,
+  BitTorrent and BitComet, which may be the only copy of what was fetched
+  from a swarm that has died (they go with the unsafe option);
+- **anything inside a folder whose name matches `*.inprogress`**, where
+  Time Machine writes the backup in progress on an APFS backup disk.
+
+Both are part of 0.4.0, and arrive with the correction of its data that
+follows the owner's decisions 12 and 13 of 2nd December 2026.
+
+**With the unsafe option** (`--unsafe`, `Options::allow_unsafe`,
+`unsafe=True`) **more goes**: the files that the 34 overridable rules alone
+match (backups, editor and swap copies, the configuration copies of
+package managers, `*.!qB`), and `.tmp` files not modified for more than 2
+days.
+
+**To keep the behaviour of 0.3.x**, pin the version: `junk-cleaner<0.4`
+for Python, `jetsam = "0.3"` for Rust.
+
+#### The rest of 0.4.0
+
 Two additions, decided by the project owner on 2nd December 2026: an
 **unsafe option** on every function and command, and a new function and
 command, **`clean_dir` / `clean-dir`**. **A breaking change for Rust
@@ -1408,8 +1496,9 @@ callers**, once: every function that takes options now takes one
 `&Options` (`remove_empty_dir(path, true)` becomes `remove_empty_dir(path,
 &Options::new().recursive(true))`; `is_junk_file(path)` becomes
 `is_junk_file(path, &Options::new())`), so that later options never break a
-caller again. **None for Python callers**: the new options are keyword
-arguments with defaults that behave as 0.3.1 did.
+caller again. **No Python call breaks**: the new options are keyword
+arguments with defaults; but what is deleted by default changes, as the
+section above says.
 
 - **The unsafe option** (`Options::allow_unsafe`, `unsafe=True`,
   `--unsafe`): a regular file whose name only overridable unsafe rules
@@ -1423,9 +1512,14 @@ arguments with defaults that behave as 0.3.1 did.
   `is-junk-file --unsafe --explain` says "but overridable, so --unsafe
   counts it as junk".
 - **`.tmp` judged by its age**: junk once older than 30 days, or 2 days
-  with the unsafe option; the age is that of the newest of the
-  modification, change and creation times, and a removal or cleaning reads
-  it again as it deletes. Schema 5's `junk-after-hours` and
+  with the unsafe option; the age is the time since the last modification
+  (decision 15), and a removal or cleaning reads it again as it deletes.
+  On Windows a file on the list of reboot operations
+  (`PendingFileRenameOperations`) is never junk, and where that list
+  cannot be read, ages fall back to the newest of the modification, change
+  and creation times (`NonJunkReason::PendingReboot`, Python
+  `NonJunkReason.PENDING_REBOOT`, conformance word `pending-reboot`, for a
+  removal that meets such a file). Schema 5's `junk-after-hours` and
   `overridable-after-hours` (on `tmp` alone); `Rule::junk_after_hours` and
   `Rule::overridable_after_hours`.
 - **The platform rule**: off macOS, `.DS_Store` is plain junk and a
@@ -1633,8 +1727,12 @@ at its own acceptance criteria. Each departure, and why:
   Windows, a write through another handle between the deleting handle's
   report and the deletion is not seen. Ages follow the clock: a clock set
   far ahead makes files old, and a time in the future makes a file young.
-  A file system that keeps no change or creation time (FAT keeps no change
-  time) is judged by the times it keeps.
+  A file's age is that of its modification time, which a program can set
+  back at will (`touch -t`, an archive extracted with its times); a file
+  so dated is judged by the date it bears. The list of reboot operations
+  exists on Windows alone, is read once per call, and is followed as it
+  stood when it was read; a file added to it during a removal or cleaning
+  is not seen.
 - **Predictions are best effort.** The Linux immutable attribute
   (`chattr +i`) is invisible to `stat`, so a removal meeting it stops with
   `Incomplete` rather than being refused up front; so does any other
@@ -1712,11 +1810,12 @@ at its own acceptance criteria. Each departure, and why:
   is it counted; one that a second of cancelling did not end (none has
   been seen on a local volume) is reported as unanswered, since it may yet
   take effect, and the removal stops there. Reading a `._NAME` off macOS
-  (on Windows only where a Mac's files are kept on a Windows volume) opens
-  it to read its data, which, unlike the examinations, may wait for another
-  program's opportunistic lock on that file to break, outside the timeout
-  and cancellation that guard a deletion; a program that keeps such a lock
-  on a `._NAME` holds the reading for as long as it keeps it.
+  is bounded alike: its open completes at once on another program's
+  opportunistic lock, and is tried again five times, 20 milliseconds
+  apart; the reading is made on a thread of its own and cancelled after the
+  limits of a deletion (a tenth of a second on a local volume, five seconds
+  on a network share). A reading that cannot be made within them has
+  failed: the `._NAME` is kept, and a cleaning reports it.
 - **Slow servers, and programs on a server.** On a network share every
   call is a round trip to the server, which load can slow far beyond a
   tenth of a second, so a deletion there is waited for five seconds before

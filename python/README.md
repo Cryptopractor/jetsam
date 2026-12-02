@@ -12,9 +12,9 @@ entry a refused removal names first and the order in which a cleaning
 removes its files.
 
 Version 0.4.0 adds the `unsafe` option, `.tmp` files judged by their age,
-the platform rule for the metadata of macOS, and `clean_dir`; every new
-option is a keyword argument whose default behaves as 0.3.1 did, so no
-caller has to change anything.
+the platform rule for the metadata of macOS, and `clean_dir`. Every new
+option is a keyword argument, so no Python call breaks; **but what is
+deleted by default changes**: see [Changes in 0.4.0](#changes-in-040).
 
 ## Installation
 
@@ -120,12 +120,17 @@ else:
   not overridable also matches stays refused (`.#report.bak`, an Emacs
   lock; `.notes.swp`, which `*.swp` matches, SOLIDWORKS saving macros so).
   An exact file name decides alone, and **no folder is ever affected**.
-- **`.tmp` by its age**: a `.tmp` file older than 30 days is junk, one
-  older than 2 days is junk with `unsafe=True`, and a younger one is not
-  (it may be the working file of a running program, a library that an
-  installer staged, or after a crash the only copy of a document). The age
-  is the time since the newest of the file's modification, change and
-  creation times; the time it was last read does not count.
+- **`.tmp` by its age**: a `.tmp` file not modified for more than 30 days
+  is junk, one not modified for more than 2 days is junk with
+  `unsafe=True`, and a younger one is not (it may be the working file of a
+  running program, or after a crash the only copy of a document). The age
+  is the time since the file's last modification (a copy keeps it); the
+  time it was last read does not count. On Windows a file on the system's
+  list of files to rename or delete at the next restart
+  (`PendingFileRenameOperations`, where installers stage the libraries
+  they replace) is never junk; where that list cannot be read, ages are
+  reckoned from the newest of the modification, change and creation
+  times instead.
 - **The platform rule**: `.DS_Store` and `._NAME` keep their protection on
   macOS (`sys.platform == "darwin"`). On every other platform, where only a
   Mac would read them, a `.DS_Store` is plain junk, and a `._NAME` beside a
@@ -249,6 +254,63 @@ failure that its check could not foresee.
 > its folder goes and the folder holds no subfolder. **On every other
 > platform, where only a Mac would read it, a `.DS_Store` is plain junk and
 > always goes.**
+
+## Changes in 0.4.0
+
+### What is deleted by default changes
+
+**With no option set, 0.4.0 deletes files that 0.3.x kept, and keeps files
+that 0.3.x deleted.** No call breaks in Python, and in Rust only the way
+the options are passed changes (below), but anyone whose scripts defer to
+jetsam or junk-cleaner should read this before upgrading.
+
+**Deleted by default now, which 0.3.x kept:**
+
+- **`.tmp` files not modified for more than 30 days** (their age is the
+  time since their last modification, the owner's decision 15). So
+  `remove_empty_dir` (`remove-empty-dir`) now removes folders that it used
+  to refuse because of an old `.tmp` file in them, and `is_junk_file`
+  answers `true` for such a file. On Windows a file on the system's list
+  of files to rename or delete at the next restart is never junk.
+- **Off macOS** (Linux, Windows and every other platform):
+  - **a `.DS_Store` beside files that stay**, which 0.3.x kept as long as
+    anything else was in its folder;
+  - **a `._NAME` that holds no resource fork with content, beside the file
+    `NAME` that it accompanies** (one with a resource fork, or one that
+    cannot be read with certainty, is still kept).
+
+  `is_junk_file` and `classify` answer that they are junk, a removal takes
+  them with their folder, and a cleaning removes them. On macOS nothing
+  changes for them.
+
+**Kept by default now, which 0.3.x deleted:**
+
+- **`*.!ut`, `*.!bt` and `*.bc!`**, the partial downloads of uTorrent,
+  BitTorrent and BitComet, which may be the only copy of what was fetched
+  from a swarm that has died (they go with the unsafe option);
+- **anything inside a folder whose name matches `*.inprogress`**, where
+  Time Machine writes the backup in progress on an APFS backup disk.
+
+Both are part of 0.4.0, and arrive with the correction of its data that
+follows the owner's decisions 12 and 13 of 2nd December 2026.
+
+**With the unsafe option** (`--unsafe`, `Options::allow_unsafe`,
+`unsafe=True`) **more goes**: the files that the 34 overridable rules alone
+match (backups, editor and swap copies, the configuration copies of
+package managers, `*.!qB`), and `.tmp` files not modified for more than 2
+days.
+
+**To keep the behaviour of 0.3.x**, pin the version: `junk-cleaner<0.4`
+for Python, `jetsam = "0.3"` for Rust.
+
+### The rest
+
+The `unsafe` option, `.tmp` files judged by their age, the platform rule
+for the metadata of macOS (with the reading of a `._NAME` off macOS),
+`clean_dir` and `check_clean` with `CleanOutcome` and
+`IncompleteCleanError`, the reason `NonJunkReason.PENDING_REBOOT`, and the
+new fields of `Rule`. The README of the jetsam repository lists them in
+full.
 
 ## Exceptions
 

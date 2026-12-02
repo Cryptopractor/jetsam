@@ -250,6 +250,7 @@
 //! | `unlink_at`       | `DELETE`, `FILE_READ_ATTRIBUTES`              | read, write | `FILE_NON_DIRECTORY_FILE`, `FILE_COMPLETE_IF_OPLOCKED` |
 //! | `rmdir_at`        | `DELETE`, `FILE_READ_ATTRIBUTES`              | read, write | `FILE_DIRECTORY_FILE`, `FILE_COMPLETE_IF_OPLOCKED` |
 //! | `check_deletable` | `DELETE`, `FILE_READ_ATTRIBUTES`              | read, write; then none, for a file on a classic volume | `FILE_COMPLETE_IF_OPLOCKED`; then `FILE_NON_DIRECTORY_FILE` too |
+//! | `read_at`         | `FILE_READ_DATA`, `FILE_READ_ATTRIBUTES`, `SYNCHRONIZE` | all | `FILE_NON_DIRECTORY_FILE`, `FILE_SYNCHRONOUS_IO_NONALERT`, `FILE_COMPLETE_IF_OPLOCKED`; the reading itself on the reader's thread, cancelled within the limits of a deletion |
 //!
 //! - `SYNCHRONIZE` with `FILE_SYNCHRONOUS_IO_NONALERT` only where a handle
 //!   is listed, which needs synchronous I/O: Windows grants `SYNCHRONIZE`
@@ -402,7 +403,7 @@ use std::io;
 use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::{AsHandle as _, BorrowedHandle, OwnedHandle};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::SystemTime;
@@ -485,7 +486,7 @@ fn open_named(
     let name = info::single_name(name)?;
     let options = info::open_options(share, options) | info::FILE_OPEN_REPARSE_POINT;
     info::retrying(
-        share,
+        options,
         || system::open_relative(dir.handle(), name, access, share, options),
         thread::sleep,
     )
@@ -547,6 +548,7 @@ fn examine(handle: BorrowedHandle<'_>) -> io::Result<Examined> {
         device,
         inode,
         newest: info::basic_newest(&basic)?,
+        modified: info::basic_modified(&basic)?,
     })
 }
 
@@ -591,6 +593,63 @@ fn streams(handle: BorrowedHandle<'_>) -> io::Result<bool> {
 /// call that could change anything, and so none that could wait on another
 /// program (see "The check" in the module docs).
 static WAITER: Mutex<Option<Waiter<Result<(), Failure>>>> = Mutex::new(None);
+
+/// The thread that makes the readings of a companion's content (see
+/// `read_at`), which may wait on another program's opportunistic lock as a
+/// disposition may: started at the first, kept for the life of the
+/// process, replaced only after it had to abandon a reading. A reading
+/// changes nothing, so the check uses it too.
+static READER: Mutex<Option<Waiter<Reading>>> = Mutex::new(None);
+
+/// What a reading answers: the bytes read, and the size of the file.
+type Reading = io::Result<(Vec<u8>, u64)>;
+
+/// Reads up to `len` bytes of `file` from `offset`, and its size: the
+/// reading of [`WindowsBackend::read_at`], made on the reader's thread.
+fn read_part(file: &fs::File, offset: u64, len: usize) -> Reading {
+    let size = file.metadata()?.len();
+    let mut bytes = vec![0; len];
+    let mut filled = 0;
+    while filled < len {
+        let at = offset.saturating_add(filled as u64);
+        let count = std::os::windows::fs::FileExt::seek_read(file, &mut bytes[filled..], at)?;
+        if count == 0 {
+            break;
+        }
+        filled += count;
+    }
+    bytes.truncate(filled);
+    Ok((bytes, size))
+}
+
+/// The value `PendingFileRenameOperations` of the registry, `None` if it is
+/// absent (see `crate::pending` and `windows_info::pending_value`).
+pub(crate) fn pending_value() -> io::Result<Option<Vec<u16>>> {
+    info::pending_value(system::pending_renames)
+}
+
+/// The roots of the system, as Windows reports them (see the cleaning's
+/// `system_roots`): the root of the folder of Windows
+/// (`GetSystemWindowsDirectoryW`), and the drive that the variable
+/// `SystemDrive` names, each that can be had, never a letter written here.
+pub(crate) fn system_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(folder) = info::final_path(system::windows_directory) {
+        let folder = PathBuf::from(OsString::from_wide(&folder));
+        let root: PathBuf = folder
+            .components()
+            .take_while(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
+            .collect();
+        if !root.as_os_str().is_empty() {
+            roots.push(root);
+        }
+    }
+    if let Some(mut drive) = std::env::var_os("SystemDrive") {
+        drive.push("\\");
+        roots.push(PathBuf::from(drive));
+    }
+    roots
+}
 
 /// Cancels the call that the waiter's thread `thread` is waiting in
 /// (`CancelSynchronousIo`; see `windows_info::Waiter`).
@@ -711,7 +770,7 @@ impl Backend for WindowsBackend {
         );
         let handle = info::pinned(
             info::retrying(
-                info::SHARE_KEEP,
+                options,
                 || {
                     system::reopen(
                         look.as_handle(),
@@ -837,37 +896,36 @@ impl Backend for WindowsBackend {
         len: usize,
     ) -> io::Result<Excerpt> {
         // Relative to the folder's handle, never following a reparse point
-        // (open_named), a plain file alone, synchronous, sharing everything:
-        // a look, not a hold. The content is read through the standard
-        // library's positioned read on that very handle, which needs no
-        // unsafe code of this crate; the identity and the times come from
-        // the same handle. Unlike the examinations, an open for reading data
-        // may wait for another program's opportunistic lock on the file to
-        // break (no FILE_COMPLETE_IF_OPLOCKED: with it, the read could then
-        // block where nothing cancels it); the README's known limitations
-        // say so.
+        // (open_entry), a plain file alone, synchronous, sharing everything:
+        // a look, not a hold. An open for the data can break another
+        // program's oplock, so it completes at once on one, and is tried
+        // again briefly while that program holds the file, as every such
+        // open of the engine (reading_options, retrying); the reading itself
+        // is made on the reader's thread, and cancelled within the limits of
+        // a deletion (the owner's decision of 1st December 2026). A reading
+        // that cannot be made within them has failed: the file is kept.
         let handle = open_entry(
             dir,
             name,
             info::READING_ACCESS,
-            info::FILE_NON_DIRECTORY_FILE | info::FILE_SYNCHRONOUS_IO_NONALERT,
+            info::reading_options(
+                info::FILE_NON_DIRECTORY_FILE | info::FILE_SYNCHRONOUS_IO_NONALERT,
+            ),
             info::SHARE_ALL,
         )?;
         let examined = examine(handle.as_handle())?;
         info::verified(&examined, FileKind::RegularFile, Identity::UNKNOWN_HERE)?;
-        let file = fs::File::from(handle);
-        let size = file.metadata()?.len();
-        let mut bytes = vec![0; len];
-        let mut filled = 0;
-        while filled < len {
-            let at = offset.saturating_add(filled as u64);
-            let count = std::os::windows::fs::FileExt::seek_read(&file, &mut bytes[filled..], at)?;
-            if count == 0 {
-                break;
-            }
-            filled += count;
-        }
-        bytes.truncate(filled);
+        // The file is shared with the reading under way: should the reading
+        // be abandoned, its thread keeps its share until the system answers,
+        // and the handle closes only then.
+        let file = Arc::new(fs::File::from(handle));
+        let reading = Arc::clone(&file);
+        let (bytes, size) = info::read_settled(info::with_waiter(
+            &READER,
+            Box::new(move || read_part(&reading, offset, len)),
+            info::limits(dir.remote),
+            cancel,
+        )?)?;
         Ok(Excerpt {
             bytes,
             size,

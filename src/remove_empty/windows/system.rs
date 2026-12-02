@@ -78,6 +78,8 @@
 //! | [`cancel_synchronous_io`] | `CancelSynchronousIo`         | ends the wait of the waiter's thread on another program's opportunistic lock (see `windows_info::Waiter`) |
 //! | [`query_volume`]     | `NtQueryVolumeInformationFile`     | the characteristics of the volume's device, which tell a network share, and the attributes of its file system, which tell whether it knows POSIX deletion |
 //! | [`final_path`]       | `GetFinalPathNameByHandleW`        | the path of the open parent of the target, read back from its handle |
+//! | [`windows_directory`] | `GetSystemWindowsDirectoryW`      | the folder of Windows, whose drive's root a cleaning refuses as the root of the system |
+//! | [`pending_renames`]  | `RegGetValueW`                     | the list of the files that Windows renames or deletes at its next start (`PendingFileRenameOperations`), which are never junk (`crate::pending`) |
 //!
 //! The tests add two calls of their own (`oplocks`, compiled for the tests
 //! alone): `DeviceIoControl`, which takes an opportunistic lock as another
@@ -105,6 +107,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandleEx, GetFileType, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::IO::{CancelSynchronousIo, IO_STATUS_BLOCK};
+use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW};
+use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::core::BOOL;
 
 use super::super::windows_info::{self as info, Failure, SingleName};
@@ -452,6 +456,85 @@ pub(super) fn final_path(
     // The call returns 0 on failure, and sets the last error.
     returned_true(BOOL::from(returned != 0))?;
     Ok((usize::try_from(returned).unwrap_or(usize::MAX), buffer))
+}
+
+/// Asks `GetSystemWindowsDirectoryW` for the path of the folder of Windows
+/// (that of the system, not of a user's session), into a buffer of
+/// `capacity` UTF-16 units. Returns what the call returned (the length of
+/// the path when it fit, or the capacity it needs) and the buffer;
+/// `windows_info::final_path` decides on them, as for the path of a handle.
+pub(super) fn windows_directory(capacity: usize) -> Result<(usize, Vec<u16>), Failure> {
+    #[cfg(test)]
+    journal::note(journal::Call::Query);
+    let mut buffer = vec![0_u16; capacity];
+    let length = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
+    // SAFETY: `buffer` is a live, writable buffer of at least `length`
+    // UTF-16 units, owned by this frame; the call writes at most `length`
+    // units into it (the path and its NUL when they fit, nothing when they
+    // do not), before it returns. It takes no handle.
+    let returned = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), length) };
+    // The call returns 0 on failure, and sets the last error.
+    returned_true(BOOL::from(returned != 0))?;
+    Ok((usize::try_from(returned).unwrap_or(usize::MAX), buffer))
+}
+
+/// The key of the list of reboot operations, under `HKEY_LOCAL_MACHINE`, in
+/// UTF-16 with its NUL.
+const SESSION_MANAGER: [u16; 49] = utf16z(r"SYSTEM\CurrentControlSet\Control\Session Manager");
+
+/// The value of the list of reboot operations, in UTF-16 with its NUL.
+const PENDING_FILE_RENAME_OPERATIONS: [u16; 28] = utf16z("PendingFileRenameOperations");
+
+/// The UTF-16 units of the ASCII text `text`, and a NUL, at compile time;
+/// `N` must be its length and one (the build fails otherwise).
+const fn utf16z<const N: usize>(text: &str) -> [u16; N] {
+    let bytes = text.as_bytes();
+    assert!(bytes.len() + 1 == N, "the length of the text and its NUL");
+    let mut units = [0_u16; N];
+    let mut index = 0;
+    while index < bytes.len() {
+        assert!(bytes[index].is_ascii(), "ASCII text");
+        units[index] = bytes[index] as u16;
+        index += 1;
+    }
+    units
+}
+
+/// Asks `RegGetValueW` for the value `PendingFileRenameOperations` of
+/// `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager`, a
+/// multi-string, into a buffer of at least `capacity` bytes. Returns the
+/// size in bytes that the call wrote, and the buffer; or the call's failure
+/// (`ERROR_FILE_NOT_FOUND` where the key or the value is absent,
+/// `ERROR_MORE_DATA` where the buffer is too small);
+/// `windows_info::pending_value` decides on them.
+pub(super) fn pending_renames(capacity: usize) -> Result<(usize, Vec<u16>), Failure> {
+    #[cfg(test)]
+    journal::note(journal::Call::Query);
+    let mut buffer = vec![0_u16; capacity.div_ceil(2)];
+    let mut size = u32::try_from(buffer.len().saturating_mul(2)).unwrap_or(u32::MAX);
+    // SAFETY: the key and the value's name are NUL-terminated UTF-16
+    // constants of this module, which live for the whole program; `buffer`
+    // is a live, writable buffer of at least `size` bytes, owned by this
+    // frame, and `size` is a live u32 of this frame, through which the call
+    // reads the buffer's size and writes the size it wrote (or needs); the
+    // call writes at most `size` bytes into `buffer`, and nothing after it
+    // returns. The type is not asked for (a null pointer, which the call
+    // allows): RRF_RT_REG_MULTI_SZ restricts the value to a multi-string.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            SESSION_MANAGER.as_ptr(),
+            PENDING_FILE_RENAME_OPERATIONS.as_ptr(),
+            RRF_RT_REG_MULTI_SZ,
+            ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &raw mut size,
+        )
+    };
+    if status != 0 {
+        return Err(Failure::win32(status));
+    }
+    Ok((usize::try_from(size).unwrap_or(usize::MAX), buffer))
 }
 
 // --- The values of windows_info, proven equal to the bindings' own ----------------

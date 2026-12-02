@@ -104,6 +104,12 @@ UNANSWERED: Final = (
     "the system did not answer the request to delete it, and its wait could not be "
     "cancelled: it may yet be deleted"
 )
+#: The system did not answer the reading of a file's content (a ``._NAME`` read
+#: off macOS: the owner's decision 14 of 2nd December 2026) within the limits of
+#: a deletion's wait, and its wait could not be cancelled: it was left to the
+#: thread that made it. A reading changes nothing; the file is kept, as any file
+#: that cannot be read with certainty is. ``ETIMEDOUT`` (``TimedOut``).
+UNREAD: Final = "the system did not answer the reading of it, and its wait could not be cancelled"
 #: On a volume where a deletion takes effect only once every handle to the
 #: entry has closed (FAT, exFAT, a network share), another program holds the
 #: entry open: deleted, it would stay, marked, until that program closed it,
@@ -213,9 +219,14 @@ class Meta:
     append-only flags, or the read-only attribute of a Windows file or folder."""
     newest: int | None = None
     """The newest of its modification, change and creation times, in nanoseconds since
-    the Unix epoch, where the platform gives them: the time from which its age is
-    reckoned, never its access time. None where none is known: the file is then young
-    (see the age of files in :mod:`junk_cleaner._is_junk`)."""
+    the Unix epoch, where the platform gives them, never its access time: what a deletion
+    bound to the file compares (any change keeps it), and the time from which its age is
+    reckoned where Windows' list of pending reboot operations cannot be read (see the age
+    of files in :mod:`junk_cleaner._is_junk`). None where none is known."""
+    modified: int | None = None
+    """Its modification time, in nanoseconds since the Unix epoch, where the platform gives
+    it: the time from which its age is reckoned (the owner's decision 15 of 2nd December
+    2026). None where it is not known: the file is then young."""
 
 
 @dataclass(frozen=True, slots=True)

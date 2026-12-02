@@ -115,6 +115,7 @@ fn meta_of(stat: &Stat) -> Meta {
         sticky: Mode::from_raw_mode(stat.st_mode).contains(Mode::SVTX),
         immutable: immutable(stat),
         newest: newest(stat),
+        modified: modified(stat),
     }
 }
 
@@ -144,6 +145,18 @@ fn newest(stat: &Stat) -> Option<SystemTime> {
         birth(stat),
     ];
     age::newest(times)
+}
+
+/// The modification time of `stat`, from which a file's age is reckoned
+/// (see [`crate::age`]).
+fn modified(stat: &Stat) -> Option<SystemTime> {
+    // As in newest: widened to i64, without loss.
+    #[allow(
+        clippy::unnecessary_cast,
+        clippy::useless_conversion,
+        clippy::cast_possible_wrap
+    )]
+    age::unix_time(stat.st_mtime as i64, stat.st_mtime_nsec as i64)
 }
 
 /// The birth time of `stat`, which Apple systems record.

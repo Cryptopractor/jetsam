@@ -70,8 +70,10 @@ junk:
   - A .tmp file older than 30 days (2 days with --unsafe). A younger one
     may be the working file of a running program, a library that an
     installer staged, or after a crash the only copy of a document. Its
-    age is the time since the newest of its modification, change and
-    creation times; the time it was last read does not count.
+    age is the time since it was last modified (a copy keeps that time);
+    the time it was last read does not count. On Windows a file on the
+    system's list of files to rename or delete at the next restart is
+    never junk, whatever its name or age.
   - A companion, ._NAME, which macOS writes beside NAME to hold its extended
     attributes and resource fork, and a describer, .DS_Store, which holds
     metadata about the other entries of its folder. On macOS both are

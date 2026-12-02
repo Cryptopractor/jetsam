@@ -81,6 +81,16 @@ class NonJunkReason(enum.StrEnum):
     Only Windows reports them (a file's streams go with the file, which is
     judged by its name).
     """
+    PENDING_REBOOT = "pending-reboot"
+    """A file that Windows' list of operations pending at the next restart names.
+
+    The registry value ``PendingFileRenameOperations``, where ``MoveFileEx``
+    with ``MOVEFILE_DELAY_UNTIL_REBOOT`` registers a file to be renamed or
+    deleted when the computer next starts (an installer's library staged to
+    replace one in use, Windows Update): such a file is never junk, whatever
+    its name or age (the owner's decision 15 of 2nd December 2026). Only
+    Windows reports it.
+    """
 
 
 class JunkCleanerError(Exception):
@@ -199,6 +209,8 @@ def _explain(reason: NonJunkReason, rule: Rule | None, kind: FileKind | None) ->
             "it carries named data streams, which are not entries "
             "and may hold data that is not junk"
         )
+    if reason is NonJunkReason.PENDING_REBOOT:
+        return "it is named in the system's list of files to rename or delete at the next restart"
     return "its name matches no junk rule"
 
 

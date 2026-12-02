@@ -2,9 +2,10 @@
  * jetsam — detect junk and temporary files by name, and remove directory
  * trees that contain nothing else
  *
- * The age of a file: the time since the newest of its modification, change
- * and creation times, by which the rules that carry junk-after-hours and
- * overridable-after-hours (data schema 5) judge it.
+ * The age of a file: the time since its last modification (or, where
+ * Windows' list of reboot operations cannot be read, since the newest of its
+ * modification, change and creation times), by which the rules that carry
+ * junk-after-hours and overridable-after-hours (data schema 5) judge it.
  *
  * Authors: Chris Morrison
  *
@@ -24,20 +25,26 @@
  * along with this program.  If not, see https://www.gnu.org/licenses/.
  * ************************************************************************* */
 
-//! The age of a file (the owner's decision 9 of 2nd December 2026).
+//! The age of a file (the owner's decisions 9 and 15 of 2nd December 2026).
 //!
-//! A file's age is the time since the **newest** of its modification time,
-//! its status-change time (Unix `ctime`; the change time of Windows, where
-//! the system gives it through a handle) and its creation (birth) time
-//! where the system records it: a file is old only if every one of them is
-//! old. The access time is never looked at, since reading a file (a backup,
-//! an indexer, a virus scanner) changes it, and with it no file on a disk
-//! that is backed up would ever age. A time in the future makes the file
-//! young, and so does a file of which no time is known: the judgement fails
-//! closed. The creation time matters for the case that made `.tmp` unsafe:
-//! an installer can stage a library whose modification time is the
-//! library's build date, years ago, while its creation and change times are
-//! the moment it was staged.
+//! A file's age is the time since its **last modification** (the owner's
+//! decision 15, replacing the newest of its times, which decision 9 had
+//! settled by default). Copying tools (Explorer, the Finder, `rsync -a`)
+//! keep the modification time, and give the copy new change and creation
+//! times, so a copied old `.tmp` is old; a file still being written is
+//! young, however long ago it was created. The access time is never looked
+//! at, since reading a file (a backup, an indexer, a virus scanner) changes
+//! it. A time in the future makes the file young, and so does a file whose
+//! modification time is not known: the judgement fails closed.
+//!
+//! The case that made `.tmp` unsafe, an installer's library staged as a
+//! `.tmp` with the build date of the library as its modification time and
+//! renamed into place at the next restart, is met by Windows' own list of
+//! those renames, on which no file is junk (see `crate::pending`). Where
+//! that list cannot be read, the age of every file of the call is the time
+//! since the **newest** of its modification, status-change (Unix `ctime`;
+//! Windows' change time) and creation times, which such a library's fresh
+//! change and creation times keep young (`AgeBy::Newest`).
 //!
 //! The current time is an input of the judgement (see
 //! [`Judge`](crate::is_junk::Judge)), so that every age is tested with fixed

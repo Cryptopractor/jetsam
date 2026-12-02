@@ -81,9 +81,12 @@
 #   (schema 5; the owner's decision 9 of 2nd December 2026): older than
 #   junk-after-hours, a file of it is junk; older than
 #   overridable-after-hours (the smaller), junk with the unsafe option. Its
-#   age is the time since the newest of its modification, change and
-#   creation times, never its access time; a time in the future makes it
-#   young. Only tmp is so judged: 720 hours (30 days) and 48 (2 days).
+#   age is the time since its last modification (the owner's decision 15
+#   of 2nd December 2026; where Windows' list of reboot operations cannot
+#   be read, since the newest of its modification, change and creation
+#   times), never its access time; a time in the future makes it young; on
+#   Windows a file on that list is never junk. Only tmp is so judged: 720
+#   hours (30 days) and 48 (2 days).
 #
 # PROVENANCE
 #
@@ -122,7 +125,7 @@ note = "Temporary file of many programs, and after a crash or power cut often th
 # review: downgraded on 30th November 2026 after the hostile review proved that deleting a match can lose data that exists nowhere else.
 # confidence: medium
 # evidence: https://mskb.pkisolutions.com/kb/211632 ; https://learn.microsoft.com/en-us/office/troubleshoot/powerpoint/damaged-presentation ; https://sources.debian.org/src/keepass2/2.57%2Bdfsg-3/KeePassLib/Serialization/FileTransactionEx.cs ; https://raw.githubusercontent.com/apache/subversion/1.14.x/subversion/libsvn_subr/cmdline.c
-# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 1): The most generic temporary extension: besides crash-recovery copies (Word, PowerPoint, KeePass, Subversion), Windows installers stage in-use files under GetTempFileName names (<pre><hex>.TMP) in the destination folder and rename them into place at reboot (NSIS InstallLib), which is installer state, as with .rra. The owner's decision 9 of 2nd December 2026 judges it by age instead: a .tmp file is junk once older than 720 hours (30 days), or 48 hours (2 days) with the unsafe option, its age being the time since the newest of its modification, change and creation times; a younger one stays unsafe.
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 1): The most generic temporary extension: besides crash-recovery copies (Word, PowerPoint, KeePass, Subversion), Windows installers stage in-use files under GetTempFileName names (<pre><hex>.TMP) in the destination folder and rename them into place at reboot (NSIS InstallLib), which is installer state, as with .rra. The owner's decision 9 of 2nd December 2026 judges it by age instead: a .tmp file is junk once older than 720 hours (30 days), or 48 hours (2 days) with the unsafe option; a younger one stays unsafe. By the owner's decision 15 of 2nd December 2026 its age is the time since its last modification (since the newest of its modification, change and creation times where Windows' list of reboot operations cannot be read), and on Windows a file on that list (PendingFileRenameOperations, where installers stage the files renamed into place at the next restart) is never junk.
 
 [[entry]]
 ext = "temp"

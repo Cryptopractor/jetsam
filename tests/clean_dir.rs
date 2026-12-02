@@ -50,9 +50,16 @@ fn tree(spec: &[&str]) -> (TempDir, PathBuf) {
     (guard, root)
 }
 
-/// The paths of `names` under `root`.
+/// The paths of `names` (with "/" between components) under `root`, joined
+/// with the platform's separator, as the cleaning names them.
 fn under(root: &Path, names: &[&str]) -> Vec<PathBuf> {
-    names.iter().map(|name| root.join(name)).collect()
+    names
+        .iter()
+        .map(|name| {
+            name.split('/')
+                .fold(root.to_path_buf(), |path, part| path.join(part))
+        })
+        .collect()
 }
 
 /// Without `recursive` the target's own junk files go; with it, those of

@@ -286,6 +286,7 @@ from ._is_junk import (
     _regular,
     _unsafe_directory_rule,
 )
+from ._pending import _NO_PENDING, UNKNOWN, AgeBy, Identity, _Pending, _prepare
 from .exceptions import (
     ContainsNonJunkError,
     IncompleteRemovalError,
@@ -299,7 +300,7 @@ from .exceptions import NotADirectoryError as NotADirectory
 if sys.platform == "win32":  # pragma: windows only
     # The system calls of the Windows backend exist on Windows alone; the
     # backend itself is portable (it is tested everywhere against a model).
-    from ._windows import WindowsBackend, full_path_name, native
+    from ._windows import WindowsBackend, _query_pending, _reboot_list, full_path_name, native
 
 #: How many times a directory found not empty at removal, or holding more
 #: than describers when its describers are due, is listed again.
@@ -390,10 +391,12 @@ def _meta_of(
         owner=None if windows else status.st_uid,
         sticky=not windows and bool(status.st_mode & stat.S_ISVTX),
         immutable=immutable,
-        # The times of the status, from which a file's age is reckoned: the
-        # newest of the modification, change and birth times (see
+        # The times of the status: the newest of the modification, change
+        # and birth times, which a deletion bound to the file compares, and
+        # the modification time, from which its age is reckoned (see
         # junk_cleaner._is_junk), as the Rust backends read them.
         newest=_newest_of_status(status),
+        modified=status.st_mtime_ns,
     )
 
 
@@ -1056,12 +1059,27 @@ def _as_win32_names(path: str, full_path: Callable[[str], str]) -> str:
     return full_path(path)
 
 
-def _resolve(path: str, root_refusal: str = _ROOT_REMOVED) -> tuple[str, str]:
-    """Resolve the path given into the parent and name of the directory to work on.
+def _resolve(path: str) -> tuple[str, str]:
+    """Resolve the path given into the parent and name of the directory to remove.
 
-    The directory to remove, or to clean: the root of a file system is
-    refused, in the words ``root_refusal``, since the target is always
-    opened through its parent, which a root does not have.
+    The root of a file system is refused, in words of its own, since a
+    removal opens its target through its parent, which a root does not have
+    (see :func:`_resolve_target`).
+    """
+    target = _resolve_target(path)
+    if isinstance(target, str):
+        raise JunkCleanerIOError(errno.EINVAL, _ROOT_REMOVED, path)
+    return target
+
+
+def _resolve_target(path: str) -> tuple[str, str] | str:
+    r"""Resolve the path given into the parent and name of the directory to work on.
+
+    The directory to remove, or to clean: its parent and its name, or, for
+    the root of a file system, which has no parent (``/``; on Windows a
+    drive's root, ``E:\``, a share's, ``\\server\share\``, or a
+    volume's), its canonical path alone. As the Rust crate's
+    ``resolve_target``.
 
     On Windows the path is first named as Win32 names it (see
     :func:`_as_win32_names`). A path that ends in ``.``, ``..`` or a root
@@ -1094,9 +1112,7 @@ def _resolve(path: str, root_refusal: str = _ROOT_REMOVED) -> tuple[str, str]:
     except (OSError, ValueError) as error:
         raise _not_found_or_io(path, error) from error
     target = _split(canonical)
-    if target is None:
-        raise JunkCleanerIOError(errno.EINVAL, root_refusal, path)
-    return target
+    return canonical if target is None else target
 
 
 #: ``F_GETPATH`` of macOS ``<sys/fcntl.h>``: the command that reads the path
@@ -1451,6 +1467,9 @@ class _Walk(Generic[D]):
 
     By default, nothing unsafe allowed, on the platform the package runs on.
     """
+    pending: _Pending = field(default=_NO_PENDING)
+    """The files that Windows renames or deletes at its next start, which are never junk
+    (see :mod:`junk_cleaner._pending`); empty elsewhere."""
 
     def _shown(self, relative: str) -> str:
         """The path to show for an entry of the tree."""
@@ -1596,7 +1615,7 @@ class _Walk(Generic[D]):
         # The file's age, from the status just read through its folder: a
         # rule that judges by age (.tmp) is judged by it here, in each phase,
         # as the name is.
-        age = self.judge.age_of(meta.newest)
+        age = self.judge.age_from(meta.modified, meta.newest)
         # Inside a junk directory every file is junk; elsewhere the name
         # decides (an overridable one too, with the unsafe option; one old
         # enough, where a rule judges by age), and companions and describers
@@ -1614,6 +1633,11 @@ class _Walk(Generic[D]):
                 raise ContainsNonJunkError(shown, NonJunkReason.UNSAFE, rule=verdict.rule)
             elif verdict.verdict is Verdict.UNLISTED:
                 raise ContainsNonJunkError(shown, NonJunkReason.UNLISTED)
+        # A file on the list of reboot operations of Windows is never junk,
+        # whatever its name or age, in a junk folder too (the owner's decision
+        # 15), in each phase.
+        if self._held_for_restart(frame, name, meta):
+            raise ContainsNonJunkError(shown, NonJunkReason.PENDING_REBOOT)
         if phase is _Phase.CHECK:
             # Predict the refusals that flags, sticky directories, access
             # control lists and programs holding the file open cause.
@@ -1685,7 +1709,9 @@ class _Walk(Generic[D]):
         # A companion of a companion counts with the files that will go;
         # anything else must be disposable by its own name.
         disposable = stored and (
-            _disposable_by_name(target, meta.kind, self.judge.age_of(meta.newest), self.judge)
+            _disposable_by_name(
+                target, meta.kind, self.judge.age_from(meta.modified, meta.newest), self.judge
+            )
             or (
                 meta.kind is FileKind.REGULAR_FILE
                 and _classify_bytes(target, self.judge.host).verdict is Verdict.COMPANION
@@ -1704,29 +1730,67 @@ class _Walk(Generic[D]):
     def _fork_is_empty_at(self, frame: _Frame[D], name: str, own: Meta) -> bool:
         """Whether the companion ``name`` of the directory of ``frame`` holds no resource fork.
 
+        Read through the backend (see :meth:`_read_fork`); a reading that
+        fails keeps the companion. As the Rust crate's
+        ``Walk::fork_is_empty``.
+        """
+        try:
+            return self._read_fork(frame, name, own)
+        except OSError:
+            return False
+
+    def _read_fork(self, frame: _Frame[D], name: str, own: Meta) -> bool:
+        """As :meth:`_fork_is_empty_at`, raising the failure of a reading that failed.
+
         Read through the backend (see
         :func:`~junk_cleaner._is_junk._fork_is_empty`): what is read must be
         the file examined, whose status is ``own`` (its identity), unchanged
         since (its newest time), or nothing is certain and the companion is
-        kept, as it is when the reading fails. As the Rust crate's
-        ``Walk::fork_is_empty``.
+        kept: False, as for a companion gone since. Any other failure (of
+        the system, or a reading that another program's opportunistic lock
+        held beyond the limits) is raised, so that the cleaning reports it.
+        As the Rust crate's ``Walk::read_fork``.
         """
+        changed = False
 
         def read(offset: int, length: int) -> tuple[bytes, int]:
             """Read through the folder, holding what is read to the file examined."""
+            nonlocal changed
             excerpt = self.backend.read_at(frame.directory, name, offset, length)
             if (
                 _differ(excerpt.device, own.device)
                 or _differ(excerpt.inode, own.inode)
                 or excerpt.newest != own.newest
             ):
+                changed = True
                 raise OSError(None, _MOVED, name)
             return excerpt.data, excerpt.size
 
         try:
             return _fork_is_empty(read)
-        except OSError:
+        except FileNotFoundError:
             return False
+        except OSError:
+            if changed:
+                return False
+            raise
+
+    def _held_for_restart(self, frame: _Frame[D], name: str, meta: Meta) -> bool:
+        """Whether the regular file ``name`` of ``frame``, examined as ``meta``, is on the list.
+
+        The list of reboot operations of Windows (see
+        :mod:`junk_cleaner._pending`): by its identity, or by its final path,
+        the path at which its folder lies now, as the system reads it back
+        from the folder's handle, joined with its name (asked only where the
+        list names anything). As the Rust crate's ``held_for_restart``.
+        """
+
+        def final_path() -> str | None:
+            """The path at which the file lies now, through its folder's handle."""
+            folder = self.backend.path_of(frame.directory)
+            return None if folder is None else os.path.join(folder, name)
+
+        return self.pending.holds((meta.device, meta.inode), final_path)
 
     def _read_companion(self, name: bytes) -> bool:
         """Whether the regular file ``name`` is a companion that the judgement reads.
@@ -2225,6 +2289,7 @@ def _run(  # noqa: PLR0913 - a tree, a phase, and how it is judged
     unsafe: bool = False,
     host: Platform | _Running | None = _Running.PLATFORM,
     now: int | None = None,
+    reboot: Sequence[str] | _Running | None = _Running.PLATFORM,
 ) -> RemoveOutcome:
     """Check the tree at ``path`` and, if ``remove`` is set, remove it.
 
@@ -2235,14 +2300,20 @@ def _run(  # noqa: PLR0913 - a tree, a phase, and how it is judged
     the tests give it, so that every platform's judgement is tested on
     every platform. ``now`` (nanoseconds since the Unix epoch) is the time
     against which the ages of files are reckoned: by default the clock's,
-    read once when the removal starts; the tests give a later one, since a
-    file's change time cannot be set back.
+    read once when the removal starts; the tests give another. ``reboot``
+    is Windows' list of operations pending at the next restart, as the
+    strings of the registry value (see :mod:`junk_cleaner._pending`): by
+    default the system's, read once when the removal starts, through
+    ``backend``; None, a list that cannot be read; the tests give their
+    own.
     """
     judge = _Judge.here(unsafe=unsafe)
     if host is not _Running.PLATFORM:
         judge = replace(judge, host=host)
     if now is not None:
         judge = replace(judge, now=now)
+    pending, age_by = _prepare(backend, _reboot_values(reboot))
+    judge = judge.reckoning(age_by)
     shown = os.fsdecode(os.fspath(path))
     # Find and open the target; every refusal here happens before anything in
     # the tree has been looked at, let alone changed.
@@ -2260,7 +2331,9 @@ def _run(  # noqa: PLR0913 - a tree, a phase, and how it is judged
     try:
         parent_meta, root_meta, location = _open_target(backend, shown, parent_path, parent, name)
         place = _Place(location, parent_meta.device, parent_meta.inode, parent_path)
-        walk = _Walk(backend, shown, recursive, place, backend.effective_uid(), judge=judge)
+        walk = _Walk(
+            backend, shown, recursive, place, backend.effective_uid(), judge=judge, pending=pending
+        )
         # Phase 1: the target itself must be removable from its parent, and
         # then the whole tree is checked. The flags come first: a parent marked
         # immutable is reported as such, in the words of the Rust crate,
@@ -2283,6 +2356,98 @@ def _run(  # noqa: PLR0913 - a tree, a phase, and how it is judged
         return _walk_root(walk, parent, parent_meta, name, _Phase.REMOVE, None)
     finally:
         backend.close(parent)
+
+
+# --- Windows' list of operations pending at the next restart ----------------------------
+
+
+if sys.platform == "win32":  # pragma: windows only
+
+    def _system_reboot_list() -> list[str] | None:
+        """The strings of Windows' ``PendingFileRenameOperations`` now.
+
+        An empty list where the value is absent, None where it cannot be read
+        (see :func:`~junk_cleaner._windows._reboot_list`). Read once per
+        public call: the list changes over time.
+        """
+        return _reboot_list(_query_pending)
+
+else:  # pragma: not windows
+
+    def _system_reboot_list() -> list[str] | None:
+        """No list: only Windows keeps one of operations pending at the next restart."""
+        return []
+
+
+def _reboot_values(reboot: Sequence[str] | _Running | None) -> list[str] | None:
+    """The strings of the list of a call: the system's, read now, or those given.
+
+    None stands for a list that cannot be read.
+    """
+    if reboot is _Running.PLATFORM:
+        return _system_reboot_list()
+    return None if reboot is None else list(reboot)
+
+
+def _pending_here() -> tuple[_Pending, AgeBy]:
+    """The list of reboot operations of this system, read now, and how the call's ages are reckoned.
+
+    Through the backend of the platform (see :func:`~junk_cleaner._pending._prepare`);
+    for :func:`~junk_cleaner.is_junk_file` and :func:`~junk_cleaner.classify`. As
+    the Rust crate's ``pending_here``.
+    """
+    return _prepare(_default_backend(), _system_reboot_list())
+
+
+def _identity_at(path: PathArg) -> Identity:
+    """The identity of what ``path`` names, through the backend of the platform.
+
+    Unknown if it cannot be examined. As the Rust crate's ``identity_at``.
+    """
+    try:
+        meta = _default_backend().stat_path(os.fsdecode(os.fspath(path)))
+    except (OSError, ValueError):
+        return UNKNOWN
+    return meta.device, meta.inode
+
+
+def _held_for_restart(pending: _Pending, path: PathArg) -> bool:
+    """Whether the file at ``path`` is on the list of reboot operations ``pending``.
+
+    By its identity, or by its final path (its canonical path, as the Rust
+    crate's ``fs::canonicalize`` gives it). Never where the list is empty,
+    and nothing is then read. As the Rust crate's ``held_for_restart`` of
+    ``is_junk_file``.
+    """
+
+    def final_path() -> str | None:
+        """The canonical path of the file, if it can be had."""
+        try:
+            return os.path.realpath(os.fsdecode(os.fspath(path)), strict=True)
+        except (OSError, ValueError):
+            return None
+
+    return bool(pending) and pending.holds(_identity_at(path), final_path)
+
+
+def _read_beside(path: bytes, offset: int, length: int) -> tuple[bytes, int]:
+    """Read up to ``length`` bytes of the regular file at ``path`` from ``offset``, and its size.
+
+    Through the backend of the platform: its folder opened by path (links
+    followed, as for the parent of a target), the file read relative to it,
+    never followed (see :meth:`~junk_cleaner._backend.Backend.read_at`). The
+    reading of a companion by :func:`~junk_cleaner.classify`, as the Rust
+    crate's ``remove_empty::read_beside``. Raises :class:`OSError` on any
+    failure.
+    """
+    folder, name = os.path.split(path)
+    backend = _default_backend()
+    directory = backend.open_dir(os.fsdecode(folder or b"."))
+    try:
+        excerpt = backend.read_at(directory, os.fsdecode(name), offset, length)
+    finally:
+        backend.close(directory)
+    return excerpt.data, excerpt.size
 
 
 def remove_empty_dir(
