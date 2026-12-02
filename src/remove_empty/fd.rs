@@ -66,6 +66,10 @@ fn directory_flags() -> OFlags {
 /// `faccessat`), `fstat` and `F_GETPATH`, which are all that the parent of
 /// a target needs; it cannot be listed, and the parent never is.
 #[cfg(target_vendor = "apple")]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "the signature is that of the platforms that have no such flag"
+)]
 fn search_flags() -> Option<OFlags> {
     /// `O_EXEC` of macOS `<sys/fcntl.h>`.
     const EXEC: u32 = 0x4000_0000;
@@ -76,6 +80,10 @@ fn search_flags() -> Option<OFlags> {
 /// is opened on Linux: `O_PATH`, whose descriptor serves the `*at` calls,
 /// `fstat` and `/proc/self/fd` (see the macOS version).
 #[cfg(any(target_os = "linux", target_os = "android"))]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "the signature is that of the platforms that have no such flag"
+)]
 fn search_flags() -> Option<OFlags> {
     Some(OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC)
 }
