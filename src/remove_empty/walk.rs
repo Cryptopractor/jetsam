@@ -2254,7 +2254,7 @@ mod tests {
             ] {
                 assert!(
                     matches!(&refused, Err(JetsamError::NotADirectory { kind, .. })
-                        if *kind == crate::FileKind::Symlink),
+                        if *kind == FileKind::Symlink),
                     "{given}: {refused:?}"
                 );
             }
