@@ -234,6 +234,7 @@ REASONS = [
     "accompanies",
     "inside-unsafe",
     "named-streams",
+    "unsafe-suspended",
     "pending-reboot",
 ]
 

@@ -277,6 +277,29 @@ impl NameVerdict {
         }
     }
 
+    /// Why a file of this verdict, of the name `name` and the age `age`,
+    /// refuses a removal as `judge` judges, if it does: as
+    /// [`refusal`](Self::refusal) says, but where the unsafe option is
+    /// suspended (see [`Judge::allows_unsafe`]) and would have made the file
+    /// junk, for that reason ([`NonJunkReason::UnsafeSuspended`]), so that
+    /// the refusal says why the option did not apply.
+    pub(crate) fn refusal_for(
+        self,
+        name: &[u8],
+        judge: Judge,
+        age: Option<Duration>,
+    ) -> Option<NonJunkReason> {
+        match self {
+            Self::Unsafe(rule)
+                if judge.unsafe_suspended()
+                    && classify_aged(name, judge.lifted(), age).is_junk() =>
+            {
+                Some(NonJunkReason::UnsafeSuspended(rule))
+            }
+            verdict => verdict.refusal(),
+        }
+    }
+
     /// Whether the verdict is junk.
     #[must_use]
     pub const fn is_junk(self) -> bool {
@@ -380,8 +403,9 @@ pub(crate) struct Examined {
 }
 
 impl Examined {
-    /// What `metadata`, read without following links, says of a file.
-    pub(crate) fn of(metadata: &fs::Metadata) -> Self {
+    /// What `metadata`, read without following links, says of a file whose
+    /// newest time, as its age is reckoned, is `newest`.
+    pub(crate) fn of(metadata: &fs::Metadata, newest: Option<SystemTime>) -> Self {
         #[cfg(unix)]
         let identity = {
             use std::os::unix::fs::MetadataExt;
@@ -397,10 +421,9 @@ impl Examined {
             device: None,
             inode: None,
         };
-        Self {
-            newest: age::of_metadata(metadata),
-            identity,
-        }
+        #[cfg(not(unix))]
+        let _ = metadata;
+        Self { newest, identity }
     }
 }
 
@@ -539,8 +562,13 @@ pub(crate) enum AgeBy {
     /// `crate::pending`), a library that an installer staged, which keeps
     /// its build date as its modification time but whose change and
     /// creation times are the moment it was staged, stays young (it fails
-    /// closed).
+    /// closed). The unsafe option is then suspended too (see
+    /// [`Judge::allows_unsafe`]).
     Newest,
+    /// As [`Newest`](Self::Newest), the unsafe option not suspended: the
+    /// judgement that the option would have made, asked only to tell why a
+    /// file was refused (see [`NameVerdict::refusal_for`]).
+    NewestLifted,
 }
 
 impl Judge {
@@ -580,7 +608,34 @@ impl Judge {
     ) -> Option<Duration> {
         match self.age_by {
             AgeBy::Modified => age::age(modified, self.now),
-            AgeBy::Newest => age::age(newest, self.now),
+            AgeBy::Newest | AgeBy::NewestLifted => age::age(newest, self.now),
+        }
+    }
+
+    /// Whether the unsafe option lets overridable rules decide: the caller
+    /// gave it, and the list of reboot operations of Windows could be read.
+    /// Where it could not, the option is suspended, and only safe junk goes
+    /// (the decisions on the review of 2nd December 2026; see
+    /// `crate::pending`).
+    pub(crate) const fn allows_unsafe(self) -> bool {
+        self.options.allows_unsafe() && !matches!(self.age_by, AgeBy::Newest)
+    }
+
+    /// Whether the caller gave the unsafe option and it is suspended (see
+    /// [`allows_unsafe`](Self::allows_unsafe)).
+    pub(crate) const fn unsafe_suspended(self) -> bool {
+        self.options.allows_unsafe() && matches!(self.age_by, AgeBy::Newest)
+    }
+
+    /// The same judgement, the unsafe option not suspended: what the
+    /// caller's option would have made of a file (see [`NameVerdict::refusal_for`]).
+    pub(crate) const fn lifted(self) -> Self {
+        match self.age_by {
+            AgeBy::Newest => Self {
+                age_by: AgeBy::NewestLifted,
+                ..self
+            },
+            _ => self,
         }
     }
 }
@@ -789,7 +844,7 @@ pub(crate) fn classify_bytes(name: &[u8], host: Option<Platform>) -> NameVerdict
 /// the rule's `overridable-after-hours`; without it too, if the file is
 /// older than its `junk-after-hours` (see the module docs).
 fn lets_go(rule: &Rule, judge: Judge, age: Option<Duration>) -> bool {
-    let allowing = judge.options.allows_unsafe();
+    let allowing = judge.allows_unsafe();
     (allowing && rule.overridable)
         || age::older_than(age, rule.junk_after_hours)
         || (allowing && age::older_than(age, rule.overridable_after_hours))
@@ -1183,7 +1238,11 @@ fn listing_held(dir: &Path, pending: &Pending) -> Option<Vec<Neighbour>> {
     let entries = fs::read_dir(dir)
         .ok()?
         .map(|entry| entry.map(|entry| (entry.file_name(), entry.metadata())));
-    collect_listing(entries, |name| held_for_restart(pending, &dir.join(name)))
+    collect_listing(
+        entries,
+        |name| held_for_restart(pending, &dir.join(name)),
+        |name, metadata| age::of_file(&dir.join(name), metadata),
+    )
 }
 
 /// Gathers the stored names, kinds and times of the entries of a listing,
@@ -1191,10 +1250,12 @@ fn listing_held(dir: &Path, pending: &Pending) -> Option<Vec<Neighbour>> {
 /// if the listing, or the metadata of an entry still there, cannot be
 /// read; an entry gone since the folder was read no longer counts. A
 /// regular file for which `held` answers `true` (on the list of reboot
-/// operations) is kept.
+/// operations) is kept. The times of each entry are those that `times`
+/// gives of its name and metadata (see `age::of_file`).
 fn collect_listing(
     entries: impl Iterator<Item = io::Result<(OsString, io::Result<fs::Metadata>)>>,
     held: impl Fn(&OsStr) -> bool,
+    times: impl Fn(&OsStr, &fs::Metadata) -> (Option<SystemTime>, Option<SystemTime>),
 ) -> Option<Vec<Neighbour>> {
     let mut listed = Vec::new();
     for entry in entries {
@@ -1205,12 +1266,13 @@ fn collect_listing(
             Err(_) => return None,
         };
         let kind = FileKind::of(&metadata);
+        let (modified, newest) = times(&name, &metadata);
         listed.push(Neighbour {
             kept: kind == FileKind::RegularFile && held(&name),
             name: name.as_encoded_bytes().to_vec(),
             kind,
-            newest: age::of_metadata(&metadata),
-            modified: metadata.modified().ok(),
+            newest,
+            modified,
         });
     }
     Some(listed)
@@ -1579,8 +1641,11 @@ fn classify_in(
             let name = judged_name(path);
             #[cfg(not(windows))]
             let name = Some(path.file_name().unwrap_or_default().to_owned());
-            let age = judge.age_of(metadata.modified().ok(), age::of_metadata(&metadata));
-            let examined = Examined::of(&metadata);
+            let (modified, newest) = age::of_file(path, &metadata);
+            let age = judge.age_of(modified, newest);
+            // What the status said of it, its newest time as its age is
+            // reckoned, to which a reading of its content is bound.
+            let examined = Examined::of(&metadata, newest);
             Ok(classify_stored(
                 path,
                 name.as_deref(),
@@ -2627,6 +2692,71 @@ mod tests {
         }
     }
 
+    /// Where the list of reboot operations cannot be read, the unsafe option
+    /// is suspended: overridable names, and a `.tmp` old enough for the
+    /// option alone, are not junk; a removal is refused for that reason
+    /// where the option would have let the file go, and for the rule's own
+    /// where it would not have; the lifted judgement is the same but for
+    /// the option, and lifts nothing from a judgement that suspends
+    /// nothing.
+    #[test]
+    fn the_unsafe_option_is_suspended_while_the_list_cannot_be_read() {
+        let allowing = mac(Options::new().allow_unsafe(true));
+        let suspended = allowing.reckoning(AgeBy::Newest);
+        assert!(allowing.allows_unsafe() && !allowing.unsafe_suspended());
+        assert!(!suspended.allows_unsafe() && suspended.unsafe_suspended());
+        let plain = mac(Options::new()).reckoning(AgeBy::Newest);
+        assert!(!plain.allows_unsafe() && !plain.unsafe_suspended());
+        assert_eq!(suspended.lifted().age_by, AgeBy::NewestLifted);
+        assert!(suspended.lifted().allows_unsafe());
+        assert_eq!(allowing.lifted(), allowing);
+        assert_eq!(
+            suspended.lifted().age_of(None, Some(suspended.now)),
+            Some(hours(0))
+        );
+        // An overridable backup.
+        let bak = classify_aged(b"notes.bak", allowing, None);
+        assert!(bak.is_junk());
+        let refused = classify_aged(b"notes.bak", suspended, None);
+        let rule = refused.rule().expect("an unsafe rule");
+        assert!(matches!(refused, NameVerdict::Unsafe(_)), "{refused:?}");
+        assert_eq!(
+            refused.refusal_for(b"notes.bak", suspended, None),
+            Some(NonJunkReason::UnsafeSuspended(rule))
+        );
+        // A .tmp old enough for the option (3 days), not without it.
+        let three_days = Some(hours(72));
+        assert!(classify_aged(b"a.tmp", allowing, three_days).is_junk());
+        let tmp = classify_aged(b"a.tmp", suspended, three_days);
+        assert!(matches!(
+            tmp.refusal_for(b"a.tmp", suspended, three_days),
+            Some(NonJunkReason::UnsafeSuspended(rule)) if rule.key == "tmp"
+        ));
+        // Too young even for the option: refused for its own rule.
+        let young = Some(hours(1));
+        let fresh = classify_aged(b"a.tmp", suspended, young);
+        assert!(matches!(
+            fresh.refusal_for(b"a.tmp", suspended, young),
+            Some(NonJunkReason::Unsafe(rule)) if rule.key == "tmp"
+        ));
+        // Not overridable at all: its own rule.
+        let lock = classify_aged(b"Cargo.lock", suspended, None);
+        assert!(matches!(
+            lock.refusal_for(b"Cargo.lock", suspended, None),
+            Some(NonJunkReason::Unsafe(_))
+        ));
+        // Without the option, nothing was suspended: the rule's own reason.
+        let unasked = classify_aged(b"notes.bak", plain, None);
+        assert!(matches!(
+            unasked.refusal_for(b"notes.bak", plain, None),
+            Some(NonJunkReason::Unsafe(_))
+        ));
+        assert_eq!(
+            classify_aged(b"a.temp", suspended, None).refusal_for(b"a.temp", suspended, None),
+            None
+        );
+    }
+
     /// A file's age is that of its last modification (the owner's decision
     /// 15), but where the list of reboot operations of Windows cannot be
     /// read, when the newest of its times decides; a time in the future,
@@ -2794,12 +2924,19 @@ mod tests {
     /// gone, and fails as a whole if the listing itself fails.
     #[test]
     fn listings_fail_closed() {
+        /// The times of an entry, from its metadata alone.
+        fn std_times(
+            _: &OsStr,
+            metadata: &fs::Metadata,
+        ) -> (Option<SystemTime>, Option<SystemTime>) {
+            age::of_status(metadata)
+        }
         let gone = (
             OsString::from("gone"),
             Err(io::Error::from(io::ErrorKind::NotFound)),
         );
         assert_eq!(
-            collect_listing([Ok(gone)].into_iter(), |_| false),
+            collect_listing([Ok(gone)].into_iter(), |_| false, std_times),
             Some(Vec::new())
         );
         let unreadable = (
@@ -2807,12 +2944,15 @@ mod tests {
             Err(io::Error::from(io::ErrorKind::PermissionDenied)),
         );
         assert_eq!(
-            collect_listing([Ok(unreadable)].into_iter(), |_| false),
+            collect_listing([Ok(unreadable)].into_iter(), |_| false, std_times),
             None
         );
         let failed: io::Result<(OsString, io::Result<fs::Metadata>)> =
             Err(io::Error::from(io::ErrorKind::PermissionDenied));
-        assert_eq!(collect_listing([failed].into_iter(), |_| false), None);
+        assert_eq!(
+            collect_listing([failed].into_iter(), |_| false, std_times),
+            None
+        );
         let metadata = fs::symlink_metadata(".");
         let newest = metadata.as_ref().ok().and_then(age::of_metadata);
         let modified = metadata
@@ -2821,7 +2961,7 @@ mod tests {
             .and_then(|found| found.modified().ok());
         let here = (OsString::from("here"), metadata);
         assert_eq!(
-            collect_listing([Ok(here)].into_iter(), |_| false),
+            collect_listing([Ok(here)].into_iter(), |_| false, std_times),
             Some(vec![Neighbour {
                 name: b"here".to_vec(),
                 kind: FileKind::Directory,

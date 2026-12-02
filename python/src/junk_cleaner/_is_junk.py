@@ -309,6 +309,28 @@ def _refusal(verdict: NameVerdict) -> NonJunkReason | None:
     return _REFUSALS.get(verdict.verdict)
 
 
+def _refusal_for(
+    verdict: NameVerdict, name: bytes, judge: _Judge, age: int | None
+) -> NonJunkReason | None:
+    """Why the file ``name`` of age ``age``, of ``verdict`` as ``judge`` judges, refuses a removal.
+
+    As :func:`_refusal`, but for an unsafe file that the caller's unsafe
+    option would have let go, were it not suspended (Windows' list of
+    pending reboot operations could not be read: see
+    :attr:`_Judge.allows_unsafe`), which is refused for that reason
+    (:attr:`~junk_cleaner.exceptions.NonJunkReason.UNSAFE_SUSPENDED`), so
+    that the refusal says why the option did not apply. As the Rust crate's
+    ``refusal_for``.
+    """
+    if (
+        verdict.verdict is Verdict.UNSAFE
+        and judge.unsafe_suspended
+        and _classify_aged(name, judge.lifted(), age).is_junk
+    ):
+        return NonJunkReason.UNSAFE_SUSPENDED
+    return _refusal(verdict)
+
+
 class FileKind(enum.StrEnum):
     """What kind of file system object a path names, read without following links."""
 
@@ -528,26 +550,100 @@ def _newest(times: Iterable[int | None]) -> int | None:
     return max(known) if known else None
 
 
+#: Whether the times of a status are ``FILETIME`` values (Windows).
+_FILETIMES = sys.platform == "win32"
+
+#: 1st January 1601, the epoch of a ``FILETIME``, in nanoseconds since the Unix
+#: epoch: a ``FILETIME`` of 0, or of 2**63 or more (which CPython reads as a
+#: negative number), names this time or one before it.
+_FILETIME_EPOCH_NS: Final = -11_644_473_600 * 1_000_000_000
+
+
+def _known(time: int | None) -> int | None:
+    """``time`` (nanoseconds since the Unix epoch), or None where it names no time.
+
+    On Windows (:data:`_FILETIMES`) a time at or before 1st January 1601 is
+    a ``FILETIME`` of 0, which a file system that keeps no such time
+    reports, or one of 2**63 or more, which no time can be: unknown, and so
+    young (finding F6 of the review of 0.4.0), as the Windows engines read
+    them in both languages. Elsewhere every time is a time. As the Rust
+    crate's ``age::known``.
+    """
+    if time is None or (_FILETIMES and time <= _FILETIME_EPOCH_NS):
+        return None
+    return time
+
+
 def _newest_of_status(status: os.stat_result) -> int | None:
     """The time from which the age of the object of ``status`` is reckoned.
 
     The newest of its modification time, its status-change time and its
     birth time where the status has one (see :func:`_birth_ns`), in
-    nanoseconds since the Unix epoch; never its access time. On Windows
-    ``st_ctime`` is the creation time up to Python 3.14, as the Rust
-    crate's standard library gives it there. As the Rust crate's
-    ``age::of_metadata``.
+    nanoseconds since the Unix epoch, those known (see :func:`_known`);
+    never its access time. On Windows ``st_ctime`` is the creation time up
+    to Python 3.14, as the Rust crate's standard library gives it there. As
+    the Rust crate's ``age::of_metadata``.
     """
-    return _newest([status.st_mtime_ns, status.st_ctime_ns, _birth_ns(status)])
+    return _newest(
+        [_known(status.st_mtime_ns), _known(status.st_ctime_ns), _known(_birth_ns(status))]
+    )
 
 
-def _modified_of_status(status: os.stat_result) -> int:
+def _modified_of_status(status: os.stat_result) -> int | None:
     """The time from which the age of the object of ``status`` is reckoned: its modification time.
 
     In nanoseconds since the Unix epoch (the owner's decision 15 of 2nd
-    December 2026; see the module docs). As the Rust crate's.
+    December 2026; see the module docs), None where it names no time (see
+    :func:`_known`). As the Rust crate's.
     """
-    return status.st_mtime_ns
+    return _known(status.st_mtime_ns)
+
+
+#: Reads the status of a path through the Windows engine (``FileBasicInfo``, its
+#: change time included): what the classification takes a file's times from there.
+_Engine: TypeAlias = Callable[[str], "tuple[int | None, int | None]"]
+
+
+def _times_of(
+    path: bytes, status: os.stat_result, engine: _Engine | None
+) -> tuple[int | None, int | None]:
+    """The modification and the newest times of the file at ``path``, whose status is ``status``.
+
+    From ``engine`` where one is given (Windows: the engine's own status of
+    the path, the change time of ``FileBasicInfo`` included, which no
+    ``os.stat`` gives, so that the classification and a removal reckon one
+    age: finding F5 of the review of 0.4.0), both unknown (young) where it
+    cannot be had; from ``status`` otherwise. As the Rust crate's
+    ``age::times``.
+    """
+    if engine is None:
+        return _modified_of_status(status), _newest_of_status(status)
+    try:
+        return engine(os.fsdecode(path))
+    except (OSError, ValueError):
+        return None, None
+
+
+if sys.platform == "win32":  # pragma: windows only
+
+    def _time_engine() -> _Engine | None:
+        """The Windows engine's reading of a path's times (see :func:`_times_of`)."""
+        from ._remove_empty import _default_backend  # noqa: PLC0415 - imports this module
+
+        backend = _default_backend()
+
+        def times(path: str) -> tuple[int | None, int | None]:
+            """The modification and newest times of the file at ``path``, as the engine reads."""
+            meta = backend.stat_path(path)
+            return meta.modified, meta.newest
+
+        return times
+
+else:  # pragma: not windows
+
+    def _time_engine() -> _Engine | None:
+        """No engine: the status of a path gives its times."""
+        return None
 
 
 def _age(newest: int | None, now: int) -> int | None:
@@ -858,8 +954,9 @@ class _Judge:
     """The current time, in nanoseconds since the Unix epoch, from which ages are reckoned."""
     age_by: AgeBy = "modified"
     """Which time a file's age is reckoned from: its modification time, or, where
-    Windows' list of pending reboot operations cannot be read, the newest of its times
-    (see :mod:`junk_cleaner._pending`)."""
+    Windows' list of pending reboot operations cannot be read, the newest of its times,
+    the unsafe option's overridable rules being suspended then too (see
+    :mod:`junk_cleaner._pending` and :attr:`allows_unsafe`)."""
 
     @classmethod
     def here(cls, *, unsafe: bool = False) -> _Judge:
@@ -881,6 +978,36 @@ class _Judge:
         """
         return replace(self, age_by="newest") if age_by == "newest" else self
 
+    @property
+    def allows_unsafe(self) -> bool:
+        """Whether the unsafe option lets the overridable rules decide.
+
+        The caller's option, unless Windows' list of pending reboot
+        operations could not be read: the option is then suspended, and only
+        safe junk goes (finding R1 of the review of 0.4.0: it fails closed).
+        As the Rust crate's ``Judge::allows_unsafe``.
+        """
+        return self.unsafe and self.age_by != "newest"
+
+    @property
+    def unsafe_suspended(self) -> bool:
+        """Whether the caller gave the unsafe option, and it is suspended.
+
+        See :attr:`allows_unsafe`.
+
+        As the Rust crate's ``Judge::unsafe_suspended``.
+        """
+        return self.unsafe and self.age_by == "newest"
+
+    def lifted(self) -> _Judge:
+        """The same judgement, the suspension of the unsafe option lifted, its ages as they are.
+
+        Asked only to tell why a file was refused (see :func:`_refusal_for`):
+        never to judge a file that goes. As the Rust crate's
+        ``Judge::lifted``.
+        """
+        return replace(self, age_by="newest-lifted") if self.age_by == "newest" else self
+
     def age_of(self, time: int | None) -> int | None:
         """The age, now, of a file whose age is reckoned from ``time`` (see :func:`_age`)."""
         return _age(time, self.now)
@@ -891,7 +1018,7 @@ class _Judge:
         Reckoned from ``modified``, or from ``newest`` where the judge says
         so (see :attr:`age_by`).
         """
-        return _age(newest if self.age_by == "newest" else modified, self.now)
+        return _age(modified if self.age_by == "modified" else newest, self.now)
 
 
 def _of_rule(rule: Rule, host: Platform | None) -> NameVerdict:
@@ -968,10 +1095,11 @@ def _lets_go(rule: Rule, judge: _Judge, age: int | None) -> bool:
     is older than its ``junk-after-hours`` (see the module docstring). As
     the Rust crate's ``lets_go``.
     """
+    allowing = judge.allows_unsafe
     return (
-        (judge.unsafe and rule.overridable)
+        (allowing and rule.overridable)
         or _older_than(age, rule.junk_after_hours)
-        or (judge.unsafe and _older_than(age, rule.overridable_after_hours))
+        or (allowing and _older_than(age, rule.overridable_after_hours))
     )
 
 
@@ -1287,6 +1415,7 @@ def _listing(folder: bytes, pending: _Pending = _NO_PENDING) -> list[_Neighbour]
     except OSError:
         return None
     entries: list[_Neighbour] = []
+    engine = _time_engine()
     for name in names:
         try:
             status = os.lstat(_os_path(os.path.join(folder, name)))
@@ -1298,9 +1427,8 @@ def _listing(folder: bytes, pending: _Pending = _NO_PENDING) -> list[_Neighbour]
         kept = kind is FileKind.REGULAR_FILE and _held_for_restart(
             pending, os.path.join(folder, name)
         )
-        entries.append(
-            _Neighbour(name, kind, _newest_of_status(status), status.st_mtime_ns, kept=kept)
-        )
+        modified, newest = _times_of(os.path.join(folder, name), status, engine)
+        entries.append(_Neighbour(name, kind, newest, modified, kept=kept))
     return entries
 
 
@@ -1499,7 +1627,8 @@ def _classify_here(path: PathArg, *, unsafe: bool = False) -> NameVerdict:
     With the list of reboot operations of this system, read once (see
     :mod:`junk_cleaner._pending`): a file on it is
     :attr:`Verdict.PENDING_REBOOT`, and a list that cannot be read makes
-    ages be reckoned from the newest of a file's times. What
+    ages be reckoned from the newest of a file's times, and suspends the
+    unsafe option's overridable rules. What
     :func:`classify` and :func:`is_junk_file` answer; as the Rust crate's
     ``classify_here``.
 
@@ -1573,7 +1702,7 @@ def _classify_in(path: PathArg, judge: _Judge, pending: _Pending, stored: _Store
     # Settling looks beside the file under the name it is judged by; the
     # file itself is judged with its age, from the status just read.
     judged = os.path.join(os.path.dirname(raw), name)
-    age = judge.age_from(status.st_mtime_ns, _newest_of_status(status))
+    age = judge.age_from(*_times_of(raw, status, _time_engine()))
     verdict = _classify_aged(name, judge, age)
     if verdict.verdict is Verdict.COMPANION and verdict.rule is not None:
         own = _Examined(_newest_of_status(status), status.st_dev, status.st_ino)
@@ -1646,9 +1775,11 @@ def is_junk_file(path: PathArg, *, unsafe: bool = False) -> bool:
     names (``PendingFileRenameOperations``) is never junk, whatever its name
     or age, and neither is its companion; where that list cannot be read,
     ages are reckoned from the newest of the modification, change and
-    creation times (the owner's decision 15 of 2nd December 2026, as
-    amended). :func:`classify` gives such a file the verdict
-    :attr:`Verdict.PENDING_REBOOT`: this is whether that verdict is junk.
+    creation times, and ``unsafe`` lets no overridable rule decide (only
+    safe junk is junk then: it fails closed; the owner's decision 15 of 2nd
+    December 2026, as amended, and the review of 0.4.0). :func:`classify`
+    gives such a file the verdict :attr:`Verdict.PENDING_REBOOT`: this is
+    whether that verdict is junk.
 
     The name is judged as given; on a case-insensitive volume, give it as
     the volume stores it (from a directory listing, for example).

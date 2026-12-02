@@ -404,6 +404,18 @@ class Backend(Protocol[D]):
         program is deleting. Never follows a symbolic link in ``name``.
         """
 
+    def check_deletable_bound(self, directory: D, name: str) -> None:
+        """Raise if the system would refuse the deletion of ``name`` bound to the file as judged.
+
+        As :meth:`check_deletable`, for a file that :meth:`unlink_aged` will
+        delete (judged by its age, or a companion by its content). A backend
+        whose deletion then shares neither writing nor deletion (Windows:
+        finding T1 of the review of 0.4.0) predicts it so, a file that
+        another program holds open for writing refused as in use; every
+        other backend asks as :meth:`check_deletable` asks. As the Rust
+        crate's ``check_deletable_bound``.
+        """
+
     def effective_uid(self) -> int | None:
         """The effective user of this process, where the platform has users."""
 

@@ -500,6 +500,18 @@ pub(crate) trait Backend {
     /// not foreseen; the removal meets it.
     fn check_deletable(&self, dir: &Self::Dir, name: &OsStr) -> io::Result<()>;
 
+    /// As [`check_deletable`](Self::check_deletable), for an entry whose
+    /// deletion will be bound to the file as the walk judged it
+    /// ([`unlink_aged`](Self::unlink_aged): a file judged by its age, or a
+    /// companion by its contents). A backend whose bound deletion refuses
+    /// more than a plain one (Windows, which opens such a file sharing
+    /// reading alone, so that one held open to be written is refused:
+    /// review finding T1) foresees that too; every other backend, this
+    /// default, foresees what `check_deletable` does.
+    fn check_deletable_bound(&self, dir: &Self::Dir, name: &OsStr) -> io::Result<()> {
+        self.check_deletable(dir, name)
+    }
+
     /// The effective user of this process, where the platform has users.
     fn effective_uid(&self) -> Option<u32>;
 }

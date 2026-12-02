@@ -82,6 +82,7 @@ from junk_cleaner import (
     Platform,
     RemoveOutcome,
     _is_junk,
+    _pending,
     _windows,
     check_removable,
     remove_empty_dir,
@@ -730,8 +731,10 @@ class Model:
         SYNCHRONIZE and synchronous I/O on the handles that are listed or
         read, and on no other (finding PC3); a file read for its data only as
         a file (``read_at``, decision 14), sharing everything; the deletion's
-        own sharing, without deletion (findings RA4), or none at all (the
-        check's last look at a file on a classic volume); the same sharing on
+        own sharing, without deletion (findings RA4), without writing either
+        for a deletion bound to the file as it was judged (finding T1 of the
+        review of 0.4.0), or none at all (the check's last look at a file on
+        a classic volume); the same sharing on
         every folder held to be listed, which pins it;
         FILE_COMPLETE_IF_OPLOCKED on every open that shares no deletion
         (findings RS3 and PW2); every other open shares everything.
@@ -750,7 +753,7 @@ class Model:
         if not share & _windows._FILE_SHARE_DELETE:
             assert options & _windows._FILE_COMPLETE_IF_OPLOCKED
         if access & _windows._DELETE:
-            assert share in (_windows._SHARE_KEEP, _windows._SHARE_NONE)
+            assert share in (_windows._SHARE_KEEP, _windows._SHARE_READ, _windows._SHARE_NONE)
         elif listed:
             assert share == _windows._SHARE_KEEP
         else:
@@ -4237,7 +4240,11 @@ def test_deleted_objects_report_that_they_have_gone(tmp_path: Path) -> None:
                 assert isinstance(_os_error(deleted.value, name), FileNotFoundError)
                 with pytest.raises(FileNotFoundError):
                     backend._dispose(
-                        _windows._Held(handle, system.close), name, classic=False, remote=False
+                        _windows._Held(handle, system.close),
+                        name,
+                        classic=False,
+                        remote=False,
+                        abandoned=[0],
                     )
             finally:
                 system.close(handle)
@@ -6047,13 +6054,15 @@ def test_deletions_by_age_refuse_files_changed_since(model: Model) -> None:
 
     A file unchanged goes; a file whose times changed after the walk judged
     it is refused with the words of the Rust crate (errno None), and stays;
-    with no time given, nothing is compared. As the Rust crate's
-    ``WindowsBackend::unlink_aged`` with ``unchanged``.
+    and so does one whose times cannot be compared, none given by the walk
+    or none read through the handle (finding F7 of the review of 0.4.0: it
+    fails closed). As the Rust crate's ``WindowsBackend::unlink_aged`` with
+    ``unchanged``.
     """
     backend = WindowsBackend(model)
     moment = 1_700_000_000 * 1_000_000_000
     old = (filetime(moment), 0, filetime(moment), filetime(moment))
-    for name in ("a.tmp", "b.tmp", "c.tmp"):
+    for name in ("a.tmp", "b.tmp", "c.tmp", "d.tmp"):
         model.file(model.root, name).times = old
     with no_leaks(model):
         parent = opened(backend)
@@ -6068,9 +6077,14 @@ def test_deletions_by_age_refuse_files_changed_since(model: Model) -> None:
         assert changed.value.errno is None
         assert "b.tmp" in children
         judged = backend.stat_at(parent, "c.tmp")
-        children["c.tmp"].times = (old[0], 0, filetime(moment + HOUR), old[3])
-        backend.unlink_aged(parent, "c.tmp", judged, None)
-        assert "c.tmp" not in children
+        with pytest.raises(OSError, match=CHANGED):
+            backend.unlink_aged(parent, "c.tmp", judged, None)
+        assert "c.tmp" in children
+        judged = backend.stat_at(parent, "d.tmp")
+        children["d.tmp"].times = (0, 0, 0, 0)
+        with pytest.raises(OSError, match=CHANGED):
+            backend.unlink_aged(parent, "d.tmp", judged, judged.newest)
+        assert "d.tmp" in children
         backend.close(parent)
 
 
@@ -6146,14 +6160,15 @@ def test_companions_are_read_through_the_model(model: Model) -> None:
     """
     root = build(model, ["photo.jpg", "b.jpg"])
     children = root.children or {}
-    # Written long ago (1st January 2020, as a FILETIME): the quiet period of
-    # a companion read for its content has passed (the owner's decision on
-    # finding A2 of the hostile review of 0.4.0).
-    long_ago = (132_223_104_000_000_000,) * 4
+    # Times of their own, which a deletion bound to a companion as it was read
+    # compares (without them it could not be shown unchanged, and would stay),
+    # and long past, so that the quiet period of a companion read for its
+    # content has passed (finding A2 of the hostile review of 0.4.0).
+    moment = filetime(1_700_000_000 * 1_000_000_000)
     model.file(root, "._photo.jpg").content = appledouble_file(None)
     model.file(root, "._b.jpg").content = appledouble_file(b"a real resource fork")
-    children["._photo.jpg"].times = long_ago
-    children["._b.jpg"].times = long_ago
+    for companion in ("._photo.jpg", "._b.jpg"):
+        children[companion].times = (moment, 0, moment, moment)
     backend = WindowsBackend(model)
     with no_leaks(model):
         for host in (Platform.MACOS, None):
@@ -6172,7 +6187,7 @@ def test_companions_are_read_through_the_model(model: Model) -> None:
     model.root.children = {}
     root = build(model, [])
     model.file(root, "._photo.jpg").content = appledouble_file(None)
-    (root.children or {})["._photo.jpg"].times = long_ago
+    (root.children or {})["._photo.jpg"].times = (moment, 0, moment, moment)
     arrived: list[int] = []
 
     def arrival(method: str, arguments: tuple[Any, ...]) -> None:
@@ -6396,34 +6411,181 @@ def test_readings_whose_call_raises_raise() -> None:
         backend.close(parent)
 
 
-def test_the_reboot_list_is_read_from_the_registry() -> None:
-    """``PendingFileRenameOperations``: absent, an empty list; unreadable, None; read, its strings.
+def registry(
+    values: dict[str, list[bytes | int | _windows._SystemError]],
+) -> Callable[[str, int], _windows._ValueRead | _windows._ValueNeeds]:
+    """A registry that answers each value by the next of its answers, recording each question.
 
-    A value of another type, or a list that holds anything but strings, is
-    unreadable (the ages of the call then fall back to the newest of the
-    times: the owner's decision 15).
+    An ``int`` is the size the value needs (``ERROR_MORE_DATA``), ``bytes``
+    the value read whole, a failure is raised; a value without answers is
+    absent (``ERROR_FILE_NOT_FOUND``).
+    """
+    asked: list[tuple[str, int]] = []
+
+    def ask(name: str, capacity: int) -> _windows._ValueRead | _windows._ValueNeeds:
+        """The next answer for ``name``."""
+        asked.append((name, capacity))
+        answers = values.get(name, [])
+        if not answers:
+            raise _windows._SystemError(2, "The system cannot find the file specified.")
+        answer = answers.pop(0) if len(answers) > 1 else answers[0]
+        if isinstance(answer, _windows._SystemError):
+            raise answer
+        if isinstance(answer, int):
+            return _windows._ValueNeeds(answer)
+        return _windows._ValueRead(answer)
+
+    ask.asked = asked  # type: ignore[attr-defined]
+    return ask
+
+
+def multi(*strings: str) -> bytes:
+    """A ``REG_MULTI_SZ``: each string and its NUL, then a NUL, in UTF-16 with every unit kept."""
+    return "".join(f"{string}\0" for string in [*strings, ""]).encode("utf-16-le", "surrogatepass")
+
+
+FIRST, SECOND = _windows._PENDING_OPERATIONS
+
+
+def test_the_reboot_lists_are_read_from_the_registry() -> None:
+    """Both values the session manager reads, merged; absent, nothing; either unreadable, None.
+
+    Findings R2 and R3 of the review of 0.4.0: ``PendingFileRenameOperations2``
+    is read too, and a value is read at the size the system reports
+    (``pcbData`` with ``ERROR_MORE_DATA``), asked again as it grows, up to
+    64 MiB, beyond which, or growing without end, it cannot be read. Every
+    UTF-16 unit is kept, a lone surrogate included. As the Rust crate's
+    ``the_list_of_reboot_operations_is_read``.
+    """
+    assert _windows._PENDING_OPERATIONS == (
+        "PendingFileRenameOperations",
+        "PendingFileRenameOperations2",
+    )
+    assert _windows._SESSION_MANAGER == "SYSTEM\\CurrentControlSet\\Control\\Session Manager"
+    assert _windows._reboot_list(registry({})) == []
+    both = registry(
+        {FIRST: [multi("*1\\??\\C:\\a.tmp", "")], SECOND: [multi("\\??\\C:\\b", "!\\??\\C:\\c")]}
+    )
+    assert [string for string in _windows._reboot_list(both) or [] if string] == [
+        "*1\\??\\C:\\a.tmp",
+        "\\??\\C:\\b",
+        "!\\??\\C:\\c",
+    ]
+    # Read at the size reported: asked first at 4,096 bytes, then at 10,000.
+    sized = registry({FIRST: [10_000, multi("\\??\\C:\\a\ud800.tmp")]})
+    assert "\\??\\C:\\a\ud800.tmp" in (_windows._reboot_list(sized) or [])
+    assert sized.asked[:2] == [(FIRST, 4096), (FIRST, 10_000)]  # type: ignore[attr-defined]
+    # A size reported that is no larger than the one asked (the value grew and
+    # shrank meanwhile): asked again at twice the size.
+    shrunk = registry({FIRST: [100, multi("x")]})
+    assert _windows._reboot_list(shrunk) == ["x", "", ""]
+    assert shrunk.asked[:2] == [(FIRST, 4096), (FIRST, 8192)]  # type: ignore[attr-defined]
+    # An odd last byte is no unit.
+    assert _windows._reboot_list(registry({FIRST: [multi("ab") + b"\x00"]})) == ["ab", "", ""]
+    denied = _windows._SystemError(5, "Access is denied.")
+    assert _windows._reboot_list(registry({FIRST: [denied]})) is None
+    assert _windows._reboot_list(registry({SECOND: [denied]})) is None
+    huge = registry({FIRST: [64 * 1024 * 1024 + 2]})
+    assert _windows._reboot_list(huge) is None
+    largest = registry({FIRST: [64 * 1024 * 1024, multi("x")]})
+    assert _windows._reboot_list(largest) == ["x", "", ""]
+    growing = registry({FIRST: [100_000 + size for size in range(0, 18, 2)]})
+    assert _windows._reboot_list(growing) is None
+    assert len(growing.asked) == 8  # type: ignore[attr-defined]
+
+
+def devices(answers: dict[str | None, list[str | int]]) -> Callable[[str | None, int], str]:
+    """A ``QueryDosDeviceW`` that answers each name by the next of its answers.
+
+    An ``int`` is a failure of that Windows code (122: the buffer was too
+    small); a name without answers fails with ``ERROR_FILE_NOT_FOUND``.
     """
 
-    def absent() -> tuple[object, int]:
-        """A key or value that is not there."""
-        raise FileNotFoundError(2, "absent")
+    def ask(name: str | None, capacity: int) -> str:
+        """The next answer for ``name``, its strings each with its NUL, at ``capacity`` units."""
+        del capacity
+        found = answers.get(name, [2])
+        answer = found.pop(0) if len(found) > 1 else found[0]
+        if isinstance(answer, int):
+            raise _windows._SystemError(answer, "failed")
+        return answer
 
-    def denied() -> tuple[object, int]:
-        """A key that may not be read."""
-        raise PermissionError(13, "denied")
+    return ask
 
-    multi = _windows._REG_MULTI_SZ
-    assert _windows._reboot_list(absent) == []
-    assert _windows._reboot_list(denied) is None
-    assert _windows._reboot_list(lambda: ("text", 1)) is None
-    assert _windows._reboot_list(lambda: ("text", multi)) is None
-    assert _windows._reboot_list(lambda: (["a", 7], multi)) is None
-    values = ["\\??\\C:\\a.tmp", "", "!\\??\\C:\\b", "\\??\\C:\\b.new"]
-    assert _windows._reboot_list(lambda: (values, multi)) == values
-    assert (_windows._SESSION_MANAGER, _windows._PENDING_OPERATIONS) == (
-        "SYSTEM\\CurrentControlSet\\Control\\Session Manager",
-        "PendingFileRenameOperations",
+
+def test_dos_devices_name_the_devices_of_the_system() -> None:
+    """Each device's DOS name: drives first, then volumes; the first found for a device kept.
+
+    Asked at 16 Ki units, twice as many while the answer does not fit, up to
+    4 Mi units; a name that cannot be asked about any more is passed over;
+    names that cannot be listed are an error. As the Rust crate's
+    ``dos_devices_name_the_devices_of_the_system``.
+    """
+    volume = "Volume{0b6f5a5e-1b2c-4d3e-8f90-a1b2c3d4e5f6}"
+    system = devices(
+        {
+            None: [122, 122, f"D:\0C:\0{volume}\0COM1\0Global\0E:\0\0"],
+            "C:": ["\\Device\\HarddiskVolume3\0\0"],
+            "D:": ["\\Device\\HarddiskVolume3\0\0"],
+            volume: ["\\Device\\HarddiskVolume3\0\0"],
+            "E:": [21],
+        }
     )
+    assert _windows._dos_devices(system) == {"\\DEVICE\\HARDDISKVOLUME3": "C:"}
+    alone = devices({None: [f"{volume}\0\0"], volume: ["\\Device\\HarddiskVolume7\0\0"]})
+    assert _windows._dos_devices(alone) == {"\\DEVICE\\HARDDISKVOLUME7": volume}
+    empty = devices({None: ["Z:\0\0"], "Z:": ["\0\0"]})
+    assert _windows._dos_devices(empty) == {}
+    with pytest.raises(OSError, match="the DOS devices cannot be read"):
+        _windows._dos_devices(devices({None: [5]}))
+    asked: list[int] = []
+
+    def never_fits(name: str | None, capacity: int) -> str:
+        """An answer that never fits."""
+        del name
+        asked.append(capacity)
+        raise _windows._SystemError(122, "The data area passed to a system call is too small.")
+
+    with pytest.raises(OSError, match="cannot be read"):
+        _windows._dos_query(never_fits, None)
+    assert asked == [16 * 1024 * 2**step for step in range(9)]
+    assert asked[-1] == 4 * 1024 * 1024
+
+
+@windows_only
+def test_the_registry_and_the_dos_devices_of_the_real_system() -> None:
+    """The real calls: a value that is not there, one that is, and the drive of Windows.
+
+    ``RegGetValueW`` of an absent value fails with ``ERROR_FILE_NOT_FOUND``;
+    ``BootExecute``, a multi-string that every system has, asked for at two
+    bytes, reports the size it needs, and read at that size holds
+    ``autocheck``; both lists of reboot operations are read without error.
+    ``QueryDosDeviceW`` names the device of the system's drive, which the
+    map of devices gives back, and through which a ``\\Device\\`` path is
+    read as the drive's (nothing is written anywhere).
+    """
+    if sys.platform == "win32":  # for mypy: the calls are defined on Windows alone
+        with pytest.raises(_windows._SystemError) as absent:
+            _windows._registry_value("JetsamNoSuchValueAnywhere", 4096)
+        assert absent.value.code == 2
+        needs = _windows._registry_value("BootExecute", 2)
+        assert isinstance(needs, _windows._ValueNeeds)
+        assert needs.size > 2
+        read = _windows._registry_value("BootExecute", needs.size)
+        assert isinstance(read, _windows._ValueRead)
+        assert "autocheck" in read.data.decode("utf-16-le", "surrogatepass").lower()
+        assert _windows._reboot_list(_windows._registry_value) is not None
+        drive = os.environ["SYSTEMDRIVE"]
+        with pytest.raises(_windows._SystemError) as small:
+            _windows._query_dos_device(None, 2)
+        assert small.value.code == 122
+        device = _windows._dos_query(_windows._query_dos_device, drive)[0]
+        assert device.upper().startswith("\\DEVICE\\")
+        mapped = _windows._dos_devices(_windows._query_dos_device)
+        assert mapped[device.upper()].upper() == drive.upper()
+        assert (
+            _pending._openable(device + "\\Windows", lambda: mapped) == f"\\\\?\\{drive}\\Windows"
+        )
 
 
 def test_the_roots_of_the_system_on_windows(model: Model) -> None:
@@ -6434,6 +6596,8 @@ def test_the_roots_of_the_system_on_windows(model: Model) -> None:
     ]
     model.windows_folder = "E:\\WINNT"
     assert _windows._windows_roots(model.windows_directory, {}) == ["E:\\"]
+    # An empty SystemDrive names no drive (finding F8 of the review of 0.4.0).
+    assert _windows._windows_roots(model.windows_directory, {"SystemDrive": ""}) == ["E:\\"]
 
     def failing() -> str:
         """A folder of Windows that cannot be had."""
@@ -6451,7 +6615,7 @@ def test_the_roots_of_the_system_on_the_real_system() -> None:
     # Read through the registry: absent, or a list of strings; never refused
     # to the account that runs the tests (defined on Windows alone).
     if sys.platform == "win32":
-        assert _windows._reboot_list(_windows._query_pending) is not None
+        assert _windows._reboot_list(_windows._registry_value) is not None
 
 
 @windows_only
@@ -6533,44 +6697,6 @@ def test_the_folder_of_windows_is_asked_for_until_it_fits(monkeypatch: pytest.Mo
 
 
 @windows_only
-def test_the_list_of_reboot_operations_is_queried_from_the_registry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The value is read from the key of the session manager, with its type.
-
-    Staged with stand-ins for winreg (the value is absent on most systems,
-    and only an administrator may write it; nothing is written to the
-    registry), so that the reading of a value that is there runs: its data
-    and its type come back as the system gave them.
-    """
-    if sys.platform == "win32":  # for mypy: winreg is Windows' alone
-        import winreg  # noqa: PLC0415 - a module of Windows alone
-
-        opened: list[object] = []
-
-        @contextmanager
-        def open_key(root: object, key: str) -> Iterator[str]:
-            """Open nothing, recording what was asked for."""
-            opened.append((root, key))
-            yield "key"
-
-        def query(key: str, name: str) -> tuple[object, int]:
-            """Answer a list of one pair."""
-            assert (key, name) == ("key", "PendingFileRenameOperations")
-            return (["\\??\\C:\\Temp\\nsa1.tmp", ""], winreg.REG_MULTI_SZ)
-
-        monkeypatch.setattr(winreg, "OpenKey", open_key)
-        monkeypatch.setattr(winreg, "QueryValueEx", query)
-        assert _windows._query_pending() == (
-            ["\\??\\C:\\Temp\\nsa1.tmp", ""],
-            winreg.REG_MULTI_SZ,
-        )
-        assert opened == [
-            (winreg.HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\Session Manager")
-        ]
-
-
-@windows_only
 def test_the_public_judgements_read_the_list_of_the_system(tmp_path: Path) -> None:
     """``classify`` and ``is_junk_file`` read the system's own list, which names no new file.
 
@@ -6587,3 +6713,188 @@ def test_the_public_judgements_read_the_list_of_the_system(tmp_path: Path) -> No
     assert not _is_junk._held_for_restart(pending, file)
     assert _is_junk.classify(file).verdict is _is_junk.Verdict.JUNK
     assert _is_junk.is_junk_file(file)
+
+
+#: ``FILE_WRITE_DATA``: a program that holds a file open for writing.
+WRITING = 0x0000_0002
+
+
+def test_bound_deletions_refuse_files_held_open_for_writing(model: Model) -> None:
+    """A deletion judged by age or content shares no writing: a file held for writing stays.
+
+    Finding T1 of the review of 0.4.0: FAT, exFAT, ReFS and NTFS before
+    Windows 10 1809 update a file's last write time only when the writing
+    handle closes, so a ``.tmp`` being written can look old. The bound
+    deletion (``unlink_aged``) and its check (``check_deletable_bound``) open
+    it sharing reading alone, which a program holding it for writing (and
+    sharing everything) refuses: in use, kept. A deletion by name, and its
+    check, share writing, and go through. As the Rust crate's
+    ``bound_deletions_refuse_files_held_open_for_writing``.
+    """
+    backend = WindowsBackend(model, pause=lambda _seconds: None)
+    moment = filetime(1_700_000_000 * 1_000_000_000)
+    for name in ("a.tmp", "b.temp"):
+        model.file(model.root, name).times = (moment, 0, moment, moment)
+    children = model.root.children or {}
+    writer = model.hold(children["a.tmp"], WRITING, 7)
+    other = model.hold(children["b.temp"], WRITING, 7)
+    parent = opened(backend)
+    backend.check_deletable(parent, "a.tmp")
+    with pytest.raises(RefusalError) as foreseen:
+        backend.check_deletable_bound(parent, "a.tmp")
+    assert foreseen.value.strerror == IN_USE
+    judged = backend.stat_at(parent, "a.tmp")
+    with pytest.raises(HeldOpenError) as refused:
+        backend.unlink_aged(parent, "a.tmp", judged, judged.newest)
+    assert (refused.value.errno, refused.value.strerror) == (errno.EBUSY, IN_USE)
+    assert "a.tmp" in children
+    # Any other failure of the bound open is the system's own.
+    with pytest.raises(FileNotFoundError):
+        backend.unlink_aged(parent, "missing.tmp", judged, judged.newest)
+    backend.check_deletable_bound(parent, "missing\\name")
+    backend.check_deletable(parent, "b.temp")
+    model.close(writer)
+    backend.check_deletable_bound(parent, "a.tmp")
+    backend.unlink_aged(parent, "a.tmp", judged, judged.newest)
+    assert "a.tmp" not in children
+    backend.unlink_at(parent, "b.temp", backend.stat_at(parent, "b.temp"))
+    assert "b.temp" not in children
+    model.close(other)
+    backend.close(parent)
+
+
+def test_bound_checks_foresee_lingering_files_on_classic_volumes() -> None:
+    """On a classic volume the bound check, as the other, looks for a file that would linger."""
+    model = Model(posix=False)
+    backend = WindowsBackend(model, pause=lambda _seconds: None)
+    held = model.file(model.root, "a.tmp")
+    parent = opened(backend)
+    reader = model.hold(held, READ_LIKE, 7)
+    with pytest.raises(RefusalError) as lingers:
+        backend.check_deletable_bound(parent, "a.tmp")
+    assert lingers.value.strerror == LINGERING
+    model.close(reader)
+    backend.check_deletable_bound(parent, "a.tmp")
+    backend.close(parent)
+
+
+def test_abandoned_calls_are_bounded_within_a_walk() -> None:
+    """After a few abandoned calls, a walk refuses its further readings and deletions at once.
+
+    Finding F16 of the review of 0.4.0: a call that no cancellation ends is
+    abandoned, its thread left waiting; each one counts against the walk
+    (the parent of the target and every folder below it share one count),
+    and once :data:`_windows._ABANDONED_LIMIT` are spent, no call is made:
+    the deletion or reading is refused as ``WAITED``, and no thread is
+    started. As the Rust crate's ``abandoned_calls_are_bounded_within_a_walk``.
+    """
+    assert [_windows._within_budget(spent) for spent in range(5)] == [
+        True,
+        True,
+        True,
+        False,
+        False,
+    ]
+    model = Model()
+    backend = WindowsBackend(model, limits=SOON)
+    stuck = model.file(model.root, "a.temp")
+    stuck.oplock = "stuck"
+    sub = model.folder(model.root, "sub")
+    model.file(sub, "b.temp")
+    model.file(sub, "c.temp").content = b"data"
+    parent = opened(backend)
+    child = backend.open_dir_at(parent, "sub")
+    assert child.abandoned is parent.abandoned
+    other = backend.open_dir("/model")
+    assert other.abandoned is not parent.abandoned, "another walk counts on its own"
+    backend.close(other)
+    with pytest.raises(RefusalError) as unanswered:
+        backend.unlink_at(parent, "a.temp")
+    assert unanswered.value.strerror == UNANSWERED
+    assert parent.abandoned == [1]
+    child.abandoned[0] = _windows._ABANDONED_LIMIT
+    asked = recording(model)
+    with pytest.raises(RefusalError) as waited:
+        backend.unlink_at(child, "b.temp")
+    assert (waited.value.errno, waited.value.strerror) == (errno.EBUSY, WAITED)
+    with pytest.raises(RefusalError) as unread:
+        backend.read_at(child, "c.temp", 0, 4)
+    assert (unread.value.errno, unread.value.strerror) == (errno.EBUSY, WAITED)
+    assert "set_information" not in asked
+    assert "read" not in asked
+    assert sorted(sub.children or {}) == ["b.temp", "c.temp"]
+    model.release.set()
+    backend.close(child)
+    backend.close(parent)
+
+
+def test_abandoned_readings_count_against_the_walk() -> None:
+    """A reading that no cancellation ends counts against the walk, as a deletion does."""
+    model = Model()
+    backend = WindowsBackend(model, limits=SOON)
+    model.file(model.root, "a.temp").content = b"data"
+    parent = opened(backend)
+    gate = threading.Event()
+
+    def stalled(method: str, _arguments: tuple[Any, ...]) -> None:
+        """Hold every reading until the test lets it go."""
+        if method == "read":
+            gate.wait(5)
+
+    model.hook = stalled
+    with pytest.raises(RefusalError) as unread:
+        backend.read_at(parent, "a.temp", 0, 4)
+    assert unread.value.strerror == UNREAD
+    assert parent.abandoned == [1]
+    gate.set()
+    backend.close(parent)
+
+
+@windows_only
+def test_bound_deletions_refuse_files_held_open_for_writing_on_windows(tmp_path: Path) -> None:
+    """On the real system, a .tmp that a program holds open for writing is kept by a bound deletion.
+
+    The program shares everything (deletion included), so a deletion by name
+    goes through; the deletion bound to the file as it was judged shares
+    reading alone, and is refused as in use (finding T1 of the review of
+    0.4.0). Nothing outside the test's folder is touched.
+    """
+    for name in ("a.tmp", "b.tmp"):
+        (tmp_path / name).write_bytes(b"being written")
+    backend = real_backend()
+    with held_for_writing(tmp_path / "a.tmp"), held_for_writing(tmp_path / "b.tmp"):
+        parent = backend.open_dir(str(tmp_path))
+        try:
+            with pytest.raises(RefusalError) as foreseen:
+                backend.check_deletable_bound(parent, "a.tmp")
+            assert foreseen.value.strerror == IN_USE
+            judged = backend.stat_at(parent, "a.tmp")
+            with pytest.raises(HeldOpenError) as refused:
+                backend.unlink_aged(parent, "a.tmp", judged, judged.newest)
+            assert (refused.value.errno, refused.value.strerror) == (errno.EBUSY, IN_USE)
+            backend.check_deletable(parent, "b.tmp")
+            backend.unlink_at(parent, "b.tmp", backend.stat_at(parent, "b.tmp"))
+        finally:
+            backend.close(parent)
+    assert (tmp_path / "a.tmp").exists()
+    assert not (tmp_path / "b.tmp").exists()
+
+
+@contextmanager
+def held_for_writing(path: Path) -> Iterator[None]:
+    """Hold the file ``path`` for the block as a program writing it would, sharing everything."""
+    if sys.platform == "win32":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        pointer, u32 = ctypes.c_void_p, ctypes.c_uint32
+        kernel32.CreateFileW.restype = pointer
+        kernel32.CreateFileW.argtypes = (ctypes.c_wchar_p, u32, u32, pointer, u32, u32, pointer)
+        kernel32.CloseHandle.argtypes = (pointer,)
+        # FILE_WRITE_DATA; every sharing; OPEN_EXISTING.
+        handle = kernel32.CreateFileW(str(path), WRITING, 7, None, 3, 0, None)
+        assert handle not in (None, ctypes.c_void_p(-1).value), ctypes.get_last_error()
+        try:
+            yield
+        finally:
+            kernel32.CloseHandle(handle)
+    else:
+        pytest.skip("needs the Windows system itself")

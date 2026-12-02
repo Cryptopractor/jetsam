@@ -395,7 +395,7 @@
 
 pub(super) mod system;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -404,6 +404,7 @@ use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::{AsHandle as _, BorrowedHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::SystemTime;
@@ -435,17 +436,24 @@ pub(crate) struct Directory {
     /// The file identifiers of its latest listing, by name: kept on a
     /// network share only, and empty elsewhere.
     listed: RefCell<HashMap<Vec<u16>, u64>>,
+    /// How many calls of the walk were abandoned on its volume, shared by
+    /// every directory of one walk (the parent of the target, opened by its
+    /// path, and every directory opened below it): see
+    /// `windows_info::budgeted` (review finding F16).
+    abandoned: Rc<Cell<u32>>,
 }
 
 impl Directory {
     /// The directory open as `handle`, on a share or not (`remote`), on a
-    /// volume with POSIX deletion or not (`classic`).
-    fn new(handle: OwnedHandle, remote: bool, classic: bool) -> Self {
+    /// volume with POSIX deletion or not (`classic`), in the walk whose
+    /// abandoned calls `abandoned` counts.
+    fn new(handle: OwnedHandle, remote: bool, classic: bool, abandoned: Rc<Cell<u32>>) -> Self {
         Self {
             handle,
             remote,
             classic,
             listed: RefCell::default(),
+            abandoned,
         }
     }
 
@@ -622,10 +630,24 @@ fn read_part(file: &fs::File, offset: u64, len: usize) -> Reading {
     Ok((bytes, size))
 }
 
-/// The value `PendingFileRenameOperations` of the registry, `None` if it is
-/// absent (see `crate::pending` and `windows_info::pending_value`).
+/// The list of reboot operations in the registry: its two values,
+/// `PendingFileRenameOperations` and `PendingFileRenameOperations2`, each
+/// read at the size the system reports, merged in the session manager's
+/// order; `None` if both are absent (see `crate::pending`,
+/// `windows_info::pending_value` and `windows_info::merged`).
 pub(crate) fn pending_value() -> io::Result<Option<Vec<u16>>> {
-    info::pending_value(system::pending_renames)
+    info::merged(
+        info::pending_value(|capacity| system::pending_renames(false, capacity)),
+        info::pending_value(|capacity| system::pending_renames(true, capacity)),
+    )
+}
+
+/// The map of this system's devices to its drives and volume names, by
+/// which an entry of the list of reboot operations in the form
+/// `\Device\…` is resolved (see `crate::pending` and
+/// `windows_info::device_map`).
+pub(crate) fn dos_devices() -> io::Result<crate::pending::Devices> {
+    info::device_map(system::query_dos_device)
 }
 
 /// The roots of the system, as Windows reports them (see the cleaning's
@@ -655,7 +677,8 @@ fn roots_of(windows: Option<OsString>, drive: Option<OsString>) -> Vec<PathBuf> 
             roots.push(root);
         }
     }
-    if let Some(mut drive) = drive {
+    // An empty SystemDrive names no drive (review finding F8).
+    if let Some(mut drive) = drive.filter(|drive| !drive.is_empty()) {
         drive.push("\\");
         roots.push(PathBuf::from(drive));
     }
@@ -684,15 +707,18 @@ struct Held {
     handle: Arc<OwnedHandle>,
     /// The limits of each disposition's wait.
     limits: Limits,
+    /// The count of the walk's abandoned calls (see [`Directory`]).
+    abandoned: Rc<Cell<u32>>,
 }
 
 impl Held {
-    /// The object that `handle` holds, on a network share or not
-    /// (`remote`).
-    fn new(handle: OwnedHandle, remote: bool) -> Self {
+    /// The object that `handle` holds, in the directory `dir` (on a network
+    /// share or not, in the walk whose abandoned calls it counts).
+    fn new(handle: OwnedHandle, dir: &Directory) -> Self {
         Self {
             handle: Arc::new(handle),
-            limits: info::limits(remote),
+            limits: info::limits(dir.remote),
+            abandoned: Rc::clone(&dir.abandoned),
         }
     }
 
@@ -710,12 +736,14 @@ impl Deleting for Held {
         #[cfg(test)]
         system::journal::note(system::journal::Call::Set);
         let handle = Arc::clone(&self.handle);
-        info::with_waiter(
-            &WAITER,
-            Box::new(move || system::set_information(handle.as_handle(), class, value)),
-            self.limits,
-            cancel,
-        )
+        info::budgeted(&self.abandoned, || {
+            info::with_waiter(
+                &WAITER,
+                Box::new(move || system::set_information(handle.as_handle(), class, value)),
+                self.limits,
+                cancel,
+            )
+        })
     }
 
     fn pending(&self) -> io::Result<bool> {
@@ -814,7 +842,8 @@ impl Backend for WindowsBackend {
                 info::VOLUME_ATTRIBUTES_SIZE,
             ),
         );
-        Ok(Directory::new(handle, remote, classic))
+        // A walk begins here: its count of abandoned calls with it.
+        Ok(Directory::new(handle, remote, classic, Rc::default()))
     }
 
     fn open_dir_at(&self, dir: &Directory, name: &OsStr) -> io::Result<Directory> {
@@ -834,7 +863,12 @@ impl Backend for WindowsBackend {
         if kind_of(handle.as_handle())?.0 != FileKind::Directory {
             return Err(info::not_entered());
         }
-        Ok(Directory::new(handle, dir.remote, dir.classic))
+        Ok(Directory::new(
+            handle,
+            dir.remote,
+            dir.classic,
+            Rc::clone(&dir.abandoned),
+        ))
     }
 
     fn stat_at(&self, dir: &Directory, name: &OsStr) -> io::Result<Meta> {
@@ -887,7 +921,7 @@ impl Backend for WindowsBackend {
         // not counted (it goes when that program closes it).
         let held = Held::new(
             open_for_deletion(dir, name, info::FILE_NON_DIRECTORY_FILE)?,
-            dir.remote,
+            dir,
         );
         let examined = examine(held.handle())?;
         info::verified(&examined, FileKind::RegularFile, expected)?;
@@ -931,12 +965,14 @@ impl Backend for WindowsBackend {
         // and the handle closes only then.
         let file = Arc::new(fs::File::from(handle));
         let reading = Arc::clone(&file);
-        let (bytes, size) = info::read_settled(info::with_waiter(
-            &READER,
-            Box::new(move || read_part(&reading, offset, len)),
-            info::limits(dir.remote),
-            cancel,
-        )?)?;
+        let (bytes, size) = info::read_settled(info::budgeted(&dir.abandoned, || {
+            info::with_waiter(
+                &READER,
+                Box::new(move || read_part(&reading, offset, len)),
+                info::limits(dir.remote),
+                cancel,
+            )
+        })?)?;
         Ok(Excerpt {
             bytes,
             size,
@@ -955,10 +991,20 @@ impl Backend for WindowsBackend {
         // As unlink_at, and, through the very handle that deletes it, the
         // file's times are read again: one written to, or otherwise changed,
         // since the walk judged it by its age is young again, and stays
-        // (data schema 5; the owner's decision 9 of 2nd December 2026).
+        // (data schema 5; the owner's decision 9 of 2nd December 2026). The
+        // handle shares reading alone: a file that any other program holds
+        // open to write is refused as in use, and stays, since a file system
+        // that updates the last write time only when the writer closes can
+        // show it old and unchanged meanwhile (review finding T1).
         let held = Held::new(
-            open_for_deletion(dir, name, info::FILE_NON_DIRECTORY_FILE)?,
-            dir.remote,
+            info::pinned(open_entry(
+                dir,
+                name,
+                info::DELETING_ACCESS,
+                info::FILE_NON_DIRECTORY_FILE,
+                info::SHARE_READ,
+            ))?,
+            dir,
         );
         let examined = examine(held.handle())?;
         info::verified(&examined, FileKind::RegularFile, expected)?;
@@ -977,7 +1023,7 @@ impl Backend for WindowsBackend {
         // has closed, whatever the semantics.
         let held = Held::new(
             open_for_deletion(dir, name, info::FILE_DIRECTORY_FILE)?,
-            dir.remote,
+            dir,
         );
         let examined = examine(held.handle())?;
         info::verified(&examined, FileKind::Directory, expected)?;
@@ -1001,12 +1047,33 @@ impl Backend for WindowsBackend {
     }
 
     fn check_deletable(&self, dir: &Directory, name: &OsStr) -> io::Result<()> {
+        check_deletion(dir, name, info::SHARE_KEEP)
+    }
+
+    fn check_deletable_bound(&self, dir: &Directory, name: &OsStr) -> io::Result<()> {
+        // The sharing of a deletion judged by age or contents, reading
+        // alone: a file held open to be written is foreseen refused, as the
+        // deletion will refuse it (review finding T1).
+        check_deletion(dir, name, info::SHARE_READ)
+    }
+
+    fn effective_uid(&self) -> Option<u32> {
+        // Windows has security identifiers, not user numbers, and no sticky
+        // directories for them to matter to.
+        None
+    }
+}
+
+/// The check of the deletion of the entry `name` of `dir`, which the
+/// deletion will open sharing `share` (see `Backend::check_deletable`).
+fn check_deletion(dir: &Directory, name: &OsStr, share: u32) -> io::Result<()> {
+    {
         // The deletion's own access and sharing (see "The check" in the
         // module docs): a refusal of the open now is one then. The handle
         // is closed again at once: nothing is asked through it, and nothing
         // is ever set (the check opens, reads and closes, and changes
         // nothing at all; the owner's decision of 1st December 2026).
-        match open_entry(dir, name, info::DELETING_ACCESS, 0, info::SHARE_KEEP) {
+        match open_entry(dir, name, info::DELETING_ACCESS, 0, share) {
             Ok(opened) => drop(opened),
             Err(failed) => return info::deletion_check(failed),
         }
@@ -1028,12 +1095,6 @@ impl Backend for WindowsBackend {
         }
         Ok(())
     }
-
-    fn effective_uid(&self) -> Option<u32> {
-        // Windows has security identifiers, not user numbers, and no sticky
-        // directories for them to matter to.
-        None
-    }
 }
 
 #[cfg(test)]
@@ -1044,7 +1105,7 @@ mod tests {
     //! volume (a classic one, where a deletion waits for every handle).
 
     use super::*;
-    use crate::remove_empty::backend::{LINGERING, refusal};
+    use crate::remove_empty::backend::{IN_USE, LINGERING, refusal};
 
     /// The classic identity of an object agrees with the low 64 bits of
     /// `FileIdInfo` on NTFS, and the file index is the same number; a
@@ -1149,7 +1210,7 @@ mod tests {
         ] {
             let held = Held::new(
                 open_for_deletion(&dir, OsStr::new(name), options).expect("opened"),
-                false,
+                &dir,
             );
             let moved = fs::rename(root.join(name), root.join("away")).expect_err("not movable");
             assert_eq!(moved.raw_os_error(), Some(32), "{name}: {moved}");
@@ -1375,6 +1436,53 @@ mod tests {
             [PathBuf::from(r"\\?\D:\"), PathBuf::from(r"E:\")]
         );
         assert_eq!(roots_of(None, Some(drive)), roots[1..]);
+        assert_eq!(
+            roots_of(None, Some(OsString::new())),
+            Vec::<PathBuf>::new(),
+            "an empty SystemDrive names no drive"
+        );
+    }
+
+    /// A deletion judged by age or contents opens the file sharing reading
+    /// alone (review finding T1): a file that another program holds open to
+    /// write it, sharing everything else, is refused as in use by that
+    /// deletion and by its check, and stays, while the plain check, which
+    /// shares writing, lets it through; once the writer has closed it, the
+    /// file goes.
+    #[test]
+    fn bound_deletions_refuse_files_held_for_writing() {
+        /// `GENERIC_WRITE`: the access of a program that writes the file.
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        let guard = tempfile::tempdir().expect("a temporary directory");
+        let root = guard.path();
+        fs::write(root.join("a.tmp"), b"being written").expect("create a file");
+        let dir = WindowsBackend.open_dir(root).expect("open");
+        let name = OsStr::new("a.tmp");
+        let writer = holder(&root.join("a.tmp"), GENERIC_WRITE);
+        let foreseen = WindowsBackend
+            .check_deletable_bound(&dir, name)
+            .expect_err("in use");
+        assert_eq!(foreseen.kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(foreseen.to_string(), IN_USE);
+        WindowsBackend
+            .check_deletable(&dir, name)
+            .expect("the plain check shares writing");
+        let status = WindowsBackend.stat_at(&dir, name).expect("its status");
+        let kept = WindowsBackend
+            .unlink_aged(&dir, name, status.identity(), status.newest)
+            .expect_err("in use");
+        assert_eq!(kept.kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(kept.to_string(), IN_USE);
+        assert!(root.join("a.tmp").exists(), "kept while it is written");
+        drop(writer);
+        let status = WindowsBackend.stat_at(&dir, name).expect("its status");
+        WindowsBackend
+            .check_deletable_bound(&dir, name)
+            .expect("nobody writes it now");
+        WindowsBackend
+            .unlink_aged(&dir, name, status.identity(), status.newest)
+            .expect("deleted");
+        assert!(!root.join("a.tmp").exists());
     }
 
     /// The waiter's thread makes every disposition, so that a stall on

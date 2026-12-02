@@ -100,7 +100,7 @@ from junk_cleaner._remove_empty import (
     _Walk,
     _without_verbatim,
 )
-from test_is_junk import appledouble_file
+from test_is_junk import appledouble_file, nt_listed
 
 POSIX = os.name == "posix"
 
@@ -414,6 +414,11 @@ class Faulty:
         """Check a directory for writing, once the hook has run."""
         self._before("writable", "")
         self.inner.check_writable(directory)
+
+    def check_deletable_bound(self, directory: Any, name: str) -> None:
+        """Ask whether a bound deletion would be refused, once the hook (as deletable) has run."""
+        self._before("deletable", name)
+        self.inner.check_deletable_bound(directory, name)
 
     def check_deletable(self, directory: Any, name: str) -> None:
         """Ask whether an entry may be deleted, once the hook has run."""
@@ -3632,11 +3637,13 @@ def test_listed_files_are_found_by_their_final_paths(backend: Any, tmp_path: Pat
 
     blind = Faulty(
         backend,
-        lambda op, name: denied() if (op, name) == ("stat_path", listed) else None,
+        lambda op, name: (
+            denied() if op == "stat_path" and name.upper().endswith("A.TEMP") else None
+        ),
         no_identity,
     )
     with pytest.raises(ContainsNonJunkError) as refused:
-        _run(blind, root, False, remove=False, reboot=[listed])
+        _run(blind, root, False, remove=False, reboot=[nt_listed(listed)])
     assert refused.value.reason is NonJunkReason.PENDING_REBOOT
 
 
@@ -3670,7 +3677,7 @@ def test_files_whose_listing_cannot_be_told_are_kept(
     blind = Faulty(PathBackend(), meta_hook=no_identity)
     monkeypatch.setattr(os.path, "realpath", unresolvable)
     with pytest.raises(ContainsNonJunkError) as refused:
-        _run(blind, root, False, remove=False, reboot=["C:\\elsewhere.tmp"])
+        _run(blind, root, False, remove=False, reboot=["\\??\\C:\\elsewhere.tmp"])
     assert refused.value.reason is NonJunkReason.PENDING_REBOOT
 
 
@@ -3690,7 +3697,7 @@ def test_files_on_the_reboot_list_refuse_a_removal(backend: Any, tmp_path: Path)
     ]:
         for remove in (False, True):
             with pytest.raises(ContainsNonJunkError) as refused:
-                _run(backend, root, False, remove=remove, reboot=[f"!{listed}"])
+                _run(backend, root, False, remove=remove, reboot=[f"!{nt_listed(listed)}"])
             assert refused.value.reason is NonJunkReason.PENDING_REBOOT
             assert refused.value.path == os.path.join(root, name)
             assert str(refused.value).endswith(
@@ -3766,3 +3773,78 @@ def test_readings_of_companions_tell_failures_apart(backend: Any, tmp_path: Path
         assert not walk._read_fork(frame, "._f", own)
     finally:
         backend.close(directory)
+
+
+#: A day, in nanoseconds.
+DAY = 24 * 3_600 * 1_000_000_000
+
+
+class Predicting(Faulty):
+    """A backend that records which check a removal or a cleaning asks of each entry."""
+
+    def __init__(self, inner: Any) -> None:
+        """Wrap ``inner``, recording the checks."""
+        super().__init__(inner)
+        self.checks: list[tuple[str, str]] = []
+
+    def check_deletable(self, directory: Any, name: str) -> None:
+        """Record a check of a deletion by name."""
+        self.checks.append(("deletable", name))
+        super().check_deletable(directory, name)
+
+    def check_deletable_bound(self, directory: Any, name: str) -> None:
+        """Record a check of a deletion bound to the file as it was judged."""
+        self.checks.append(("bound", name))
+        super().check_deletable_bound(directory, name)
+
+
+def test_removals_say_that_the_unsafe_option_is_suspended(backend: Any, tmp_path: Path) -> None:
+    """While the list of reboot operations cannot be read, a removal refuses what the option frees.
+
+    A backup (an overridable rule) and a ``.tmp`` 3 days old (the option's
+    2 days) are refused with the reason ``unsafe-suspended`` and their rule;
+    without the option, a backup is refused as unsafe; with the list
+    readable, both go. As the Rust crate's
+    ``removals_say_that_the_unsafe_option_is_suspended``.
+    """
+    for name in ("report.bak", "report.tmp"):
+        root = tree(tmp_path / name, [name])
+        later = time.time_ns() + 3 * DAY
+        with pytest.raises(ContainsNonJunkError) as refused:
+            _run(backend, root, False, remove=False, unsafe=True, now=later, reboot=None)
+        assert refused.value.reason is NonJunkReason.UNSAFE_SUSPENDED
+        assert refused.value.rule is not None
+        rule = refused.value.rule
+        assert str(refused.value).endswith(
+            f"{rule} lists it as {rule.category}; the unsafe option would let it go, but it is "
+            "suspended: the system's list of files to rename or delete at the next restart "
+            "could not be read"
+        )
+        with pytest.raises(ContainsNonJunkError) as plain:
+            _run(backend, root, False, remove=False, now=later, reboot=None)
+        assert plain.value.reason is NonJunkReason.UNSAFE
+        assert counts(
+            _run(backend, root, False, remove=True, unsafe=True, now=later, reboot=[])
+        ) == (
+            1,
+            1,
+        )
+
+
+def test_removals_predict_bound_deletions_as_they_are_made(tmp_path: Path) -> None:
+    """The check of a file judged by its age asks the bound check; one judged by its name the other.
+
+    So that a refusal that only a deletion bound to the file meets (Windows:
+    a file held open for writing, finding T1 of the review of 0.4.0) is
+    foreseen. As the Rust crate's
+    ``removals_predict_bound_deletions_as_they_are_made``.
+    """
+    root = tree(tmp_path, ["a.temp", "b.tmp"])
+    predicting = Predicting(PathBackend())
+    later = time.time_ns() + 40 * DAY
+    assert counts(_run(predicting, root, False, remove=False, now=later)) == (1, 2)
+    assert sorted(predicting.checks) == [
+        ("bound", "b.tmp"),
+        ("deletable", "a.temp"),
+        ("deletable", "t"),
+    ]

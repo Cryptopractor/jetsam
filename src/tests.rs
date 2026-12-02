@@ -312,6 +312,7 @@ const fn reason_name(reason: NonJunkReason) -> &'static str {
         // Only Windows has a list of reboot operations, which no case can
         // stage portably; the word is in the vocabulary all the same.
         NonJunkReason::PendingReboot => "pending-reboot",
+        NonJunkReason::UnsafeSuspended(_) => "unsafe-suspended",
     }
 }
 

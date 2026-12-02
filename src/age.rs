@@ -51,6 +51,7 @@
 //! times; only the public functions read the clock.
 
 use std::fs;
+use std::path::Path;
 #[cfg(any(unix, test))]
 use std::time::UNIX_EPOCH;
 use std::time::{Duration, SystemTime};
@@ -78,12 +79,48 @@ pub(crate) fn newest(times: impl IntoIterator<Item = Option<SystemTime>>) -> Opt
     times.into_iter().flatten().max()
 }
 
+/// The number of seconds between 1st January 1601, the epoch of Windows'
+/// `FILETIME`, and 1st January 1970, the Unix epoch.
+#[cfg(test)]
+const FILETIME_EPOCH_SECONDS: u64 = 11_644_473_600;
+
+/// Whether `time` lies after 1st January 1601: on Windows, a `FILETIME` of
+/// 0 (that moment, which a file system that keeps no time reports) or of
+/// 2^63 or more (which the standard library reads as before it) names no
+/// time (review finding F6). The standard library's times are read only by
+/// the tests on Windows (the judgements read the engine's there: see
+/// [`of_file`]), so it is compiled for the tests, on every platform.
+#[cfg(test)]
+pub(crate) fn after_1601(time: SystemTime) -> bool {
+    UNIX_EPOCH
+        .checked_sub(Duration::from_secs(FILETIME_EPOCH_SECONDS))
+        .is_none_or(|epoch| time > epoch)
+}
+
+/// A time that the standard library gives of a file, unless it names no
+/// time: on Windows one at or before 1st January 1601 (see `after_1601`);
+/// elsewhere every time is one. A time that names none is unknown, which
+/// makes the file young (it fails closed).
+#[cfg(any(not(windows), test))]
+pub(crate) fn known(time: Option<SystemTime>) -> Option<SystemTime> {
+    #[cfg(windows)]
+    {
+        time.filter(|&time| after_1601(time))
+    }
+    #[cfg(not(windows))]
+    {
+        time
+    }
+}
+
 /// The newest of the times that the standard library gives of a file
 /// (`metadata`, read without following links): its modification time, its
 /// creation time where the system records it, and on Unix its status-change
-/// time. The standard library gives no change time on Windows, so there the
-/// modification and creation times decide, as the Python package's
-/// `os.lstat` gives them.
+/// time, each that is known (see [`known`]). The standard library gives no
+/// change time on Windows, so there the modification and creation times
+/// decide; the judgements of a file on disk take the engine's times there
+/// instead (see [`of_file`]).
+#[cfg(any(not(windows), test))]
 pub(crate) fn of_metadata(metadata: &fs::Metadata) -> Option<SystemTime> {
     #[cfg(unix)]
     let changed = {
@@ -92,7 +129,42 @@ pub(crate) fn of_metadata(metadata: &fs::Metadata) -> Option<SystemTime> {
     };
     #[cfg(not(unix))]
     let changed = None;
-    newest([metadata.modified().ok(), metadata.created().ok(), changed])
+    newest([
+        known(metadata.modified().ok()),
+        known(metadata.created().ok()),
+        changed,
+    ])
+}
+
+/// The modification time and the newest time of a file, from what the
+/// standard library gives of it (`metadata`; see [`of_metadata`]).
+#[cfg(any(not(windows), test))]
+pub(crate) fn of_status(metadata: &fs::Metadata) -> (Option<SystemTime>, Option<SystemTime>) {
+    (known(metadata.modified().ok()), of_metadata(metadata))
+}
+
+/// The modification time and the newest time of the file at `path`, whose
+/// status the standard library gave as `metadata`, as every judgement of a
+/// file on disk reckons its age: on Windows from the engine's status of the
+/// path (`FileBasicInfo`, whose change time the standard library does not
+/// give), as a removal and a cleaning reckon it, so that the classification
+/// and they never give two answers (review finding F5); both unknown (the
+/// file young) where it cannot be had. Elsewhere from `metadata`.
+pub(crate) fn of_file(
+    path: &Path,
+    metadata: &fs::Metadata,
+) -> (Option<SystemTime>, Option<SystemTime>) {
+    #[cfg(windows)]
+    {
+        let _ = metadata;
+        crate::remove_empty::status_at(path)
+            .map_or((None, None), |meta| (meta.modified, meta.newest))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        of_status(metadata)
+    }
 }
 
 /// The age of a file whose newest time is `newest`, at `now`: `None` if no
@@ -159,7 +231,29 @@ mod tests {
         assert!(!older_than(None, Some(1)));
     }
 
-    /// A file just made is young by the times the standard library gives.
+    /// Only a time after 1st January 1601 is a time of Windows: that moment
+    /// itself (a `FILETIME` of 0) and anything before it (one of 2^63 or
+    /// more, as the standard library reads it) name none; elsewhere every
+    /// time is one.
+    #[test]
+    fn times_of_windows_begin_after_1601() {
+        let epoch = UNIX_EPOCH - Duration::from_secs(FILETIME_EPOCH_SECONDS);
+        assert!(!after_1601(epoch));
+        assert!(!after_1601(epoch - Duration::from_secs(1)));
+        assert!(after_1601(epoch + Duration::from_nanos(100)));
+        assert!(after_1601(UNIX_EPOCH));
+        assert_eq!(known(None), None);
+        assert_eq!(known(Some(UNIX_EPOCH)), Some(UNIX_EPOCH));
+        #[cfg(windows)]
+        assert_eq!(known(Some(epoch)), None);
+        #[cfg(not(windows))]
+        assert_eq!(known(Some(epoch)), Some(epoch));
+    }
+
+    /// A file just made is young by the times the standard library gives,
+    /// and by those of the judgements of a file on disk (on Windows the
+    /// engine's, the change time with them), which agree with them where
+    /// both are given; a path that cannot be examined has none there.
     #[test]
     fn files_on_disk_have_times() {
         let folder = tempfile::tempdir().expect("a temporary directory");
@@ -170,5 +264,13 @@ mod tests {
         let now = SystemTime::now();
         assert!(age(Some(newest), now + Duration::from_secs(60)).is_some());
         assert!(!older_than(age(Some(newest), now), Some(1)));
+        let (modified, judged) = of_file(&file, &metadata);
+        assert_eq!(modified, of_status(&metadata).0);
+        assert!(judged >= Some(newest), "{judged:?} {newest:?}");
+        #[cfg(windows)]
+        assert_eq!(
+            of_file(&folder.path().join("missing"), &metadata),
+            (None, None)
+        );
     }
 }

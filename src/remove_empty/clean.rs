@@ -357,13 +357,18 @@ impl<B: Backend> Cleaning<'_, '_, '_, B> {
             return Step::Next;
         }
         let shown = self.walk.shown(relative);
+        // A file judged by its age, or a companion judged by its content,
+        // is deleted only if it has not changed since (Backend::unlink_aged,
+        // and the look just before the unlink: finding U1), and its check
+        // predicts the refusals of such a bound deletion.
+        let bound = !frame.junk && (junk_by_age(bytes, judge, age) || decision == Decision::Read);
         if !self.remove {
             // The check reads what the cleaning would read, and predicts
             // the refusals that can be predicted.
             if decision == Decision::Read && !self.content_releases(frame, name, meta, relative) {
                 return Step::Next;
             }
-            self.predict(frame, name, meta, shown);
+            self.predict(frame, name, meta, shown, bound);
             return Step::Next;
         }
         // Every folder from the parent of the target down must still be
@@ -377,12 +382,6 @@ impl<B: Backend> Cleaning<'_, '_, '_, B> {
         if decision == Decision::Read && !self.content_releases(frame, name, meta, relative) {
             return Step::Next;
         }
-        // A file judged by its age, or a companion judged by its content,
-        // is deleted only if it has not changed since (Backend::unlink_aged,
-        // and the look just before the unlink); on a backend that does not
-        // pin its folders the file's status is taken again, immediately
-        // before its unlink (finding U1).
-        let bound = !frame.junk && (junk_by_age(bytes, judge, age) || decision == Decision::Read);
         let backend = self.walk.backend;
         if !backend.pins_folders() {
             match self.walk.unchanged(frame, name, meta, bound) {
@@ -422,8 +421,16 @@ impl<B: Backend> Cleaning<'_, '_, '_, B> {
     /// not write, said as such, before the system is asked whether it
     /// denies the deletion, so that a plain lack of permission is not
     /// blamed on an access control list: a minor finding of the hostile
-    /// review of 0.4.0), or the file counted, and told.
-    fn predict(&mut self, frame: &Frame<B::Dir>, name: &OsStr, meta: &Meta, shown: PathBuf) {
+    /// review of 0.4.0; a bound deletion's refusals among them: `bound`, see
+    /// `Backend::check_deletable_bound`), or the file counted, and told.
+    fn predict(
+        &mut self,
+        frame: &Frame<B::Dir>,
+        name: &OsStr,
+        meta: &Meta,
+        shown: PathBuf,
+        bound: bool,
+    ) {
         if let Some(reason) = removal_blocker(&frame.meta, meta, self.walk.euid) {
             self.fail(blocked(shown, reason));
             return;
@@ -435,9 +442,12 @@ impl<B: Backend> Cleaning<'_, '_, '_, B> {
             });
             return;
         }
-        if let Err(failure) =
-            deletion_denied(&shown, self.walk.backend.check_deletable(&frame.dir, name))
-        {
+        let checked = if bound {
+            self.walk.backend.check_deletable_bound(&frame.dir, name)
+        } else {
+            self.walk.backend.check_deletable(&frame.dir, name)
+        };
+        if let Err(failure) = deletion_denied(&shown, checked) {
             self.fail(failure);
             return;
         }
@@ -1164,7 +1174,10 @@ fn clean_from<B: Backend>(
     let mut cleaning = Cleaning {
         walk,
         remove,
-        outcome: CleanOutcome::default(),
+        outcome: CleanOutcome {
+            unsafe_suspended: walk.judge.unsafe_suspended(),
+            ..CleanOutcome::default()
+        },
         failures: Vec::new(),
         report,
     };

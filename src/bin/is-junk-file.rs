@@ -189,6 +189,9 @@ fn main() -> ExitCode {
             if arguments.explain {
                 answer.push('\n');
                 answer.push_str(&cli::explain(verdict));
+                // An overridable rule's explanation speaks of the option,
+                // which may be suspended.
+                answer.push_str(&cli::suspension_suffix(cli::unsafe_suspended(&options)));
             }
             cli::print_answer(PROGRAM, &answer);
             // The status is the answer whether or not it could be printed.
