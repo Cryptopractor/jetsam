@@ -209,22 +209,68 @@ verbatim path (``\\?\``) or a path in the form of the NT namespace
 (``\??\``), whose names are taken exactly, as the Rust crate takes them;
 names inside the tree are always exact (see :func:`_as_win32_names`).
 
-Interrupts: every directory the walk opens is held, from the instruction
-that follows its opening, by a ``try`` that closes it on anything raised, a
-``KeyboardInterrupt`` included, until the stack of the walk holds it; a
-finished directory leaves the stack before it is closed, and is closed in a
-``finally``, so that it is closed once (finding PC4). A frame that gives up
-its directory's handle before the directory's removal marks it given up
-before it closes it, in a ``finally``, and one that opens it again holds the
-new handle in a ``try`` until it is marked held, so that every handle is
-still closed once, whatever interrupts the walk. The Windows backend
-closes its handles with no Python function between the walk and the
-system, and receives each handle it opens through an out-parameter that it
-guards (see :mod:`junk_cleaner._windows`). What remains is POSIX's:
-``os.open`` returns its descriptor, and an interrupt that CPython delivers
-as that call returns loses it, as it would lose any descriptor so opened;
-the descriptor backend can leak one descriptor so, in a process that
-survives the interrupt.
+Interrupts: CPython delivers a pending interrupt (a ``KeyboardInterrupt``,
+or whatever a signal handler raises) at three kinds of instant alone: the
+entry of a Python function, the return of a call into C (a construction,
+which C runs, included), and a backward jump; never as a Python function
+returns into its Python caller, nor between any two other instructions
+(measured on CPython 3.11 to 3.14). On that ground, every directory that a
+removal or a cleaning opens is closed exactly once, whatever single
+interrupt arrives, wherever it arrives (finding PC4, and the findings of
+the hostile review of 0.4.0):
+
+- **The opening** hands the directory over with no instant of an interrupt
+  between the system and its holder. The descriptor backend has
+  ``os.open`` called from C, which stores the descriptor before control
+  comes back to Python (see :func:`_opened`); the Windows backend receives
+  each handle through an out-parameter that it guards (see
+  :mod:`junk_cleaner._windows`). The directory is returned into the walk,
+  which holds it, from the instruction that follows, by a ``try`` that
+  closes it on anything raised, until a frame on the stack of the walk
+  holds it (in a cleaning, the frame of a folder just entered is held by
+  the walk's ``step``, which its clean-up reads too, until the stack holds
+  it).
+- **The closing** gives the directory up in the instruction before the
+  backend's ``close`` closes it (``_Frame.held``), and ``close`` is a
+  function of C called directly (``os.close``, ``CloseHandle``), never a
+  Python function, nor reached through a property, whose entry is an
+  instant of an interrupt: whoever closes a directory, its frame either
+  still holds it, open, or has given it up, closed. A finished directory is
+  closed while its frame is still on the stack, which the frame leaves
+  afterwards; a frame that gives up its directory's handle for the
+  directory's removal does so in the same way, and one that opens it again
+  holds the new handle by a ``try`` until it is marked held.
+- **The clean-up** at the end of a walk closes every directory still held,
+  and keeps an interrupt that arrives meanwhile, taking the closing up
+  again where it stopped, until all are closed (see :func:`_close_frames`);
+  then it raises that interrupt.
+- **No loop runs inside a guard.** CPython 3.13 and 3.14 can leave the
+  backward jump of a loop inside a ``try`` (or a ``with``) out of the
+  ranges of the exception table, and an interrupt delivered there leaves
+  the function without running its ``finally`` clause, its handlers or the
+  exit of its ``with`` (measured with real signals: the clean-up of the
+  cleaning's walk was skipped so, and the folders it held stayed open). So
+  the turns of each walk are taken in a function of its own, which holds no
+  ``try`` and is called inside the walk's (see :meth:`_Walk._turns`), since
+  an exception that leaves a call always meets the ``try`` around the call;
+  and the tests hold every ``try`` and ``with`` of the modules that hold
+  directories to it.
+
+What remains:
+
+- **Interrupts in quick succession.** Python offers no way to keep an
+  interrupt out of every instruction: a second interrupt that arrives at
+  the very instant at which the clean-up turns back to take the closing up
+  again, after keeping a first, ends it, and the directories that it had
+  not yet closed stay open (as do those of a ``try`` interrupted again
+  while it closes what it holds).
+- **A frame-evaluation hook** (PEP 523, which some debuggers install) has
+  CPython call every Python function through C, so that the return of one
+  into its Python caller becomes an instant of an interrupt too: a
+  directory that an opening hands back can then be lost as it is returned.
+- **A backend whose ``close`` is a Python function** (none of the
+  package's; a test's wrapper) leaves the instant of its entry, at which
+  the frame has given the directory up and the closing has not begun.
 
 Mount points: the status of every directory is read again from what was
 actually opened, and compared with its parent (the device, and on Linux
@@ -273,7 +319,7 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Final, Generic
 
@@ -579,6 +625,10 @@ _ASK_DELETABLE_BY_PATH: Final[Callable[[str], None]] = (
 )
 
 
+#: The line of ``/proc/self/fdinfo/<fd>`` that gives the mount ID (Linux).
+_MOUNT_ID_LINE: Final = re.compile(r"^mnt_id:[ \t]*([0-9]+)[ \t]*$", re.MULTILINE)
+
+
 def _mount_id(
     directory: int, platform: str = sys.platform, fdinfo: str = "/proc/self/fdinfo"
 ) -> int | None:
@@ -596,14 +646,49 @@ def _mount_id(
     if platform not in ("linux", "android"):
         return None
     try:
+        # Read whole, and searched without a loop: CPython 3.13 and 3.14 can
+        # leave the backward jump of a loop inside a ``with`` (or a ``try``)
+        # out of the ranges of the exception table, so that an interrupt
+        # there would leave the file open (see _Walk._turns).
         with open(os.path.join(fdinfo, str(directory)), encoding="ascii") as lines:
-            for line in lines:
-                key, _, value = line.partition(":")
-                if key == "mnt_id":
-                    return int(value)
+            text = lines.read()
     except (OSError, ValueError):
         return None
-    return None
+    found = _MOUNT_ID_LINE.search(text)
+    return None if found is None else int(found.group(1))
+
+
+def _opened(path: str, flags: int, directory: int | None = None) -> int:
+    """Open ``path`` with ``flags`` (relative to ``directory``, where given); return its descriptor.
+
+    No interrupt can lose the descriptor (finding of the hostile review of
+    0.4.0). CPython delivers a pending interrupt as a call into C returns:
+    ``os.open`` called from Python hands its descriptor back at exactly such
+    an instant, and an interrupt there loses it before anything holds it
+    (under a stress of real signals, about one interrupted walk in ten lost
+    one so: the time of a walk is mostly spent in its system calls). Here
+    ``os.open`` is called from C: ``list.extend`` draws the descriptor from
+    ``map``, which calls ``os.open`` through ``functools.partial``, and
+    stores it in ``holder`` before control comes back to Python, with no
+    instant of an interrupt between the system call and the store. From
+    then on a ``try`` holds ``holder``, and closes the descriptor on
+    anything raised; and the descriptor is returned into a Python caller,
+    which is no instant of an interrupt either (see "Interrupts" in the
+    module docs), where the caller holds it in a ``try`` from the
+    instruction that follows. The Windows backend's opens do the same with
+    an out-parameter (see :mod:`junk_cleaner._windows`).
+
+    Raises:
+        OSError: The system refused the opening, as ``os.open`` raises it.
+    """
+    holder: list[int] = []
+    try:
+        holder.extend(map(functools.partial(os.open, dir_fd=directory), (path,), (flags,)))
+        return holder[0]
+    except BaseException:
+        for descriptor in holder:
+            os.close(descriptor)
+        raise
 
 
 #: Why the descriptor backend refuses to run on Windows (it is never chosen
@@ -639,17 +724,18 @@ class FdBackend:  # pragma: not windows
             # Only the parent of the target is opened by path, following links as
             # a path through a linked folder should. O_DIRECTORY makes the open
             # fail if a file was swapped in; Python opens descriptors
-            # non-inheritable (PEP 446). A folder that may be searched but not
-            # read (mode 111) is opened for search alone where the system
-            # allows it (O_SEARCH of macOS, O_PATH of Linux): the parent of a
-            # target is never listed, only searched (a minor finding of the
-            # hostile review of 0.4.0), as the Rust crate opens it.
+            # non-inheritable (PEP 446), and opened so that no interrupt can
+            # lose the descriptor (see _opened). A folder that may be searched
+            # but not read (mode 111) is opened for search alone where the
+            # system allows it (O_SEARCH of macOS, O_PATH of Linux): the parent
+            # of a target is never listed, only searched (a minor finding of
+            # the hostile review of 0.4.0), as the Rust crate opens it.
             try:
-                return os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+                return _opened(path, os.O_RDONLY | os.O_DIRECTORY)
             except PermissionError:
                 if not _SEARCH_ONLY:
                     raise  # pragma: no cover - a POSIX system with neither flag
-                return os.open(path, _SEARCH_ONLY | os.O_DIRECTORY)
+                return _opened(path, _SEARCH_ONLY | os.O_DIRECTORY)
         # Never run anywhere: the class is never built on Windows, and this
         # is the only line that mypy, checking as Windows, sees.
         raise OSError(errno.ENOSYS, _NO_DESCRIPTORS, path)  # pragma: no cover
@@ -664,9 +750,10 @@ class FdBackend:  # pragma: not windows
             # O_NOFOLLOW makes a symbolic link fail (ELOOP) instead of being
             # followed, and dir_fd resolves the name inside the open directory: a
             # directory swapped for a link mid-removal cannot redirect the removal
-            # outside the tree.
+            # outside the tree. Opened so that no interrupt can lose the
+            # descriptor (see _opened).
             flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-            return os.open(name, flags, dir_fd=directory)
+            return _opened(name, flags, directory)
         # Never run anywhere: the class is never built on Windows, and this
         # is the only line that mypy, checking as Windows, sees.
         raise OSError(errno.ENOSYS, _NO_DESCRIPTORS, name)  # pragma: no cover
@@ -735,7 +822,7 @@ class FdBackend:  # pragma: not windows
         # The test of sys.platform is one that mypy follows (see open_dir).
         if sys.platform != "win32":
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-            descriptor = os.open(name, flags, dir_fd=directory)
+            descriptor = _opened(name, flags, directory)
             try:
                 status = os.fstat(descriptor)
                 _regular(status, name)
@@ -790,9 +877,13 @@ class FdBackend:  # pragma: not windows
             user = os.geteuid()
         return user
 
-    def close(self, directory: int) -> None:
-        """Close a directory descriptor."""
-        os.close(directory)
+    close: Final[Callable[[int], None]] = os.close
+    """Close a directory descriptor: ``os.close`` itself, a function of C called
+    directly, with no Python function between the walk and the system, so that
+    no interrupt can come between a caller's decision to close a descriptor and
+    its closing (see "Interrupts" in the module docs; findings of the hostile
+    review of 0.4.0: an interrupt at the entry of a Python ``close`` left the
+    descriptor open, its frame having given it up)."""
 
 
 def _descriptor_path(  # pragma: not windows
@@ -991,7 +1082,7 @@ class PathBackend:
         returned with the status it examined, so that a link put in the
         file's place is not read as the file.
         """
-        descriptor = os.open(_os_path(os.path.join(directory.path, name)), _READ_FOLLOWING)
+        descriptor = _opened(_os_path(os.path.join(directory.path, name)), _READ_FOLLOWING)
         try:
             status = os.fstat(descriptor)
             _regular(status, name)
@@ -1210,6 +1301,14 @@ def _resolve_target(path: str) -> tuple[str, str] | str:
 #: the buffer it fills (``MAXPATHLEN``).
 _F_GETPATH: Final = 50
 _MAXPATHLEN: Final = 1024
+#: Why ``F_GETPATH`` gives no path for a directory that lies deeper than its
+#: buffer can hold: macOS answers ENOSPC ("No space left on device"), which
+#: would read as a full disk (finding of the hostile review of 0.4.0), so the
+#: error is ENAMETOOLONG, with these words.
+_TOO_LONG: Final = (
+    "its path is longer than macOS can report "
+    "(MAXPATHLEN: 1,024 bytes, the terminating NUL included)"
+)
 
 
 def _canonical(directory: str, platform: str = sys.platform) -> str:
@@ -1227,7 +1326,12 @@ def _canonical(directory: str, platform: str = sys.platform) -> str:
     given, and Windows gives the stored names to both).
 
     Raises:
-        OSError: The directory cannot be reached or opened.
+        OSError: The directory cannot be reached or opened; on macOS,
+            ENAMETOOLONG for one whose path is longer than ``MAXPATHLEN``
+            (see :func:`_f_getpath`), where the C library's ``realpath``,
+            and so the Rust crate, fails too (with ERANGE, "Result too
+            large", for a path reached from a current folder that lies that
+            deep).
         ValueError: The path holds a NUL character.
     """
     if platform == "darwin":
@@ -1246,7 +1350,7 @@ def _canonical_darwin(directory: str) -> str:  # pragma: macos only
     # there), and the raise below, which is never reached, is all it sees.
     if sys.platform != "win32":
         flags = getattr(os, "O_EVTONLY", os.O_RDONLY) | os.O_DIRECTORY
-        descriptor = os.open(directory, flags)
+        descriptor = _opened(directory, flags)
         try:
             return _f_getpath(descriptor)
         finally:
@@ -1263,7 +1367,14 @@ def _getpath_or_none(descriptor: int) -> str | None:  # pragma: macos only
 
 
 def _f_getpath(descriptor: int) -> str:  # pragma: macos only
-    """The path of the open ``descriptor``, as the volume stores its names (macOS ``F_GETPATH``)."""
+    """The path of the open ``descriptor``, as the volume stores its names (macOS ``F_GETPATH``).
+
+    Raises:
+        OSError: The path cannot be read back: ENAMETOOLONG, in words of
+            its own (:data:`_TOO_LONG`), for a directory whose path does not
+            fit in ``MAXPATHLEN`` bytes, which macOS reports as ENOSPC; any
+            other failure as the system reports it.
+    """
     # The test of sys.platform is one that mypy follows: checking as
     # Windows, it leaves the call unchecked (fcntl does not exist there),
     # and the raise below, which is never reached, is all it sees.
@@ -1271,7 +1382,15 @@ def _f_getpath(descriptor: int) -> str:  # pragma: macos only
         # Imported here: fcntl does not exist on Windows.
         import fcntl  # noqa: PLC0415
 
-        stored = fcntl.fcntl(descriptor, _F_GETPATH, bytes(_MAXPATHLEN))
+        try:
+            stored = fcntl.fcntl(descriptor, _F_GETPATH, bytes(_MAXPATHLEN))
+        except OSError as error:
+            if error.errno != errno.ENOSPC:
+                raise
+            # The kernel's way of saying that the path does not fit in the
+            # buffer, never that a disk is full: said as what it is, without
+            # the ENOSPC behind it, which would mislead in a traceback.
+            raise OSError(errno.ENAMETOOLONG, _TOO_LONG) from None
         return os.fsdecode(stored.split(b"\0", 1)[0])
     # Never run anywhere: macOS alone calls this, and this is the only line
     # that mypy, checking as Windows, sees.
@@ -1344,7 +1463,12 @@ def _parent_location(
 
     Raises:
         JunkCleanerIOError: Neither can be had (never falling back on the
-            path given), or the canonical path names another directory.
+            path given), or the canonical path names another directory. On
+            macOS a parent whose path is longer than ``MAXPATHLEN`` (1,024
+            bytes, the terminating NUL included) can be had neither way,
+            and is refused so, the cause saying why (ENAMETOOLONG, in words
+            of its own: see :func:`_f_getpath`), as the Rust crate refuses
+            it.
     """
     located = backend.path_of(parent)
     if located is not None and (
@@ -1479,11 +1603,31 @@ class _Frame(Generic[D]):
     """Whether a fresh listing has shown that only describers are left in it."""
     held: bool = True
     """Whether ``directory`` is open, held by this frame: it is given up just before the
-    directory's removal, and held again if the directory is opened anew to be listed."""
+    directory's removal, and held again if the directory is opened anew to be listed; and
+    it is given up in the instruction before the directory is closed, whoever closes it,
+    so that it is never closed twice (see "Interrupts" in the module docs)."""
     names: set[str] | None = None
     """The names the directory stores, listed once, the first time a companion of it needs
     them (see :meth:`_Walk._stored`), and forgotten whenever the directory is listed again
     (finding Q1 of the hostile review of 0.4.0: each companion listed its folder again)."""
+
+
+def _close_frames(close: Callable[[D], None], frames: Iterable[_Frame[D]]) -> None:
+    """Close the directory of every frame of ``frames`` that still holds one.
+
+    Each frame gives its directory up in the instruction before ``close``
+    closes it, and ``close`` is the backend's own, a function of C
+    (``os.close``, ``CloseHandle``), so that nothing between the two is an
+    instant at which CPython delivers an interrupt: whatever interrupts
+    this, every frame either still holds its directory, open, or has given
+    it up, closed. Called again after an interrupt, it closes what is still
+    held, and nothing twice; the clean-up of a walk calls it until it ends
+    (see "Interrupts" in the module docs).
+    """
+    for frame in frames:
+        if frame.held:
+            frame.held = False
+            close(frame.directory)
 
 
 def _is_not_empty(error: OSError) -> bool:
@@ -2132,16 +2276,16 @@ class _Walk(Generic[D]):
     def _give_up(self, frame: _Frame[D]) -> None:
         """Close the frame's own handle, just before its directory's removal.
 
-        The frame is marked as no longer holding it before it is closed, and
-        the closing follows in ``finally``, so that, whatever interrupts
-        this, the handle is closed once (see "Interrupts" in the module
-        docs).
+        The frame gives the handle up in the instruction before the
+        backend's ``close`` closes it, and nothing between the two is an
+        instant at which CPython delivers an interrupt (see "Interrupts" in
+        the module docs): an interrupt before them leaves the handle held,
+        for the walk's clean-up (or, for the target, :func:`_walk_root`) to
+        close; one after them finds nothing held, and nothing to close
+        twice.
         """
-        directory = frame.directory
-        try:
-            frame.held = False
-        finally:
-            self.backend.close(directory)
+        frame.held = False
+        self.backend.close(frame.directory)
 
     def _reopen(self, container: D, frame: _Frame[D]) -> None:
         """Open the frame's directory again, by its name in ``container``, to list it anew.
@@ -2280,21 +2424,53 @@ class _Walk(Generic[D]):
             stack.append(child)
 
     def _release(self, stack: list[_Frame[D]]) -> None:
-        """Take the finished frame off the stack, and close its directory.
+        """Close the finished frame's directory, then take the frame off the stack.
 
         The root's directory, the bottom of the stack, is its caller's to
-        close. The frame leaves the stack before its directory is closed,
-        and the closing follows in ``finally``, so that, whatever interrupts
-        this, the directory is closed once: by this or, while the frame is
-        still on the stack, by the walk's own ``finally``. A directory whose
-        handle the frame gave up for its removal is not closed again.
+        close. The directory is closed while its frame is still on the
+        stack, which the walk's own clean-up reads, and the frame gives it
+        up in the instruction before the backend's ``close`` closes it (see
+        :meth:`_give_up`): an interrupt before them leaves it held, for the
+        clean-up to close; one after them leaves a frame on the stack that
+        holds nothing (finding of the hostile review of 0.4.0: the frame
+        left the stack first, and an interrupt at the entry of a ``close``
+        written in Python lost the directory). A directory whose handle the
+        frame gave up for its removal is not closed again.
         """
         finished = stack[-1]
-        try:
-            stack.pop()
-        finally:
-            if stack and finished.held:
-                self.backend.close(finished.directory)
+        if len(stack) > 1 and finished.held:
+            finished.held = False
+            self.backend.close(finished.directory)
+        stack.pop()
+
+    def _turns(self, parent: D, stack: list[_Frame[D]], phase: _Phase, counts: _Counts) -> None:
+        """Take the turns of the walk until the stack is empty.
+
+        Each turn takes the deepest open directory and either deals with its
+        next entry or, when it has none left, removes it (when checking,
+        counts it). An explicit stack rather than recursion keeps a deep
+        tree off the call stack. The loop is a function of its own, called
+        inside the ``try`` of :meth:`walk`, and holds no ``try``: CPython
+        3.13 and 3.14 can leave the backward jump of a loop inside a ``try``
+        out of the ranges of the exception table, so that an interrupt
+        delivered there leaves the function without running its ``finally``
+        clause (measured: 1,629 interrupts of 2,000 at the back edge of such
+        a loop in 3.14 skipped it), whereas an exception that leaves a call
+        is always met by the ``try`` around the call (see "Interrupts" in
+        the module docs).
+        """
+        while stack:
+            frame = stack[-1]
+            if frame.next < len(frame.entries):
+                self._step(stack, parent, phase, counts)
+                continue
+            # Every entry is dealt with: remove the directory itself (when
+            # checking, count it).
+            if phase is _Phase.CHECK:
+                counts.directories += 1
+            elif self._finish(parent, stack, counts):
+                continue
+            self._release(stack)
 
     def walk(self, parent: D, root: _Frame[D], phase: _Phase) -> RemoveOutcome:
         """Walk the tree in the given phase; return what was (or would be) removed.
@@ -2306,8 +2482,11 @@ class _Walk(Generic[D]):
         opens below the root: each is held from the instruction that follows
         its opening, stays on the stack until it is finished, and is closed
         either when its frame completes or, on any error or interrupt, by
-        the ``finally`` clause. The target is judged entry by entry even if
-        its own name is that of a junk directory.
+        the ``finally`` clause, which keeps an interrupt that arrives while
+        it closes them until all are closed (see :func:`_close_frames`). The
+        turns of the walk are taken in a function of their own (see
+        :meth:`_turns`). The target is judged entry by entry even if its own
+        name is that of a junk directory.
         """
         counts = _Counts()
         stack = [root]
@@ -2322,30 +2501,25 @@ class _Walk(Generic[D]):
                     self.backend.check_writable(root.directory)
             except OSError as error:
                 raise _io_error(self.display, error) from error
-            # Each turn takes the deepest open directory and either deals with its
-            # next entry or, when it has none left, removes it. An explicit stack
-            # rather than recursion keeps a deep tree off the call stack.
-            while stack:
-                frame = stack[-1]
-                if frame.next < len(frame.entries):
-                    self._step(stack, parent, phase, counts)
-                    continue
-                # Every entry is dealt with: remove the directory itself (when
-                # checking, count it).
-                if phase is _Phase.CHECK:
-                    counts.directories += 1
-                elif self._finish(parent, stack, counts):
-                    continue
-                self._release(stack)
+            self._turns(parent, stack, phase, counts)
         except JunkCleanerError as error:
             if phase is _Phase.REMOVE and counts.directories + counts.files > 0:
                 raise IncompleteRemovalError(counts.outcome()) from error
             raise
         finally:
-            # Every directory still held below the root, whatever happened.
-            for frame in stack[1:]:
-                if frame.held:
-                    self.backend.close(frame.directory)
+            # Every directory still held below the root, whatever happened,
+            # and whatever interrupts the closing: an interrupt is kept, and
+            # the closing taken up again where it stopped, until every
+            # directory is closed (see _close_frames); then it is raised.
+            kept: BaseException | None = None
+            while True:
+                try:
+                    _close_frames(self.backend.close, stack[1:])
+                    break
+                except BaseException as error:  # noqa: BLE001 - kept, and raised once all are closed
+                    kept = kept or error
+            if kept is not None:
+                raise kept
         return counts.outcome()
 
 
@@ -2474,12 +2648,15 @@ def _walk_root(  # noqa: PLR0913, PLR0917 - a phase, and everything it is run on
     frame = _open_root(walk.backend, walk.display, parent, parent_meta, name)
     # Held from the next instruction on (finding PC4), by the frame, which
     # gives the handle up for the target's removal (and holds a new one,
-    # should the target be listed anew): closed here if it is still held.
+    # should the target be listed anew): closed here if it is still held,
+    # given up in the instruction before the backend's close closes it,
+    # with no instant of an interrupt between the two (see "Interrupts").
     try:
         _same_target(examined, frame.meta, walk.display)
         return walk.walk(parent, frame, phase)
     finally:
         if frame.held:
+            frame.held = False
             walk.backend.close(frame.directory)
 
 
@@ -2565,6 +2742,9 @@ def _run(  # noqa: PLR0913 - a tree, a phase, and how it is judged
         # again; whatever directory is there now is checked as it goes.
         return _walk_root(walk, parent, parent_meta, name, _Phase.REMOVE, None)
     finally:
+        # The backend's own close, a function of C called directly: no
+        # interrupt can come between the decision and the closing (see
+        # "Interrupts").
         backend.close(parent)
 
 

@@ -160,6 +160,7 @@ from ._pending import _Pending, _prepare
 from ._remove_empty import (
     _REPLACED,
     _blocked,
+    _close_frames,
     _crosses,
     _default_backend,
     _deletion_denied,
@@ -299,7 +300,14 @@ class _Cleaning(Generic[D]):
 
     @property
     def _backend(self) -> Backend[D]:
-        """The backend of the cleaning."""
+        """The backend of the cleaning.
+
+        Never read on a path that closes a folder: a property is a Python
+        function, whose entry is an instant at which CPython delivers an
+        interrupt (finding of the hostile review of 0.4.0: one there lost the
+        folder about to be closed); those paths read ``self.walk.backend``,
+        an attribute (see "Interrupts" in :mod:`junk_cleaner._remove_empty`).
+        """
         return self.walk.backend
 
     def _fail(self, failure: JunkCleanerError) -> None:
@@ -315,50 +323,92 @@ class _Cleaning(Generic[D]):
         entry; a folder whose entries are all dealt with is left (its handle
         closed), never removed. An explicit stack keeps a deep tree off the
         call stack. ``root`` is its caller's to close; every folder opened
-        below it is held by the stack from the instruction that follows its
-        frame's return, and closed when its frame is done with or abandoned,
-        or, on anything raised, by the ``finally`` clause.
+        below it is held, from the instruction that follows its frame's
+        return, by ``last`` (which the ``finally`` clause reads too) and
+        then by the stack, and closed when its frame is done with or
+        abandoned, or, on anything raised, by the ``finally`` clause, which
+        keeps an interrupt that arrives while it closes them until all are
+        closed (see :func:`~junk_cleaner._remove_empty._close_frames`). The
+        turns are taken in a function of their own (see :meth:`_turns`).
         """
         stack = [root]
+        last: list[_Step[D]] = [None]
         try:
-            while stack:
-                frame = stack[-1]
-                if frame.next >= len(frame.entries):
-                    self._release(stack)
-                    continue
-                name = frame.entries[frame.next]
-                frame.next += 1
-                step = self._visit(parent, stack[:-1], frame, name)
-                if isinstance(step, _Frame):
-                    stack.append(step)
-                elif isinstance(step, _Abandon):
-                    # The folder at that level and everything below it are
-                    # given up; the walk goes on with the folder that holds
-                    # it.
-                    while len(stack) > step.level:
-                        self._release(stack)
-                elif step is _Stop.STOP:
-                    return
+            self._turns(parent, stack, last)
         finally:
-            # Every folder still held below the root, whatever happened.
-            for frame in stack[1:]:
-                self._backend.close(frame.directory)
+            # Every folder still held below the root, and the one just
+            # entered whose frame may not have reached the stack, whatever
+            # happened, and whatever interrupts the closing: an interrupt is
+            # kept, and the closing taken up again where it stopped, until
+            # every folder is closed; then it is raised.
+            kept: BaseException | None = None
+            while True:
+                try:
+                    step = last[0]
+                    entered = [step] if isinstance(step, _Frame) else []
+                    _close_frames(self.walk.backend.close, [*stack[1:], *entered])
+                    break
+                except BaseException as error:  # noqa: BLE001 - kept, and raised once all are closed
+                    kept = kept or error
+            if kept is not None:
+                raise kept
+
+    def _turns(self, parent: D | None, stack: list[_Frame[D]], last: list[_Step[D]]) -> None:
+        """Take the turns of the walk until the stack is empty, or the walk stops.
+
+        ``last[0]`` holds what the last entry dealt with returned: the frame
+        of a folder entered is held there from the instruction that follows
+        its return (a store into a list, which is no instant of an
+        interrupt) until the stack holds it, and the clean-up of
+        :meth:`walk_tree` closes whatever frame it holds that still holds its
+        folder, so that a frame on both is closed once (the return of
+        ``isinstance`` lost it before it reached the stack: a finding of the
+        sweeps of the interrupts of 0.4.0). The loop is a function of its
+        own, holding no ``try``, as
+        :meth:`~junk_cleaner._remove_empty._Walk._turns` is: CPython 3.13 and
+        3.14 can leave the backward jump of a loop inside a ``try`` out of
+        the ranges of the exception table, and an interrupt delivered there
+        skipped the ``finally`` clause of this walk (measured with real
+        signals).
+        """
+        while stack:
+            frame = stack[-1]
+            if frame.next >= len(frame.entries):
+                self._release(stack)
+                continue
+            name = frame.entries[frame.next]
+            frame.next += 1
+            last[0] = self._visit(parent, stack[:-1], frame, name)
+            step = last[0]
+            if isinstance(step, _Frame):
+                stack.append(step)
+            elif isinstance(step, _Abandon):
+                # The folder at that level and everything below it are given
+                # up; the walk goes on with the folder that holds it.
+                while len(stack) > step.level:
+                    self._release(stack)
+            elif step is _Stop.STOP:
+                return
 
     def _release(self, stack: list[_Frame[D]]) -> None:
-        """Take the deepest frame off the stack, and close its folder.
+        """Close the deepest frame's folder, then take the frame off the stack.
 
         The root's folder, the bottom of the stack, is the caller's to
-        close. The frame leaves the stack before its folder is closed, and
-        the closing follows in ``finally``, so that, whatever interrupts
-        this, the folder is closed once (see "Interrupts" in
-        :mod:`junk_cleaner._remove_empty`).
+        close. The folder is closed while its frame is still on the stack,
+        which the walk's clean-up reads, and the frame gives it up in the
+        instruction before the backend's ``close`` closes it, as
+        :meth:`~junk_cleaner._remove_empty._Walk._release` does (see
+        "Interrupts" in :mod:`junk_cleaner._remove_empty`): whatever
+        interrupts this, the folder is closed once (finding of the hostile
+        review of 0.4.0: the frame left the stack first, and an interrupt at
+        the entry of the property ``_backend``, or of a ``close`` written in
+        Python, lost the folder).
         """
         finished = stack[-1]
-        try:
-            stack.pop()
-        finally:
-            if stack:
-                self._backend.close(finished.directory)
+        if len(stack) > 1 and finished.held:
+            finished.held = False
+            self.walk.backend.close(finished.directory)
+        stack.pop()
 
     def _visit(
         self, parent: D | None, above: list[_Frame[D]], frame: _Frame[D], name: str
@@ -733,7 +783,10 @@ class _Cleaning(Generic[D]):
             entered = self._opened(frame, child, name, meta, relative, junk=junk)
         finally:
             if entered is None:
-                self._backend.close(child)
+                # The backend read as an attribute, not through the property
+                # (see _backend), and its own close: no interrupt can come
+                # between the decision and the closing.
+                self.walk.backend.close(child)
         return entered
 
     def _opened(  # noqa: PLR0913 - the folder above, the folder opened, and what it was
@@ -1146,6 +1199,9 @@ def _clean(  # noqa: PLR0913 - a tree, whether it is cleaned, and how it is judg
         try:
             cleaning.walk_tree(parent, root)
         finally:
+            # The backend's own close, a function of C called directly, here
+            # and below: no interrupt can come between the decision and the
+            # closing (see "Interrupts" in junk_cleaner._remove_empty).
             backend.close(root.directory)
     finally:
         backend.close(parent)

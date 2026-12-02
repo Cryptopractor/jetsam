@@ -28,10 +28,15 @@
 
 from __future__ import annotations
 
+import ast
 import builtins
 import copy
 import dataclasses
+import dis
 import errno
+import functools
+import importlib
+import inspect
 import os
 import pickle
 import socket
@@ -43,7 +48,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from types import SimpleNamespace
+from types import FrameType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -64,8 +69,10 @@ from junk_cleaner import (
     RuleKind,
     _is_junk,
     _remove_empty,
+    check_clean,
     check_removable,
     classify_name,
+    clean_dir,
     find_directory,
     remove_empty_dir,
 )
@@ -80,6 +87,7 @@ from junk_cleaner._backend import (
 )
 from junk_cleaner._clean_dir import CleanOutcome, _clean
 from junk_cleaner._remove_empty import (
+    _TOO_LONG,
     MAX_RELISTS,
     FdBackend,
     PathBackend,
@@ -88,6 +96,7 @@ from junk_cleaner._remove_empty import (
     _deletion_denied,
     _descriptor_path,
     _enclosing_unsafe,
+    _f_getpath,
     _Identity,
     _meta_of,
     _mount_id,
@@ -1127,6 +1136,438 @@ def test_no_descriptor_leaks(tmp_path: Path) -> None:
     assert len(os.listdir("/dev/fd")) == before
 
 
+# --- Interrupts (the hostile review of 0.4.0) -------------------------------------------
+#
+# Every directory that a walk opens must be closed exactly once, whatever
+# interrupts it: the reviewer raised a KeyboardInterrupt at the entry of each
+# function of the package in turn, and found the instants at which a frame
+# had given its directory up and the closing had not yet begun (the entry of
+# a close written in Python, of the property _backend). These sweeps raise
+# one at every instant of a walk at which CPython could deliver one, through
+# a backend that keeps the account, and found more: the return of isinstance
+# in the cleaning's loop, at which the frame of a folder just entered was
+# held by nothing, and a first interrupt during the clean-up of a walk that
+# had failed, which left the rest of its directories open.
+
+#: The folder of the package, whose Python functions an interrupt can enter.
+PACKAGE = os.path.dirname(os.path.abspath(_remove_empty.__file__))
+#: The modules of the package whose code opens, holds or closes directories.
+HOLDING = frozenset({"_remove_empty.py", "_clean_dir.py", "_backend.py"})
+
+
+def holds_directories(code_file: str) -> bool:
+    """Whether ``code_file`` is a module of the package that opens, holds or closes directories."""
+    return code_file.startswith(PACKAGE) and os.path.basename(code_file) in HOLDING
+
+
+class Ledger(Faulty):
+    """A backend that keeps the account of every directory it opens and closes.
+
+    It wraps another (with the hooks of :class:`Faulty`): each directory
+    that ``open_dir`` or ``open_dir_at`` returns is entered as held, and
+    each that ``close`` is given is struck off, or, if it is not held,
+    recorded as closed twice. Its ``close`` stands for the system's: the
+    account is kept first, and an interrupt can come only as it returns
+    (see :class:`Interrupter`), as with ``os.close`` and ``CloseHandle``,
+    which the package's backends call directly.
+    """
+
+    def __init__(
+        self,
+        inner: Any,
+        hook: Callable[[str, str], OSError | None] | None = None,
+        meta_hook: Callable[[str, str, Meta], Meta] | None = None,
+    ) -> None:
+        """Wrap ``inner`` with the hooks given, holding nothing yet."""
+        super().__init__(inner, hook, meta_hook)
+        self.held: list[Any] = []
+        """The directories opened and not closed, in the order of their opening."""
+        self.twice: list[Any] = []
+        """The directories closed that were not held: closed twice, or never opened."""
+
+    def open_dir(self, path: str) -> Any:
+        """Open a directory by path, and enter it as held."""
+        opened = super().open_dir(path)
+        self.held.append(opened)
+        return opened
+
+    def open_dir_at(self, directory: Any, name: str) -> Any:
+        """Open a subdirectory, and enter it as held."""
+        opened = super().open_dir_at(directory, name)
+        self.held.append(opened)
+        return opened
+
+    def close(self, directory: Any) -> None:
+        """Strike the directory off the account, then close it through the wrapped backend."""
+        if directory in self.held:
+            self.held.remove(directory)
+        else:
+            self.twice.append(directory)
+        self.inner.close(directory)
+
+
+def interrupt_instant(frame: FrameType, event: str) -> bool:
+    """Whether a profiling event is an instant at which an interrupt could reach a walk.
+
+    CPython 3.11 to 3.14 delivers a pending interrupt at the entry of a
+    Python function, as a call into C returns, and at a backward jump, and
+    never as a Python function returns into its Python caller (measured;
+    see "Interrupts" in :mod:`junk_cleaner._remove_empty`). Of those, the
+    instants that concern the walk's directories:
+
+    - the entry of a Python function of the package in a module that holds
+      directories, or called from one (a function elsewhere holds none, and
+      an interrupt anywhere in it reaches its caller as one at its entry
+      does);
+    - the return of every call into C that such a module makes (that of
+      ``os.open`` included, had the package any left: it lost the
+      descriptor before ``_opened`` called ``os.open`` from C);
+    - the return of the ledger's ``close``, which stands for the system's.
+
+    A backward jump leaves the walk in the state of the instant that follows
+    it, which is tried; the return of a construction (``_Frame(...)``),
+    which profiling does not show, is reached in each case inside the
+    ``try`` that holds the directory it receives. A generator of the package
+    holds no directory, and an interrupt in it reaches the walk as one as
+    the call into C that drives it (``all``, ``any``, ``next``) returns,
+    which is tried; its frames are left out, since profiling also reports
+    as an entry the closing of one that its driver gave up early, where
+    CPython delivers no interrupt.
+    """
+    code = frame.f_code
+    if event == "call":
+        caller = frame.f_back
+        return (
+            code.co_filename.startswith(PACKAGE)
+            and not code.co_flags & inspect.CO_GENERATOR
+            and (
+                holds_directories(code.co_filename)
+                or (caller is not None and holds_directories(caller.f_code.co_filename))
+            )
+        )
+    if event == "c_return":
+        return holds_directories(code.co_filename)
+    return event == "return" and code is Ledger.close.__code__
+
+
+class Interrupter:
+    """A profile function that raises KeyboardInterrupt at one instant (:func:`interrupt_instant`).
+
+    Counted from 1; ``at`` None only counts them.
+    """
+
+    def __init__(self, at: int | None) -> None:
+        """Interrupt at the ``at``-th instant."""
+        self.at = at
+        self.seen = 0
+
+    def __call__(self, frame: FrameType, event: str, _argument: Any) -> None:
+        """Count the instant, and interrupt there if it is the chosen one."""
+        if not interrupt_instant(frame, event):
+            return
+        self.seen += 1
+        if self.seen == self.at:
+            sys.setprofile(None)
+            raise KeyboardInterrupt
+
+
+def open_descriptors() -> set[str]:
+    """The descriptors this process holds open, where ``/dev/fd`` lists them (none elsewhere)."""
+    return set(os.listdir("/dev/fd")) if os.path.isdir("/dev/fd") else set()
+
+
+#: A walk to sweep: given a folder of its own, it builds its tree there, and
+#: returns the run of the walk on it through the ledger it is then given.
+Scenario = Callable[[Path], Callable[[Ledger], object]]
+
+
+def sweep_interrupts(backend: Any, base: Path, scenario: Scenario) -> int:
+    """Interrupt the walk of ``scenario`` at every instant in turn; return how many there were.
+
+    The walk is run once to count the instants, then once for each, on a
+    tree of its own, through a :class:`Ledger` around ``backend``, with a
+    KeyboardInterrupt raised there. After each: every directory opened has
+    been closed, and none twice (the ledger), and this process holds no
+    descriptor that it did not hold before (where ``/dev/fd`` lists them:
+    a directory that the walk gave up and never closed, or one that a
+    backend's ``read_at`` or ``F_GETPATH`` opened). An interrupt, or the
+    refusal that the scenario stages, ends a run; anything else raised
+    fails the test (a descriptor closed twice shows so, as ``EBADF``).
+    """
+    counter = Interrupter(None)
+    run = scenario(base / "count")
+    sys.setprofile(counter)
+    try:
+        run(Ledger(backend))
+    except JunkCleanerError:
+        pass
+    finally:
+        sys.setprofile(None)
+    assert counter.seen > 0
+    for at in range(1, counter.seen + 1):
+        run = scenario(base / str(at))
+        ledger = Ledger(backend)
+        before = open_descriptors()
+        sys.setprofile(Interrupter(at))
+        try:
+            run(ledger)
+        except (KeyboardInterrupt, JunkCleanerError):
+            pass
+        finally:
+            sys.setprofile(None)
+        assert not ledger.held, f"left open at instant {at}: {ledger.held}"
+        assert not ledger.twice, f"closed twice at instant {at}: {ledger.twice}"
+        assert not open_descriptors() - before, f"a descriptor left open at instant {at}"
+    return counter.seen
+
+
+#: The backends that the sweeps go through, each as it is and claiming the
+#: other way of keeping its folders: those of this platform but the Windows
+#: backend, whose removal is swept through the model of the system, on every
+#: platform (see the tests of junk_cleaner._windows), and whose own closing
+#: is CloseHandle, called directly. The walk's code, which every backend
+#: shares, is swept here.
+SWEPT: list[Any] = [
+    PathBackend(),
+    PinnedPathBackend(),
+    *([FdBackend(), PinnedFdBackend()] if _remove_empty._USE_FD else []),
+]
+
+
+def removal(spec: list[str], *, newcomer: bool = False) -> Scenario:
+    """A scenario: the recursive removal of the tree ``spec``.
+
+    With ``newcomer``, ``sub/new.temp`` arrives just before ``sub`` is first
+    removed, so that its removal is refused as not empty and the folder is
+    opened again, as itself, and listed anew.
+    """
+
+    def stage(base: Path) -> Callable[[Ledger], object]:
+        """Build the tree under ``base``; return the walk on it."""
+        root = tree(base, spec)
+        arrived: list[bool] = []
+
+        def arrive(op: str, name: str) -> OSError | None:
+            """Bring ``sub/new.temp`` in as ``sub`` is first to be removed."""
+            if newcomer and op == "rmdir" and name == "sub" and not arrived:
+                arrived.append(True)
+                (root / "sub" / "new.temp").write_bytes(b"")
+            return None
+
+        def walk(ledger: Ledger) -> object:
+            """Remove the tree through ``ledger``."""
+            ledger.hook = arrive
+            return _run(ledger, root, True, remove=True)
+
+        return walk
+
+    return stage
+
+
+#: A tree that a removal removes whole, a describer and a junk folder
+#: included (whose check, phase 1, the removal walks first).
+REMOVED = [
+    "a.temp",
+    ".DS_Store",
+    "sub/",
+    "sub/deep/",
+    "sub/deep/c.temp",
+    "__pycache__/",
+    "__pycache__/x.pyc",
+]
+#: A tree that the check refuses three folders down, with two folders held.
+REFUSED = ["a.temp", "sub/", "sub/b.temp", "sub/deep/", "sub/deep/keep.txt"]
+
+
+@pytest.mark.parametrize("backend", SWEPT, ids=lambda backend: type(backend).__name__)
+@pytest.mark.parametrize(
+    "scenario",
+    [removal(REMOVED), removal(REFUSED), removal(["sub/", "sub/b.temp"], newcomer=True)],
+    ids=["removed", "refused", "reopened"],
+)
+def test_no_interrupt_leaves_a_directory_open(
+    backend: Any, scenario: Scenario, tmp_path: Path
+) -> None:
+    """An interrupt at any instant of a removal closes every directory it opened, once.
+
+    Findings of the hostile review of 0.4.0: a KeyboardInterrupt at the
+    entry of the descriptor backend's ``close`` (a Python function) lost the
+    directory that ``_release``, ``_give_up``, ``_walk_root`` and ``_run``
+    had given up, and one as ``os.open`` returned lost the directory just
+    opened. And of these sweeps: one that arrived while the walk's clean-up
+    closed the directories still held left the rest open. Swept over the
+    removal of a whole tree (its check included), a check refused three
+    folders down (whose clean-up closes two folders), and a removal refused
+    as not empty, whose folder is opened again; a removal that stops
+    part-way is swept by
+    :func:`test_no_interrupt_leaves_a_directory_open_when_a_removal_stops`.
+    """
+    assert sweep_interrupts(backend, tmp_path, scenario) > 50
+
+
+@pytest.mark.parametrize("backend", SWEPT, ids=lambda backend: type(backend).__name__)
+def test_no_interrupt_leaves_a_directory_open_when_a_removal_stops(
+    backend: Any, tmp_path: Path
+) -> None:
+    """An interrupt at any instant of a removal that stops part-way closes every directory, once.
+
+    The removal stops three folders down (the deletion of ``c.temp`` is
+    refused), with the folders above it held; its clean-up closes them,
+    whatever interrupts it.
+    """
+
+    def stage(base: Path) -> Callable[[Ledger], object]:
+        """Build the tree under ``base``; return the removal, whose deletion of c.temp fails."""
+        root = tree(base, ["a.temp", "sub/", "sub/deep/", "sub/deep/c.temp", "sub/deep/d.temp"])
+        failing = inject(backend, "unlink", "c.temp", 1, denied())
+
+        def walk(ledger: Ledger) -> object:
+            """Remove the tree through ``ledger``, around the failing backend."""
+            ledger.inner = failing
+            return _run(ledger, root, True, remove=True)
+
+        return walk
+
+    assert sweep_interrupts(backend, tmp_path, stage) > 50
+
+
+def test_the_descriptor_backend_closes_through_the_system_directly() -> None:
+    """The descriptor backend's ``close`` is ``os.close`` itself, called directly.
+
+    No Python function stands between the walk's decision to close a
+    descriptor and its closing, so no interrupt can come between them (see
+    "Interrupts" in the module docs); a ``close`` written in Python, whose
+    entry is an instant of an interrupt, lost the descriptor that the frame
+    had given up (finding of the hostile review of 0.4.0).
+    """
+    assert FdBackend.close is os.close
+    assert FdBackend().close is os.close
+
+
+def test_opened_descriptors_are_never_lost(tmp_path: Path) -> None:
+    """A descriptor that ``_opened`` opens is returned, or closed, whatever interrupts it.
+
+    ``os.open`` is called from C, and the descriptor stored before control
+    comes back to Python (see ``_opened``); an interrupt as that store
+    returns closes it, and a refused opening holds nothing. The number of
+    the descriptor that the interrupted opening took is the lowest free
+    one, here and on Windows, which is then free again.
+    """
+    path = tmp_path / "a.temp"
+    path.write_bytes(b"")
+    descriptor = _remove_empty._opened(str(path), os.O_RDONLY)
+    try:
+        assert os.fstat(descriptor).st_size == 0
+    finally:
+        os.close(descriptor)
+    with pytest.raises(FileNotFoundError):
+        _remove_empty._opened(str(tmp_path / "missing"), os.O_RDONLY)
+
+    def store_returns(frame: FrameType, event: str, argument: Any) -> None:
+        """Interrupt as the store of the descriptor returns, in ``_opened``."""
+        if (
+            event == "c_return"
+            and frame.f_code is _remove_empty._opened.__code__
+            and getattr(argument, "__name__", "") == "extend"
+        ):
+            sys.setprofile(None)
+            raise KeyboardInterrupt
+
+    before = open_descriptors()
+    sys.setprofile(store_returns)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            _remove_empty._opened(str(path), os.O_RDONLY)
+    finally:
+        sys.setprofile(None)
+    assert not open_descriptors() - before
+    with pytest.raises(OSError, match="Bad file descriptor") as closed:
+        os.fstat(descriptor)
+    assert closed.value.errno == errno.EBADF
+
+
+def guarded_spans(scope: ast.AST) -> list[tuple[int, int]]:
+    """The lines of the bodies of the ``try`` and ``with`` statements of ``scope``, its own alone.
+
+    A ``try`` counts if it has handlers or a ``finally`` clause; the
+    statements of a function, class or lambda nested in ``scope`` are
+    another code object's, and are left out.
+    """
+    spans: list[tuple[int, int]] = []
+    pending = list(ast.iter_child_nodes(scope))
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        guarded = isinstance(node, (ast.With, ast.AsyncWith)) or (
+            isinstance(node, ast.Try) and bool(node.handlers or node.finalbody)
+        )
+        if guarded:
+            body = node.body  # type: ignore[attr-defined]
+            spans.append((body[0].lineno, body[-1].end_lineno or body[-1].lineno))
+        pending.extend(ast.iter_child_nodes(node))
+    return spans
+
+
+def unguarded_jumps(module: Any) -> list[str]:
+    """The backward jumps of ``module`` that lie in a guarded body and outside the exception table.
+
+    Each function of the module, as this interpreter compiles it, is
+    matched with its definition by name and first line; each of its
+    ``JUMP_BACKWARD`` instructions whose line lies in the body of one of its
+    own ``try`` or ``with`` statements must lie in a range of its exception
+    table, or an interrupt delivered there (CPython delivers one at a
+    backward jump) leaves the function without its handlers, its
+    ``finally`` clauses or the exits of its ``with`` statements.
+    """
+    source = inspect.getsource(module)
+    tree = ast.parse(source)
+    scopes: dict[tuple[str, int], ast.AST] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            first = min([node.lineno, *(decorator.lineno for decorator in node.decorator_list)])
+            scopes[node.name, first] = node
+    found: list[str] = []
+    pending = [compile(source, module.__file__, "exec")]
+    while pending:
+        code = pending.pop()
+        pending.extend(constant for constant in code.co_consts if inspect.iscode(constant))
+        key = (code.co_name, code.co_firstlineno)
+        scope = tree if code.co_name == "<module>" else scopes.get(key)
+        if scope is None:
+            continue  # A comprehension or a lambda: it holds no statement.
+        spans = guarded_spans(scope)
+        # The table as dis reads it (Python 3.11 and later; not in typeshed).
+        table = dis.Bytecode(code).exception_entries  # type: ignore[attr-defined]
+        covered = [(entry.start, entry.end) for entry in table]
+        for instruction in dis.get_instructions(code):
+            line = instruction.positions.lineno if instruction.positions else None
+            if (
+                instruction.opname == "JUMP_BACKWARD"
+                and line is not None
+                and any(first <= line <= last for first, last in spans)
+                and not any(start <= instruction.offset < end for start, end in covered)
+            ):
+                found.append(f"{code.co_qualname}, line {line}")
+    return found
+
+
+@pytest.mark.parametrize("module", ["_remove_empty", "_clean_dir", "_backend"])
+def test_no_loop_leaves_its_guard_on_an_interrupt(module: str) -> None:
+    """No backward jump in a ``try`` or ``with`` of the modules that hold directories is unguarded.
+
+    CPython 3.13 and 3.14 can leave the backward jump of a loop inside a
+    ``try`` out of the ranges of the exception table; an interrupt that
+    CPython delivers there leaves the function without running its
+    ``finally`` clause (measured under real signals: the clean-up of the
+    cleaning's walk was skipped, and the folders it held stayed open). The
+    walks therefore take their turns in functions of their own, and the
+    mount ID is read without a loop inside its ``with``; this holds them to
+    it on whichever interpreter runs the tests.
+    """
+    assert unguarded_jumps(importlib.import_module(f"junk_cleaner.{module}")) == []
+
+
 # --- Companions, describers, mounts and replaced directories (the hostile review) ----
 
 
@@ -1881,6 +2322,127 @@ def test_descriptor_paths_are_read_back(tmp_path: Path) -> None:
         # and the caller falls back, as the Rust crate does (finding WALK-7
         # of the final review: F_GETPATH failing refused the removal here).
         assert _descriptor_path(descriptor) is None
+
+
+#: A name of 200 bytes, of which a few make a chain of folders deeper than
+#: macOS can report (MAXPATHLEN: 1,024 bytes).
+DEEP_NAME = "d" * 200
+
+
+def deep_chain(base: Path) -> list[str]:
+    """Make, under ``base``, a chain of folders whose deepest lies beyond 1,024 bytes; its names.
+
+    The chain is made relative to descriptors, since a path that long can
+    be given to no system call. The deepest folder holds ``t`` (with
+    ``a.temp`` and ``keep.txt``) and an empty ``x``.
+    """
+    levels = (1_024 + 64 - len(os.fsencode(os.path.realpath(base)))) // (len(DEEP_NAME) + 1) + 1
+    descriptor = os.open(base, os.O_RDONLY)
+    try:
+        for _ in range(levels):
+            os.mkdir(DEEP_NAME, dir_fd=descriptor)
+            deeper = os.open(DEEP_NAME, os.O_RDONLY, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = deeper
+        for folder in ("t", "x"):
+            os.mkdir(folder, dir_fd=descriptor)
+        for name in ("a.temp", "keep.txt"):
+            os.close(os.open(f"t/{name}", os.O_WRONLY | os.O_CREAT, dir_fd=descriptor))
+    finally:
+        os.close(descriptor)
+    return [DEEP_NAME] * levels
+
+
+def enter(base: Path, names: list[str]) -> None:
+    """Make the folder reached from ``base`` through ``names`` the current one, by descriptors."""
+    descriptor = os.open(base, os.O_RDONLY)
+    try:
+        for name in names:
+            deeper = os.open(name, os.O_RDONLY, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = deeper
+        # A test of sys.platform, which mypy follows: Windows has no fchdir,
+        # and the test that calls this runs on macOS alone.
+        if sys.platform == "win32":
+            pytest.skip("descriptors are POSIX's")
+        else:
+            os.fchdir(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="MAXPATHLEN and F_GETPATH are macOS's")
+def test_paths_longer_than_macos_reports_are_refused_in_their_own_words(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A target deeper than macOS can report (1,024 bytes) is refused clearly, never as a full disk.
+
+    ``F_GETPATH`` answers ENOSPC ("No space left on device") for a path that
+    does not fit in ``MAXPATHLEN`` bytes, and the four functions reported
+    that (finding of the hostile review of 0.4.0). In a real chain of
+    folders deeper than that, each of them now refuses, removing nothing:
+
+    - the target given by its absolute path: its parent cannot be opened,
+      ENAMETOOLONG as the system says it (the Rust programs say the same);
+    - the target given from a current folder that lies that deep: its
+      parent cannot be located, refused as the Rust crate refuses it, the
+      cause saying why (ENAMETOOLONG, in words of its own, and no ENOSPC
+      behind it);
+    - ``.`` and ``x/..``: the target cannot be made canonical, ENAMETOOLONG
+      in words of its own (the Rust programs report the ERANGE, "Result too
+      large", of the C library's ``realpath``).
+    """
+    names = deep_chain(tmp_path)
+    deepest = os.path.join(tmp_path, *names)
+    assert len(os.fsencode(os.path.realpath(tmp_path))) + len(names) * 201 > 1_024
+    descriptor = os.open(tmp_path, os.O_RDONLY)
+    for name in names:
+        deeper = os.open(name, os.O_RDONLY, dir_fd=descriptor)
+        os.close(descriptor)
+        descriptor = deeper
+    try:
+        with pytest.raises(OSError, match="longer than macOS can report") as caught:
+            _f_getpath(descriptor)
+        assert (caught.value.errno, caught.value.strerror) == (errno.ENAMETOOLONG, _TOO_LONG)
+        assert caught.value.__cause__ is None
+        assert caught.value.__suppress_context__
+        assert _descriptor_path(descriptor) is None
+    finally:
+        os.close(descriptor)
+    functions: list[Callable[[str], object]] = [
+        functools.partial(check_removable, recursive=True),
+        functools.partial(remove_empty_dir, recursive=True),
+        functools.partial(check_clean, recursive=True),
+        functools.partial(clean_dir, recursive=True),
+    ]
+    monkeypatch.chdir(tmp_path)  # The current folder is given back afterwards.
+    for function in functions:
+        with pytest.raises(JunkCleanerIOError) as opened:
+            function(os.path.join(deepest, "t"))
+        assert opened.value.errno == errno.ENAMETOOLONG
+        enter(tmp_path, names)
+        with pytest.raises(JunkCleanerIOError) as located:
+            function("t")
+        assert (located.value.errno, located.value.filename) == (None, "t")
+        assert str(located.value.strerror).startswith("the folder that holds it cannot be located")
+        cause = located.value.__cause__
+        assert isinstance(cause, OSError)
+        assert (cause.errno, cause.strerror) == (errno.ENAMETOOLONG, _TOO_LONG)
+        assert cause.__cause__ is None
+        assert cause.__suppress_context__
+        for current, given in ([*names, "t"], "."), (names, "x/.."):
+            enter(tmp_path, current)
+            with pytest.raises(JunkCleanerIOError) as canonical:
+                function(given)
+            assert (canonical.value.errno, canonical.value.strerror) == (
+                errno.ENAMETOOLONG,
+                _TOO_LONG,
+            )
+            assert canonical.value.filename == given
+            assert "No space" not in str(canonical.value)
+        enter(tmp_path, [*names, "t"])
+        assert sorted(os.listdir(".")) == ["a.temp", "keep.txt"], "nothing is removed"
+        os.chdir(tmp_path)
 
 
 def locating(

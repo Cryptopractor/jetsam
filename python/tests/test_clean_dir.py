@@ -36,6 +36,7 @@ import os
 import pickle
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -75,15 +76,19 @@ from test_remove_empty import (
     BACKENDS,
     DAY,
     ELSEWHERE,
+    SWEPT,
     UNPINNED,
     Faulty,
+    Ledger,
     Predicting,
+    Scenario,
     denied,
     inject,
     link_directory,
     on_another_device,
     reports_inodes,
     respelled,
+    sweep_interrupts,
     tree,
 )
 
@@ -1065,6 +1070,111 @@ def test_roots_that_cannot_be_opened_or_read_are_refused(backend: Any, tmp_path:
             clean_root(failing, root, NOT_THIS_TREE)
         assert refused.value.filename == str(root), op
     assert (root / "a.temp").exists()
+
+
+# --- Interrupts (the hostile review of 0.4.0) -------------------------------------------
+
+
+def cleaning(base: Path) -> Callable[[Ledger], object]:
+    """A scenario: the recursive cleaning of a tree, a describer and a junk folder included."""
+    root = tree(
+        base,
+        [
+            "a.temp",
+            "keep.txt",
+            ".DS_Store",
+            "sub/",
+            "sub/deep/",
+            "sub/deep/c.temp",
+            "__pycache__/",
+            "__pycache__/x.pyc",
+            "__pycache__/inner/",
+        ],
+    )
+    return lambda ledger: clean(ledger, root, recursive=True)
+
+
+def stopping(base: Path) -> Callable[[Ledger], object]:
+    """A scenario: a cleaning that stops three folders down, the parent found replaced.
+
+    As in :func:`test_parents_found_replaced_stop_the_cleaning`: the walk
+    stops at its first deletion, with the folders above it held, which its
+    clean-up closes.
+    """
+    root = tree(base, ["sub/", "sub/deep/", "sub/deep/c.temp", "sub/deep/d.temp"])
+
+    def lying(op: str, _name: str, meta: Meta) -> Meta:
+        """Report the parent, by its path, as a file."""
+        return dataclasses.replace(meta, kind=FileKind.REGULAR_FILE) if op == "stat_path" else meta
+
+    def walk(ledger: Ledger) -> object:
+        """Clean the tree through ``ledger``, around a backend that looks and lies."""
+        ledger.inner = NotPinning(ledger.inner, meta_hook=lying)
+        return clean(ledger, root, recursive=True)
+
+    return walk
+
+
+def abandoning(base: Path) -> Callable[[Ledger], object]:
+    """A scenario: a cleaning that abandons a folder moved away while it is two folders inside it.
+
+    As in :func:`test_moved_folders_are_never_cleaned_again`: ``sub`` is
+    moved away as ``sub/deep/c.temp`` is examined, and the cleaning closes
+    ``deep`` and ``sub`` and goes on beside them.
+    """
+    root = tree(base, ["sub/", "sub/deep/", "sub/deep/c.temp", "z.temp"])
+    moved: list[bool] = []
+
+    def relocating(op: str, name: str) -> OSError | None:
+        """Move ``sub`` away as ``c.temp`` is first examined."""
+        if op == "stat_at" and name == "c.temp" and not moved:
+            moved.append(True)
+            (root / "sub").rename(base / "away")
+        return None
+
+    def walk(ledger: Ledger) -> object:
+        """Clean the tree through ``ledger``, around a backend that looks at the chain."""
+        ledger.inner = NotPinning(ledger.inner, relocating)
+        return clean(ledger, root, recursive=True)
+
+    return walk
+
+
+def rooting(base: Path) -> Callable[[Ledger], object]:
+    """A scenario: the recursive cleaning of a folder taken for the root of a file system."""
+    root = tree(base, ["a.temp", "sub/", "sub/b.temp"])
+
+    def walk(ledger: Ledger) -> object:
+        """Clean the root through ``ledger``, every status given a device (see with_device)."""
+        ledger.meta_hook = with_device
+        return clean_root(ledger, root, NOT_THIS_TREE)
+
+    return walk
+
+
+@pytest.mark.parametrize("backend", SWEPT, ids=lambda backend: type(backend).__name__)
+@pytest.mark.parametrize(
+    "scenario",
+    [cleaning, stopping, abandoning, rooting],
+    ids=["cleaned", "stopped", "abandoned", "root"],
+)
+def test_no_interrupt_leaves_a_folder_open(
+    backend: Any, scenario: Scenario, tmp_path: Path
+) -> None:
+    """An interrupt at any instant of a cleaning closes every folder it opened, once.
+
+    Findings of the hostile review of 0.4.0: a KeyboardInterrupt at the
+    entry of the property ``_backend``, or of the descriptor backend's
+    ``close``, lost the folder that ``_release``, ``_enter`` and ``_clean``
+    were closing. And of these sweeps: one as ``isinstance`` returned in
+    the loop of the walk lost the frame of the folder just entered, which
+    nothing held yet, and one that arrived while the clean-up closed the
+    folders still held left the rest open. Swept (see
+    :func:`~test_remove_empty.sweep_interrupts`) over a cleaning of a tree,
+    one that stops three folders down, one that abandons a folder moved
+    away, and the cleaning of a root.
+    """
+    assert sweep_interrupts(backend, tmp_path, scenario) > 50
 
 
 def test_folders_moved_out_of_roots_are_never_cleaned_again(unpinned: Any, tmp_path: Path) -> None:
