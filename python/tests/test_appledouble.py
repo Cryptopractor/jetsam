@@ -101,19 +101,169 @@ def test_a_placeholder_changed_anywhere_is_not_blank(position: int) -> None:
         assert not is_blank(bytes(altered))
 
 
+def finder_entry(attributes: list[tuple[bytes, bytes]], area: int = 0) -> bytes:
+    """The bytes of entry 9 as macOS writes them at offset 50 (``copyfile_pack``).
+
+    32 bytes of Finder information, 2 of padding, the header of the list of
+    attributes, a record for each of ``attributes`` (its name, without its
+    NUL, and its data), each 4-byte aligned, and then the data, the area of
+    the data padded to ``area`` bytes where that is longer. As the Rust
+    crate's test helper.
+    """
+    records = []
+    for name, _ in attributes:
+        length = len(name) + 1
+        records.append((length, (11 + length + 3) & ~3))
+    header_end = 50 + 34 + 36
+    data_start = header_end + sum(step for _, step in records)
+    data = b"".join(value for _, value in attributes)
+    total = max(data_start + len(data), 50 + area)
+    entry = bytearray(b"\x11" * 32 + b"\0\0" + b"ATTR" + bytes(4))
+    entry += total.to_bytes(4, "big") + data_start.to_bytes(4, "big")
+    entry += len(data).to_bytes(4, "big") + bytes(14) + len(attributes).to_bytes(2, "big")
+    at = data_start
+    for (name, value), (length, step) in zip(attributes, records, strict=True):
+        record = at.to_bytes(4, "big") + len(value).to_bytes(4, "big") + bytes(2)
+        record += bytes([length]) + name + b"\0"
+        entry += record.ljust(step, b"\0")
+        at += len(value)
+    entry += data
+    return bytes(entry.ljust(total - 50, b"\0"))
+
+
+def macos_file(attributes: list[tuple[bytes, bytes]], fork: bytes, area: int = 0) -> bytes:
+    """A whole file shaped as macOS writes it: entry 9 of :func:`finder_entry`, then ``fork``."""
+    entry = finder_entry(attributes, area)
+    return appledouble(
+        0x0002_0000, [(9, 50, len(entry)), (2, 50 + len(entry), len(fork))], entry + fork
+    )
+
+
+#: The very bytes that macOS wrote for a file with a tag and an attribute of
+#: its own (the AppleDouble member that ``tar`` on macOS 27 wrote for it), and
+#: for one with Finder information alone; the Rust crate's tests hold them too.
+MACOS_TAGGED = bytes.fromhex(
+    "00051607000200004d6163204f53205820202020202020200002000000090000"
+    "0032000000a800000002000000da000000000000000000000000000000000000"
+    "00000000000000000000000000000000000000004154545200000000000000da"
+    "000000c00000001a00000000000000000000000000000002000000c000000014"
+    "000024636f6d2e6170706c652e6d657461646174613a5f6b4d444974656d5573"
+    "6572546167730000000000d40000000600000a757365722e6e6f746500000000"
+    "62706c6973743030a10155477265656e0a36080a61206e6f7465"
+)
+MACOS_PLAIN = bytes.fromhex(
+    "00051607000200004d6163204f53205820202020202020200002000000090000"
+    "0032000000460000000200000078000000004141414141414141414141414141"
+    "4141414141414141414141414141414141410000415454520000000000000078"
+    "000000780000000000000000000000000000000000000000"
+)
+
+
 def test_files_shaped_as_macos_writes_them() -> None:
-    """Entry 9 at 50, 3,760 bytes long; entry 2 at 3,810, empty, blank or real."""
-    attributes = bytes([0x22]) * 3_760
-
-    def shaped(length: int, fork: bytes) -> bytes:
-        """A file of the shape macOS writes, with a fork of ``length`` holding ``fork``."""
-        return appledouble(0x0002_0000, [(9, 50, 3_760), (2, 3_810, length)], attributes + fork)
-
-    assert whole(shaped(0, b"")) == EMPTY
-    blank = shaped(286, BLANK_FORK)
+    """Entry 9 at 50, 3,760 bytes long, with attributes; entry 2 at 3,810, empty, blank or real."""
+    tags = [(b"com.apple.metadata:_kMDItemUserTags", b"bplist00 a tag"), (b"user.note", b"a note")]
+    assert whole(macos_file(tags, b"", 3_760)) == EMPTY
+    blank = macos_file(tags, BLANK_FORK, 3_760)
     assert whole(blank) == Fork(ForkKind.PLACEHOLDER, 3_810)
     assert is_blank(blank[3_810:])
-    assert whole(shaped(4, b"data")) == KEPT
+    assert whole(macos_file(tags, b"data", 3_760)) == KEPT
+    # Written by macOS itself.
+    assert len(MACOS_TAGGED) == 218
+    assert whole(MACOS_TAGGED) == EMPTY
+    assert len(MACOS_PLAIN) == 120
+    assert whole(MACOS_PLAIN) == EMPTY
+
+
+def test_files_end_where_their_entries_end() -> None:
+    """A file is read with certainty only if it ends where its last entry ends (finding A1).
+
+    Bytes after it, whatever they are, keep it, as a fork that Samba writes
+    before its length is; but for the leftover of Samba's wiping of a blank
+    fork, an empty entry 2 at the end of the entries followed by exactly 286
+    bytes, which the caller compares with the placeholder.
+    """
+    empty = appledouble(0x0002_0000, [(9, 50, 32), (2, 82, 0)], FINDER)
+    assert whole(empty) == EMPTY
+    for trailing in (b"x", b"MY PRECIOUS RESOURCE FORK", bytes(4_000)):
+        assert whole(empty + trailing) == KEPT
+    finder = appledouble(0x0002_0000, [(9, 38, 32)], FINDER)
+    assert whole(finder) == EMPTY
+    assert whole(finder + b"\0") == KEPT
+    none = appledouble(0x0002_0000, [], b"")
+    assert whole(none) == EMPTY
+    assert whole(none + b"\0") == KEPT
+    leftover = empty + BLANK_FORK
+    assert whole(leftover) == Fork(ForkKind.PLACEHOLDER, 82)
+    assert is_blank(leftover[82:])
+    assert whole(leftover + b"\0") == KEPT
+    assert whole(leftover[:-1]) == KEPT
+    not_last = appledouble(0x0002_0000, [(2, 50, 0), (9, 50, 32)], FINDER) + BLANK_FORK
+    assert whole(not_last) == KEPT
+    lookalike = empty + b"B" * 286
+    assert whole(lookalike) == Fork(ForkKind.PLACEHOLDER, 82)
+    assert not is_blank(lookalike[82:])
+
+
+def test_attributes_that_name_a_fork_are_kept() -> None:
+    """The list of attributes in entry 9 must name no resource fork (finding A3).
+
+    ``dot_clean`` would restore an attribute named ``com.apple.ResourceFork``
+    as the file's fork; so would it in any ASCII case of the name, as the
+    second attribute, or cut at its first NUL by a reader in C.
+    """
+    hidden = [(b"com.apple.ResourceFork", b"HIDDEN RESOURCE FORK")]
+    assert whole(macos_file(hidden, b"")) == KEPT
+    assert whole(macos_file(hidden, BLANK_FORK)) == KEPT
+    spelt = [(b"user.tag", b"hello"), (b"COM.APPLE.resourcefork", b"fork")]
+    assert whole(macos_file(spelt, b"")) == KEPT
+    assert whole(macos_file([(b"com.apple.ResourceFork\0x", b"fork")], b"")) == KEPT
+    assert whole(macos_file([(b"user.tag", b"hello")], b"")) == EMPTY
+    assert whole(macos_file([], b"")) == EMPTY
+
+
+#: A file of one attribute, ``user.tag``: the header at 84 (magic 84, total
+#: size 92, start of the data 96, its length 100, count 118), the record at 120
+#: (data 120, its length 124, the length of the name 130, the name from 131).
+TAGGED = macos_file([(b"user.tag", b"hello")], b"")
+
+
+@pytest.mark.parametrize(
+    ("offset", "value"),
+    [
+        (84, b"X"),  # No magic.
+        (92, (1_000).to_bytes(4, "big")),  # A total size beyond the entry.
+        (96, (100).to_bytes(4, "big")),  # The data starting inside the header.
+        (100, (1_000).to_bytes(4, "big")),  # The data running past the total size.
+        (119, b"\x02"),  # More records than the bytes before the data hold.
+        (118, b"\xff"),
+        (130, b"\x01"),  # A name too short.
+        (130, b"\xc8"),  # A name too long.
+        (139, b"x"),  # A name without its NUL.
+        (120, (100).to_bytes(4, "big")),  # Data before the area of the data.
+        (124, (6).to_bytes(4, "big")),  # Data past its end.
+    ],
+)
+def test_unreadable_attributes_are_kept(offset: int, value: bytes) -> None:
+    """Every way in which the list of attributes cannot be read with certainty keeps the file."""
+    assert whole(TAGGED) == EMPTY
+    data = bytearray(TAGGED)
+    data[offset : offset + len(value)] = value
+    assert whole(bytes(data)) == KEPT
+
+
+def test_entries_that_hold_no_list_are_kept() -> None:
+    """An entry 9 too short for a header, holding something else, or beyond the bytes read."""
+    assert whole(appledouble(0x0002_0000, [(9, 38, 60)], bytes(60))) == KEPT
+    assert whole(appledouble(0x0002_0000, [(9, 38, 100)], bytes(100))) == KEPT
+    far = appledouble(0x0002_0000, [(9, 65_500, 200)], b"").ljust(65_500, b"\0")
+    far = (far + finder_entry([(b"user.tag", b"hello")])[:36]).ljust(HEAD_LIMIT, b"\0")
+    assert examine(far, 65_700) == KEPT
+    # A count of records that runs past the bytes read.
+    many = bytearray(TAGGED)
+    many[118:120] = b"\xff\xff"
+    many[96:100] = (0xFFFF).to_bytes(4, "big")
+    many[92:96] = (0xFFFF).to_bytes(4, "big")
+    assert whole(bytes(many)) == KEPT
 
 
 #: The valid file that the malformed ones are made from: 82 bytes.
@@ -164,12 +314,16 @@ def test_malformed_tables_are_kept() -> None:
     assert whole(appledouble(0x0002_0000, [(9, 50, 32), (2, 70, 20)], bytes(52))) == KEPT
     assert whole(appledouble(0x0002_0000, [(9, 50, 40), (3, 60, 4)], bytes(40))) == KEPT
     huge = 0xFFFF_FFFF + 0x100
-    overflowing = appledouble(0x0002_0000, [(9, 0xFFFF_FFF0, 0x20)], b"")
+    overflowing = appledouble(0x0002_0000, [(3, 0xFFFF_FFF0, 0x20)], b"")
     assert whole(overflowing) == KEPT
     assert examine(overflowing.ljust(HEAD_LIMIT, b"\x00"), huge) == KEPT
-    fitting = appledouble(0x0002_0000, [(9, 0xFFFF_FFD0, 0x20)], b"")
-    assert examine(fitting.ljust(HEAD_LIMIT, b"\x00"), huge) == EMPTY
-    assert whole(appledouble(0x0002_0000, [(2, 50, 0), (2, 50, 0)], b"")) == KEPT
+    fitting = appledouble(0x0002_0000, [(3, 0xFFFF_FFD0, 0x20)], b"")
+    assert examine(fitting.ljust(HEAD_LIMIT, b"\x00"), 0xFFFF_FFF0) == EMPTY
+    assert whole(appledouble(0x0002_0000, [(2, 50, 0), (2, 50, 0)], bytes(24))) == KEPT
+    assert whole(appledouble(0x0002_0000, [(9, 50, 0), (9, 50, 0)], b"")) == KEPT
+    # An empty entry before the end of the table, or after the end of the file.
+    assert whole(appledouble(0x0002_0000, [(9, 50, 32), (2, 0, 0)], FINDER)) == KEPT
+    assert whole(appledouble(0x0002_0000, [(9, 50, 32), (2, 83, 0)], FINDER)) == KEPT
     assert whole(GOOD[:25]) == KEPT
     assert whole(b"") == KEPT
 
@@ -182,9 +336,11 @@ def test_heads_that_disagree_with_the_size_are_kept() -> None:
     assert examine(GOOD, size + 1) == KEPT
     assert examine(GOOD[:-1], size) == KEPT
     assert examine(GOOD, -1) == KEPT
-    long = appledouble(0x0002_0000, [(9, 50, 32), (2, 82, 286)], FINDER).ljust(HEAD_LIMIT, b"\x00")
-    assert examine(long, HEAD_LIMIT + 10) == Fork(ForkKind.PLACEHOLDER, 82)
-    assert examine(long[:-1], HEAD_LIMIT + 10) == KEPT
+    size = HEAD_LIMIT + 10
+    long = appledouble(0x0002_0000, [(9, 50, 32), (2, size - 286, 286)], FINDER)
+    long = long.ljust(HEAD_LIMIT, b"\x00")
+    assert examine(long, size) == Fork(ForkKind.PLACEHOLDER, size - 286)
+    assert examine(long[:-1], size) == KEPT
     far = appledouble(0x0002_0000, [(2, 70_000, 286)], b"").ljust(HEAD_LIMIT, b"\x00")
     assert examine(far, 70_286) == Fork(ForkKind.PLACEHOLDER, 70_000)
     assert examine(far, 70_285) == KEPT
@@ -237,7 +393,12 @@ def agrees(data: bytes) -> None:
         fork = fork_of(data)
         assert fork is None or (isinstance(fork, tuple) and fork[1] == 0), fork
     elif verdict.kind is ForkKind.PLACEHOLDER:
-        assert fork_of(data) == (verdict.offset, 286)
+        # A fork of 286 bytes, or Samba's leftover: an empty fork, and the
+        # 286 bytes after it at the end of the file.
+        fork = fork_of(data)
+        assert fork == (verdict.offset, 286) or (
+            fork == (verdict.offset, 0) and verdict.offset + 286 == len(data)
+        ), fork
         assert verdict.offset + 286 <= len(data)
 
 
