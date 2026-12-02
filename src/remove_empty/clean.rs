@@ -67,10 +67,11 @@
 //! - Without `recursive`, the target's own entries alone: no subfolder is
 //!   entered, junk folders included.
 //! - With it, every subfolder, except an unsafe folder (never entered, in
-//!   any spelling or by pattern), a folder on another device or mount
-//!   (never crossed into), and a link or a junction (never followed). A
-//!   describer folder (`.AppleDouble`, `@eaDir`) is entered only once it is
-//!   junk (below).
+//!   any spelling or by pattern, but inside a junk folder: below), a folder
+//!   on another device or mount (never crossed into), and a link or a
+//!   junction (never followed). A describer folder (`.AppleDouble`,
+//!   `@eaDir`) is entered only once it is junk (below). A junk or describer
+//!   folder named as the target is judged entry by entry, like any target.
 //!
 //! # What is removed
 //!

@@ -100,8 +100,10 @@
 //! (the owner's decision 9 of 2nd December 2026): positive whole numbers of
 //! hours, after which a file the rule matches is junk without the `unsafe`
 //! option, or with it; when both are given, `overridable-after-hours` must
-//! be the smaller. A file's age is the time since the newest of its
-//! modification, change and creation times. They are refused on a safe
+//! be the smaller. A file's age is the time since its last modification
+//! (the owner's decision 15 of 2nd December 2026), and only where Windows'
+//! list of reboot operations cannot be read, the time since the newest of
+//! its modification, change and creation times. They are refused on a safe
 //! rule, on an overridable rule and on every folder rule. They are set on
 //! the extension `tmp` alone (720 and 48).
 //!

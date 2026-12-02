@@ -45,8 +45,9 @@ use clap::{ArgAction, Parser};
 use jetsam::Options;
 use jetsam::cli::{self, Grouping, exit};
 
-/// The name of the program, which every message on standard error begins
-/// with.
+/// The name of the program, which every message of its own on standard
+/// error begins with (a usage error, which clap reports, begins with
+/// `error:` instead).
 const PROGRAM: &str = "is-junk-file";
 
 /// What `-h` prints above the usage.
@@ -89,8 +90,13 @@ Two kinds of junk depend on what lies beside the file:
     attributes and resource fork, is junk once NAME is gone or is junk
     itself. On macOS it is not junk otherwise. On every other platform it
     is junk beside a NAME that stays too, if it holds no resource fork with
-    content: none, an empty one, or the blank one that macOS writes. A
-    ._NAME that cannot be read with certainty is not junk.
+    content (none, an empty one, or the blank one that macOS writes) and
+    nothing has touched it for more than ten minutes, since Samba writes a
+    fork after the header. A ._NAME that cannot be read with certainty is
+    not junk, nor is the companion of a file that Windows lists to rename
+    or delete at its next restart. A ._NAME that an unsafe rule matches
+    too (an old ._report.tmp) is junk only if that rule lets it go and it
+    is junk as a companion as well.
   - A describer, .DS_Store, which holds metadata about the other entries of
     its folder (Finder comments, for example), is junk on macOS only once
     everything else in its folder is gone or is junk; on every other
@@ -99,8 +105,8 @@ Two kinds of junk depend on what lies beside the file:
 When what lies beside such a file cannot be examined, it is not junk.
 
 With --unsafe, a file whose name only overridable unsafe rules match is junk
-too: a temporary or backup copy (*.bak, NAME~) whose loss is that of the copy
-alone. A name that any other unsafe rule also matches is still not junk.";
+too: a temporary or backup copy (*.bak, NAME.EXT~) whose loss is that of the
+copy alone. A name that any other unsafe rule also matches is still not junk.";
 
 /// What `--help` prints after the options, before the version and licence.
 const EXIT_STATUS: &str = "\
@@ -136,15 +142,18 @@ at its next restart is kept until then, whatever its name: the line
 says so.";
 
 /// What `-h` says of `--unsafe`.
-const UNSAFE_HELP: &str = "Count overridable unsafe files (*.bak, NAME~) as junk";
+const UNSAFE_HELP: &str = "Count overridable unsafe files (*.bak, NAME.EXT~) as junk";
 
 /// What `--help` says of `--unsafe`.
 const UNSAFE_LONG_HELP: &str = "\
 Also count as junk a file whose name only overridable unsafe rules
-match: a temporary or backup copy (*.bak, NAME~), whose loss is that
-of the copy alone. A name that any unsafe rule that is not
-overridable also matches (.#notes.bak, an Emacs lock) is still not
-junk, and an exact file name decides alone.";
+match: a temporary or backup copy (*.bak, NAME.EXT~), whose loss is
+that of the copy alone, and a .tmp file older than 2 days. A name
+that any unsafe rule that is not overridable also matches is still
+not junk (.#notes.bak, an Emacs lock; .notes.txt.un~, the undo
+history of Vim), and an exact file name decides alone. On Windows,
+while the list of files to rename or delete at the next restart
+cannot be read, the option is suspended, and --explain says so.";
 
 /// The arguments of `is-junk-file`. The help texts are the constants
 /// [`ABOUT`], [`LONG_ABOUT`] and [`EXIT_STATUS`] rather than this comment,

@@ -43,7 +43,9 @@
 //!   because the system writes all of it), and an unsafe one, matched
 //!   exactly or, where no rule names the directory exactly, without regard
 //!   to ASCII case (a case-insensitive volume opens `.Trashes` for
-//!   `.trashes`), stops any removal that meets the directory;
+//!   `.trashes`), stops any removal that meets the directory, but inside a
+//!   junk directory, where everything is junk whatever its name (the
+//!   owner's decision);
 //! - **pattern** rules, matched case-sensitively against the whole name of
 //!   a regular file, in which `*` stands for any run of characters,
 //!   including none. A *companion* pattern (such as `._*`, the `AppleDouble`
@@ -53,8 +55,9 @@
 //! - **directory-pattern** rules, of the same form as patterns, matched
 //!   without regard to ASCII case against the whole name of a directory
 //!   that no directory rule names: every one is unsafe (the schema refuses
-//!   a safe one), and stops any removal that meets a directory it matches,
-//!   such as `.Trash-*` for the per-user trash folders of Linux desktops.
+//!   a safe one), and stops any removal that meets a directory it matches
+//!   (but inside a junk directory, as above), such as `.Trash-*` for the
+//!   per-user trash folders of Linux desktops.
 //!
 //! A name is never matched against a rule of another form: a regular file
 //! called `@eaDir` is not the junk directory `@eaDir`, and a directory
@@ -74,8 +77,11 @@
 //! file it matches is the loss of a temporary or backup copy, which a person
 //! may decide not to need. The `unsafe` option of the libraries and the
 //! programs ([`Options::allow_unsafe`](crate::Options::allow_unsafe)) deletes
-//! such a file, and nothing else that is unsafe: no rule for folders is ever
-//! overridable.
+//! such a file, when every unsafe rule that matches its name is overridable;
+//! of the other unsafe files it deletes only those that a rule judges by
+//! their age, sooner ([`Rule::overridable_after_hours`]: a `.tmp` after 2
+//! days rather than 30, which [`Rule::junk_after_hours`] lets go without
+//! it). No rule for folders is ever overridable.
 
 use std::fmt;
 use std::str::FromStr;
@@ -325,7 +331,8 @@ pub struct Rule {
     /// (an extension, an exact file name or a pattern, each reviewed and
     /// marked in the data); a safe rule and every rule for folders never are.
     /// A name matched by several unsafe rules counts as junk with the option
-    /// only if every one of them is overridable.
+    /// only if every one of them lets it go: is overridable, or judges the
+    /// file by its age and finds it old enough.
     pub overridable: bool,
     /// The one platform on which the protection of a companion or a
     /// describer applies, if the rule names one (`protected-on`): on every
@@ -340,11 +347,14 @@ pub struct Rule {
     /// without the `unsafe` option (`junk-after-hours`), for an unsafe rule
     /// that is not overridable: the extension `tmp` alone, 720 hours (30
     /// days), by the owner's decision 9 of 2nd December 2026. A file's age
-    /// is the time since the newest of its modification, change and
-    /// creation times (never its access time); a timestamp in the future
-    /// makes it young. Only the functions that look at a file on disk can
-    /// judge an age: to the judgement of a name alone, such a file is
-    /// unsafe.
+    /// is the time since its last modification (the owner's decision 15:
+    /// a copy keeps that time; never its access time), and only where
+    /// Windows' list of files to rename or delete at the next restart
+    /// cannot be read, the time since the newest of its modification,
+    /// change and creation times; a timestamp in the future, or none known
+    /// (on Windows, one at or before 1st January 1601), makes it young.
+    /// Only the functions that look at a file on disk can judge an age: to
+    /// the judgement of a name alone, such a file is unsafe.
     pub junk_after_hours: Option<u64>,
     /// The age in hours after which a file this rule matches is junk with
     /// the `unsafe` option (`overridable-after-hours`): 48 hours (2 days)

@@ -39,8 +39,10 @@
 /// recursive, and whether it allows the overridable unsafe files.
 ///
 /// Every option is off by default: a removal that is not recursive, and
-/// that deletes nothing a rule calls unsafe (what the rules call junk by
-/// default changed in 0.4.0, as the README's Changes say).
+/// that deletes nothing that a rule calls unsafe but a `.tmp` file older
+/// than the 30 days of its rule ([`Rule::junk_after_hours`](crate::data::Rule::junk_after_hours);
+/// what the rules call junk by default changed in 0.4.0, as the README's
+/// Changes say).
 /// Options are built from [`Options::new`] (or [`Options::default`], the
 /// same) with the methods [`recursive`](Options::recursive) and
 /// [`allow_unsafe`](Options::allow_unsafe), and read back with
@@ -57,21 +59,31 @@
 /// ```
 ///
 /// - **Recursive** ([`recursive`](Options::recursive)): a removal enters
-///   every subfolder that is not unsafe, rather than only the junk folders
-///   ([`remove_empty_dir`](crate::remove_empty_dir)); a cleaning cleans the
-///   whole tree, rather than the target's own files alone
-///   ([`clean_dir`](crate::clean_dir)). The judgement of a name or a file
-///   ([`is_junk_name`](crate::is_junk_name),
+///   every subfolder that is not unsafe, rather than only the junk and
+///   describer folders ([`remove_empty_dir`](crate::remove_empty_dir)); a
+///   cleaning cleans the whole tree, rather than the target's own files
+///   alone ([`clean_dir`](crate::clean_dir)). The judgement of a name or a
+///   file ([`is_junk_name`](crate::is_junk_name),
 ///   [`is_junk_file`](crate::is_junk_file)) ignores it.
 /// - **Unsafe** ([`allow_unsafe`](Options::allow_unsafe); `unsafe` is a
 ///   reserved word of Rust): a regular file whose name only overridable
 ///   unsafe rules match ([`Rule::overridable`](crate::data::Rule::overridable):
 ///   the rules whose matches risk only the loss of a temporary or backup
-///   copy) counts as junk. A name that any unsafe rule that is not
-///   overridable also matches stays refused (the judgement fails closed),
-///   an exact file name decides alone, and **no folder is ever affected**:
+///   copy) counts as junk, and so does a file that a rule judges by its age
+///   once it is older than the rule's
+///   [`overridable_after_hours`](crate::data::Rule::overridable_after_hours)
+///   (`.tmp`, after 2 days rather than 30). A name that any unsafe rule that
+///   is not overridable also matches stays refused (the judgement fails
+///   closed: `.notes.txt.un~`, Vim's undo history, stays although the
+///   overridable `*.*~` matches it too), an exact file name decides alone,
+///   a name that the companion pattern `._*` also matches goes only if the
+///   companion is released as well, and **no folder is ever affected**:
 ///   trash, snapshots and version stores stay refused whatever the option
-///   says.
+///   says (inside a junk folder a folder named like one is no exception:
+///   everything in a junk folder is junk, with or without the option). On
+///   Windows, while the system's list of files to rename or delete at the
+///   next restart cannot be read, the option is suspended, and what it
+///   alone would let go stays.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Options {

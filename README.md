@@ -25,9 +25,9 @@ the same conformance tests, so they give the same answer, down to which
 offending entry a refused removal names first and the order in which a
 cleaning removes its files.
 
-> The crates.io, docs.rs and PyPI badges show "not found" until the first
-> release is published. The Tests badge shows the pipeline of the `main`
-> branch on GitHub.
+> The crates.io, docs.rs and PyPI badges show the latest release published
+> there (0.3.0 and 0.3.1 are, in both registries). The Tests badge shows the
+> pipeline of the `main` branch on GitHub.
 
 ---
 
@@ -86,8 +86,10 @@ the copy a package manager keeps of a configuration file it replaced
 (`nginx.conf.dpkg-old`). Such a rule is marked **overridable**, and the
 **unsafe option** (`--unsafe`; `Options::allow_unsafe` in Rust, `unsafe=True`
 in Python) counts what only overridable rules match as junk: a person can
-decide that those copies are not needed. It never touches anything else,
-and never a folder (see [The unsafe option](#the-unsafe-option)).
+decide that those copies are not needed. Beyond those it lets only `.tmp`
+files go sooner, after 2 days rather than 30 (see
+[Files judged by their age](#files-judged-by-their-age)); it makes nothing
+else junk, and never a folder (see [The unsafe option](#the-unsafe-option)).
 
 ## Quick start
 
@@ -113,7 +115,7 @@ let junk = is_junk_file("Downloads/setup.exe.crdownload", &plain);
 println!("junk: {junk}");
 
 match remove_empty_dir("old-folder", &recursive) {
-    Ok(removed) => println!("removed {removed}"), // "removed 2 directories, 3 files"
+    Ok(removed) => println!("removed {removed}"), // e.g. "removed 2 directories, 3 files"
     Err(JetsamError::ContainsNonJunk { path, reason }) => {
         eprintln!("kept: {} ({reason})", path.display());
     }
@@ -122,7 +124,7 @@ match remove_empty_dir("old-folder", &recursive) {
 
 // The junk files of a tree, and nothing else: every folder stays.
 match clean_dir("project", &recursive) {
-    Ok(cleaned) => println!("removed {cleaned}"), // "removed 4 files"
+    Ok(cleaned) => println!("removed {cleaned}"), // e.g. "removed 3 files"
     Err(JetsamError::IncompleteClean { cleaned, failures }) => {
         eprintln!("removed {cleaned}, but {} failed:", failures.len());
         for failure in &failures {
@@ -133,13 +135,13 @@ match clean_dir("project", &recursive) {
 }
 ```
 
-The command-line programs: `cargo install jetsam` (once published), or
-`cargo install --path .` from this repository.
+The command-line programs: `cargo install jetsam`, or `cargo install --path .`
+from this repository.
 
 ### Python
 
 ```console
-$ pip install junk-cleaner            # once published
+$ pip install junk-cleaner
 $ pip install -e 'python[dev]'        # from this repository, with the test tools
 ```
 
@@ -157,13 +159,13 @@ is_junk_file("report.bak", unsafe=True)           # True: an overridable backup
 
 try:
     removed = remove_empty_dir("old-folder", recursive=True)
-    print(f"removed {removed}")                   # "removed 2 directories, 3 files"
+    print(f"removed {removed}")                   # e.g. "removed 2 directories, 3 files"
 except ContainsNonJunkError as error:
     print(f"kept: {error.path} ({error.reason})")
 
 try:
     cleaned = clean_dir("project", recursive=True)
-    print(f"removed {cleaned}")                   # "removed 4 files"
+    print(f"removed {cleaned}")                   # e.g. "removed 3 files"
 except IncompleteCleanError as error:
     print(f"removed {error.cleaned}, but {len(error.failures)} failed")
 ```
@@ -204,9 +206,16 @@ only with `--unsafe`, or kept until a condition is met) and why; on
 Windows, for a file on the system's list of files to rename or delete at
 the next restart, which no rule decides, it says "kept until the next
 restart: it is named in the system's list of files to rename or delete at
-the next restart". The
-examples were made on a Mac; the last two answer otherwise on every other
-platform (see [The platform rule](#the-platform-rule)).
+the next restart"; and on Windows, while that list cannot be read, an
+explanation that speaks of `--unsafe` adds "the unsafe option is
+suspended: the system's list of files to rename or delete at the next
+restart could not be read, so only safe junk goes". The examples were made
+on a Mac, with empty files. On every other platform the `.DS_Store` beside
+`notes.txt` is plain junk (`true`); and `USB/._holiday.jpg` beside
+`holiday.jpg` would be junk too were it an AppleDouble file without a
+resource fork that nothing had touched for ten minutes, but an empty file,
+as here, cannot be read with certainty and is kept everywhere (see
+[The platform rule](#the-platform-rule)).
 
 ```console
 $ is-junk-file report.temp
@@ -222,6 +231,12 @@ extension "bak", backup, not safe to delete, but overridable, so --unsafe counts
 $ is-junk-file --unsafe --explain .#report.bak
 false
 pattern ".#*", lock, not safe to delete: Emacs lock (usually a symbolic link) marking a file as being edited; removing it lets two sessions overwrite each other's changes.
+$ is-junk-file --unsafe --explain .notes.txt.un~
+false
+pattern "*.un~", temp, not safe to delete: Vim persistent-undo file (.NAME.un~ beside NAME, written with :set undofile): the undo history of NAME, not a backup copy; deleting it loses the whole undo history of the file, which exists nowhere else.
+$ is-junk-file --unsafe --explain notes.txt~
+true
+pattern "*.*~", backup, not safe to delete, but overridable, so --unsafe counts it as junk: Editor backup of a file's previous version (NAME~, written by Vim, Emacs, gedit and Kate); it may be the only copy of that version.
 $ is-junk-file --explain Cargo.lock
 false
 extension "lock", lock, not safe to delete: Lock or marker file (Firefox parent.lock, Minecraft session.lock); also Cargo.lock, yarn.lock, Gemfile.lock, composer.lock and poetry.lock, which are source files.
@@ -230,6 +245,12 @@ false
 pattern "._*", os-metadata, kept until the file it accompanies is gone or is junk: AppleDouble file that macOS writes on volumes without extended attributes: ._NAME holds the extended attributes and resource fork of NAME, so it is junk only once NAME is gone or is junk itself.
 $ is-junk-file USB/._holiday.jpg                  # after holiday.jpg is deleted
 true
+$ is-junk-file --explain USB/._report.tmp         # untouched for months, beside a new report.tmp
+false
+pattern "._*", os-metadata, kept until the file it accompanies is gone or is junk: AppleDouble file that macOS writes on volumes without extended attributes: ._NAME holds the extended attributes and resource fork of NAME, so it is junk only once NAME is gone or is junk itself.
+$ is-junk-file --explain USB/._report.tmp         # after report.tmp is deleted
+true
+extension "tmp", temp, not safe to delete while it is recent, but junk once older than 30 days (2 days with --unsafe), as it is: Temporary file of many programs, and after a crash or power cut often the only copy of the work: Word (~wrd####.tmp), PowerPoint (PPT####.tmp), Acrobat autosave, KeePass (Database.kdbx.tmp) and Subversion (svn-commit.tmp) leave data in .tmp files.
 $ is-junk-file --explain Desktop/.DS_Store        # beside notes.txt
 false
 file name ".DS_Store", os-metadata, kept until everything else in its folder is gone or is junk: macOS Finder metadata about the entries of its folder: icon positions, view settings and Finder comments, which may exist nowhere else; junk once nothing it describes is left beside it.
@@ -242,18 +263,22 @@ is-junk-file: error: not a regular file: 'Holiday' is a directory
 Removes the directory `PATH` if it holds nothing but junk. With
 `-r`/`--recursive` it removes the whole tree if every directory in it holds
 only junk; without it, any ordinary subdirectory (even an empty one) blocks
-the removal. Junk folders such as `@eaDir` and `__pycache__` are removed
-whole either way. `-n`/`--dry-run` checks and reports, and changes nothing
-at all, whatever happens to it (interrupted, killed, or cut off from a
-network share): the check opens, reads and closes, and never asks the system
-to delete, mark or write anything. A tree that the dry run reports as
-removable can still stop the removal part-way on Windows, where only an
-attempt to delete can learn that a running program has a junk file loaded
-(see [Known limitations](#known-limitations)). `--unsafe` lets the files
-that only overridable rules match go with the tree; no folder listed as
-unsafe is ever removed, whatever it says. A removal stops at the first
-failure that its check could not foresee, having removed only junk; a
-cleaning, by contrast, carries on (see
+the removal. Junk folders such as `__pycache__`, and describer folders such
+as `@eaDir` and `.AppleDouble`, met inside the tree, are removed whole
+either way, whatever they hold, a folder named like an unsafe one included
+(the owner's decision); named as `PATH` itself, such a folder is judged
+entry by entry, like any other. `-n`/`--dry-run` checks and reports, and
+changes nothing at all, whatever happens to it (interrupted, killed, or cut
+off from a network share): the check opens, reads and closes, and never
+asks the system to delete, mark or write anything. A tree that the dry run
+reports as removable can still stop the removal part-way on Windows, where
+only an attempt to delete can learn that a running program has a junk file
+loaded (see [Known limitations](#known-limitations)). `--unsafe` lets the
+files that only overridable rules match go with the tree, and `.tmp` files
+older than 2 days; it never lets a folder listed as unsafe go (one inside a
+junk folder goes with that folder, with or without it). A removal stops at
+the first failure that its check could not foresee, having removed only
+junk; a cleaning, by contrast, carries on (see
 [How a cleaning works](#how-a-cleaning-works-and-why-it-differs-from-a-removal)).
 
 ```console
@@ -275,7 +300,14 @@ $ remove-empty-dir -r base                        # base/.trash holds a .DS_Stor
 remove-empty-dir: not removed: found non-junk entry 'base/.trash': directory name ".Trash" lists it as os-metadata, but not as safe to delete: Trash folder of macOS (~/.Trash) and of Linux desktops at a volume root; it holds trashed files.
 $ remove-empty-dir -r USB                         # the Trash of user 1001 on a stick
 remove-empty-dir: not removed: found non-junk entry 'USB/.Trash-1001': directory pattern ".Trash-*" lists it as os-metadata, but not as safe to delete: Per-user Trash of Linux desktops on a removable or secondary volume, named .Trash-<user number> ($topdir/.Trash-$uid); it holds trashed files that may still be restored.
+$ remove-empty-dir build                          # build/__pycache__/.Trashes holds notes.txt
+removed 3 directories, 1 file
 ```
+
+In the last example `build/__pycache__/.Trashes` went, with `notes.txt` in
+it, because everything inside a junk folder is junk, whatever it is called;
+the same `.Trashes` anywhere else stops the removal, as the examples before
+it show.
 
 ### `clean-dir [--recursive] [--dry-run] [--unsafe] PATH`
 
@@ -284,14 +316,18 @@ directory is ever removed**, `PATH` included, even an empty one. Without
 `-r`/`--recursive`, only the entries directly in `PATH` are judged and no
 folder is entered, junk folders included; with it, the whole tree below
 `PATH`, but for the folders listed as unsafe (never entered, in any ASCII
-spelling of their names), folders on another file system (never crossed
-into) and links (never followed). In a junk folder (`__pycache__`) every
-file goes and every folder stays. `-n`/`--dry-run` reports what would be
-removed, and the failures that can be foreseen, and removes nothing.
-`--unsafe` adds the files that only overridable rules match. The program
-prints each file it removes, then their count; what it cannot remove it
-reports on standard error and goes on, and it exits with 3 if anything
-failed.
+spelling of their names, unless they lie inside a junk folder), folders on
+another file system (never crossed into) and links (never followed). In a
+junk folder (`__pycache__`) met below `PATH` every file goes, whatever its
+name, and every folder is entered and stays, one named like an unsafe
+folder included; a junk folder named as `PATH` itself is judged entry by
+entry, like any other. `-n`/`--dry-run` reports what would be removed, and
+the failures that can be foreseen, and removes nothing. `--unsafe` adds the
+files that only overridable rules match, and `.tmp` files older than 2
+days. The program prints each file as it removes it, so that a cleaning
+interrupted part-way has shown what it removed, then their count; what it
+cannot remove it reports on standard error and goes on, and it exits with 3
+if anything failed.
 
 > **Why `clean-dir` on a Mac keeps a `.DS_Store` beside files that stay.**
 > A `.DS_Store` holds the view settings of its folder (icon positions, sort
@@ -301,11 +337,16 @@ failed.
 > `com.apple.metadata:kMDItemFinderComment` of its file, but the Finder
 > does not read it: delete the `.DS_Store`, and the comments are gone from
 > the Finder. So on a Mac a `.DS_Store` goes only once everything else in
-> its folder goes and the folder holds no subfolder. **On every other
+> its folder is gone or is junk, and the folder holds no subfolder. A junk
+> file whose deletion failed counts as junk: the `.DS_Store` beside it goes,
+> and the junk file stays, reported as a failure. **On every other
 > platform, where only a Mac would read it, a `.DS_Store` is plain junk and
 > always goes.** `desktop.ini`, its counterpart on Windows, is plain junk on
 > every platform: deleting it only resets how Explorer shows the folder.
 > (See [The platform rule](#the-platform-rule).)
+
+The examples were made on a Mac; on every other platform each `.DS_Store`
+in them is plain junk, and goes with the first cleaning that reaches it.
 
 ```console
 $ clean-dir project
@@ -325,7 +366,12 @@ $ clean-dir --recursive Volume                   # Volume/.Trashes is never ente
 removed 0 files
 $ clean-dir Volume/.Trashes/501
 clean-dir: not cleaned: found non-junk entry 'Volume/.Trashes/501': it lies inside a directory listed as not safe to delete (directory name ".Trashes"): Per-volume Trash folder of macOS; it holds files that people have moved to the Trash and may still restore.
-$ clean-dir --recursive shared                   # shared/locked cannot be written
+$ clean-dir --dry-run --recursive shared         # shared/locked cannot be written
+would remove shared/a.temp
+would remove 1 file
+clean-dir: incomplete: 1 failure
+clean-dir: would fail: I/O error on 'shared/locked/b.temp': Permission denied (os error 13)
+$ clean-dir --recursive shared
 removed shared/a.temp
 removed 1 file
 clean-dir: incomplete: 1 failure
@@ -336,13 +382,15 @@ In the third example `project/docs/.DS_Store` went, on a Mac, because
 everything else in `project/docs` went with it (`Thumbs.db`, and
 `draft.txt~` with `--unsafe`), and that folder holds no subfolder; the
 `.DS_Store` of `project` itself stayed beside `README.md` and the folders
-`src` and `docs`.
+`src` and `docs`. The dry run of `shared` foresees the failure, in the
+system's own words: a folder that this process may not write is reported
+as such, never blamed on an access control list.
 
 | Exit status | `is-junk-file`                                         | `remove-empty-dir`                                                     | `clean-dir` |
 |-------------|--------------------------------------------------------|------------------------------------------------------------------------|-------------|
 | 0           | the file is junk                                       | removed (with `--dry-run`: would be removed)                           | cleaned, with no failure (with `--dry-run`: none foreseen) |
 | 1           | the file is not junk                                   | refused: the tree holds something that is not junk; nothing removed    | refused: `PATH` is, or lies inside, a folder listed as unsafe; nothing removed |
-| 2           | not found, not a regular file, I/O error, usage error  | not found, not a directory, I/O or permission error (a refusal the check predicts included), usage error; nothing removed | not found, not a directory, the root of the system, `PATH` cannot be opened or listed, usage error; nothing removed |
+| 2           | not found, not a regular file, I/O error, usage error  | not found, not a directory, I/O or permission error (a refusal the check predicts included), usage error; nothing removed | not found, not a directory, the root of the system (under any path: a bind mount of `/`, and macOS's data volume), `PATH` cannot be opened or listed, usage error; nothing removed |
 | 3           | —                                                      | the removal began and stopped part-way; only junk was removed          | the cleaning met failures and carried on: each is printed, and only junk was removed (with `--dry-run`: failures foreseen) |
 
 The status is always that of what the program did. If the answer cannot be
@@ -350,7 +398,58 @@ written to standard output (a pipe whose reader has gone, a full disk), the
 program says so on standard error and repeats the answer there
 (`remove-empty-dir: it would have printed: removed 2 directories, 3 files`);
 the status does not change, and no program ever exits with Rust's panic
-status, 101.
+status, 101. Every message that the programs write on standard error
+begins with the program's name (`clean-dir: failed: …`), but a usage error,
+which the parser of the arguments reports: it begins with `error:`, and
+the program exits with 2.
+
+### Paths as the programs print them
+
+Every path that the programs print, on standard output (the files of a
+cleaning) or in a message on standard error (the path that an error or a
+refusal names), is escaped, so that no name can forge a line of the output,
+which a script reads line by line, or drive the terminal, and so that a
+name that is not valid text is shown as it is. The escaping changes an
+ordinary name not at all, and can be read back exactly. A name is read as
+the system holds it: on Unix as its bytes, decoded as UTF-8; on Windows as
+its UTF-16 code units. Then:
+
+- every control character (Unicode's category Cc: U+0000 to U+001F, DEL
+  and U+0080 to U+009F) is escaped: tab, line feed and carriage return as
+  `\t`, `\n` and `\r`; every other C0 control, and DEL, as `\xHH`, two
+  lower-case hexadecimal digits (ESC is `\x1b`); a C1 control as `\u{HH}`
+  (NEL is `\u{85}`);
+- on Unix, a byte that is not part of valid UTF-8 is written `\xHH`
+  (`\xff`), so that U+FFFD never stands for bytes that are not text; on
+  Windows, an unpaired surrogate is written `\u{…}` (`\u{d800}`);
+- a backslash is doubled exactly where it would otherwise begin an escape:
+  before `\`, `n`, `r`, `t`, `x` or `u`, or before a character that is
+  itself escaped. Elsewhere it is printed as it is, so that a Windows path
+  such as `C:\Users\Public` is printed unchanged, while `C:\Users\x\new` is
+  printed `C:\Users\\x\\new`, and the share `\\server\share` is printed
+  `\\\server\share` (the first backslash stands before another);
+- everything else is printed unchanged.
+
+To read a printed path back: a backslash followed by `\`, `n`, `r`, `t`,
+`x` or `u` begins an escape (`\\` is one backslash, `\xHH` takes exactly two
+hexadecimal digits and stands for that byte, or on Windows that code unit,
+and `\u{…}` runs to its closing brace and stands for that character, or on
+Windows that code unit); a backslash followed by anything else, or at the
+end, is itself.
+
+```console
+$ clean-dir --dry-run names                       # four junk files, oddly named
+would remove names/a\nb.temp
+would remove names/back\\nope.temp
+would remove names/back\slash.temp
+would remove names/c\x1b[31m.temp
+would remove 4 files
+```
+
+There the four files are named `a`, line feed, `b.temp`; `back\nope.temp`
+with a real backslash before the `n`; `back\slash.temp`, whose backslash
+stands before an `s` and is not doubled; and `c`, ESC, `[31m.temp`, which
+printed as it is would have turned the terminal red.
 
 ## The libraries
 
@@ -371,7 +470,20 @@ status, 101.
 `CleanOutcome` the files removed (Rust: `removed`, a vector of paths, each
 the path given joined with its place in the tree; Python: `removed`, a tuple
 of strings), in the order met, with `files_removed` and a display such as
-`3 files`.
+`3 files`, and `unsafe_suspended`, which says that the unsafe option was
+given and suspended: on Windows, the list of files to rename or delete at
+the next restart could not be read, and what the option alone would have
+removed was kept (see [Files judged by their age](#files-judged-by-their-age)).
+
+In Python a `str` path that the file system cannot encode (a lone
+surrogate, outside the range `U+DC80` to `U+DCFF` that `os.fsencode` turns
+back into bytes, on POSIX) names no file there: `is_junk_file` answers
+`False`, and `classify` raises `JunkCleanerIOError` with `errno` `EINVAL`
+("the path cannot be encoded as the file system stores names"); the
+judgements of a name alone judge such a name as the bytes that Windows
+would store for it (UTF-8 with the surrogate passed through, the encoding
+that Rust calls WTF-8), so that it gets one verdict on every platform, and
+never raise.
 
 A verdict is one of these (Rust: the `NameVerdict` enum, each with its
 rule where one decided, and `#[non_exhaustive]` since 0.4.0, so a `match`
@@ -380,8 +492,8 @@ on it needs an arm for the verdicts a later release may add; Python:
 
 | Rust              | Python                   | Conformance word | Given by                         | Means |
 |-------------------|--------------------------|------------------|----------------------------------|-------|
-| `Junk(rule)`      | `Verdict.JUNK`           | `junk`           | a name, or a file on disk        | Safe to delete. |
-| `Unsafe(rule)`    | `Verdict.UNSAFE`         | `unsafe`         | a name, or a file on disk        | A known name, but what carries it is not junk (with the unsafe option, a rule that is not overridable). |
+| `Junk(rule)`      | `Verdict.JUNK`           | `junk`           | a name, or a file on disk        | Safe to delete. The rule is a safe one, or the unsafe one that let the file go: by its age (an old `.tmp`), or, in a judgement made with the unsafe option, as overridable. |
+| `Unsafe(rule)`    | `Verdict.UNSAFE`         | `unsafe`         | a name, or a file on disk        | A known name, but what carries it is not junk (with the unsafe option, a rule that is not overridable; for a `.tmp`, one too young). |
 | `Companion(rule)` | `Verdict.COMPANION`      | `companion`      | a name, or a file on disk        | From a name alone, "it depends on what it accompanies"; from `classify`, which has looked, the file it accompanies is still there and is not junk. |
 | `Describer(rule)` | `Verdict.DESCRIBER`      | `describer`      | a name, or a file on disk        | From a name alone, "it depends on what lies beside it"; from `classify`, something it describes is still there. |
 | `Unlisted`        | `Verdict.UNLISTED`       | `unlisted`       | a name, or a file on disk        | No rule matches the name. |
@@ -395,19 +507,29 @@ failure, each an error with its path and cause); a `NonJunkReason` is `Unlisted`
 `Unsafe(rule)`, `NotRegular(kind)`, `Subdirectory`, `MountPoint`,
 `Accompanies(rule)` (a companion whose file arrived during the removal),
 `InsideUnsafe(rule)` (a target inside a folder such as `.Trashes`),
-`NamedStreams` or `PendingReboot` (on Windows, a file on the list of
-files to rename or delete at the next restart). Python
+`NamedStreams`, `PendingReboot` (on Windows, a file on the list of files
+to rename or delete at the next restart) or `UnsafeSuspended(rule)` (on
+Windows, a file that the unsafe option would have let go, while that list
+cannot be read and the option is suspended; the rule is the one that
+refuses it without the option). `NonJunkReason` is `#[non_exhaustive]`, as
+`JetsamError` is. Python
 raises `PathNotFoundError` (also a `FileNotFoundError`),
 `junk_cleaner.exceptions.NotADirectoryError` (also the built-in of that
 name, and no longer exported by `from junk_cleaner import *`, so that it
 cannot replace the built-in there), `NotAFileError`, `ContainsNonJunkError`
-(with `path`, `entry_name`, `reason`, `rule`, `kind`), `JunkCleanerIOError`
+(with `path`, `entry_name`, `reason`, `rule`, `kind`; the reasons are those
+of Rust, `NonJunkReason.UNSAFE_SUSPENDED` among them), `JunkCleanerIOError`
 (also an `OSError`), `IncompleteRemovalError` (with `removed`, and the cause
 as `__cause__`), `IncompleteCleanError` (with `cleaned`, a `CleanOutcome`,
 and `failures`, a tuple of the errors met) and `DataError`, all subclasses of
-`JunkCleanerError`, and
-all of them survive pickling, so that a refusal in a worker process reaches
-its pool intact.
+`JunkCleanerError`. All of them survive pickling with their attributes and
+their messages, so that a refusal in a worker process reaches its pool; the
+chained `__cause__` does not, as for every Python exception: an
+`IncompleteRemovalError` unpickled has none, and across a
+`ProcessPoolExecutor` its cause survives as text alone, in the worker's
+traceback that the pool sets as the `__cause__` of the error it raises (a
+`concurrent.futures.process._RemoteTraceback`), never as the object. The
+failures of an `IncompleteCleanError` are attributes, and cross with it.
 
 The full Rust documentation is built with `make doc`; the Python package's
 docstrings carry the same, with examples that run as tests.
@@ -434,9 +556,13 @@ names that are not valid UTF-8 are classified too:
 2. otherwise, any **unsafe** rule that matches decides, whether it is a
    pattern or the extension: a name is junk only if nothing that matches it
    says otherwise. This is what keeps the broad pattern `._*` from making
-   junk of `._notes.md.swn`, a Vim swap file holding unsaved work. With the
-   unsafe option, a name that unsafe rules match is junk only if **every**
-   one of them is overridable (or lets the file go by its age: see below);
+   junk of `._notes.md.swn`, a Vim swap file holding unsaved work. An
+   unsafe rule can itself let a file go: a file that a rule judges by its
+   age, once it is old enough (`.tmp`: see
+   [Files judged by their age](#files-judged-by-their-age)), and, with the
+   unsafe option, a name that only overridable rules match. A name that
+   several unsafe rules match is junk only if **every** one of them lets it
+   go, each by its own condition;
 3. otherwise the first matching safe **pattern** in the data decides;
 4. otherwise a safe **extension** decides: the text after the last dot,
    compared without regard to ASCII case (so `REPORT.TEMP` is junk, while no
@@ -483,11 +609,29 @@ attributes (FAT, exFAT, SMB, NFS), holding that file's extended attributes
 and resource fork. A companion is junk once the file it accompanies is
 **gone**, or is **junk itself**; on macOS, while that file is there and is
 not junk, the companion is kept, because deleting it would lose the file's
-metadata. Off macOS it is also junk beside a file that stays if it is read
-and holds no resource fork with content (see
-[The platform rule](#the-platform-rule)). The file is judged by the name the
-volume stores, never by the spelling the companion implies: on a
-case-insensitive volume `._desktop.ini` may find `Desktop.ini`.
+metadata. Off macOS it is also junk beside a file that stays if nothing has
+touched it for more than ten minutes and it is read and holds no resource
+fork with content (see [The platform rule](#the-platform-rule)). The file
+is judged by the name the volume stores, never by the spelling the
+companion implies: on a case-insensitive volume `._desktop.ini` may find
+`Desktop.ini`. The companion of a file on Windows' list of files to rename
+or delete at the next restart is kept, whatever it holds, and is never read
+(see [Files judged by their age](#files-judged-by-their-age)).
+
+A name that the companion pattern `._*` matches is a **companion first**,
+whatever its own name's rules allow. Its own rules are judged first, and a
+name that they refuse is unsafe, whatever lies beside it (`._notes.md.swn`
+without the unsafe option, above); but a name that its own unsafe rules let
+go (an old `._report.tmp` by the rule of `.tmp`; with the unsafe option a
+`._Makefile~`, which the overridable `*.*~` matches) goes only if the
+companion is released as well: its file (`report.tmp`, `Makefile~`) gone
+or junk, or, off macOS, its contents read and its quiet period passed. Both
+must agree (the hostile review of 0.4.0 found such names deleted beside
+files that stayed, and with them those files' tags, Finder information or
+resource forks). Once released, its verdict names its own rule, the one
+that let its name go (`extension "tmp"`, as the examples of
+[`is-junk-file`](#is-junk-file---explain---unsafe-path) show), and
+otherwise the companion pattern `._*`.
 
 **A describer** holds metadata about the *other* entries of its folder: the
 `.DS_Store` of the Finder (icon positions, view settings and Finder
@@ -521,13 +665,30 @@ overridable both match stays refused. So `report.bak` goes with the option
 and `.#report.bak`, an Emacs lock that the pattern `.#*` matches, does not;
 `.notes.txt.swp`, the Vim swap file of a hidden file, matches the
 overridable `.*.swp` but also `*.swp`, which is not overridable (SOLIDWORKS
-saves VBA macros as `.swp`), so it stays refused too. An exact file name
-still decides alone, as without the option. **No folder is ever affected**:
-the Trash, snapshots, Time Machine and version stores are refused whatever
-the option says, and the schema refuses `overridable` on a folder rule.
+saves VBA macros as `.swp`), so it stays refused too; and `.notes.txt.un~`,
+the persistent undo history that Vim keeps beside `notes.txt` (`:set
+undofile`), matches the overridable editor backup `*.*~` but also `*.un~`,
+which is not overridable, so it is never junk, with the option or without
+it, while the backup `notes.txt~` goes with it. The editor backups that the
+option lets go are those of the pattern `*.*~`, a name with a dot before
+the tilde (`NAME.EXT~`); a backup of a name without an extension
+(`Makefile~`) matches no rule, and stays. An exact file name still decides
+alone, as without the option. The option also lets a `.tmp` go after 2
+days rather than 30 (see
+[Files judged by their age](#files-judged-by-their-age)). **No folder is
+ever affected**: the Trash, snapshots, Time Machine and version stores are
+refused whatever the option says, and the schema refuses `overridable` on
+a folder rule (inside a junk folder, everything is junk, with or without
+the option, a folder named like one of them included: see
+[How a removal works](#how-a-removal-works-and-what-it-guarantees)).
 Companions and describers are judged as without the option, except that
 the option can make junk of the file a companion accompanies, and with it
-the companion.
+the companion; a companion whose own name the option lets go
+(`._Makefile~`) goes only if it is released as a companion too (see
+[How a name is decided](#how-a-name-is-decided)). On Windows, while the
+system's list of files to rename or delete at the next restart cannot be
+read, the option is **suspended**, and what it alone would let go stays
+(see the next section).
 
 ### Files judged by their age
 
@@ -553,39 +714,101 @@ creation times, so an old `.tmp` copied onto a USB stick is still old;
 and a file still being written is young, however long ago it was
 created. The time a file was last read does not count: backups, indexers
 and virus scanners read files, and no `.tmp` on a backed-up disk would
-ever age. A time in the future makes a file young.
+ever age. A time in the future makes a file young, and so does a time that
+is not known or names none: on Windows a time at or before 1st January
+1601 (a `FILETIME` of 0, which a file system that keeps no time reports,
+or of 2^63 or more) names none.
 
 The case that made `.tmp` unsafe is met by Windows itself: NSIS stages a
 library that is in use as a `.tmp` file whose modification time is the
 library's build date, years ago, and has Windows rename it into place at
 the next restart. Windows keeps the list of those renames, and of the
-deletions it makes at its next start, in the registry value
-`PendingFileRenameOperations` (`HKLM\SYSTEM\CurrentControlSet\Control\Session
-Manager`), where `MoveFileEx` with `MOVEFILE_DELAY_UNTIL_REBOOT` writes
-them, as NSIS and Windows Update do. **On Windows a file named there, as
-the source or the destination of an operation, is never junk**, whatever
-its name or age: it is compared as Windows compares paths (without regard
-to case, after its `\??\` prefix), by its identity where it can be
-examined (which catches 8.3 short names and links) and by the final path
-of the file through its handle. The list is read once on each call (it
-changes over time). Where it cannot be read (other than being absent,
-which is an empty list), every age of that call is reckoned instead from
-the **newest** of the file's modification, change and creation times,
-which a staged library's fresh change and creation times keep young: the
-judgement fails closed. Every function that judges a file on disk
-consults the list for every verdict it gives, before the name is judged:
-`classify` answers `PendingReboot` (Python `Verdict.PENDING_REBOOT`),
-`is_junk_file` answers `false`, a removal refuses such a file for that
-reason (`NonJunkReason::PendingReboot`) whatever its name, and a cleaning
-keeps it; the companion of such a file, and the describer of its folder,
-are kept by all of them. Where it cannot be told whether a file is listed
-(neither its identity nor its final path can be had), it is taken to be
-listed: the judgement fails closed. Every function that looks at a file on
-disk judges its age; `is_junk_name` and `classify_name`, which see a name
-alone, cannot, so to them a `.tmp` is unsafe, and they cannot know the
-list either. A removal or a cleaning reads the age again at the
-moment it deletes the file, through the handle or descriptor it deletes
-through, and a file that has changed since is young again, and stays.
+deletions it makes at its next start, in two registry values of
+`HKLM\SYSTEM\CurrentControlSet\Control\Session Manager`,
+`PendingFileRenameOperations` and `PendingFileRenameOperations2`, which the
+session manager reads in that order, as one list of pairs (a source, and a
+destination that is empty for a deletion); `MoveFileEx` with
+`MOVEFILE_DELAY_UNTIL_REBOOT` writes them, as NSIS and Windows Update do.
+**On Windows a file named there, as the source or the destination of an
+operation, is never junk**, whatever its name or age, and nor is any file
+inside a folder named there (a folder renamed or deleted at the restart
+takes its contents with it). How the list is read:
+
+- both values are read and merged, each at whatever size the system
+  reports, up to 64 MiB (beyond that, the list is unreadable); an absent
+  value is an empty list. The Rust crate reads them through its one
+  audited module of system calls, and the Python package through ctypes
+  (`RegGetValueW`, as the crate does), not through `winreg`;
+- every leading marker of an entry is removed, in any order and number:
+  `*` followed by digits (`*1` and `*2`, which current Windows 10 and 11
+  themselves write before a source), `!` (the rename replaces an existing
+  file) and `@`;
+- `\??\`, `\DosDevices\` and `\GLOBAL??\` name the same thing (with `UNC\`
+  after them, a share); `\Device\Mup\` names a share; any other
+  `\Device\NAME\…` is mapped to the drive or the volume that names that
+  device (`QueryDosDeviceW`, asked only where an entry needs it); a Win32
+  path (`C:\…`, `\\?\…`, `\\.\…`, `\\server\share\…`), which no program that
+  queues an operation writes, names its file all the same;
+- an entry that still cannot be resolved (a relative path, the relative
+  path of a drive such as `C:x`, a share without its server or its name, a
+  prefix with nothing after it) makes the whole list **unreadable** for
+  that call: a file that it might name could not be recognised.
+
+A file is listed when its identity is that of a listed file (which catches
+8.3 short names and links), or when its final path, read through its
+handle, is a listed path or lies inside one, compared as Windows compares
+paths (by their UTF-16 units, without regard to case). A file of which
+neither can be had is taken to be listed, and so is one whose final path
+cannot be had where the list names a folder: the judgement fails closed.
+The list is read once on each call (it changes over time). Every function
+that judges a file on disk consults it for every verdict it gives, before
+the name is judged: `classify` answers `PendingReboot` (Python
+`Verdict.PENDING_REBOOT`), `is_junk_file` answers `false`, a removal
+refuses such a file for that reason (`NonJunkReason::PendingReboot`)
+whatever its name, and a cleaning keeps it. **The companion of a listed
+file is kept** by all of them, whatever it holds, and is never read (off
+macOS a companion beside a file that stays is otherwise read: see
+[The platform rule](#the-platform-rule)); the describer of its folder is
+kept too.
+
+**While the list is unreadable** (absent is not unreadable), the judgement
+of that call fails closed in two ways. Every age is reckoned from the
+**newest** of the file's modification, change and creation times, which a
+staged library's fresh change and creation times keep young. And the
+**unsafe option is suspended**, so that what it alone would let go (the
+files of the overridable rules, and `.tmp` files between 2 and 30 days
+old) stays. Each interface says so: a removal refuses a file that the
+option would have let go with a reason of its own,
+`NonJunkReason::UnsafeSuspended` (Python `NonJunkReason.UNSAFE_SUSPENDED`,
+conformance word `unsafe-suspended`: "… the unsafe option would let it go,
+but it is suspended: the system's list of files to rename or delete at the
+next restart could not be read"); a cleaning sets
+`CleanOutcome.unsafe_suspended`, and `clean-dir` says on standard error
+"the unsafe option is suspended: the system's list of files to rename or
+delete at the next restart could not be read, so only safe junk goes"; and
+`is-junk-file --unsafe --explain` adds the same words to its explanation.
+
+Every function that looks at a file on disk judges its age, and on Windows
+`classify` and `is_junk_file` take a file's times from the same place as a
+removal and a cleaning (the engine's `FileBasicInfo`, the change time
+included, which the standard libraries do not give), so that they never
+give two answers. `is_junk_name` and `classify_name`, which see a name
+alone, cannot judge an age, so to them a `.tmp` is unsafe, and they cannot
+know the list either.
+
+A removal or a cleaning makes sure of a file judged by its age (or of a
+`._NAME` judged by its contents: see the next section) again as it deletes
+it (see
+[How a removal works](#how-a-removal-works-and-what-it-guarantees)): a file
+whose times have changed since it was judged is young again, and stays,
+and so does a file of which no time is known ("its times are not known, so
+it cannot be shown unchanged since it was judged, and it stays"). On
+Windows the deleting handle reports the times itself, and it shares
+reading alone, so that **a file that any program holds open for writing is
+kept**, refused as in use, and the check foresees it: on FAT, exFAT, ReFS
+and NTFS before Windows 10 1809 a file's modification time changes only
+when the handle that writes it closes, so a `.tmp` being written can look
+old until then.
 
 ### The platform rule
 
@@ -593,10 +816,11 @@ through, and a file that has changed since is young again, and stays.
 macOS they keep their protection (a describer, and a companion); **on every
 other platform** (Linux, Windows and the rest), where nothing reads them, a
 `.DS_Store` is **plain junk**, and a `._NAME` goes beside a file that stays
-too, if it holds no resource fork with content (the owner's decisions 7 and
-14 of 2nd December 2026). The platform is the one the library or program
-runs on. The rule covers two of the four kinds of metadata that serve Macs,
-not all four:
+too, if it holds no resource fork with content and nothing has touched it
+for ten minutes (the owner's decisions 7 and 14 of 2nd December 2026, and
+the quiet period decided on the hostile review of 0.4.0). The platform is
+the one the library or program runs on. The rule covers two of the four
+kinds of metadata that serve Macs, not all four:
 
 | Rule | Written and read by | Lost if deleted where no Mac reads it | Protected |
 |------|---------------------|----------------------------------------|-----------|
@@ -617,29 +841,90 @@ resource fork in a `._NAME` file on the server by default (`fruit:resource
 [Samba's manual of vfs_fruit](https://www.samba.org/samba/docs/current/man-html/vfs_fruit.8.html)),
 hidden from its clients by `fruit:veto_appledouble`. Treated as plain junk
 there, they would be live resource forks deleted. So off macOS a `._NAME`
-beside a file that stays is junk only if it is read **with certainty** as an
-AppleDouble file (the format that RFC 1740 describes for version 1, and
-version 2 alike: the magic number `0x00051607`, a version, and a table of
-entries, all consistent and within the file)
-that holds no resource fork with content: no entry 2, an entry 2 of length
-0, or exactly the 286-byte placeholder "This resource fork intentionally
-left blank" that macOS writes (and Samba recognises; its bytes are taken
-from Samba's `source3/lib/adouble.c`, tag `samba-4.21.0`, and compared one
-by one). Anything else keeps it: a fork with content, an unknown magic
-number or version, an inconsistent table, a short file, an empty file, or a
-failure to read it. Only the header, the table and, when entry 2 is exactly
-286 bytes long, those bytes are read, through a handle opened relative to
-the folder, never following a link. An orphaned `._NAME`, whose file is gone
-or is junk, is junk on every platform without being read; on macOS a
-`._NAME` is never read. `is_junk_name` and `classify_name`, which see no
-contents, answer that a `._NAME` is a companion on every platform.
+beside a file that stays is junk only if all of this holds:
+
+- **nothing has touched it for more than ten minutes**: the newest of its
+  modification, change and creation times is more than 10 minutes old (a
+  time in the future, or none known, is young). This is the owner's
+  **quiet period**, decided on the hostile review of 0.4.0: Samba creates or
+  truncates a `._NAME` with a header that declares an empty fork, and
+  writes the fork afterwards, through a descriptor that it holds, so a
+  fresh `._NAME` can be caught between the two; every write makes it young
+  again;
+- it is read **with certainty** as an AppleDouble file (the format that
+  RFC 1740 describes for version 1, and version 2 alike): the magic number
+  `0x00051607`, the version `0x00010000` or `0x00020000`, and a table of
+  entries, an ID, an offset and a length each, in which every entry, an
+  empty one included, lies after the header and the table and within the
+  file, no two entries that carry bytes overlap, and the resource fork
+  (entry 2) and the Finder information (entry 9) each appear once at most;
+- the file **ends exactly where its last entry ends**: Samba writes the
+  bytes of a fork before the length that the header gives them, so a fork
+  being written looks, for an instant, like an empty fork followed by bytes
+  that no entry claims. There is one exception, a leftover of Samba's own:
+  an empty entry 2 at the end of the entries, followed by exactly the 286
+  bytes of the placeholder below and nothing more, which Samba leaves when
+  its wiping of a blank fork stops between writing the header and
+  truncating the file (`ad_convert_blank_rfork`, under
+  `fruit:wipe_intentionally_left_blank_rfork`); those bytes are compared
+  with the placeholder as a fork of that length is;
+- where entry 9 is longer than the 32 bytes of the Finder information, the
+  list of extended attributes that macOS keeps after them (the layout of
+  Apple's `copyfile.c`, which Samba writes too) is read with certainty and
+  names no `com.apple.ResourceFork`, in any ASCII case: macOS's `dot_clean`
+  would restore such an attribute as the file's resource fork. A list that
+  cannot be read with certainty keeps the file;
+- and it holds no resource fork with content: no entry 2, an entry 2 of
+  length 0, or exactly the 286-byte placeholder "This resource fork
+  intentionally left blank" that macOS writes (and Samba recognises; its
+  bytes are taken from Samba's `source3/lib/adouble.c`, tag `samba-4.21.0`,
+  and compared one by one).
+
+Anything else keeps it: a fork with content, an unknown magic number or
+version, an inconsistent table, bytes after the last entry, an attribute
+named as a resource fork, a short file, an empty file, a file touched in
+the last ten minutes, or a failure to read it.
+
+**What is read** of a `._NAME`: its first 64 KiB at most (the whole of a
+smaller file), which hold the header, the table and, in entry 9, the
+records of the list of attributes, which must lie within those bytes (the
+data of the attributes is never looked at, nor are the bytes of any entry
+but these); and, where entry 2 is exactly 286 bytes long (or in Samba's
+leftover), those 286 bytes. The file is read through a handle or descriptor
+opened relative to its folder, never following a link (on Unix never
+waiting on a pipe put in its place), and the reading is bound to the file
+judged: the handle that reads reports the file's size, identity and times,
+and a reading of another file, or of the file changed since it was judged
+(or, the second reading, since the first), keeps it. Its deletion is then
+bound to it as that of a file judged by its age is (see the previous
+section).
+It is read wherever its verdict depends on it: by `is_junk_file` and
+`classify`, by a cleaning, and by the check of a cleaning (`check_clean`,
+`clean-dir --dry-run`), which reads what the cleaning would read; a reading
+changes nothing in the file, but, where the system records it, the time it
+was last read. The check of a removal reads none, since there a companion
+counts as junk while the file it accompanies must pass the check itself;
+the removal reads one only just before it would unlink it, if that file
+has come back meanwhile.
+
+An orphaned `._NAME`, whose file is gone or is junk, is junk on every
+platform without being read; on macOS a `._NAME` is never read; the
+companion of a file on Windows' list of files to rename or delete at the
+next restart is kept, and never read. `is_junk_name` and `classify_name`,
+which see no contents, answer that a `._NAME` is a companion on every
+platform.
 
 **The consequence, plainly:** cleaned off macOS, a USB drive or a share
 that a Mac also uses loses its `.DS_Store` files, and with them the view
 settings and the Finder's copy of the Finder comments, and the `._NAME`
 files that hold no resource fork, and with them the tags and Finder
-information of their files; the `._NAME` files that hold a resource fork
-stay. On a Mac, `clean-dir` keeps a `.DS_Store` beside files that stay (see
+information of their files, and their other extended attributes, among
+them the quarantine attribute (`com.apple.quarantine`) that macOS puts on
+what came from the internet: back on a Mac such a file is no longer marked
+as downloaded, and Gatekeeper, which reads that attribute, does not check
+it when it is first opened, as it would have. The `._NAME` files that hold
+a resource fork stay. On a Mac, `clean-dir` keeps a `.DS_Store` beside
+files that stay (see
 [`clean-dir`](#clean-dir---recursive---dry-run---unsafe-path)).
 
 ## What "safe" means
@@ -662,7 +947,7 @@ their note, so that every refusal can explain itself.
 | Extensions         | 247   | 63   | 184      | 17                   |
 | File names         | 36    | 19   | 17       | 9                    |
 | Directory names    | 67    | 20   | 47       | never                |
-| Patterns           | 30    | 9    | 21       | 11                   |
+| Patterns           | 31    | 9    | 22       | 11                   |
 | Directory patterns | 2     | 0    | 2        | never                |
 
 The safe ones:
@@ -713,19 +998,21 @@ downloads of uTorrent, BitTorrent and BitComet, which were safe until then:
   `dpkg-dist`; `blend1` (Blender's previous save) and `vbox-prev`
   (VirtualBox's previous machine settings);
 - **file names** (9): the Vim swap files of a buffer without a name, `.swp`
-  and `.swo` to `.swi`;
+  and `.swo` to `.swh`;
 - **patterns** (11): the Vim swap files of hidden files `.*.swp` and of any
   file `*.swo`; the partial downloads of torrent clients, `*.!qB`
   (qBittorrent), `*.!ut` (uTorrent), `*.!bt` (BitTorrent) and `*.bc!`
   (BitComet), which can be fetched again only while the swarm lives;
-  GLib's interrupted save `.goutputstream-*`; the editor backups `*.*~`
-  and `#*#`; and the safe-write copies of JetBrains IDEs, `*___jb_tmp___`
-  and `*___jb_old___`.
+  GLib's interrupted save `.goutputstream-*`; the editor backups `*.*~` (a
+  name with a dot before the tilde, `NAME.EXT~`; Vim's undo files
+  `.NAME.un~`, which it matches too, are refused by `*.un~`) and `#*#`; and
+  the safe-write copies of JetBrains IDEs, `*___jb_tmp___` and
+  `*___jb_old___`.
 
 Every other unsafe file rule is not overridable, among them `*.swp` (also
-SOLIDWORKS macros), `log`, `lock`, `db-wal`, `wbk`, `sav`, `pyc` and `tmp`
-(which is judged by its age instead: see
-[Files judged by their age](#files-judged-by-their-age)).
+SOLIDWORKS macros), `*.un~` (Vim's persistent undo history, added in 0.4.0),
+`log`, `lock`, `db-wal`, `wbk`, `sav`, `pyc` and `tmp` (which is judged by
+its age instead: see [Files judged by their age](#files-judged-by-their-age)).
 
 Some unsafe ones, and why: the extensions `tmp` (after a crash, the only
 copy of a Word or PowerPoint document, a KeePass vault or a Subversion
@@ -749,7 +1036,10 @@ on an HFS+ backup disk it lies inside the unsafe `Backups.backupdb`, but on
 an APFS one it is `<datestamp>.inprogress` at the root of the volume; the
 owner's decision 12 of 2nd December 2026); and the patterns
 `~$*` and `.~lock.*` (office lock files), `#*#` and `*.*~` (editor
-backups, overridable), `.goutputstream-*` (an interrupted save of GLib,
+backups, overridable), `*.un~` (the undo history that Vim keeps beside a
+file as `.NAME.un~`, the only copy of it; not overridable, so that `*.*~`,
+which matches it too, never lets it go), `.goutputstream-*` (an
+interrupted save of GLib,
 overridable), `*.!qB`, `*.!ut`, `*.!bt` and `*.bc!` (the partial
 downloads of torrent clients, which may be the only copy of what a swarm
 that has died gave; overridable), `._sync_*.db*`
@@ -773,7 +1063,8 @@ that has died gave; overridable), `._sync_*.db*`
    Anything else is refused: a file that is not junk, a folder listed as
    unsafe (`.Trashes`) in any ASCII case of its name (`.trashes`) or
    matched by a directory pattern (`.Trash-1001`), refused as unsafe with
-   or without `--recursive`, a symbolic link or junction, a special file, a
+   or without `--recursive` (but inside a junk or describer folder, which
+   goes whole, as above), a symbolic link or junction, a special file, a
    mount point (another device, or on Linux another mount of the same
    device, a bind mount), and on Windows a folder that carries named data
    streams (`folder:notes`), which are not entries and may hold data that is
@@ -786,17 +1077,21 @@ that has died gave; overridable), `._sync_*.db*`
    folder that another program holds open in a way that the removal cannot
    share (a console's current folder, for example; a holder that steps
    aside when asked is waited for, briefly), one that another program is
-   deleting and still holds open, and, on a volume where a deletion takes
-   effect only once every program has closed the file (a network share,
-   FAT, exFAT), a file that another program has open — so that if anything
-   is refused, **nothing has been removed**, and the error names the first
-   offending entry (entries are taken depth first, in bytewise order). Both
-   libraries give each of these refusals in the same words. **The check
-   changes nothing at all**: on Windows it opens each entry as the deletion
-   will, and closes it again, and never asks the system to delete, to mark
-   or to write anything (the tests record every system call that it makes,
-   and find nothing but opens, queries, listings and closes). So a dry run
-   changes nothing, whatever happens to it. What only an attempt to delete
+   deleting and still holds open, a file judged by its age or its contents
+   that another program holds open for writing, and, on a volume where a
+   deletion takes effect only once every program has closed the file (a
+   network share, FAT, exFAT), a file that another program has open — so
+   that if anything is refused, **nothing has been removed**, and the error
+   names the first offending entry (entries are taken depth first, in
+   bytewise order). Both libraries give each of these refusals in the same
+   words. **The check changes nothing at all**: on Windows it opens each
+   entry as the deletion will, and closes it again, and never asks the
+   system to delete, to mark or to write anything (the tests record every
+   system call that it makes, and find nothing but opens, queries, listings
+   and closes; the check of a removal reads no file, while that of a
+   cleaning reads the `._NAME` files that their contents may release: see
+   [The platform rule](#the-platform-rule)). So a dry run changes nothing,
+   whatever happens to it. What only an attempt to delete
    can learn is therefore not foreseen on Windows: a junk file that a
    running program has loaded (a DLL that an installer extracted and runs),
    and another program's opportunistic lock that the deletion would have
@@ -804,19 +1099,34 @@ that has died gave; overridable), `._sync_*.db*`
    them, and stops part-way, having removed only junk (see
    [Known limitations](#known-limitations)).
 2. **Remove.** The tree is walked again and every entry is checked again at
-   the moment it is removed: its name, and for a `.tmp` its age, read again
-   through the handle or descriptor it is deleted through (on Windows the
-   deleting handle itself reports the times, and a file whose times have
-   changed since its examination is not deleted). Within each folder,
-   ordinary entries go first, then companions — each looked for once more
-   just before it is unlinked, and judged by the name its folder stores (on
-   a case-insensitive volume, `._Thumbs.db` finds a `THUMBS.DB`): if the
-   file it accompanies has arrived meanwhile, and is not junk, the companion
-   stays and the removal stops, unless, off macOS, it is read and holds no
-   resource fork with content (what is read must be the file examined,
-   unchanged since, and its deletion is bound to it in the same way) —
-   then describers, each after the folder has been listed again, so that a
-   describer goes only when nothing it could describe is left.
+   the moment it is removed. On Windows each file is deleted through one
+   handle opened on it relative to its folder, which nobody may move while
+   it is open: the handle reports the file's identity and times, and a file
+   that is not the one examined, or, for a file judged by its age or its
+   contents, whose times have changed since, is not deleted. Elsewhere,
+   before every deletion the folders from the parent of the target down
+   are looked at (below), then a `._NAME` that its contents may release is
+   read, and then the file's status is taken again with `fstatat`,
+   relative to its folder's descriptor and without following anything,
+   immediately before the `unlinkat`, and compared with the status it was
+   judged by: what holds the name must still be a regular file of the same
+   identity (device and inode), and, for a file judged by its age (`.tmp`)
+   or its contents (a `._NAME` read off macOS), of the same modification
+   time and newest time. Anything else keeps the file, and stops the
+   removal ("it was moved or replaced while it was being removed", or "it
+   was changed while it was being removed, and is young again"). Within
+   each folder, ordinary entries go first, then companions — each looked
+   for once more just before it is unlinked, and judged by the name its
+   folder stores (on a case-insensitive volume, `._Thumbs.db` finds a
+   `THUMBS.DB`; the folder is listed once for all its companions): if the
+   file it accompanies has arrived meanwhile, and is not junk, or is on
+   Windows' list of files to rename or delete at the next restart, the
+   companion stays and the removal stops, unless, off macOS, nothing has
+   touched it for ten minutes and it is read and holds no resource fork
+   with content (never for a listed file; what is read must be the file
+   examined, unchanged since, and its deletion is bound to it in the same
+   way) — then describers, each after the folder has been listed again, so
+   that a describer goes only when nothing it could describe is left.
    Directories are removed with `rmdir`, which refuses a directory that is
    not empty. Junk that appears meanwhile (Finder writing a `.DS_Store`
    while the removal runs) is removed after a bounded relisting; anything
@@ -836,7 +1146,10 @@ that has died gave; overridable), `._sync_*.db*`
 
 A folder listed as unsafe is refused **wherever it is met** — inside the
 tree, as the target itself, or above the target, which is then refused as
-lying **inside** it — in **any ASCII spelling** of its name, because every
+lying **inside** it — but for one place: inside a junk or describer folder
+met in the tree, which is removed whole with everything in it, a folder
+named like an unsafe one included (the owner's decision of 2nd December
+2026). It is refused in **any ASCII spelling** of its name, because every
 folder is judged by the one judgement of
 [How a name is decided](#how-a-name-is-decided): case-insensitive volumes
 open `.Trashes` for `.trashes`, so `base/.trash` stops a recursive removal
@@ -861,6 +1174,24 @@ is refused. On Windows the path given is read as Win32 reads it (trailing
 dots and spaces dropped from every name) unless it is verbatim (`\\?\`) or
 in the form of the NT namespace (`\??\`), when it is taken name for name.
 
+The target itself is never followed if it is a symbolic link, but a path
+that goes through one is: a path that ends in a separator, or in a
+separator and `.`, after a link (`link/`, `link/.`; on Windows `link\` and
+`link\.` as well, a junction included) names, as POSIX resolves it, the
+directory that the link leads to (as `ls link/` and `rm -r link/` take it).
+That directory is made canonical, and judged by its own name, path and
+identity as any target is, and the link itself is never removed. A link
+given without the separator is refused (`not a directory: 'link' is a
+symbolic link`), and a link that leads nowhere is not found. The parent of
+the target is never listed, only searched, so a parent that this process
+may search but not read (mode `111`) is opened for search alone, with
+`O_SEARCH` on macOS and `O_PATH` on Linux, whose descriptor serves every
+call made relative to it, its status and the reading back of its path; on
+other Unix systems, where no such flag is to hand, it is refused, as
+before 0.4.0. A cleaning inside such a folder works; a removal is refused
+only because its parent cannot be written (`I/O error on 'p': Permission
+denied (os error 13)`).
+
 The invariant is that **nothing that is not junk is ever removed** — even if
 the tree changes during the removal. On Unix every operation is made
 relative to an open directory handle and never follows a symbolic link
@@ -879,12 +1210,22 @@ its folder's listing identified (by its file ID), and a share whose
 listings identify nothing (no file IDs, or only zeros) is refused. Each
 directory opened is also compared with the status read before opening it,
 so one replaced in between is refused. What no program can close on a live
-file system is the instant between the last look at an entry and its
-removal: on Unix, a folder moved out of the tree in that instant can still
-have the one entry being unlinked deleted where it went. On Windows that
-instant does not exist for folders, which the removal pins (against the
-programs that the server of a share holds to its sharing: see above), and
-ends for an entry when the deletion opens it, after which it cannot move.
+Unix file system is the instant between the last look at an entry and its
+removal, stated exactly. For each file the walk looks at the chain of
+folders from the parent of the target down, then reads a `._NAME` where
+its contents decide, then takes the file's status again with `fstatat`,
+relative to its folder, and compares its identity and, for a file judged by
+its age or its contents, its times; what remains is the interval between
+that `fstatat` and the `unlinkat`, two consecutive system calls on the same
+folder's descriptor. POSIX has no call that unlinks a name only if it still
+names a given file, so a process that can write to the folder and renames
+another file over the name in that interval has that file unlinked in its
+place; and a folder moved out of the tree after the look at the chain has
+the one entry being unlinked, which was judged junk, deleted where it went.
+On Windows that instant does not exist for folders, which the removal pins
+(against the programs that the server of a share holds to its sharing: see
+above), and ends for an entry when the deletion opens it, after which it
+cannot move.
 
 A tree that does not change is removed all or nothing. What no program can
 promise on a live file system is all-or-nothing in the face of *changes*:
@@ -918,7 +1259,9 @@ will be left intact, even empty directories").
 > `com.apple.metadata:kMDItemFinderComment` of its file, but the Finder
 > does not read it: delete the `.DS_Store`, and the comments are gone from
 > the Finder. So on a Mac a `.DS_Store` goes only once everything else in
-> its folder goes and the folder holds no subfolder. **On every other
+> its folder is gone or is junk, and the folder holds no subfolder; a junk
+> file whose deletion failed counts as junk, so the `.DS_Store` beside it
+> goes, and the junk file stays, reported as a failure. **On every other
 > platform, where only a Mac would read it, a `.DS_Store` is plain junk and
 > always goes.** (The owner, asked whether a cleaning on a Mac should
 > remove it anyway, as people moving files between platforms expect, kept
@@ -927,9 +1270,15 @@ will be left intact, even empty directories").
 > applescript-users list, February 2012, show the second copy that the
 > Finder ignores.)
 
-**The target** must be a directory, and is refused as a removal refuses its
-target: a folder listed as unsafe, in any ASCII spelling of its name or by
-a folder pattern, or by its identity, and a folder inside one. **Roots**,
+**The target** must be a directory, and is resolved and refused as a
+removal resolves and refuses its target (`link/` included, and a parent that
+may be searched but not read: see
+[How a removal works](#how-a-removal-works-and-what-it-guarantees)): a
+folder listed as unsafe, in any ASCII spelling of its name or by a folder
+pattern, or by its identity, and a folder inside one. A junk or describer
+folder named as the target is judged entry by entry, like any other
+folder: `clean-dir __pycache__` removes only the files in it whose own
+names are junk. **Roots**,
 which a removal refuses, since it opens its target through a parent that a
 root does not have, are cleaned, opened directly: the root of another drive
 (`E:\`, the USB stick that is the main use of `clean-dir` on Windows), of a
@@ -945,7 +1294,16 @@ system reports it (`GetSystemWindowsDirectoryW`, and the variable
 spelling, in any form (`C:\`, `\\?\C:\`), and by its identity (a `subst`
 drive of `C:\`, or the administrative share `\\localhost\C$\`, is the
 same directory; a `subst` drive of a folder of `C:` is not), failing closed
-where an identity cannot be read.
+where an identity cannot be read. A target below a parent is compared by
+its identity too, with the root of the system and, on macOS, with the root
+of the volume that holds the system's data, `/System/Volumes/Data` (which
+holds `/Users`, `/Library` and `/private/var` behind the system's
+firmlinks): a Linux bind mount of `/`, or that volume under any path, is
+refused with exit status 2 ("it is the root of the system, or of the
+volume that holds its data, under another path; clean a folder inside it
+instead"). A root of the system whose identity cannot be had matches no
+target there: every target lies below one, and refusing them all would
+refuse every cleaning.
 
 **Without `recursive`** each entry directly in the target is judged, and
 junk files are removed; **no folder is entered**, junk folders included.
@@ -953,47 +1311,65 @@ junk files are removed; **no folder is entered**, junk folders included.
 **With `recursive`** every folder in the tree is entered, except:
 
 - folders listed as unsafe, in any ASCII spelling or by a pattern, which are
-  never entered (not refused: the cleaning goes on beside them);
+  never entered (not refused: the cleaning goes on beside them), unless
+  they lie inside a junk folder (below);
 - folders on another device or mount, which are never crossed into;
 - symbolic links and junctions, which are never followed.
 
 What is removed:
 
-- in a **junk folder** (`__pycache__`, `.mypy_cache`, `.tox`) every regular
-  file, at any depth, whatever its name, and an unsafe-named folder inside
-  it is emptied like any other, as a removal takes it whole; **every folder
-  stays**;
+- in a **junk folder** (`__pycache__`, `.mypy_cache`, `.tox`) met below the
+  target, every regular file, at any depth, whatever its name, and a
+  folder named like an unsafe one inside it is entered and emptied like any
+  other, as a removal takes it whole; **every folder stays**;
 - elsewhere, a regular file that the judgement calls junk, by its name, its
   age (`.tmp`) and the unsafe option, as [How a name is
   decided](#how-a-name-is-decided) says;
-- a **companion** (`._NAME`) once the file it accompanies is gone or is junk,
-  and off macOS once it is read and holds no resource fork with content;
+- a **companion** (`._NAME`) once the file it accompanies is gone or is
+  junk, and off macOS once nothing has touched it for ten minutes and it is
+  read and holds no resource fork with content (see
+  [The platform rule](#the-platform-rule)); a name that its own unsafe rules
+  let go (an old `._report.tmp`) goes only so too. The companion of a
+  **folder** stays, whatever the folder, since every folder stays in a
+  cleaning (`._@eaDir` beside an `@eaDir`, `.___pycache__` beside a
+  `__pycache__`), and so does the companion of a file on Windows' list of
+  files to rename or delete at the next restart;
 - a **describer** judged **whole** (the owner's decision 6): a `.DS_Store`
-  on macOS only once every other entry of its folder is gone or junk **and
-  the folder holds no subfolder**, since every subfolder stays, and may be
-  described; a describer folder (`.AppleDouble`, `@eaDir`) that goes so is
-  emptied of its files and kept, as a junk folder is, and one that does not
-  is not entered.
+  on macOS only once every other entry of its folder is gone or junk (a
+  junk file whose deletion failed counts as junk) **and the folder holds no
+  subfolder**, since every subfolder stays, and may be described; a
+  describer folder (`.AppleDouble`, `@eaDir`) that goes so is emptied of its
+  files and kept, as a junk folder is, and one that does not is not
+  entered.
 
 Within each folder ordinary entries go first, then companions, then
-describers, each describer judged on a fresh listing of its folder; the
-files removed are reported in that order, depth first, in bytewise order of
-their names. The cleaning reuses the machinery of the removal, not a copy
-of it: the target resolved, opened and refused alike; every entry examined
-relative to its folder's handle or descriptor without following anything;
-every folder opened relative to its parent, compared with what was examined
-(a folder replaced in between is not entered, and is reported), and held
-(pinned, on Windows) while it is walked; where folders are not pinned, the
-whole chain from the parent of the target down is looked at before every
-deletion, so that nothing is ever deleted in a folder that has left the
-tree; and each deletion is a single unlink, bound to the file examined (and
-for a `.tmp`, or a `._NAME` that was read, to its times).
+describers, each describer judged on a fresh listing of its folder, and the
+folder's names listed once for all its companions; the files removed are
+reported in that order, depth first, in bytewise order of their names, and
+`clean-dir` prints each as it goes, so that a cleaning interrupted
+part-way has shown what it removed, and the count at the end. The cleaning
+reuses the machinery of the removal, not a copy of it: the target
+resolved, opened and refused alike; every entry examined relative to its
+folder's handle or descriptor without following anything; every folder
+opened relative to its parent, compared with what was examined (a folder
+replaced in between is not entered, and is reported), and held (pinned, on
+Windows) while it is walked; where folders are not pinned, the whole chain
+from the parent of the target down is looked at before every deletion, so
+that nothing is ever deleted in a folder that has left the tree, then a
+`._NAME` that its contents may release is read, and then the file's status
+is taken again immediately before its unlink and compared with the status
+it was judged by, as in a removal; each deletion is a single unlink, bound
+to the file examined (and for a `.tmp`, or a `._NAME` that was read, to
+its times), with the same remaining interval on Unix (see
+[How a removal works](#how-a-removal-works-and-what-it-guarantees)).
 
 **On failure a cleaning carries on** (the owner's decision 3): every
 deletion is a single unlink, so each file is removed or untouched, never
-half-removed; a file that cannot be removed, a folder that cannot be
+half-removed; a file that cannot be removed, a file that changed or was
+replaced since it was judged (which stays), a folder that cannot be
 examined, opened or listed, and a folder that moved or was replaced while
-the cleaning was inside it (which is never entered again) are each
+the cleaning was inside it (which is never entered again, and is reported
+as "it was moved or replaced while it was being cleaned") are each
 reported, and the cleaning goes on everywhere else. If the parent of the
 target itself moved, the cleaning stops there, since nothing below it is
 the cleaning's any more. If anything failed, the result is a failure that
@@ -1006,10 +1382,15 @@ cannot go whole need not be touched further, while a cleaning's whole
 purpose is to remove what it can.
 
 **The check** (`check_clean`, `clean-dir --dry-run`) walks the same way,
-removes nothing (it opens, reads and closes), and reports what would be
-removed and every failure that can be foreseen: the flags, sticky
-directories and access control lists that the check of a removal
-predicts, and on Windows the refusals that it predicts there.
+removes nothing (it opens, reads and closes: off macOS it reads the
+`._NAME` files that their contents may release, as the cleaning would),
+and reports what would be removed and every failure that can be foreseen:
+a folder that this process may not write, reported in the system's own
+words (`Permission denied`) before the system is asked whether an access
+control list denies the deletion, so that a plain lack of permission is
+never blamed on one; and the flags, sticky directories and access control
+lists that the check of a removal predicts, and on Windows the refusals
+that it predicts there.
 
 ## The hostile review of 30th November 2026
 
@@ -1131,20 +1512,23 @@ empty. Every one of them is in the data:
 | `Thumbs.db`         | File   | file name, safe                                             |
 | `ehthumbs.db`       | File   | file name, safe                                             |
 | `ehthumbs_vista.db` | File   | file name, safe                                             |
-| `._<name>`          | File   | companion pattern `._*`, safe once `<name>` is gone or junk; off macOS also beside `<name>`, unless it holds a resource fork with content |
-| `.AppleDouble`      | Folder | directory name, safe, a describer: removed whole            |
-| `@eaDir`            | Folder | directory name, safe, a describer: removed whole            |
+| `._<name>`          | File   | companion pattern `._*`, safe once `<name>` is gone or junk; off macOS also beside `<name>`, if it is read with certainty, holds no resource fork with content and has been left alone for ten minutes |
+| `.AppleDouble`      | Folder | directory name, safe, a describer: removed whole by a removal; emptied and kept by a cleaning, once nothing beside it may be described |
+| `@eaDir`            | Folder | directory name, safe, a describer: removed whole by a removal; emptied and kept by a cleaning, once nothing beside it may be described |
 
 None of these names counts in any other form — a link, or a file named
 like a folder — and a companion counts only once its own file is gone or
 is junk itself, which deleting its companion with it cannot harm (off
-macOS, a `._<name>` that holds no resource fork goes even beside its file).
+macOS, a `._<name>` that holds no resource fork goes even beside its file,
+once it has been left alone for ten minutes).
 
 Other names that turn up in folders are **not** junk by default: an
 editor's backup `<name>~` and swap file `.<name>.swp`, which may hold the
 only copy of a version or of unsaved work (with
-[the unsafe option](#the-unsafe-option) a backup such as `report.txt~`
-goes, but a `.<name>.swp` stays even then), logs such as `npm-debug.log`,
+[the unsafe option](#the-unsafe-option) a backup whose name has an
+extension before the tilde, such as `report.txt~`, goes, but `Makefile~`,
+which no rule names, and a `.<name>.swp` stay even then, and so does the
+undo history `.<name>.un~` that Vim keeps), logs such as `npm-debug.log`,
 `Icon` followed by a carriage return (a folder's custom icon on macOS),
 `.LSOverride`, `.Trashes` and `.Spotlight-V100`. Two names need a word of
 their own, **by decision of the project owner**:
@@ -1246,12 +1630,16 @@ jetsam/
 The data is validated twice, by two independent implementations of one
 schema, and both must accept it: the Rust build fails on any defect, naming
 the entry, and the Python package refuses to import. The conformance file
-then holds both implementations to the same observable behaviour: 110 file
-names, 31 folder names, 38 files beside their neighbours, 67 removals and
-43 cleanings, each judged as on macOS and as on every other platform unless
+then holds both implementations to the same observable behaviour: 115 file
+names, 31 folder names, 55 files beside their neighbours, 68 removals and
+50 cleanings, each judged as on macOS and as on every other platform unless
 it names one, with the unsafe option and the age of its files where it
-gives them, and with the bytes of the files whose contents matter (the
-AppleDouble files of the platform rule) in hexadecimal.
+gives them (`age-hours`), judged a number of minutes later where the quiet
+period of a `._NAME` matters (`minutes-later`: every time of every file of
+the case, its change and creation times included, is then that much older;
+7 cases), with the entries that an injected list of reboot operations
+names (`listed`), and with the bytes of the files whose contents matter
+(the AppleDouble files of the platform rule) in hexadecimal (`contents`).
 
 ## The data, and how to contribute to it
 
@@ -1352,13 +1740,13 @@ with Python 3.11, 3.12, 3.13 and 3.14 (see
 
 What 0.4.0 adds to the Windows engines — the times read through each
 entry's handle and compared again through the deleting handle (for `.tmp`
-by age), the reading of a `._NAME` through the engine, and the cleaning
-walk through the handle-based backend — is written in the style of the
-engines it extends, passes Clippy for the Windows target, and runs in the
-tests of every platform as far as they reach (the pure decisions of
-`windows_info.rs`, and the Python package's in-memory model of the Windows
-system), but has not yet run on Windows itself at the time of writing; it
-is to be run there, every test, before 0.4.0 is released.
+by age), the deletions so bound that share reading alone, the reading of a
+`._NAME` through the engine, the list of reboot operations read from the
+registry, and the cleaning walk through the handle-based backend — has run
+on Windows itself, every test of both libraries, on the Windows 11 guest
+(ARM64) and in the pipeline (x86-64), as the rest of the engines has, and
+its pure decisions (`windows_info.rs`, and the Python package's in-memory
+model of the Windows system) are tested on every platform besides.
 
 ## Development
 
@@ -1374,7 +1762,7 @@ Python package with its tools: `python3 -m pip install -e 'python[dev]'`.
 |----------------------------|--------------|
 | `make check`               | every gate below, in this order: `toolchain`, `check-data`, `fmt-check`, `lint`, `test`, `coverage`, `doc`, `msrv`, `publish-check`; what a release must pass |
 | `make toolchain`           | fails unless cargo is Rust 1.100 (current stable) or later |
-| `make test`                | both test suites, as counted on 2nd December 2026 (macOS on the Mac; Linux and Windows by the pipeline). Rust: 360 tests on macOS, 357 on Linux and 390 on Windows, where 1 more is ignored because another test runs it as a separate program that holds a file open. Python: 2,162 pass on macOS, 2,144 on Linux and 2,197 on Windows; each platform skips the tests written for another (98, 116 and 54) |
+| `make test`                | both test suites, as counted for the release (macOS on the Mac; Linux and Windows by the pipeline): every Rust test of each platform, where on Windows one more is ignored because another test runs it as a separate program that holds a file open, and every Python test, each platform skipping the tests written for another |
 | `make coverage`            | coverage of both, each with a floor: Rust fails if any line is run by no test; Python fails below 100% of statements and branches |
 | `make lint`                | Clippy (pedantic, warnings as errors, with and without the `cli` feature), ruff, mypy (strict) |
 | `make fmt` / `fmt-check`   | rustfmt and ruff format |
@@ -1476,9 +1864,10 @@ one, the minimum supported Rust included.
 #### What is deleted by default changes
 
 **With no option set, 0.4.0 deletes files that 0.3.x kept, and keeps files
-that 0.3.x deleted.** No call breaks in Python, and in Rust only the way
-the options are passed changes (below), but anyone whose scripts defer to
-jetsam or junk-cleaner should read this before upgrading.
+that 0.3.x deleted.** No call breaks in Python; in Rust the way the options
+are passed changes, and a `match` on `NameVerdict` needs a wildcard arm
+(below). Anyone whose scripts defer to jetsam or junk-cleaner should read
+this before upgrading.
 
 **Deleted by default now, which 0.3.x kept:**
 
@@ -1487,17 +1876,32 @@ jetsam or junk-cleaner should read this before upgrading.
   `remove_empty_dir` (`remove-empty-dir`) now removes folders that it used
   to refuse because of an old `.tmp` file in them, and `is_junk_file`
   answers `true` for such a file. On Windows a file on the system's list
-  of files to rename or delete at the next restart is never junk.
+  of files to rename or delete at the next restart is never junk, and
+  while that list cannot be read an age is reckoned from the newest of a
+  file's modification, change and creation times. A companion whose own
+  name is an old `.tmp` (`._report.tmp`) goes only once it is released as
+  a companion too: its `report.tmp` gone or junk, or, off macOS, its
+  contents read as below.
 - **Off macOS** (Linux, Windows and every other platform):
   - **a `.DS_Store` beside files that stay**, which 0.3.x kept as long as
     anything else was in its folder;
   - **a `._NAME` that holds no resource fork with content, beside the file
-    `NAME` that it accompanies** (one with a resource fork, or one that
-    cannot be read with certainty, is still kept).
+    `NAME` that it accompanies**, once nothing has touched it for ten
+    minutes. It must be read with certainty: an AppleDouble file that ends
+    exactly where its last entry ends and whose list of extended attributes
+    names no resource fork. One with a resource fork, one touched in the
+    last ten minutes, one that cannot be read with certainty, and the
+    companion of a file on Windows' list of reboot operations are still
+    kept.
 
   `is_junk_file` and `classify` answer that they are junk, a removal takes
   them with their folder, and a cleaning removes them. On macOS nothing
   changes for them.
+- **The directory that a link leads to, given as `link/` or `link/.`**
+  (on Windows `link\` and `link\.` too): such a path now names that
+  directory, as POSIX resolves it, so `remove-empty-dir link/` removes it if
+  it holds nothing but junk (the link stays), where 0.3.x refused the path
+  as a link. `link` alone is still refused.
 
 **Kept by default now, which 0.3.x deleted:**
 
@@ -1509,30 +1913,142 @@ jetsam or junk-cleaner should read this before upgrading.
   ASCII case, where Time Machine writes the backup in progress on an APFS
   backup disk: a removal that meets such a folder stops, a cleaning never
   enters it, and both refuse it, or a folder inside it, as the target (the
-  owner's decision 12 of 2nd December 2026).
+  owner's decision 12 of 2nd December 2026);
+- **on Windows, any file named in the system's list of files to rename or
+  delete at the next restart**, or lying inside a folder named there,
+  whatever its name (a staged `setup.temp` included), and its companion:
+  `is_junk_file` answers `false`, `classify` `PendingReboot`, a removal
+  that meets one stops, and a cleaning keeps it.
 
 **With the unsafe option** (`--unsafe`, `Options::allow_unsafe`,
 `unsafe=True`) **more goes**: the files that the 37 overridable rules alone
 match (backups, editor and swap copies, the configuration copies of
 package managers, the partial downloads of torrent clients `*.!qB`,
 `*.!ut`, `*.!bt` and `*.bc!`), and `.tmp` files not modified for more than
-2 days.
+2 days. Not Vim's undo history `.NAME.un~`, which the overridable `*.*~`
+matches but the new pattern `*.un~` keeps, option or not; a companion that
+the option lets go by its own name (`._Makefile~`) goes only if it is
+released as a companion too; and on Windows, while the list of reboot
+operations cannot be read, the option is suspended.
 
 **To keep the behaviour of 0.3.x**, pin the version: `junk-cleaner<0.4`
 for Python, `jetsam = "0.3"` for Rust.
+
+#### The hostile review of 0.4.0
+
+Before its release, the project owner had 0.4.0 attacked by six independent
+reviewers, each given the code and a target rather than the conclusions of
+the work it attacked: the judgements of names and files; the cleaning walk
+of the Rust crate; the Python package; the Windows engines, by reading; the
+reader of AppleDouble files; and the promises, this README and the help
+held against the behaviour. They worked in throwaway folders alone. An
+independent sceptic then re-examined every critical and major finding,
+writing reproductions of its own, and refuted none.
+
+**What held:** no folder was ever removed by a cleaning; no unsafe folder
+was entered, in any spelling or by pattern, on case-insensitive and
+case-sensitive volumes; no mount point was crossed; folders moved out of a
+tree, moved into `.Trashes`, or replaced by links while 20,000 to 50,000
+files were cleaned were detected and reported every time, and nothing
+outside the tree was deleted beyond the one-entry window of Unix stated in
+[How a removal works](#how-a-removal-works-and-what-it-guarantees); the two
+libraries agreed on 9,919,033 judgements of names and 700 random trees,
+and the Python package with the Rust programs on 1,520 random trees on
+APFS, case-sensitive APFS and FAT32; the AppleDouble reader neither
+panicked, nor raised, nor disagreed with its twin on 53,200,000 random
+inputs in Rust, 3,000,000 compared with Python and 1,000,000 in Python
+alone, and its placeholder is byte for byte Samba's and Apple's empty
+resource map; and the safety argument of every block of the crate's unsafe
+code held (two of its comments were narrowed: below).
+
+**What was found, and is fixed:**
+
+- **Companions.** A `._NAME` whose own name an unsafe rule let go (an old
+  `._report.tmp`; with the unsafe option a `._Makefile~`) was deleted
+  beside a file that stayed, and with it that file's Finder tags (shown on
+  exFAT), Finder information or resource fork; off macOS the companion of a
+  file on Windows' list of reboot operations was deleted when it held no
+  fork. Now both its own rules and its companion must release it, and the
+  companion of a listed file stays, unread.
+- **The AppleDouble reader.** Bytes after the last entry were ignored,
+  though Samba writes the bytes of a fork before their length, so a fork
+  being written was taken for none; an attribute `com.apple.ResourceFork`,
+  which `dot_clean` restores as the fork, was ignored; and Samba writes the
+  header of a new `._NAME` before its fork. Now the file must end where its
+  entries end (save Samba's own leftover), its attributes must name no
+  fork, and the owner set a quiet period of ten minutes.
+- **The list of reboot operations of Windows.** The markers that current
+  Windows writes before its entries (`*1`, which `MoveFileEx` itself
+  writes on Windows 10 22H2 and Windows 11) and the forms `\DosDevices\`
+  and `\Device\…` were not recognised, and an entry not recognised was
+  taken to name nothing, so the protection was probably inactive on every
+  up-to-date system; the second value, `PendingFileRenameOperations2`, was
+  not read; and the Rust crate gave up on a list larger than 256 KiB. Now
+  every marker is stripped and every form resolved, both values are read
+  at any size up to 64 MiB, and an entry that cannot be resolved makes the
+  list unreadable, which makes ages the newest time and suspends the
+  unsafe option.
+- **Deletions on Windows.** FAT, exFAT, ReFS and NTFS before Windows 10
+  1809 change a file's modification time only when the handle that writes
+  it closes, so a `.tmp` being written could look old and pass the look at
+  its deletion; now a deletion judged by age or contents shares no
+  writing, and a file open for writing is kept. Besides: impossible times
+  (at or before 1601) are unknown times, and a deletion bound to times
+  keeps a file of which none is known; the classification takes its times
+  from the engine, as a removal does; an empty `SystemDrive` names no root;
+  a walk abandons at most three waits on other programs; and two safety
+  comments claimed more than Microsoft documents.
+- **The root of the system.** On Unix only `/` as spelled was refused, so
+  macOS's data volume (`/System/Volumes/Data`, with `/Users`, `/Library`
+  and `/private/var`) and a Linux bind mount of `/` could be cleaned
+  recursively; both are now refused by their identity.
+- **Races on Unix.** A cleaning re-checked neither the age nor the identity
+  of a file at its unlink, and a race of renames deleted a young `.tmp` in
+  29 of 200 trials; now each file's status is taken again immediately
+  before its unlink, and the interval that remains is stated.
+- **Cost.** Each companion listed its whole folder again, so 8,000 pairs
+  took some 90 seconds, and 50,000 an hour; now each folder is listed once.
+- **The Python package.** A `str` path holding a lone surrogate raised
+  `UnicodeEncodeError` (now `False`, or `EINVAL` from `classify`); an
+  interrupt at some instants lost a directory's descriptor, in about one
+  interrupted walk in ten under real signals (none in 19,078 interrupted
+  runs on Python 3.11 to 3.14 since); and on macOS a path deeper than
+  1,024 bytes was reported as a full disk.
+- **The data.** The overridable editor backup `*.*~` matched the
+  persistent undo history of Vim, `.NAME.un~`; the new pattern `*.un~`
+  keeps it.
+- **The programs.** A name holding control characters was printed as it is,
+  and could forge lines of the output or drive the terminal (now escaped,
+  reversibly); `clean-dir` printed nothing until the end (now each file as
+  it goes); a folder that moved during a cleaning was reported in the words
+  of a removal, and a dry run blamed a plain lack of permission on an
+  access control list; a target whose parent may be searched but not read,
+  and a link given with a trailing `/`, were refused.
+- **The documentation.** Absolute statements that the code's own exceptions
+  contradicted (unsafe folders never entered, unsafe names never junk, an
+  age still described by the rule it replaced), `NAME~` promised as junk
+  with `--unsafe`, what is read of a `._NAME`, what survives pickling, this
+  entry naming one Rust break of two, and stale wording.
+- **Documented, not mitigated**, by the owner's decision: cleaning another
+  system's Windows disk (see [Known limitations](#known-limitations)).
 
 #### The rest of 0.4.0
 
 Two additions, decided by the project owner on 2nd December 2026: an
 **unsafe option** on every function and command, and a new function and
-command, **`clean_dir` / `clean-dir`**. **A breaking change for Rust
-callers**, once: every function that takes options now takes one
-`&Options` (`remove_empty_dir(path, true)` becomes `remove_empty_dir(path,
+command, **`clean_dir` / `clean-dir`**. **Two breaking changes for Rust
+callers**, made once, so that later additions break no caller again:
+every function that takes options now takes one `&Options`
+(`remove_empty_dir(path, true)` becomes `remove_empty_dir(path,
 &Options::new().recursive(true))`; `is_junk_file(path)` becomes
-`is_junk_file(path, &Options::new())`), so that later options never break a
-caller again. **No Python call breaks**: the new options are keyword
-arguments with defaults; but what is deleted by default changes, as the
-section above says.
+`is_junk_file(path, &Options::new())`); and **`NameVerdict` gains the
+variant `PendingReboot` and becomes `#[non_exhaustive]`**, so that a
+`match` on it outside the crate needs a wildcard arm. `NonJunkReason`,
+which was `#[non_exhaustive]` already, gains `PendingReboot` and
+`UnsafeSuspended(rule)`; the new `CleanOutcome` has the fields `removed`
+and `unsafe_suspended`. **No Python call breaks**: the new options are
+keyword arguments with defaults; but what is deleted by default changes,
+as the section above says.
 
 - **The unsafe option** (`Options::allow_unsafe`, `unsafe=True`,
   `--unsafe`): a regular file whose name only overridable unsafe rules
@@ -1541,56 +2057,83 @@ section above says.
   editor and swap copies, the configuration copies of package managers,
   `*.!qB`), approved by the owner, and the owner's decision 13 made three
   more so, `*.!ut`, `*.!bt` and `*.bc!`, safe until then: 37 in all. It
-  fails closed (a name that any rule
-  that is not overridable also matches stays refused, so `.NAME.swp` does,
-  by `*.swp`), an exact name decides alone, and no folder is ever
+  fails closed (a name that any rule that is not overridable also matches
+  stays refused, so `.NAME.swp` does, by `*.swp`, and `.NAME.un~`, by
+  `*.un~`), an exact name decides alone, a companion that it lets go by
+  its own name must be released as a companion too, and no folder is ever
   affected. `Rule::overridable` (Python `Rule.overridable`) says which;
   `is-junk-file --unsafe --explain` says "but overridable, so --unsafe
-  counts it as junk".
+  counts it as junk". On Windows, while the list of reboot operations
+  cannot be read, the option is suspended (below).
 - **`.tmp` judged by its age**: junk once older than 30 days, or 2 days
   with the unsafe option; the age is the time since the last modification
-  (decision 15), and a removal or cleaning reads it again as it deletes.
-  On Windows a file on the list of reboot operations
-  (`PendingFileRenameOperations`) is never junk, and where that list
-  cannot be read, ages fall back to the newest of the modification, change
-  and creation times. Every judgement of a file on disk consults that list
-  for every verdict: `classify` gives a listed file the new verdict
+  (decision 15), a time unknown or at or before 1601 is young, and a
+  removal or cleaning makes sure of it again as it deletes, keeping a file
+  whose times have changed or are not known. On Windows a file named in
+  the list of reboot operations (`PendingFileRenameOperations` and
+  `PendingFileRenameOperations2`, read through `RegGetValueW` by both
+  libraries, at any size up to 64 MiB, every marker stripped and every
+  form of path resolved), or inside a folder named there, is never junk.
+  Every judgement of a file on disk consults that list for every verdict:
+  `classify` gives a listed file the new verdict
   `NameVerdict::PendingReboot` (Python `Verdict.PENDING_REBOOT`), which is
   never junk and has no rule, and `is-junk-file --explain` says "kept until
   the next restart" and why; a removal refuses it with
   `NonJunkReason::PendingReboot` (Python `NonJunkReason.PENDING_REBOOT`),
-  whatever its name; a cleaning keeps it, its companion and the describer
-  of its folder (conformance word `pending-reboot` for both). Where it
-  cannot be told whether a file is listed, it is taken to be. Schema 5's `junk-after-hours` and
-  `overridable-after-hours` (on `tmp` alone); `Rule::junk_after_hours` and
-  `Rule::overridable_after_hours`.
+  whatever its name; a cleaning keeps it, its companion (never read) and
+  the describer of its folder (conformance word `pending-reboot` for
+  both). Where it cannot be told whether a file is listed, it is taken to
+  be. Where the list cannot be read (an entry that cannot be resolved
+  included), ages fall back to the newest of the modification, change and
+  creation times, and the unsafe option is suspended: a removal refuses
+  what it alone would let go with `NonJunkReason::UnsafeSuspended` (Python
+  `NonJunkReason.UNSAFE_SUSPENDED`, conformance word `unsafe-suspended`), a
+  cleaning sets `CleanOutcome::unsafe_suspended`, and `clean-dir` and
+  `is-junk-file --explain` say so. On Windows a deletion judged by age or
+  contents shares reading alone, so that a file open for writing is kept.
+  Schema 5's `junk-after-hours` and `overridable-after-hours` (on `tmp`
+  alone); `Rule::junk_after_hours` and `Rule::overridable_after_hours`.
 - **The platform rule**: off macOS, `.DS_Store` is plain junk and a
-  `._NAME` beside a file that stays goes if it holds no resource fork with
-  content, read with certainty (Samba's `vfs_fruit` keeps resource forks in
-  `._NAME` files on Linux servers); on macOS both keep their protection;
+  `._NAME` beside a file that stays goes if nothing has touched it for ten
+  minutes and it holds no resource fork with content, read with certainty
+  (Samba's `vfs_fruit` keeps resource forks in `._NAME` files on Linux
+  servers): an AppleDouble file that ends where its last entry ends, save
+  Samba's leftover of a wiped blank fork, and whose list of attributes
+  names no `com.apple.ResourceFork`; on macOS both keep their protection;
   `.AppleDouble` and `@eaDir` keep it everywhere. Schema 5's `protected-on`
   and `fork-check`; `Rule::protected_on`, `Rule::fork_check`, `Platform`
   and `ForkCheck` (Python alike). Off macOS, `is_junk_file` and `classify`
   therefore answer otherwise for a `.DS_Store` beside other files than on
   macOS, and for a `._NAME` that holds no fork.
 - **`clean_dir`, `check_clean` and `clean-dir`**: remove the junk files of a
-  directory or tree, and never a directory; unsafe folders never entered;
-  every file of a junk folder removed and every folder kept; describers
-  judged whole; on failure, carry on and fail at the end with every failure
+  directory or tree, and never a directory; unsafe folders never entered,
+  but inside a junk folder; every file of a junk folder met below the
+  target removed and every folder kept, and a junk folder named as the
+  target judged entry by entry; describers judged whole; the companion of a
+  folder kept; the root of the system refused, under any path; on failure,
+  carry on and fail at the end with every failure
   (`JetsamError::IncompleteClean`, Python `IncompleteCleanError`, exit
   status 3); `CleanOutcome`. Written with the removal's machinery, against
-  every backend.
+  every backend; `clean-dir` prints each file as it removes it.
+- **Targets** of a removal and a cleaning: `link/` and `link/.` name the
+  directory that the link leads to, as POSIX resolves them; a parent that
+  may be searched but not read is opened for search alone (`O_SEARCH` on
+  macOS, `O_PATH` on Linux).
+- **The programs** escape every path that they print, reversibly (see
+  [Paths as the programs print them](#paths-as-the-programs-print-them)).
 - **Rust API**: `Options` (`#[non_exhaustive]`, built with methods);
-  `clean_dir`, `check_clean`, `CleanOutcome`,
-  `JetsamError::IncompleteClean`; the new fields of `Rule`; `Platform`,
-  `ForkCheck`. `is_junk_name` and `is_junk_file` take `&Options`.
-  **`NameVerdict` gains `PendingReboot` and becomes `#[non_exhaustive]`**:
-  a `match` on it outside the crate needs a wildcard arm (a second break
-  for Rust callers who match every verdict, made once, so that a verdict
-  added later breaks none); `NonJunkReason::PendingReboot`.
-- **Python API**: `clean_dir`, `check_clean`, `CleanOutcome`,
-  `IncompleteCleanError` (which pickles, as every exception does),
-  `Verdict.PENDING_REBOOT` and `NonJunkReason.PENDING_REBOOT`, the
+  `clean_dir`, `check_clean`, `CleanOutcome` (`removed`,
+  `unsafe_suspended`), `JetsamError::IncompleteClean`; the new fields of
+  `Rule`; `Platform`, `ForkCheck`. `is_junk_name` and `is_junk_file` take
+  `&Options`. **`NameVerdict` gains `PendingReboot` and becomes
+  `#[non_exhaustive]`**: a `match` on it outside the crate needs a
+  wildcard arm (the second break for Rust callers, made once, so that a
+  verdict added later breaks none). `NonJunkReason::PendingReboot` and
+  `NonJunkReason::UnsafeSuspended`.
+- **Python API**: `clean_dir`, `check_clean`, `CleanOutcome` (`removed`,
+  `files_removed`, `unsafe_suspended`), `IncompleteCleanError` (which
+  pickles, as every exception does), `Verdict.PENDING_REBOOT`,
+  `NonJunkReason.PENDING_REBOOT` and `NonJunkReason.UNSAFE_SUSPENDED`, the
   keyword argument `unsafe` on `is_junk_name`, `is_junk_file`,
   `remove_empty_dir` and `check_removable`, and `recursive` on the new
   functions; the new fields of `Rule`; `Platform` and `ForkCheck`.
@@ -1602,15 +2145,20 @@ section above says.
   second use (`wbk`, `*.swp`, the Vim swap extensions), did not say why
   the rule is unsafe (`peak`, `kicad_prl`, `aria2`, `*.!qB`) or
   contradicted their evidence (`xdv`), and evidence for the 19 unsafe
-  rules that had none. No verdict was changed by the corrections.
+  rules that had none. No verdict was changed by the corrections. One rule
+  was added on the hostile review: the pattern `*.un~` (Vim's persistent
+  undo history), unsafe and not overridable, so that the data holds 31
+  patterns.
 - The conformance file (schema 5) gains the keys `platform`, `unsafe`,
-  `age-hours`, `contents` (bytes in hexadecimal) and `listed` (the entries
-  that an injected list of reboot operations names, on every platform),
-  and `[[clean]]` cases: 110 file names, 31 folder names, 38 files, 67
-  removals and 43 cleanings. The Rust runner moves into the crate, so that
-  every case runs under both platforms on every platform. The extension assembler (2.2.0)
-  takes `overridable` and the keys of age from the notes, and `sync-data`
-  (2.2.0) reports the overridable rules.
+  `age-hours`, `minutes-later` (the case judged that many minutes later,
+  for the quiet period of a `._NAME`), `contents` (bytes in hexadecimal)
+  and `listed` (the entries that an injected list of reboot operations
+  names, on every platform), and `[[clean]]` cases: 115 file names, 31
+  folder names, 55 files, 68 removals and 50 cleanings. The Rust runner
+  moves into the crate, so that every case runs under both platforms on
+  every platform. The extension assembler (2.2.0) takes `overridable` and
+  the keys of age from the notes, and `sync-data` (2.2.0) reports the
+  overridable rules.
 
 ### 0.3.1 (2nd December 2026)
 
@@ -1766,27 +2314,46 @@ at its own acceptance criteria. Each departure, and why:
 - **Races.** The invariant (nothing but junk is removed) holds under
   concurrent changes, up to the instant between the last look at an entry
   and its removal, which no program can close; all-or-nothing does not
-  hold under concurrent changes (see above). On Unix, a folder moved out of
-  the tree in that instant can still have the one entry being unlinked
-  deleted where it went; on Windows the folders being worked in, and the
-  entry being deleted, are pinned. A cleaning has the same instant, file
-  by file.
+  hold under concurrent changes (see above). On Unix that instant is
+  exactly the interval between the `fstatat` that takes a file's status
+  again, relative to its folder, and the `unlinkat` that follows it on the
+  same folder's descriptor: POSIX has no call that unlinks a name only if
+  it still names a given file, so a process that can write to the folder
+  and renames another file over the name in that interval has that file
+  unlinked in its place; and a folder moved out of the tree after the
+  walk's look at the chain of folders can still have the one entry being
+  unlinked, which was judged junk, deleted where it went. On Windows the
+  folders being worked in, and the entry being deleted, are pinned. A
+  cleaning has the same instant, file by file.
 - **Files judged by what they hold, or by their age.** A `.tmp` judged
   old, or a `._NAME` read off macOS and found without a resource fork, is
-  deleted only if it has not changed since: its identity and times are
-  read again as it is deleted, and on Windows the deleting handle reports
-  the times itself. What remains is the instant after that last look: on
-  Unix, a file written to between the last look and the unlink goes as it
-  was judged (the unlink names the file; it cannot name its contents); on
-  Windows, a write through another handle between the deleting handle's
-  report and the deletion is not seen. Ages follow the clock: a clock set
-  far ahead makes files old, and a time in the future makes a file young.
-  A file's age is that of its modification time, which a program can set
-  back at will (`touch -t`, an archive extracted with its times); a file
-  so dated is judged by the date it bears. The list of reboot operations
-  exists on Windows alone, is read once per call, and is followed as it
-  stood when it was read; a file added to it during a removal or cleaning
-  is not seen.
+  deleted only if it has not changed since: on Unix its identity and times
+  are taken again with `fstatat` immediately before the `unlinkat`, and on
+  Windows the deleting handle, which shares reading alone, reports them
+  itself. What remains is the instant after that last look: on Unix, a
+  file written to in that interval goes as it was judged (the unlink names
+  the file; it cannot name its contents); on Windows, no other program can
+  open the file for writing once the deleting handle holds it, and one
+  that already had it open for writing keeps it from being deleted. The
+  quiet period of a `._NAME` (ten minutes) assumes that a program writing a
+  fork does not pause for longer between the header and the data. Ages
+  follow the clock: a clock set far ahead makes files old, and a time in
+  the future makes a file young. A file's age is that of its modification
+  time, which a program can set back at will (`touch -t`, an archive
+  extracted with its times); a file so dated is judged by the date it
+  bears. The list of reboot operations exists on Windows alone, is read
+  once per call, and is followed as it stood when it was read; a file added
+  to it during a removal or cleaning is not seen.
+- **Another system's Windows disk.** Only the running system's list of
+  reboot operations is known. Cleaning or removing on a Windows disk from
+  elsewhere — from Linux, from macOS, from WSL, or from another
+  installation of Windows — can therefore delete an installer's files that
+  are queued for that system's next restart: a `.tmp` staged with the old
+  modification time of the library it carries is junk at once by its age,
+  where the system that queued it would have kept it. This is documented,
+  not mitigated, by the owner's decision on the hostile review of 0.4.0:
+  clean such a disk from its own system, or after that system has
+  restarted.
 - **Predictions are best effort.** The Linux immutable attribute
   (`chattr +i`) is invisible to `stat`, so a removal meeting it stops with
   `Incomplete` rather than being refused up front; so does any other
@@ -1869,7 +2436,13 @@ at its own acceptance criteria. Each departure, and why:
   apart; the reading is made on a thread of its own and cancelled after the
   limits of a deletion (a tenth of a second on a local volume, five seconds
   on a network share). A reading that cannot be made within them has
-  failed: the `._NAME` is kept, and a cleaning reports it.
+  failed: the `._NAME` is kept, and a cleaning reports it. A wait given up
+  so may leave its thread waiting on the other program for as long as the
+  system pleases, so a walk gives up three at most: after the third, every
+  further reading or deletion of that walk is refused at once, as one that
+  another program held ("another program holds it open and did not let go
+  of it when asked (an opportunistic lock)"), and no further thread is
+  started.
 - **Slow servers, and programs on a server.** On a network share every
   call is a round trip to the server, which load can slow far beyond a
   tenth of a second, so a deletion there is waited for five seconds before
@@ -1911,37 +2484,74 @@ at its own acceptance criteria. Each departure, and why:
   8.0 instead of 5.9 in Python, for 50,000 files ten levels deep), and on a
   network file system one round trip per folder level per file.
 - **Interrupts.** An interrupted dry run has changed nothing, in either
-  library, whenever the interrupt comes. A Ctrl+C leaves no handle open in
-  the Python package on Windows: a deletion under way is cancelled, and
-  answers, before the interrupt goes further. On POSIX, an interrupt
-  delivered exactly as `os.open` returns loses that one descriptor, which
-  Python offers no way to recover. Python offers no way to keep an
-  interrupt out of every instruction either: a second interrupt delivered
-  at one of the few instructions that no guard covers, right after a first,
-  ends that settling early; the deletion under way is then left to the
-  thread that makes it, which closes its handle once it answers (so no
-  handle is ever closed under it, nor left open), and it may still take
-  effect (a Ctrl+C pressed again a human interval later is kept). A Rust
-  program knows no such interrupt: Ctrl+C ends the process, and a deletion
-  under way with it, which takes effect or not as the system has it.
+  library, whenever the interrupt comes. In the Python package every
+  directory that a removal or a cleaning opens is closed exactly once,
+  whatever single interrupt arrives (a `KeyboardInterrupt`, or whatever a
+  signal handler raises), wherever it arrives: the opening hands the
+  directory to the walk with no instant of an interrupt in between (on
+  POSIX `os.open` is called from C, which stores the descriptor before
+  control comes back to Python), a closing gives the directory up in the
+  instruction before `os.close` or `CloseHandle` itself is called, and the
+  clean-up at the end of a walk keeps an interrupt that arrives while it
+  closes, closes the rest, and then raises it. Under real signals (at least
+  8,000 runs on each of Python 3.11, 3.12, 3.13 and 3.14, 19,078 of them
+  interrupted) no descriptor was lost, where before about one interrupted
+  walk in ten lost one. A Ctrl+C leaves no handle open in the Python
+  package on Windows either: a deletion under way is cancelled, and
+  answers, before the interrupt goes further. What remains: Python offers
+  no way to keep an interrupt out of every instruction, so a second
+  interrupt that arrives at the very instant at which the clean-up turns
+  back to its closing, after keeping a first, ends it, and the directories
+  that it had not yet closed stay open; on Windows, a second interrupt
+  delivered at one of the few instructions that no guard covers, right
+  after a first, ends the settling of a deletion early, which is then left
+  to the thread that makes it, which closes its handle once it answers (so
+  no handle is ever closed under it, nor left open), and it may still take
+  effect (a Ctrl+C pressed again a human interval later is kept); and a
+  frame-evaluation hook (PEP 523, which some debuggers install) makes the
+  return of every Python function an instant of an interrupt too, at which
+  a directory being handed back can be lost. A Rust program knows no such
+  interrupt: Ctrl+C ends the process, and a deletion under way with it,
+  which takes effect or not as the system has it.
 - **Names, and one exception.** File contents are not examined, by
   design; an unusual file that happens to carry a safe name (`notes.temp`)
   is treated as junk, and everything inside a junk folder is treated as
   junk. The one exception is a `._NAME` off macOS beside a file that stays,
-  whose head is read for a resource fork (see
+  whose first 64 KiB at most are read for a resource fork (see
   [The platform rule](#the-platform-rule)); on macOS, and for an orphaned
   `._NAME`, nothing is read, and unsafe guards still protect the known
   conventions that produce `._` names (`._sync_*.db*`).
 - **Mac clutter off macOS.** Cleaned or removed off macOS, a drive or share
   that a Mac also uses loses its `.DS_Store` files (view settings, and the
   Finder's copy of Finder comments) and the `._NAME` files that hold no
-  resource fork (tags and Finder information): the owner's decision 7,
-  taken with this cost known. A `._NAME` that cannot be read with certainty
-  is kept.
+  resource fork (tags, Finder information and the other extended
+  attributes of their files): the owner's decision 7, taken with this cost
+  known. Among those attributes is the quarantine attribute
+  (`com.apple.quarantine`) of what was downloaded: back on a Mac, such a
+  file is no longer marked as downloaded, and Gatekeeper does not check it
+  when it is first opened, as it would have. A `._NAME` that cannot be read
+  with certainty, or that something touched in the last ten minutes, is
+  kept.
 - **`__MACOSX`** — see [What systems write into folders by themselves](#what-systems-write-into-folders-by-themselves).
-- **Depth.** Each level of a tree being removed holds one open directory
-  handle; a tree deeper than the process's limit on open files fails in the
-  check, before anything is removed.
+- **Depth.** Each level of a tree being removed or cleaned holds one open
+  directory handle: a removal of a tree deeper than the process's limit on
+  open files fails in the check, before anything is removed, and a
+  cleaning reports each folder that it cannot open for that reason, and
+  goes on. On Unix every deletion looks at each folder from the parent of
+  the target down (above), so the cost of a deep tree grows with the square
+  of its depth, in a cleaning as in a removal.
+- **Paths longer than macOS can report.** macOS cannot read back the path
+  of a folder that lies deeper than 1,024 bytes (`MAXPATHLEN`, its
+  terminating NUL included), and answers `ENOSPC` ("No space left on
+  device"), as if a disk were full. A target below such a folder is refused
+  before anything is removed, by both libraries, since where it lies cannot
+  be told: given by its full path, its parent cannot be opened
+  (`ENAMETOOLONG`); given from a current folder that lies that deep, its
+  parent cannot be located; given as `.` or `x/..`, it cannot be made
+  canonical. The Python package says why in words of its own, with
+  `errno` `ENAMETOOLONG`, never as a full disk: "its path is longer than
+  macOS can report (MAXPATHLEN: 1,024 bytes, the terminating NUL
+  included)".
 - **Number formatting** follows a snapshot of CLDR 48 (30th November 2026).
 
 ## Supporting jetsam

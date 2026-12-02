@@ -28,9 +28,13 @@
 The decision rests on one canonical, reviewed data source of junk
 extensions, exact file names, exact directory names and name patterns for
 files and for folders, shared with the Rust crate ``jetsam``. Every rule
-says whether a match is *safe* to delete; a name that matches an unsafe
-rule is never junk, and a folder whose name an unsafe folder rule matches
-in any ASCII case is never removed.
+says whether a match is *safe* to delete. A name that matches an unsafe
+rule is not junk, but where its unsafe rules themselves let the file go:
+with ``unsafe=True``, a file that only overridable rules match; and a file
+that a rule judges by its age once it is old enough (``.tmp``, after 30
+days, or 2 with ``unsafe=True``). A folder whose name an unsafe folder rule
+matches in any ASCII case is never removed nor entered, but inside a junk
+folder (``__pycache__``), where everything is junk whatever its name.
 
 Questions about names (no file system involved)::
 
