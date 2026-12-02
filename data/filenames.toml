@@ -137,9 +137,11 @@
 #   decides alone. Folders are never overridable: the option never removes
 #   one. Each rule says why in a comment "# overridable:", from the review
 #   of every unsafe file rule that the owner approved on 2nd December 2026
-#   (.agent/notes/0.4.0-overridable-review.md): 34 rules are overridable,
-#   the Vim swap files (.swp and the others of its exact names, .*.swp and
-#   *.swo, though *.swp is not, since SOLIDWORKS saves macros so), *.!qB,
+#   (.agent/notes/0.4.0-overridable-review.md), and the owner's decision 13
+#   of the same day: 37 rules are overridable, the Vim swap files (.swp and
+#   the others of its exact names, .*.swp and *.swo, though *.swp is not,
+#   since SOLIDWORKS saves macros so), the partial downloads of torrent
+#   clients *.!qB, *.!ut, *.!bt and *.bc! (the last three by decision 13),
 #   .goutputstream-*, *.*~, #*#, *___jb_tmp___ and *___jb_old___ here, and
 #   17 extensions in data/extensions.toml.
 #
@@ -1306,11 +1308,13 @@ note = "File that conda could not delete and renamed (NAME.conda_trash, NAME.con
 [[pattern]]
 glob = "*.!ut"
 category = "download"
-safe = true
+safe = false
+overridable = true
 companion = false
-note = "uTorrent incomplete download (NAME.!ut, with Append .!ut to incomplete files); the suffix is removed on completion, and the data can be fetched again."
-# review: added on 30th November 2026 from the hostile review, verified independently.
+note = "uTorrent incomplete download (NAME.!ut, with Append .!ut to incomplete files); the data can be fetched again only while peers still hold it, so if the swarm has died the partial file is the only copy of what was fetched. The unsafe option deletes it."
+# review: added on 30th November 2026 from the hostile review, verified independently, as safe; made unsafe and overridable on 2nd December 2026 by the owner's decision 13 of that day (.agent/notes/0.4.0-design.md), like *.!qB: kept by default, deleted with the unsafe option.
 # evidence: https://fileinfo.com/extension/!ut ; https://www.file-extensions.org/extension/!ut ; https://filext.com/file-extension/!UT ; https://www.file-extensions.org/extension/%21ut
+# overridable: true by the owner's decision 13 of 2nd December 2026: a partial download, a staged copy of data that can be fetched again while the swarm lives, as *.!qB.
 
 [[pattern]]
 glob = "*.!qB"
@@ -1321,25 +1325,29 @@ companion = false
 note = "qBittorrent incomplete download (NAME.!qB, with Append .!qB extension to incomplete files); the data can be fetched again only while peers still hold it, and deleting it under a running qBittorrent puts the torrent into an error state."
 # review: note corrected on 2nd December 2026: it now gives the reason the rule is unsafe; the suffix marks only incomplete files of non-zero size (TorrentImpl::makeActualPath).
 # evidence: https://raw.githubusercontent.com/qbittorrent/qBittorrent/master/src/base/bittorrent/torrentimpl.cpp ; https://raw.githubusercontent.com/qbittorrent/qBittorrent/master/src/base/bittorrent/common.h ; https://raw.githubusercontent.com/qbittorrent/qBittorrent/master/src/base/bittorrent/sessionimpl.cpp ; https://raw.githubusercontent.com/qbittorrent/qBittorrent/release-3.3.0/src/core/bittorrent/torrenthandle.cpp
-# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 212): qBittorrent adds .!qB only to a file of non-zero size that is not yet complete, so a match is always a partial download, a staged copy of data that can be fetched again (as the safe `*.!ut`).
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 212): qBittorrent adds .!qB only to a file of non-zero size that is not yet complete, so a match is always a partial download, a staged copy of data that can be fetched again (as `*.!ut`, then safe, and overridable with `*.!bt` and `*.bc!` since the owner's decision 13 of the same day).
 
 [[pattern]]
 glob = "*.!bt"
 category = "download"
-safe = true
+safe = false
+overridable = true
 companion = false
-note = "BitTorrent (Windows) incomplete download (optional .!bt suffix, removed on completion); the data can be fetched again from the swarm."
-# review: added on 30th November 2026 from the hostile review, verified independently.
+note = "BitTorrent (Windows) incomplete download (optional .!bt suffix, removed on completion); the data can be fetched again only while peers still hold it, so if the swarm has died the partial file is the only copy of what was fetched. The unsafe option deletes it."
+# review: added on 30th November 2026 from the hostile review, verified independently, as safe; made unsafe and overridable on 2nd December 2026 by the owner's decision 13 of that day (.agent/notes/0.4.0-design.md), like *.!qB: kept by default, deleted with the unsafe option.
 # evidence: https://fileinfo.com/extension/!bt ; https://www.file-extensions.org/extension/%21bt
+# overridable: true by the owner's decision 13 of 2nd December 2026: a partial download, a staged copy of data that can be fetched again while the swarm lives, as *.!qB.
 
 [[pattern]]
 glob = "*.bc!"
 category = "download"
-safe = true
+safe = false
+overridable = true
 companion = false
-note = "BitComet incomplete download (optional .bc! suffix, removed on completion); the data can be fetched again from the swarm."
-# review: added on 30th November 2026 from the hostile review, verified independently.
+note = "BitComet incomplete download (optional .bc! suffix, removed on completion); the data can be fetched again only while peers still hold it, so if the swarm has died the partial file is the only copy of what was fetched. The unsafe option deletes it."
+# review: added on 30th November 2026 from the hostile review, verified independently, as safe; made unsafe and overridable on 2nd December 2026 by the owner's decision 13 of that day (.agent/notes/0.4.0-design.md), like *.!qB: kept by default, deleted with the unsafe option.
 # evidence: https://fileinfo.com/extension/bc! ; https://www.file-extensions.org/extension/bc%21 ; https://filext.com/file-extension/BC! ; https://cometforums.com/t/red-x-already-tried-faq-help/920
+# overridable: true by the owner's decision 13 of 2nd December 2026: a partial download, a staged copy of data that can be fetched again while the swarm lives, as *.!qB.
 
 [[pattern]]
 glob = "thumbcache_*.db"

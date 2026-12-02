@@ -52,10 +52,12 @@
 #   (.agent/notes/0.4.0-overridable-review.md) was approved by the owner in
 #   full on 2nd December 2026 (decision 8 of .agent/notes/0.4.0-design.md):
 #   34 rules are overridable, 17 of them extensions here; every other
-#   unsafe file rule is not. Each rule below gives the reason of the
-#   review's full table (section 5), with its row. The extension tmp is
-#   judged by age (decision 9): junk once older than 720 hours (30 days),
-#   or 48 hours (2 days) with the unsafe option.
+#   unsafe file rule is not. Decision 13 of the same day made three more
+#   rules overridable, all patterns of data/filenames.toml (*.!ut, *.!bt
+#   and *.bc!), so 37 are, still 17 of them extensions. Each rule below
+#   gives the reason of the review's full table (section 5), with its row.
+#   The extension tmp is judged by age (decision 9): junk once older than
+#   720 hours (30 days), or 48 hours (2 days) with the unsafe option.
 
 [meta]
 kind = "extension-overridable"

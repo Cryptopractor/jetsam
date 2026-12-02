@@ -1023,11 +1023,13 @@ expect = "removed"
 directories = 1
 files = 1
 
-# Candidates of the hostile review: a sample of each kind.
+# Candidates of the hostile review: a sample of each kind. (*.!ut was safe
+# until the owner's decision 13 of 2nd December 2026 made it unsafe and
+# overridable.)
 
 [[name]]
 name = "movie.mkv.!ut"
-verdict = "junk"
+verdict = "unsafe"
 rule = "pattern"
 key = "*.!ut"
 
