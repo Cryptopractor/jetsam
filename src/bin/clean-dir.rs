@@ -26,7 +26,9 @@
 //! `clean-dir [-r] [-n] [--unsafe] PATH`: removes the junk files of the
 //! directory, or with `-r` of the whole tree below it, and never a
 //! directory. Prints each file removed (or, with `--dry-run`, that would
-//! be) and their count, and exits with 0 when the cleaning met no failure,
+//! be) as it goes, so that an interrupted cleaning has shown what it
+//! removed, then their count, and exits with 0 when the cleaning met no
+//! failure,
 //! 1 when PATH is refused (it is, or lies inside, an unsafe folder; nothing
 //! is removed), 2 on any other error before the cleaning began (nothing is
 //! removed), and 3 when the cleaning met failures and carried on (every
@@ -141,7 +143,8 @@ Exit status:
   3  the cleaning met failures and carried on: each is printed, and only
      junk was removed; with --dry-run, failures are foreseen
 
-Each file removed, and then their count, goes to standard output; failures,
+Each file removed, as it is removed, and then their count, go to standard
+output (a cleaning interrupted part-way has shown what it removed); failures,
 refusals and errors to standard error. In every path printed, control
 characters and whatever is not valid text are escaped (\\n, \\r, \\t, \\xHH,
 \\u{...}), and a backslash that would begin an escape is doubled, so that no
@@ -235,30 +238,31 @@ fn main() -> ExitCode {
     let options = Options::new()
         .recursive(arguments.recursive)
         .allow_unsafe(arguments.allow_unsafe);
-    let result = if arguments.dry_run {
-        jetsam::check_clean(&arguments.path, &options)
-    } else {
-        jetsam::clean_dir(&arguments.path, &options)
-    };
     let (verb, failed) = if arguments.dry_run {
         ("would remove", "would fail")
     } else {
         ("removed", "failed")
     };
+    // Each file is printed as it is removed (or found removable), so that a
+    // cleaning interrupted part-way has shown what it removed; the count
+    // follows at the end.
+    let result = cli::clean_reporting(&arguments.path, &options, !arguments.dry_run, &mut |path| {
+        cli::print_answer(PROGRAM, &cli::removal(path, verb));
+    });
     match result {
         Ok(cleaned) => {
             // The cleaning has happened: if the result cannot be printed, it
             // is reported on standard error instead, and the status stays 0.
-            cli::print_answer(PROGRAM, &cli::cleaning(&cleaned, verb, grouping));
+            cli::print_answer(PROGRAM, &cli::cleaning_count(&cleaned, verb, grouping));
             cli::report_suspension(PROGRAM, cleaned.unsafe_suspended);
             ExitCode::from(exit::POSITIVE)
         }
         Err(JetsamError::IncompleteClean {
             cleaned, failures, ..
         }) => {
-            // What was removed is printed as for a cleaning without failure,
-            // and then every failure, after the count of them.
-            cli::print_answer(PROGRAM, &cli::cleaning(&cleaned, verb, grouping));
+            // What was removed has been printed as it went, and then its
+            // count, and every failure, after the count of them.
+            cli::print_answer(PROGRAM, &cli::cleaning_count(&cleaned, verb, grouping));
             cli::report_suspension(PROGRAM, cleaned.unsafe_suspended);
             cli::print_message(
                 PROGRAM,

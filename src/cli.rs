@@ -1079,13 +1079,53 @@ pub fn cleaning(cleaned: &CleanOutcome, verb: &str, grouping: Grouping) -> Strin
     let mut lines: Vec<String> = cleaned
         .removed
         .iter()
-        .map(|path| format!("{verb} {}", escape_path(path)))
+        .map(|path| removal(path, verb))
         .collect();
-    lines.push(format!(
+    lines.push(cleaning_count(cleaned, verb, grouping));
+    lines.join("\n")
+}
+
+/// The line of one file removed (or, from a check, that would be): `verb`
+/// and its path, written by [`escape_path`] (`removed t/a.temp`).
+#[must_use]
+pub fn removal(path: &Path, verb: &str) -> String {
+    format!("{verb} {}", escape_path(path))
+}
+
+/// The last line of the report of a cleaning: `verb` and the count of the
+/// files removed (or that would be), such as `removed 1 file`.
+#[must_use]
+pub fn cleaning_count(cleaned: &CleanOutcome, verb: &str, grouping: Grouping) -> String {
+    format!(
         "{verb} {}",
         count(cleaned.files_removed(), "file", "files", grouping)
-    ));
-    lines.join("\n")
+    )
+}
+
+/// Cleans the directory at `path` as [`clean_dir`](crate::clean_dir) does
+/// (or, unless `remove`, checks it as [`check_clean`](crate::check_clean)
+/// does), under `options`, telling `report` of each file at once, as it is
+/// removed (or found removable): `clean-dir` prints each removal as it
+/// happens, so that a cleaning interrupted part-way has shown what it
+/// removed (a minor finding of the hostile review of 0.4.0: it printed
+/// nothing until the end). The files reported are those of the outcome, in
+/// its order.
+///
+/// # Errors
+///
+/// As [`clean_dir`](crate::clean_dir).
+pub fn clean_reporting(
+    path: &Path,
+    options: &Options,
+    remove: bool,
+    report: &mut dyn FnMut(&Path),
+) -> crate::Result<CleanOutcome> {
+    crate::remove_empty::clean_reporting(
+        path,
+        crate::is_junk::Judge::here(*options),
+        remove,
+        report,
+    )
 }
 
 /// An error with the whole chain of its causes, the counts of an
@@ -1923,6 +1963,36 @@ mod tests {
         let report = cleaning(&cleaned, "removed", comma);
         assert_eq!(report, "removed t/a\\nb.temp\nremoved 1 file");
         assert_eq!(report.lines().count(), 2);
+        assert_eq!(
+            removal(Path::new("t/a\nb.temp"), "removed"),
+            "removed t/a\\nb.temp"
+        );
+        assert_eq!(
+            cleaning_count(&cleaned, "would remove", comma),
+            "would remove 1 file"
+        );
+    }
+
+    /// The hook of `clean-dir` is told of each file as it goes, in the order
+    /// of the outcome, by the check and by the cleaning.
+    #[test]
+    fn cleanings_report_each_file_as_it_goes() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let root = dir.path().join("t");
+        std::fs::create_dir(&root).expect("create the folder");
+        for name in ["a.temp", "b.temp", "keep.txt"] {
+            std::fs::write(root.join(name), b"").expect("create a file");
+        }
+        for remove in [false, true] {
+            let mut told = Vec::new();
+            let cleaned = clean_reporting(&root, &Options::new(), remove, &mut |path| {
+                told.push(path.to_path_buf());
+            })
+            .expect("cleaned");
+            assert_eq!(told, cleaned.removed);
+            assert_eq!(told, [root.join("a.temp"), root.join("b.temp")]);
+        }
+        assert!(root.join("keep.txt").exists() && !root.join("a.temp").exists());
     }
 
     /// What a piece of printed text stands for, as the reader of the
