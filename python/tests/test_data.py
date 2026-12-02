@@ -392,7 +392,7 @@ def test_enumerations_use_the_data_vocabulary() -> None:
 
 def test_public_interface() -> None:
     """The package exports the data interface and its version, and hides no built-in."""
-    assert junk_cleaner.__version__ == "0.3.1"
+    assert junk_cleaner.__version__ == "0.4.0"
     assert junk_cleaner.find_directory is _data.find_directory
     assert junk_cleaner.directory_patterns is _data.directory_patterns
     assert set(junk_cleaner.__all__) <= set(dir(junk_cleaner))
