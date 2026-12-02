@@ -280,10 +280,11 @@ from ._is_junk import (
     _Judge,
     _junk_by_age,
     _kind_of,
+    _modified_of_status,
     _newest_of_status,
     _os_path,
     _read_span,
-    _refusal,
+    _refusal_for,
     _regular,
     _unsafe_directory_rule,
 )
@@ -301,7 +302,7 @@ from .exceptions import NotADirectoryError as NotADirectory
 if sys.platform == "win32":  # pragma: windows only
     # The system calls of the Windows backend exist on Windows alone; the
     # backend itself is portable (it is tested everywhere against a model).
-    from ._windows import WindowsBackend, _query_pending, _reboot_list, full_path_name, native
+    from ._windows import WindowsBackend, _reboot_list, _registry_value, full_path_name, native
 
 #: How many times a directory found not empty at removal, or holding more
 #: than describers when its describers are due, is listed again.
@@ -397,7 +398,7 @@ def _meta_of(
         # the modification time, from which its age is reckoned (see
         # junk_cleaner._is_junk), as the Rust backends read them.
         newest=_newest_of_status(status),
-        modified=status.st_mtime_ns,
+        modified=_modified_of_status(status),
     )
 
 
@@ -731,6 +732,10 @@ class FdBackend:  # pragma: not windows
         """Raise PermissionError if macOS says the entry may not be deleted (``_deletable_at``)."""
         _ASK_DELETABLE_AT(directory, name)
 
+    def check_deletable_bound(self, directory: int, name: str) -> None:
+        """As :meth:`check_deletable`: a deletion bound to a file asks nothing more here."""
+        self.check_deletable(directory, name)
+
     def effective_uid(self) -> int | None:
         """The effective user of this process (none on Windows, as the handle backend says)."""
         # Assigned in two arms, so that mypy, checking as Windows (which has
@@ -965,6 +970,10 @@ class PathBackend:
     def check_deletable(self, directory: _PathDir, name: str) -> None:
         """Raise PermissionError if macOS says the entry may not be deleted, asked by path."""
         _ASK_DELETABLE_BY_PATH(_os_path(os.path.join(directory.path, name)))
+
+    def check_deletable_bound(self, directory: _PathDir, name: str) -> None:
+        """As :meth:`check_deletable`: a deletion bound to a file asks nothing more here."""
+        self.check_deletable(directory, name)
 
     def effective_uid(self) -> int | None:
         """No user is known."""
@@ -1425,8 +1434,14 @@ def _opening_error(path: str, error: OSError | ValueError) -> JunkCleanerIOError
     return _io_error(path, error)
 
 
-def _deletion_denied(backend: Backend[D], shown: str, directory: D, name: str) -> None:
+def _deletion_denied(
+    backend: Backend[D], shown: str, directory: D, name: str, *, bound: bool = False
+) -> None:
     """Raise the predicted refusal if the system says ``name`` may not be deleted.
+
+    ``bound``: the deletion is bound to the file as it was judged, by its
+    age or its content (``unlink_aged``), and so is predicted as it will be
+    made (:meth:`~junk_cleaner._backend.Backend.check_deletable_bound`).
 
     Each refusal says why: the refusal that the backend says why it
     foresees (:class:`~junk_cleaner._backend.RefusalError`, Windows), in its
@@ -1437,7 +1452,10 @@ def _deletion_denied(backend: Backend[D], shown: str, directory: D, name: str) -
     Rust crate's ``deletion_denied``.
     """
     try:
-        backend.check_deletable(directory, name)
+        if bound:
+            backend.check_deletable_bound(directory, name)
+        else:
+            backend.check_deletable(directory, name)
     except RefusalError as error:
         raise _blocked(shown, error.reason, error.number) from error
     except BeingDeletedError as error:
@@ -1639,17 +1657,25 @@ class _Walk(Generic[D]):
                 self._accompanied(frame, name, verdict.rule, meta, shown)
             else:
                 # The one mapping of verdicts to reasons: an unsafe name is
-                # refused with its rule, an unlisted one too.
-                refusal = _refusal(verdict)
+                # refused with its rule, an unlisted one too, and one that a
+                # suspended unsafe option would have let go says so.
+                refusal = _refusal_for(verdict, os.fsencode(name), self.judge, age)
                 if refusal is not None:
                     raise ContainsNonJunkError(shown, refusal, rule=verdict.rule)
+        # Where the verdict rested on the file's age or on its content (a
+        # companion read off macOS), its deletion is bound to the file as it
+        # was judged (unlink_aged), and predicted so.
+        encoded = os.fsencode(name)
+        bound = not frame.junk and (
+            _junk_by_age(encoded, self.judge, age) or self._read_companion(encoded)
+        )
         if phase is _Phase.CHECK:
             # Predict the refusals that flags, sticky directories, access
             # control lists and programs holding the file open cause.
             reason = _removal_blocker(frame.meta, meta, self.euid)
             if reason is not None:
                 raise _blocked(shown, reason)
-            _deletion_denied(self.backend, shown, frame.directory, name)
+            _deletion_denied(self.backend, shown, frame.directory, name, bound=bound)
             counts.files += 1
             return
         # Its directory, and every one above it, must still be where the
@@ -1660,12 +1686,8 @@ class _Walk(Generic[D]):
             confirm()
         # The file must be the one just judged (the backend compares it with
         # ``meta`` where it can), and, where the verdict rested on its age or
-        # on its content (a companion read off macOS), one that has not
-        # changed since (its newest time is another: it stays).
-        encoded = os.fsencode(name)
-        bound = not frame.junk and (
-            _junk_by_age(encoded, self.judge, age) or self._read_companion(encoded)
-        )
+        # on its content (``bound``), one that has not changed since (its
+        # newest time is another: it stays).
         try:
             if bound:
                 self.backend.unlink_aged(frame.directory, name, meta, meta.newest)
@@ -2380,13 +2402,14 @@ def _run(  # noqa: PLR0913 - a tree, a phase, and how it is judged
 if sys.platform == "win32":  # pragma: windows only
 
     def _system_reboot_list() -> list[str] | None:
-        """The strings of Windows' ``PendingFileRenameOperations`` now.
+        """The strings of Windows' two lists of operations pending at the next restart, now.
 
-        An empty list where the value is absent, None where it cannot be read
-        (see :func:`~junk_cleaner._windows._reboot_list`). Read once per
-        public call: the list changes over time.
+        ``PendingFileRenameOperations`` and ``PendingFileRenameOperations2``,
+        merged: an empty list where both are absent, None where either
+        cannot be read (see :func:`~junk_cleaner._windows._reboot_list`).
+        Read once per public call: the lists change over time.
         """
-        return _reboot_list(_query_pending)
+        return _reboot_list(_registry_value)
 
 else:  # pragma: not windows
 

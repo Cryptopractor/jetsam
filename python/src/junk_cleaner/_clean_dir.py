@@ -184,6 +184,14 @@ class CleanOutcome:
 
     removed: tuple[str, ...] = ()
     """The files removed (or that would be)."""
+    unsafe_suspended: bool = False
+    """Whether the caller gave the unsafe option, and it was suspended for the cleaning.
+
+    Windows' list of operations pending at the next restart could not be
+    read, so only safe junk went, and the files that only the option's
+    overridable rules let go were kept (finding R1 of the review of 0.4.0: it
+    fails closed). As the Rust crate's ``CleanOutcome::unsafe_suspended``.
+    """
 
     @property
     def files_removed(self) -> int:
@@ -354,8 +362,15 @@ class _Cleaning(Generic[D]):
         ):
             return None
         shown = self.walk._shown(relative)
+        # A file judged by its age, or a companion judged by its content, is
+        # deleted only if it has not changed since, and only if no program
+        # holds it open for writing (Backend.unlink_aged), as the check
+        # predicts it.
+        bound = not frame.junk and (
+            _junk_by_age(encoded, judge, age) or self.walk._read_companion(encoded)
+        )
         if not self.remove:
-            self._predict(frame, name, meta, shown)
+            self._predict(frame, name, meta, shown, bound=bound)
             return None
         # Every folder from the parent of the target down must still be
         # where the cleaning found it, unless the backend pins them.
@@ -363,11 +378,6 @@ class _Cleaning(Generic[D]):
             step = self._left_its_place(parent, above, frame)
             if step is not None:
                 return step
-        # A file judged by its age, or a companion judged by its content, is
-        # deleted only if it has not changed since (Backend.unlink_aged).
-        bound = not frame.junk and (
-            _junk_by_age(encoded, judge, age) or self.walk._read_companion(encoded)
-        )
         try:
             if bound:
                 self._backend.unlink_aged(frame.directory, name, meta, meta.newest)
@@ -400,19 +410,21 @@ class _Cleaning(Generic[D]):
             return self._describer_goes(frame, name, relative)
         return False
 
-    def _predict(self, frame: _Frame[D], name: str, meta: Meta, shown: str) -> None:
+    def _predict(self, frame: _Frame[D], name: str, meta: Meta, shown: str, *, bound: bool) -> None:
         """Count a junk file for the check, or record the refusal of its deletion that is foreseen.
 
         The refusals that can be predicted, as the check of a removal
         predicts them for a file: flags and sticky directories, a denial of
-        the system, and a folder that cannot be written.
+        the system, and a folder that cannot be written; a deletion
+        ``bound`` to the file as it was judged as it will be made (see
+        :func:`~junk_cleaner._remove_empty._deletion_denied`).
         """
         reason = _removal_blocker(frame.meta, meta, self.walk.euid)
         if reason is not None:
             self._fail(_blocked(shown, reason))
             return
         try:
-            _deletion_denied(self._backend, shown, frame.directory, name)
+            _deletion_denied(self._backend, shown, frame.directory, name, bound=bound)
         except JunkCleanerIOError as failure:
             self._fail(failure)
             return
@@ -842,7 +854,9 @@ def _clean_root(  # noqa: PLR0913 - a root, how it is judged, and the roots of t
 
 def _outcome(cleaning: _Cleaning[D]) -> CleanOutcome:
     """What ``cleaning`` removed, or the failure that holds it and every failure it met."""
-    outcome = CleanOutcome(tuple(cleaning.removed))
+    outcome = CleanOutcome(
+        tuple(cleaning.removed), unsafe_suspended=cleaning.walk.judge.unsafe_suspended
+    )
     if cleaning.failures:
         raise IncompleteCleanError(outcome, tuple(cleaning.failures))
     return outcome
@@ -1003,7 +1017,9 @@ def clean_dir(path: PathArg, *, recursive: bool = False, unsafe: bool = False) -
       emptied of its files and kept.
     - Elsewhere a file is judged as :func:`~junk_cleaner.is_junk_file`
       judges it: by its name, its age where a rule judges age (``.tmp``), the
-      ``unsafe`` option, the file a companion accompanies, and the platform
+      ``unsafe`` option (suspended, and said so in the outcome's
+      ``unsafe_suspended``, where Windows' list of operations pending at the
+      next restart cannot be read), the file a companion accompanies, and the platform
       (on macOS ``.DS_Store`` and ``._NAME`` keep their protection; on every
       other platform ``.DS_Store`` is plain junk, and a ``._NAME`` beside a
       file that stays goes only if it holds no resource fork with content).

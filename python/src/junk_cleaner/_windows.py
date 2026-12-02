@@ -617,13 +617,14 @@ import _thread
 import errno
 import ntpath
 import queue
+import re
 import struct
 import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Final, Literal, NewType, Protocol, TypeVar
+from typing import Final, Literal, NewType, Protocol, TypeAlias, TypeVar
 
 from ._backend import (
     BEING_DELETED,
@@ -687,6 +688,13 @@ _SHARE_ALL: Final = 0x0000_0001 | 0x0000_0002 | 0x0000_0004
 #: ``FILE_SHARE_READ | FILE_SHARE_WRITE``: the sharing of the deletion's own
 #: handle, which no one else may use to rename or delete the entry.
 _SHARE_KEEP: Final = 0x0000_0001 | 0x0000_0002
+#: The sharing of a deletion bound to the file as it was judged, by its age or its
+#: content (:meth:`WindowsBackend.unlink_aged`): reading alone, neither writing nor
+#: deletion, so that a file that any program holds open for writing (whose last
+#: write time FAT, exFAT, ReFS and NTFS before Windows 10 1809 update only when
+#: the writing handle closes: MS-FSA 2.1.4.17, note 43) is refused as in use, and
+#: kept (finding T1 of the review of 0.4.0).
+_SHARE_READ: Final = 0x0000_0001
 #: ``FILE_SHARE_DELETE``: the sharing whose absence makes an open one that
 #: another program's handle can conflict with (see :func:`_retrying`).
 _FILE_SHARE_DELETE: Final = 0x0000_0004
@@ -792,11 +800,29 @@ _ERROR_MORE_DATA: Final = 234
 #: ``ERROR_OPERATION_ABORTED``: a synchronous call that ``CancelSynchronousIo`` ended
 #: (a reading that waited on another program's opportunistic lock).
 _ERROR_OPERATION_ABORTED: Final = 995
-#: Where Windows keeps its list of operations pending at the next restart: the key
-#: under ``HKEY_LOCAL_MACHINE``, the value, and its type (``REG_MULTI_SZ``).
+#: ``ERROR_INSUFFICIENT_BUFFER``: an answer larger than the buffer given
+#: (``QueryDosDeviceW``).
+_ERROR_INSUFFICIENT_BUFFER: Final = 122
+#: Where Windows keeps its lists of operations pending at the next restart: the key
+#: under ``HKEY_LOCAL_MACHINE``, and the two values that the session manager reads,
+#: both of which ``MoveFileEx`` writes (finding R2 of the review of 0.4.0).
 _SESSION_MANAGER: Final = r"SYSTEM\CurrentControlSet\Control\Session Manager"
-_PENDING_OPERATIONS: Final = "PendingFileRenameOperations"
-_REG_MULTI_SZ: Final = 7
+_PENDING_OPERATIONS: Final = ("PendingFileRenameOperations", "PendingFileRenameOperations2")
+#: The first size, in bytes, at which a value is asked for; how many times it is
+#: asked for at most, as it grows; and the largest size read (64 MiB): a value
+#: larger than that is a list that cannot be read (finding R3 of the review of
+#: 0.4.0), as the Rust crate's ``windows_info::pending_value``.
+_VALUE_FIRST: Final = 4096
+_VALUE_ASKS: Final = 8
+_VALUE_CAP: Final = 64 * 1024 * 1024
+#: The first size, in UTF-16 units, at which the DOS devices are asked for, and the
+#: largest (4 Mi units, 8 MiB): ``QueryDosDeviceW`` says only that its answer did
+#: not fit, so the size is doubled up to it.
+_DEVICES_FIRST: Final = 16 * 1024
+_DEVICES_CAP: Final = 4 * 1024 * 1024
+#: A drive's DOS device (``C:``), and a volume's (``Volume{GUID}``).
+_DRIVE: Final = re.compile(r"[A-Za-z]:")
+_VOLUME: Final = re.compile(r"Volume\{[^{}\\]+\}")
 
 #: The codes with which a file system says that it does not know an
 #: information class or a flag: the cue to fall back to an older one.
@@ -1104,27 +1130,130 @@ def _retrying(options: int, open_: Callable[[], Handle], pause: Callable[[float]
     return open_()
 
 
-def _reboot_list(query: Callable[[], tuple[object, int]]) -> list[str] | None:
-    """The strings of ``PendingFileRenameOperations``, from what ``query`` answers.
+@dataclass(frozen=True, slots=True)
+class _ValueRead:
+    """A value of the registry read whole: the bytes it holds."""
 
-    ``query`` reads the value (``winreg.QueryValueEx`` of the key
-    :data:`_SESSION_MANAGER`): its data and its type. A key or value that is
-    absent (:class:`FileNotFoundError`) is an empty list; any other failure,
-    or a value that is not a ``REG_MULTI_SZ`` of strings, is a list that
-    cannot be read (None), on which every age of the call is reckoned from
-    the newest of a file's times (the owner's decision 15 of 2nd December
-    2026: it fails closed). As the Rust crate's.
+    data: bytes
+    """Its bytes, as many as ``RegGetValueW`` wrote."""
+
+
+@dataclass(frozen=True, slots=True)
+class _ValueNeeds:
+    """A value of the registry that did not fit: the size, in bytes, that it needs now."""
+
+    size: int
+    """What ``RegGetValueW`` wrote into ``pcbData`` with ``ERROR_MORE_DATA``."""
+
+
+#: Asks for a value of the key of the session manager, by its name, into a buffer of
+#: the size given in bytes; raises :class:`_SystemError` on any other failure.
+_ValueAsk: TypeAlias = Callable[[str, int], _ValueRead | _ValueNeeds]
+
+
+def _value_text(ask: _ValueAsk, name: str) -> str | None:
+    """The text of the value ``name``, read at the size the system reports; None where absent.
+
+    Asked for at :data:`_VALUE_FIRST` bytes, then, while it does not fit, at
+    the size that the system says it needs (``pcbData`` with
+    ``ERROR_MORE_DATA``), or at twice the size asked if that is no more (a
+    value that grew meanwhile), :data:`_VALUE_ASKS` times at most. Absent
+    (``ERROR_FILE_NOT_FOUND``): None. Raises :class:`OSError` where it
+    cannot be read: another failure, a value larger than :data:`_VALUE_CAP`,
+    or one that keeps growing. The bytes are read as UTF-16 with every unit
+    kept, a lone surrogate included (an odd last byte is no unit). As the
+    Rust crate's ``windows_info::pending_value``.
     """
-    try:
-        data, kind = query()
-    except FileNotFoundError:
-        return []
-    except OSError:
-        return None
-    if kind != _REG_MULTI_SZ or not isinstance(data, list):
-        return None
-    strings = [value for value in data if isinstance(value, str)]
-    return strings if len(strings) == len(data) else None
+    capacity = _VALUE_FIRST
+    for _ in range(_VALUE_ASKS):
+        try:
+            answer = ask(name, capacity)
+        except _SystemError as failure:
+            if failure.code == _ERROR_FILE_NOT_FOUND:
+                return None
+            raise OSError(None, f"{name} cannot be read: {failure.text}") from failure
+        if isinstance(answer, _ValueRead):
+            whole = len(answer.data) - len(answer.data) % 2
+            return answer.data[:whole].decode("utf-16-le", "surrogatepass")
+        if answer.size > _VALUE_CAP:
+            raise OSError(None, f"{name} is larger than {_VALUE_CAP} bytes")
+        capacity = answer.size if answer.size > capacity else capacity * 2
+    raise OSError(None, f"{name} kept growing as it was read")
+
+
+def _reboot_list(ask: _ValueAsk) -> list[str] | None:
+    """The strings of Windows' lists of operations pending at the next restart.
+
+    Both values that the session manager reads (:data:`_PENDING_OPERATIONS`),
+    each read through ``ask`` at the size the system reports (see
+    :func:`_value_text`), and merged: the strings of the first, then those of
+    the second. A value that is absent adds nothing; one that cannot be read
+    makes the whole list unreadable (None), on which every age of the call
+    is reckoned from the newest of a file's times and the unsafe option's
+    overridable rules are suspended (it fails closed). As the Rust crate's
+    ``windows_info::pending_values``.
+    """
+    strings: list[str] = []
+    for name in _PENDING_OPERATIONS:
+        try:
+            text = _value_text(ask, name)
+        except OSError:
+            return None
+        if text is not None:
+            strings.extend(text.split("\0"))
+    return strings
+
+
+#: Asks ``QueryDosDeviceW`` for the targets of a DOS device (None: the names of
+#: every one) into a buffer of the units given: the text it stored, its NULs
+#: included; raises :class:`_SystemError` on failure.
+_DeviceAsk: TypeAlias = Callable[[str | None, int], str]
+
+
+def _dos_query(ask: _DeviceAsk, name: str | None) -> list[str]:
+    """The strings that ``QueryDosDeviceW`` answers for ``name`` (None: every device's name).
+
+    Asked at :data:`_DEVICES_FIRST` units, and at twice the size while the
+    answer does not fit (``ERROR_INSUFFICIENT_BUFFER``), up to
+    :data:`_DEVICES_CAP`. The empty strings (the terminators) are dropped.
+    Raises :class:`OSError` where it cannot be had. As the Rust crate's
+    ``windows_info::dos_query``.
+    """
+    capacity = _DEVICES_FIRST
+    while True:
+        try:
+            text = ask(name, capacity)
+        except _SystemError as failure:
+            if failure.code == _ERROR_INSUFFICIENT_BUFFER and capacity < _DEVICES_CAP:
+                capacity *= 2
+                continue
+            raise OSError(None, f"the DOS devices cannot be read: {failure.text}") from failure
+        return [string for string in text.split("\0") if string]
+
+
+def _dos_devices(ask: _DeviceAsk) -> dict[str, str]:
+    r"""The DOS device that names each device of the system: ``\DEVICE\HARDDISKVOLUME3`` → ``C:``.
+
+    Every name that ``QueryDosDeviceW`` lists, the drives (``C:``) first,
+    then the volumes (``Volume{GUID}``); each asked for its targets, the
+    first of which (in upper case) is the device it names now, and the
+    first name found for a device kept. A name that cannot be asked about
+    any more (removed meanwhile) is passed over: a path through it is then
+    one that cannot be read. Raises :class:`OSError` where the names cannot
+    be listed. As the Rust crate's ``windows_info::dos_devices``.
+    """
+    names = _dos_query(ask, None)
+    drives = [name for name in names if _DRIVE.fullmatch(name)]
+    volumes = [name for name in names if _VOLUME.fullmatch(name)]
+    devices: dict[str, str] = {}
+    for name in sorted(drives, key=str.upper) + volumes:
+        try:
+            targets = _dos_query(ask, name)
+        except OSError:
+            continue
+        if targets:
+            devices.setdefault(targets[0].upper(), name)
+    return devices
 
 
 def _windows_roots(windows_directory: Callable[[], str], environ: Mapping[str, str]) -> list[str]:
@@ -1278,6 +1407,17 @@ def _basic_modified(raw: bytes) -> int | None:
     """
     _created, _accessed, written, _changed, _attributes = _BASIC.unpack(raw)
     return _file_time(written)
+
+
+def _unchanged(examined: int | None, newest: int | None) -> bool:
+    """Whether a file, its newest time read through its deleting handle ``examined``, is unchanged.
+
+    It must still be ``newest``, the time the walk judged it by; where
+    either is unknown, the file cannot be shown unchanged, and is kept
+    (finding F7 of the review of 0.4.0: it fails closed). As the Rust
+    crate's ``windows_info::unchanged``.
+    """
+    return examined is not None and newest is not None and examined == newest
 
 
 @dataclass(frozen=True, slots=True)
@@ -1532,13 +1672,24 @@ class _Directory(int):
     listed: dict[str, int] | None
     """The file identifier of each name of its latest listing, or None before
     any listing, or when the listing gave no identifiers."""
+    abandoned: list[int]
+    """How many calls of the walk have been abandoned (see :data:`_ABANDONED_LIMIT`):
+    one count, shared by the parent of the target and every folder opened below
+    it, in a list so that each holds the same."""
 
-    def __new__(cls, handle: int, *, remote: bool, classic: bool) -> _Directory:
-        """The directory of ``handle``, not listed yet, remote or not, classic or not."""
+    def __new__(
+        cls, handle: int, *, remote: bool, classic: bool, abandoned: list[int] | None = None
+    ) -> _Directory:
+        """The directory of ``handle``, not listed yet, remote or not, classic or not.
+
+        ``abandoned`` is the count of its walk (a new one, for the parent of
+        a target).
+        """
         directory = super().__new__(cls, handle)
         directory.remote = remote
         directory.classic = classic
         directory.listed = None
+        directory.abandoned = [0] if abandoned is None else abandoned
         return directory
 
 
@@ -1595,6 +1746,22 @@ _REMOTE_LIMITS: Final = _Limits(wait=5.0, pause=0.100, give_up=10.0)
 #: by Ctrl+C, so the walk waits in slices this short, and an interrupt is
 #: delivered within a hundredth of a second whatever the limits.
 _SLICE: Final = 0.010
+
+#: How many calls of one walk may be abandoned (another program's opportunistic
+#: lock held them, and no cancellation ended them) before every further reading
+#: and deletion of that walk that needs a waiter is refused at once as
+#: :data:`~junk_cleaner._backend.WAITED`, rather than start yet another thread
+#: that may stay stuck (finding F16 of the review of 0.4.0). As the Rust crate's
+#: ``windows_info::ABANDONED_LIMIT``.
+_ABANDONED_LIMIT: Final = 3
+
+
+def _within_budget(abandoned: int) -> bool:
+    """Whether a walk that has abandoned ``abandoned`` calls may make another through a waiter.
+
+    As the Rust crate's ``windows_info::within_budget``.
+    """
+    return abandoned < _ABANDONED_LIMIT
 
 
 class _Held:
@@ -2269,8 +2436,15 @@ class WindowsBackend:
             raise made.raised
         return made.answer
 
-    def _settled(
-        self, held: _Held, info_class: int, payload: bytes, shown: str, *, remote: bool
+    def _settled(  # noqa: PLR0913 - the call, and the volume and the walk it is made for
+        self,
+        held: _Held,
+        info_class: int,
+        payload: bytes,
+        shown: str,
+        *,
+        remote: bool,
+        abandoned: list[int],
     ) -> _SystemError | None:
         """Set ``info_class`` through the waiter, and settle a cancellation or an abandonment.
 
@@ -2285,10 +2459,16 @@ class WindowsBackend:
         ruled out, since a call that Windows cancels is one that it did not
         carry out), and an abandoned one is unanswered
         (:data:`~junk_cleaner._backend.UNANSWERED`, ``ETIMEDOUT``): it may
-        yet take effect.
+        yet take effect, and counts against the walk's budget
+        (``abandoned``): once that is spent, no call is made, and the
+        deletion is refused as :data:`~junk_cleaner._backend.WAITED` (see
+        :data:`_ABANDONED_LIMIT`).
         """
+        if not _within_budget(abandoned[0]):
+            raise RefusalError(errno.EBUSY, WAITED, shown)
         outcome = self._waited(held, info_class, payload, remote=remote)
         if outcome is False:
+            abandoned[0] += 1
             raise RefusalError(errno.ETIMEDOUT, UNANSWERED, shown)
         if isinstance(outcome, _SystemError) and outcome.status == _STATUS_CANCELLED:
             if self._pending(held.handle, shown):
@@ -2320,7 +2500,9 @@ class WindowsBackend:
             return RefusalError(errno.EACCES, READ_ONLY, shown)
         return RefusalError(errno.ETXTBSY, LOADED, shown)
 
-    def _dispose(self, held: _Held, shown: str, *, classic: bool, remote: bool) -> bool:
+    def _dispose(
+        self, held: _Held, shown: str, *, classic: bool, remote: bool, abandoned: list[int]
+    ) -> bool:
         """Ask for the deletion of the object of ``held``; True if the disposition was classic.
 
         Through ``NtSetInformationFile``, which keeps the ``NTSTATUS`` (an
@@ -2331,7 +2513,9 @@ class WindowsBackend:
         is known to be ``classic`` (see :func:`_classic`), and the classic
         disposition where the file system does not know them. A read-only
         object, or a file that a running program has loaded, is refused (see
-        :meth:`_refused`). As the Rust crate's ``windows_info::dispose``.
+        :meth:`_refused`). ``abandoned`` is the walk's count of abandoned
+        calls (see :meth:`_settled`). As the Rust crate's
+        ``windows_info::dispose``.
         """
         if not classic:
             failure = self._settled(
@@ -2340,6 +2524,7 @@ class WindowsBackend:
                 struct.pack("<I", _FILE_DISPOSITION_DELETE | _FILE_DISPOSITION_POSIX_SEMANTICS),
                 shown,
                 remote=remote,
+                abandoned=abandoned,
             )
             if failure is None:
                 return False
@@ -2349,25 +2534,34 @@ class WindowsBackend:
         # classic disposition (a BOOLEAN DeleteFile), which takes effect when
         # the last handle to the object closes.
         failure = self._settled(
-            held, _FILE_DISPOSITION_INFORMATION, struct.pack("<B", 1), shown, remote=remote
+            held,
+            _FILE_DISPOSITION_INFORMATION,
+            struct.pack("<B", 1),
+            shown,
+            remote=remote,
+            abandoned=abandoned,
         )
         if failure is not None:
             raise self._refused(held, failure, shown)
         return True
 
-    def _open_for_deletion(self, directory: int, name: str, options: int) -> Handle:
+    def _open_for_deletion(
+        self, directory: int, name: str, options: int, share: int = _SHARE_KEEP
+    ) -> Handle:
         """Open ``name`` relative to ``directory`` as its deletion does, and as the check asks.
 
-        ``DELETE`` and ``FILE_READ_ATTRIBUTES``, sharing no deletion, never
-        following a reparse point, completing at once if it breaks an oplock,
-        and tried again for about 100 milliseconds while another program
-        holds the entry (see :func:`_retrying`). Raises the last
-        :class:`_SystemError`, which each caller reads in its own way.
+        ``DELETE`` and ``FILE_READ_ATTRIBUTES``, sharing no deletion (and,
+        for a deletion bound to the file as it was judged, no writing
+        either: ``share`` is then :data:`_SHARE_READ`), never following a
+        reparse point, completing at once if it breaks an oplock, and tried
+        again for about 100 milliseconds while another program holds the
+        entry (see :func:`_retrying`). Raises the last :class:`_SystemError`,
+        which each caller reads in its own way.
         """
         opened = options | _FILE_OPEN_REPARSE_POINT | _FILE_COMPLETE_IF_OPLOCKED
         return _retrying(
             opened,
-            lambda: self._native.open_at(directory, name, _DELETE_ACCESS, _SHARE_KEEP, opened),
+            lambda: self._native.open_at(directory, name, _DELETE_ACCESS, share, opened),
             self._pause,
         )
 
@@ -2379,21 +2573,33 @@ class WindowsBackend:
         options: int,
         expected: Meta | None,
         *,
+        bound: bool = False,
         newest: int | None = None,
     ) -> tuple[tuple[int, int], bool]:
         """Open ``name`` once, examine it, and delete it through that one handle.
 
         The steps of "Deleting the object that was checked, through one
         handle" in the module docs: the handle shares no deletion, so the
-        entry stays what and where it is until the handle closes. Where
-        ``newest`` is given (a file judged junk by its age), its newest
-        time, read through that handle, must still be ``newest``. Returns
-        the identity of the object deleted, and whether its disposition was
-        classic (it then goes once every handle to it has closed).
+        entry stays what and where it is until the handle closes. A deletion
+        ``bound`` to the file as it was judged (by its age, or its content)
+        shares no writing either (:data:`_SHARE_READ`: a file that another
+        program holds open for writing is refused as in use), and its newest
+        time, read through that handle, must still be ``newest``, the time
+        the walk judged: where either is unknown, the file cannot be shown
+        unchanged, and it is kept (finding F7 of the review of 0.4.0: it
+        fails closed). Returns the identity of the object deleted, and
+        whether its disposition was classic (it then goes once every handle
+        to it has closed).
         """
+        share = _SHARE_READ if bound else _SHARE_KEEP
         try:
-            handle = self._open_for_deletion(directory, _single_name(name), options)
+            handle = self._open_for_deletion(directory, _single_name(name), options, share)
         except _SystemError as failure:
+            # A bound deletion refused by another program's handle (one that
+            # writes the file) is refused as in use, in the words the check
+            # foresees it in (the Rust crate's windows_info::pinned).
+            if bound:
+                raise _pinned_error(failure, name) from None
             raise _os_error(failure, name) from None
         # Held from the next instruction on: the holder is built inside the
         # block, since an interrupt may arrive as its construction begins.
@@ -2408,16 +2614,23 @@ class WindowsBackend:
             self._verify_listed(directory, name, handle)
             if _another(expected, examined):
                 raise OSError(None, MOVED, name)
-            # A file judged by its age that has changed since is young again
-            # (the Rust crate's windows_info::unchanged).
-            if newest is not None and examined.newest != newest:
+            # A file judged by its age that has changed since is young again,
+            # and one whose times cannot be compared is kept (the Rust crate's
+            # windows_info::unchanged).
+            if bound and not _unchanged(examined.newest, newest):
                 raise OSError(None, CHANGED, name)
             if self._pending(handle, name):
                 # Someone else's deletion: gone, and never counted as ours.
                 raise BeingDeletedError(errno.ENOENT, BEING_DELETED, name)
             if kind is FileKind.DIRECTORY and self._carries_streams(handle, name):
                 raise NamedStreamsError(None, _STREAMS, name)
-            classic = self._dispose(held, name, classic=directory.classic, remote=directory.remote)
+            classic = self._dispose(
+                held,
+                name,
+                classic=directory.classic,
+                remote=directory.remote,
+                abandoned=directory.abandoned,
+            )
             if kind is FileKind.DIRECTORY and not self._pending(handle, name):
                 # Accepted and not carried out: the directory stays, and says
                 # so (taken for one not empty, so that the walk looks again).
@@ -2543,7 +2756,12 @@ class WindowsBackend:
             kind, _attributes = self._kind_of(handle, name)
             _plain_directory(kind, name)
             self._verify_listed(directory, name, handle)
-            return _Directory(handle, remote=directory.remote, classic=directory.classic)
+            return _Directory(
+                handle,
+                remote=directory.remote,
+                classic=directory.classic,
+                abandoned=directory.abandoned,
+            )
         except BaseException:
             self._native.close(handle)
             raise
@@ -2599,7 +2817,9 @@ class WindowsBackend:
             examined = self._examine(handle, name)
             if examined.kind is not FileKind.REGULAR_FILE:
                 raise _not_plain(FileKind.REGULAR_FILE, examined.kind, name)
-            data, size = self._read_bounded(held, offset, length, name, remote=directory.remote)
+            data, size = self._read_bounded(
+                held, offset, length, name, remote=directory.remote, abandoned=directory.abandoned
+            )
         finally:
             # As for a deletion (see _delete): closed here unless a reading
             # under way through it was left to the readers' thread, which
@@ -2615,13 +2835,21 @@ class WindowsBackend:
                 held.call.hand_over(held)
         return Excerpt(data, size, examined.device, examined.inode, examined.newest)
 
-    def _read_bounded(
-        self, held: _Held, offset: int, length: int, shown: str, *, remote: bool
+    def _read_bounded(  # noqa: PLR0913 - the reading, and the volume and walk it is for
+        self,
+        held: _Held,
+        offset: int,
+        length: int,
+        shown: str,
+        *,
+        remote: bool,
+        abandoned: list[int],
     ) -> tuple[bytes, int]:
         """The size of the file of ``held``, and up to ``length`` bytes of it from ``offset``.
 
         Read on the readers' waiter (see :meth:`read_at`), within the limits
-        of the volume (``remote`` or not).
+        of the volume (``remote`` or not), within the walk's budget of
+        abandoned calls (``abandoned``: see :data:`_ABANDONED_LIMIT`).
         """
         native = self._native
         read: list[tuple[bytes, int]] = []
@@ -2636,10 +2864,13 @@ class WindowsBackend:
             read.append((data, size))
             return None
 
+        if not _within_budget(abandoned[0]):
+            raise RefusalError(errno.EBUSY, WAITED, shown)
         made = _Call(call, held)
         held.call = made
         limits = self._remote_limits if remote else self._limits
         if not _with_waiter(made, limits, native.cancel, waiters=_READERS, lock=_READERS_LOCK):
+            abandoned[0] += 1
             raise RefusalError(errno.ETIMEDOUT, UNREAD, shown)
         if made.raised is not None:
             raise made.raised
@@ -2748,7 +2979,10 @@ class WindowsBackend:
         the file's times are read again: one written to, or otherwise
         changed, since the walk judged it by its age is young again, and
         stays (:data:`~junk_cleaner._backend.CHANGED`; data schema 5, the
-        owner's decision 9 of 2nd December 2026). As the Rust crate's
+        owner's decision 9 of 2nd December 2026), as does one whose times
+        cannot be compared; and the file is opened sharing reading alone, so
+        that one that another program holds open for writing is refused as
+        in use, and kept (see :data:`_SHARE_READ`). As the Rust crate's
         ``unlink_aged`` of its Windows backend.
         """
         identity, classic = self._delete(
@@ -2757,6 +2991,7 @@ class WindowsBackend:
             FileKind.REGULAR_FILE,
             _FILE_NON_DIRECTORY_FILE,
             expected,
+            bound=True,
             newest=newest,
         )
         if classic:
@@ -2809,7 +3044,25 @@ class WindowsBackend:
         if self._opened_as_the_deletion_opens(directory, checked, name) and directory.classic:
             self._lingering(directory, checked, name)
 
-    def _opened_as_the_deletion_opens(self, directory: _Directory, name: str, shown: str) -> bool:
+    def check_deletable_bound(self, directory: _Directory, name: str) -> None:
+        """Raise if the system will refuse the deletion of ``name`` bound to the file as judged.
+
+        As :meth:`check_deletable`, its first open sharing reading alone, as
+        :meth:`unlink_aged` opens (see :data:`_SHARE_READ`): a file that
+        another program holds open for writing is refused as in use. As the
+        Rust crate's ``check_deletable_bound``.
+        """
+        try:
+            checked = _single_name(name)
+        except OSError:
+            return
+        opened = self._opened_as_the_deletion_opens(directory, checked, name, _SHARE_READ)
+        if opened and directory.classic:
+            self._lingering(directory, checked, name)
+
+    def _opened_as_the_deletion_opens(
+        self, directory: _Directory, name: str, shown: str, share: int = _SHARE_KEEP
+    ) -> bool:
         """The first part of the check: the deletion's own open, closed again at once.
 
         Returns whether the entry was opened as the deletion opens it (False
@@ -2821,7 +3074,7 @@ class WindowsBackend:
         look (see :meth:`_lingering`) meets no handle of its own.
         """
         try:
-            handle = self._open_for_deletion(directory, name, 0)
+            handle = self._open_for_deletion(directory, name, 0, share)
         except _SystemError as failure:
             refusal = _deletion_check(failure, shown)
             if refusal is not None:
@@ -3249,13 +3502,83 @@ if sys.platform == "win32":  # pragma: windows only
         function.restype = ctypes.c_uint32
         return function
 
-    def _query_pending() -> tuple[object, int]:
-        """``winreg.QueryValueEx`` of ``PendingFileRenameOperations``: its data and its type."""
-        import winreg  # noqa: PLC0415 - a module of Windows alone
+    #: ``HKEY_LOCAL_MACHINE`` (``(HKEY)(ULONG_PTR)(LONG)0x80000002``: sign-extended,
+    #: as the SDK defines it), and the flag of ``RegGetValueW`` that accepts a
+    #: ``REG_MULTI_SZ`` alone.
+    _HKEY_LOCAL_MACHINE: Final = ctypes.c_void_p(ctypes.c_long(0x8000_0002).value)
+    _RRF_RT_REG_MULTI_SZ: Final = 0x0000_0020
 
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _SESSION_MANAGER) as key:
-            data, kind = winreg.QueryValueEx(key, _PENDING_OPERATIONS)
-        return data, kind
+    @functools.cache
+    def _registry_function() -> Callable[..., int]:
+        """``RegGetValueW`` of a private instance of advapi32, bound once."""
+        function = ctypes.WinDLL("advapi32").RegGetValueW
+        pointer, u32 = ctypes.c_void_p, ctypes.c_uint32
+        function.argtypes = (
+            pointer,
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            u32,
+            pointer,
+            pointer,
+            ctypes.POINTER(u32),
+        )
+        function.restype = ctypes.c_int32
+        return function
+
+    def _registry_value(name: str, capacity: int) -> _ValueRead | _ValueNeeds:
+        """``RegGetValueW`` of the value ``name`` of the session manager, as a multi-string.
+
+        Into a buffer of ``capacity`` bytes, owned by this frame: the bytes
+        the call wrote, or, with ``ERROR_MORE_DATA``, the size it says the
+        value needs now; any other status is raised as a
+        :class:`_SystemError`. Read through ctypes rather than ``winreg``,
+        so that both languages read both values at the size the system
+        reports, keep every UTF-16 unit, and read nothing beyond the value
+        (``winreg`` of Python 3.11 and 3.12 may parse a multi-string past
+        its end: finding F12 of the review of 0.4.0). As the Rust crate's
+        ``system::session_value``.
+        """
+        buffer = ctypes.create_string_buffer(capacity)
+        size = ctypes.c_uint32(capacity)
+        status = int(
+            _registry_function()(
+                _HKEY_LOCAL_MACHINE,
+                _SESSION_MANAGER,
+                name,
+                _RRF_RT_REG_MULTI_SZ,
+                None,
+                buffer,
+                ctypes.byref(size),
+            )
+        )
+        if status == _ERROR_MORE_DATA:
+            return _ValueNeeds(size.value)
+        if status != 0:
+            raise _SystemError(status, ctypes.FormatError(status).strip())
+        return _ValueRead(buffer.raw[: size.value])
+
+    @functools.cache
+    def _dos_device_function() -> Callable[..., int]:
+        """``QueryDosDeviceW`` of a private instance of kernel32, bound once."""
+        function = ctypes.WinDLL("kernel32", use_last_error=True).QueryDosDeviceW
+        function.argtypes = (ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_uint32)
+        function.restype = ctypes.c_uint32
+        return function
+
+    def _query_dos_device(name: str | None, capacity: int) -> str:
+        """``QueryDosDeviceW`` of ``name`` (None: every DOS device's name), into ``capacity`` units.
+
+        The text that the call stored, its NULs included; a failure
+        (``ERROR_INSUFFICIENT_BUFFER`` where it did not fit) is raised as a
+        :class:`_SystemError`. As the Rust crate's
+        ``system::query_dos_device``.
+        """
+        buffer = ctypes.create_unicode_buffer(capacity)
+        stored = int(_dos_device_function()(name, buffer, capacity))
+        if stored == 0:
+            code = ctypes.get_last_error()
+            raise _SystemError(code, ctypes.FormatError(code).strip())
+        return ctypes.wstring_at(ctypes.addressof(buffer), stored)
 
     @functools.cache
     def native() -> _Native:

@@ -40,7 +40,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -1699,6 +1699,19 @@ def test_only_regular_files_are_read_as_companions(tmp_path: Path) -> None:
 # --- Decision 15, as amended: the verdict of a file that the list names ------------------
 
 
+def nt_listed(path: str | os.PathLike[str]) -> str:
+    r"""``path`` as Windows' list of reboot operations names it: an NT path on Windows.
+
+    ``\??\`` before the path (a verbatim ``\\?\`` taken off first); elsewhere,
+    where no system has the list and only the tests give one, the path as
+    written. As the Rust crate's ``listing`` helpers write it.
+    """
+    text = os.fspath(path)
+    if POSIX:
+        return text
+    return "\\??\\" + (text[4:] if text.startswith("\\\\?\\") else text)
+
+
 def listing_of(folder: Path, names: list[str]) -> _pending._Pending:
     """The list of reboot operations that names the files ``names`` of ``folder``.
 
@@ -1707,7 +1720,7 @@ def listing_of(folder: Path, names: list[str]) -> _pending._Pending:
     (:func:`~junk_cleaner._pending._prepare`). As the Rust crate's
     ``listing_of``.
     """
-    paths = [str(folder.joinpath(*name.split("/"))) for name in names]
+    paths = [nt_listed(folder.joinpath(*name.split("/"))) for name in names]
     listed, _age_by = _pending._prepare(_remove_empty._default_backend(), paths)
     return listed
 
@@ -1822,3 +1835,173 @@ def test_the_public_judgements_consult_the_list(
     monkeypatch.setattr(os.path, "realpath", unresolvable)
     assert classify(other).verdict is Verdict.PENDING_REBOOT
     assert not is_junk_file(other)
+
+
+#: An hour, and a day, in nanoseconds.
+HOUR_NS = 3_600 * 1_000_000_000
+DAY_NS = 24 * HOUR_NS
+
+
+def test_filetimes_that_name_no_time_are_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On Windows a time at or before 1st January 1601 is unknown: a FILETIME of 0, or of 2**63.
+
+    Elsewhere every time is a time. Finding F6 of the review of 0.4.0; as the
+    Rust crate's ``filetimes_that_name_no_time_are_unknown``.
+    """
+    epoch = -11_644_473_600 * 1_000_000_000
+    monkeypatch.setattr(_is_junk, "_FILETIMES", True)
+    assert _is_junk._known(None) is None
+    assert _is_junk._known(epoch) is None
+    assert _is_junk._known(epoch - 1) is None
+    assert _is_junk._known(epoch + 1) == epoch + 1
+    assert _is_junk._known(0) == 0
+
+    class Status:
+        """A status whose every time is the epoch of a FILETIME."""
+
+        st_mtime_ns = epoch
+        st_ctime_ns = epoch
+        st_birthtime_ns = epoch
+
+    status = cast("os.stat_result", Status())
+    assert _is_junk._modified_of_status(status) is None
+    assert _is_junk._newest_of_status(status) is None
+    monkeypatch.setattr(_is_junk, "_FILETIMES", False)
+    assert _is_junk._known(epoch) == epoch
+    assert _is_junk._modified_of_status(status) == epoch
+
+
+def test_the_classification_takes_its_times_where_the_removal_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With an engine (Windows), a file's times are the engine's; without one, its status's.
+
+    The engine gives the change time of ``FileBasicInfo``, which no
+    ``os.stat`` gives, so that the classification and a removal reckon one
+    age (finding F5 of the review of 0.4.0); where the engine cannot read
+    them, both are unknown, and the file is young. As the Rust crate's
+    ``the_classification_takes_its_times_where_the_removal_does``.
+    """
+    file = touch(tmp_path, "report.tmp")
+    status = os.lstat(file)
+    raw = os.fsencode(file)
+    assert _is_junk._times_of(raw, status, None) == (
+        _is_junk._modified_of_status(status),
+        _is_junk._newest_of_status(status),
+    )
+    assert _is_junk._times_of(raw, status, lambda path: (1, 2)) == (1, 2)
+
+    def failing(path: str) -> tuple[int | None, int | None]:
+        """An engine that cannot read the path."""
+        raise PermissionError(13, "denied", path)
+
+    assert _is_junk._times_of(raw, status, failing) == (None, None)
+    # The classification asks the engine for the file, and for its neighbours.
+    now = time.time_ns()
+    long_ago = now - 40 * DAY_NS
+    asked: list[str] = []
+
+    def old(path: str) -> tuple[int | None, int | None]:
+        """Every file was last written long ago, and changed long ago."""
+        asked.append(os.path.basename(path))
+        return long_ago, long_ago
+
+    monkeypatch.setattr(_is_junk, "_time_engine", lambda: old)
+    assert classify_mac(file).verdict is Verdict.JUNK
+    touch(tmp_path, ".DS_Store")
+    assert classify_mac(tmp_path / ".DS_Store").verdict is Verdict.JUNK
+    assert sorted(set(asked)) == [".DS_Store", "report.tmp"]
+    monkeypatch.setattr(_is_junk, "_time_engine", lambda: failing)
+    assert classify_mac(file).verdict is Verdict.UNSAFE
+    assert classify_mac(tmp_path / ".DS_Store").verdict is Verdict.DESCRIBER
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="needs the Windows system itself")
+def test_the_classification_reads_the_change_time_of_windows(tmp_path: Path) -> None:
+    """On Windows the classification's times are the engine's, the change time included.
+
+    A ``.tmp`` whose last write time is set long ago, through the system,
+    has a fresh change time: old by its modification, young by the newest
+    of its times, as the removal reckons it.
+    """
+    file = touch(tmp_path, "report.tmp")
+    long_ago = time.time() - 40 * 24 * 3_600
+    os.utime(file, (long_ago, long_ago))
+    engine = _is_junk._time_engine()
+    assert engine is not None
+    modified, newest = engine(str(file))
+    assert modified is not None
+    assert newest is not None
+    assert newest - modified > 39 * DAY_NS
+    judge = mac()
+    assert _is_junk._classify(file, judge).verdict is Verdict.JUNK
+    assert _is_junk._classify(file, judge.reckoning("newest")).verdict is Verdict.UNSAFE
+
+
+def test_the_unsafe_option_is_suspended_while_the_list_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While the list of reboot operations cannot be read, only safe junk goes.
+
+    The overridable rules (``*.bak``) and the unsafe option's age of a
+    ``.tmp`` (2 days) are suspended; the safe junk and the ``.tmp`` older
+    than 30 days still go. The public judgements read the list once, and
+    say False (finding R1 of the review of 0.4.0). As the Rust crate's
+    ``the_unsafe_option_is_suspended_while_the_list_cannot_be_read``.
+    """
+    allowing = mac(unsafe=True)
+    suspended = allowing.reckoning("newest")
+    assert allowing.allows_unsafe
+    assert not allowing.unsafe_suspended
+    assert not suspended.allows_unsafe
+    assert suspended.unsafe_suspended
+    assert not mac().reckoning("newest").unsafe_suspended
+    lifted = suspended.lifted()
+    assert lifted.allows_unsafe
+    assert lifted.age_by == "newest-lifted"
+    assert allowing.lifted() is allowing
+    assert lifted.age_from(1, 2) == suspended.age_from(1, 2)
+    backup = touch(tmp_path, "report.bak")
+    assert _is_junk._classify(backup, allowing).verdict is Verdict.JUNK
+    assert _is_junk._classify(backup, suspended).verdict is Verdict.UNSAFE
+    assert _is_junk._classify(touch(tmp_path, "a.temp"), suspended).verdict is Verdict.JUNK
+    tmp = touch(tmp_path, "report.tmp")
+    three_days = dataclasses.replace(allowing, now=time.time_ns() + 3 * DAY_NS)
+    assert _is_junk._classify(tmp, three_days).verdict is Verdict.JUNK
+    assert _is_junk._classify(tmp, three_days.reckoning("newest")).verdict is Verdict.UNSAFE
+    forty_days = dataclasses.replace(suspended, now=time.time_ns() + 40 * DAY_NS)
+    assert _is_junk._classify(tmp, forty_days).verdict is Verdict.JUNK
+    # The public judgements, the list unreadable.
+    monkeypatch.setattr(_remove_empty, "_system_reboot_list", lambda: None)
+    assert not is_junk_file(backup, unsafe=True)
+    assert is_junk_file(tmp_path / "a.temp", unsafe=True)
+    monkeypatch.setattr(_remove_empty, "_system_reboot_list", list)
+    assert is_junk_file(backup, unsafe=True)
+
+
+def test_refusals_say_that_the_unsafe_option_is_suspended() -> None:
+    """An unsafe file that the suspended option would have let go is refused for that reason.
+
+    Every other refusal is as :func:`_refusal` gives it: an unsafe file that
+    the option would not let go either (an Emacs lock), and every file when
+    the option is not suspended, or not given. As the Rust crate's
+    ``refusals_say_that_the_unsafe_option_is_suspended``.
+    """
+    suspended = mac(unsafe=True).reckoning("newest")
+    refusal = _is_junk._refusal_for
+    for name, judge, reason in (
+        (b"report.bak", suspended, NonJunkReason.UNSAFE_SUSPENDED),
+        (b"report.bak", mac(unsafe=True), None),
+        (b"report.bak", mac().reckoning("newest"), NonJunkReason.UNSAFE),
+        (b".#report.bak", suspended, NonJunkReason.UNSAFE),
+        (b"Cargo.lock", suspended, NonJunkReason.UNSAFE),
+        (b"main.rs", suspended, NonJunkReason.UNLISTED),
+        (b"a.temp", suspended, None),
+    ):
+        verdict = _is_junk._classify_aged(name, judge, None)
+        assert refusal(verdict, name, judge, None) is reason, name
+    tmp = b"report.tmp"
+    three_days = 3 * DAY_NS
+    verdict = _is_junk._classify_aged(tmp, suspended, three_days)
+    assert refusal(verdict, tmp, suspended, three_days) is NonJunkReason.UNSAFE_SUSPENDED
+    assert refusal(verdict, tmp, suspended, HOUR_NS) is NonJunkReason.UNSAFE

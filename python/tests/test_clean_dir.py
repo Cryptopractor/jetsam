@@ -70,12 +70,14 @@ from junk_cleaner._clean_dir import (
 from junk_cleaner._is_junk import _Judge
 from junk_cleaner._pending import _NO_PENDING
 from junk_cleaner._remove_empty import PathBackend
-from test_is_junk import appledouble_file, case_insensitive
+from test_is_junk import appledouble_file, case_insensitive, nt_listed
 from test_remove_empty import (
     BACKENDS,
+    DAY,
     ELSEWHERE,
     UNPINNED,
     Faulty,
+    Predicting,
     denied,
     inject,
     link_directory,
@@ -1098,7 +1100,7 @@ def test_files_on_the_reboot_list_are_kept(backend: Any, tmp_path: Path) -> None
         unsafe=False,
         remove=True,
         host=Platform.MACOS,
-        reboot=[str(root / "x.temp")],
+        reboot=[nt_listed(root / "x.temp")],
     )
     assert files(root, cleaned) == ["a.temp"]
     assert sorted(os.listdir(root)) == [".DS_Store", "._x.temp", "x.temp"]
@@ -1163,3 +1165,38 @@ def test_roots_of_the_system_that_cannot_be_examined_have_no_identity(tmp_path: 
     roots = _system_roots(unreadable)
     assert roots == [_SystemRoot(_root_key(path), None, None) for path in _system_root_paths()]
     assert roots, "every platform has a root of its system"
+
+
+def test_cleanings_say_that_the_unsafe_option_was_suspended(backend: Any, tmp_path: Path) -> None:
+    """While the list of reboot operations cannot be read, a cleaning keeps what the option frees.
+
+    The outcome says that the option was suspended (``unsafe_suspended``),
+    and only when the option was given; the safe junk goes all the same.
+    As the Rust crate's ``cleanings_say_that_the_unsafe_option_was_suspended``.
+    """
+    root = tree(tmp_path, ["a.temp", "report.bak"])
+    checked = _clean(backend, root, recursive=False, unsafe=True, remove=False, reboot=None)
+    assert files(root, checked) == ["a.temp"]
+    assert checked.unsafe_suspended
+    plain = _clean(backend, root, recursive=False, unsafe=False, remove=False, reboot=None)
+    assert not plain.unsafe_suspended
+    readable = _clean(backend, root, recursive=False, unsafe=True, remove=False, reboot=[])
+    assert files(root, readable) == ["a.temp", "report.bak"]
+    assert not readable.unsafe_suspended
+    cleaned = _clean(backend, root, recursive=False, unsafe=True, remove=True, reboot=None)
+    assert cleaned == CleanOutcome((str(root / "a.temp"),), unsafe_suspended=True)
+    assert left(root) == ["report.bak"]
+
+
+def test_cleanings_predict_bound_deletions_as_they_are_made(tmp_path: Path) -> None:
+    """The check of a cleaning asks the bound check of a file judged by its age.
+
+    As the removal's (see test_remove_empty). As the Rust crate's
+    ``cleanings_predict_bound_deletions_as_they_are_made``.
+    """
+    root = tree(tmp_path, ["a.temp", "b.tmp"])
+    predicting = Predicting(PathBackend())
+    later = time.time_ns() + 40 * DAY
+    checked = _clean(predicting, root, recursive=False, unsafe=False, remove=False, now=later)
+    assert files(root, checked) == ["a.temp", "b.tmp"]
+    assert sorted(predicting.checks) == [("bound", "b.tmp"), ("deletable", "a.temp")]

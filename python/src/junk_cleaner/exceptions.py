@@ -81,6 +81,14 @@ class NonJunkReason(enum.StrEnum):
     Only Windows reports them (a file's streams go with the file, which is
     judged by its name).
     """
+    UNSAFE_SUSPENDED = "unsafe-suspended"
+    """An unsafe file that the unsafe option would have let go, had it not been suspended.
+
+    Windows' list of operations pending at the next restart could not be
+    read, which suspends the unsafe option's overridable rules for the call
+    (only safe junk goes: it fails closed). The error names the unsafe rule.
+    As the Rust crate's ``NonJunkReason::UnsafeSuspended``.
+    """
     PENDING_REBOOT = "pending-reboot"
     """A file that Windows' list of operations pending at the next restart names.
 
@@ -198,6 +206,12 @@ def _explain(reason: NonJunkReason, rule: Rule | None, kind: FileKind | None) ->
         if reason is NonJunkReason.INSIDE_UNSAFE:
             text = f"it lies inside a directory listed as not safe to delete ({rule})"
             return f"{text}: {rule.note}" if rule.note else text
+        if reason is NonJunkReason.UNSAFE_SUSPENDED:
+            return (
+                f"{rule} lists it as {rule.category}; the unsafe option would let it go, but it "
+                "is suspended: the system's list of files to rename or delete at the next "
+                "restart could not be read"
+            )
     if reason is NonJunkReason.NOT_REGULAR:
         return f"it is a {kind}, and only regular files are junk"
     if reason is NonJunkReason.SUBDIRECTORY:
