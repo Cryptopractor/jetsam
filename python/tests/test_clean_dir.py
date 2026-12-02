@@ -483,8 +483,13 @@ def test_cleanings_refuse_their_targets_as_removals_do(backend: Any, tmp_path: P
         clean(backend, root / "missing" / "inner")
     with pytest.raises(NotADirectoryError):
         clean(backend, root / "plain.temp")
+    # The root of the system: "/" on Unix; on Windows the root of the system
+    # drive, named by SystemDrive. It need not be the drive the tests run from
+    # (the pipeline's Windows runner works on D:, whose root may be cleaned),
+    # so the current drive's root would test nothing there.
+    system_root = Path(os.environ["SystemDrive"] + "\\") if sys.platform == "win32" else Path("/")
     with pytest.raises(JunkCleanerIOError) as top:
-        clean(backend, Path(os.path.abspath(os.sep)), remove=False)
+        clean(backend, system_root, remove=False)
     assert top.value.strerror == _ROOT_CLEANED
     assert (
         _ROOT_CLEANED

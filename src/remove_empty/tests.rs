@@ -6235,9 +6235,20 @@ mod cleaning {
             clean(&backend, &root.join("plain.temp"), options, true),
             Err(JetsamError::NotADirectory { .. })
         ));
-        // The root of the system (on Windows "/" is the current drive's root,
-        // the system drive's where the tests run).
-        let refused = clean(&backend, Path::new("/"), options, false).expect_err("refused");
+        // The root of the system: "/" on Unix; on Windows the root of the
+        // system drive, named by the variable SystemDrive. It need not be the
+        // drive the tests run from (the pipeline's Windows runner works on
+        // D:, whose root may be cleaned), so the current drive's root ("/")
+        // would test nothing there.
+        #[cfg(windows)]
+        let system_root = {
+            let mut drive = std::env::var_os("SystemDrive").expect("Windows sets SystemDrive");
+            drive.push("\\");
+            PathBuf::from(drive)
+        };
+        #[cfg(not(windows))]
+        let system_root = PathBuf::from("/");
+        let refused = clean(&backend, &system_root, options, false).expect_err("refused");
         assert!(
             matches!(&refused, JetsamError::Io { source, .. }
                 if source.to_string() == "the root of the system cannot be cleaned; clean a folder inside it instead"),
