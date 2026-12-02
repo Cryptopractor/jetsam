@@ -841,7 +841,11 @@ impl Backend for WindowsBackend {
         // a look, not a hold. The content is read through the standard
         // library's positioned read on that very handle, which needs no
         // unsafe code of this crate; the identity and the times come from
-        // the same handle.
+        // the same handle. Unlike the examinations, an open for reading data
+        // may wait for another program's opportunistic lock on the file to
+        // break (no FILE_COMPLETE_IF_OPLOCKED: with it, the read could then
+        // block where nothing cancels it); the README's known limitations
+        // say so.
         let handle = open_entry(
             dir,
             name,

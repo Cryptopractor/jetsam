@@ -203,7 +203,8 @@ impl NameVerdict {
     /// The verdict that a rule gives on its own, judged for `host`, the
     /// platform the judgement is made for: a companion or a describer whose
     /// protection applies on another platform alone is plain junk (see
-    /// [`protected_here`]).
+    /// [`protected_here`]), unless its rule reads it first
+    /// ([`Rule::fork_check`]: it stays a companion by name everywhere).
     const fn of_rule(rule: &'static Rule, host: Option<Platform>) -> Self {
         if !rule.safe {
             Self::Unsafe(rule)
@@ -323,7 +324,8 @@ fn read_file(path: &Path, offset: u64, len: usize) -> io::Result<(Vec<u8>, u64)>
 ///
 /// The platform is an input of its own, so that the judgement of every
 /// platform (macOS, where `.DS_Store` and `._NAME` are protected, and every
-/// other, where they are plain junk) is tested on every platform; only the
+/// other, where a `.DS_Store` is plain junk and a `._NAME` is read before it
+/// goes) is tested on every platform; only the
 /// public functions make a judge for the platform jetsam runs on
 /// ([`Judge::here`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -743,8 +745,10 @@ pub(crate) fn disposable_by_name(
 /// [`Describer`](NameVerdict::Describer) (junk only under a condition that
 /// needs [`classify`] to tell), and no rule [`Unlisted`](NameVerdict::Unlisted).
 /// The name is judged for the platform this program runs on: off macOS a
-/// `.DS_Store` and a `._NAME` are plain junk (see the platform rule in the
-/// documentation of this module, and [`Rule::protected_on`]).
+/// `.DS_Store` is plain junk (see the platform rule in the documentation of
+/// this module, and [`Rule::protected_on`]), and a `._NAME` is a companion
+/// on every platform: off macOS only its content, which a name does not
+/// have, can make it junk beside a file that stays ([`Rule::fork_check`]).
 ///
 /// ```
 /// use jetsam::{classify_name, NameVerdict};
@@ -752,11 +756,12 @@ pub(crate) fn disposable_by_name(
 /// assert!(classify_name("report.TEMP").is_junk());
 /// assert!(matches!(classify_name("Cargo.lock"), NameVerdict::Unsafe(_)));
 /// assert_eq!(classify_name("main.rs"), NameVerdict::Unlisted);
-/// // Protected on macOS alone, where only the Finder reads them.
+/// // A describer on macOS alone, where only the Finder reads it.
 /// let on_macos = cfg!(target_os = "macos");
-/// assert_eq!(matches!(classify_name("._photo.jpg"), NameVerdict::Companion(_)), on_macos);
 /// assert_eq!(matches!(classify_name(".DS_Store"), NameVerdict::Describer(_)), on_macos);
 /// assert_eq!(classify_name(".DS_Store").is_junk(), !on_macos);
+/// // A companion everywhere, by its name.
+/// assert!(matches!(classify_name("._photo.jpg"), NameVerdict::Companion(_)));
 /// ```
 #[must_use]
 pub fn classify_name(name: impl AsRef<OsStr>) -> NameVerdict {

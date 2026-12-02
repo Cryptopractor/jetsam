@@ -148,7 +148,9 @@ impl fmt::Display for Category {
 /// `.DS_Store` and `._NAME` are written and read by macOS alone, so they
 /// keep their protection when jetsam runs on macOS, and are plain junk on
 /// every other platform, where nothing reads them (the owner's decision 7
-/// of 2nd December 2026). `.AppleDouble` and `@eaDir` name no platform:
+/// of 2nd December 2026), but for a `._NAME` that holds a resource fork with
+/// content, which is kept (decision 14: see [`ForkCheck`]). `.AppleDouble`
+/// and `@eaDir` name no platform:
 /// Linux servers that serve Macs (Netatalk, Synology DSM) write and read
 /// them, so they are protected everywhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -328,7 +330,9 @@ pub struct Rule {
     /// The one platform on which the protection of a companion or a
     /// describer applies, if the rule names one (`protected-on`): on every
     /// other platform a name the rule matches is plain junk, whatever lies
-    /// beside it. `Some(Platform::MacOs)` for `.DS_Store` and `._*` alone;
+    /// beside it, unless the rule also reads the file
+    /// ([`fork_check`](Self::fork_check)). `Some(Platform::MacOs)` for
+    /// `.DS_Store` and `._*` alone;
     /// `None` for every other rule, `.AppleDouble` and `@eaDir` included,
     /// whose protection applies everywhere.
     pub protected_on: Option<Platform>,

@@ -120,8 +120,8 @@
 //! may describe stays) applies only when jetsam runs on that platform, and
 //! on every other platform a name the rule matches is plain junk (the
 //! owner's decision 7 of 2nd December 2026, for `.DS_Store` and `._*`,
-//! which only macOS reads). It is refused on every other rule, and so is
-//! any other value.
+//! which only macOS reads), unless the rule also names `fork-check`. It is
+//! refused on every other rule, and so is any other value.
 //!
 //! Beyond each table, these rules bind the data as a whole:
 //!

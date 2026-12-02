@@ -243,8 +243,9 @@ pub(super) enum Group {
 
 /// The group of the entry `name`, by its name alone (as a file or as a
 /// directory, whichever it turns out to be), judged for `host`, the
-/// platform the removal is made for: off macOS a `.DS_Store` and a `._NAME`
-/// are plain junk, and so ordinary entries.
+/// platform the removal is made for: off macOS a `.DS_Store` is plain junk,
+/// and so an ordinary entry; a `._NAME` is a companion on every platform
+/// (off macOS it is read before it goes: decision 14).
 pub(super) fn group(name: &[u8], host: Option<Platform>) -> Group {
     if matches!(
         classify_directory_bytes(name, host),
