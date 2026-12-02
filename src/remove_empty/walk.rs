@@ -430,17 +430,27 @@ pub(crate) fn resolve(path: &Path) -> Result<Target> {
 /// share's, `\\server\share\`, or a volume's, `\\?\Volume{…}\`).
 ///
 /// The last component is not followed if it is a symbolic link (a link is
-/// not a directory). On Windows the path is first read as Windows reads it
-/// (see [`as_windows_reads`]). A path that ends in `.`, `..` or a root is
-/// then made canonical, because those components name a directory only
-/// through another one.
+/// not a directory), unless the path goes through it: a path that ends in a
+/// separator, or in `/.`, after a link (`link/`, `link/.`) names, as POSIX
+/// resolves it, the directory that the link leads to (`ls link/`, `rm -r
+/// link/`), and is made canonical like the paths below; the directory so
+/// reached is judged by its own name, path and identity as any target, and
+/// the link itself is never removed (a minor finding of the hostile review
+/// of 0.4.0: such a path was refused as a link). On Windows the path is
+/// first read as Windows reads it (see [`as_windows_reads`]). A path that
+/// ends in `.`, `..` or a root is then made canonical, because those
+/// components name a directory only through another one.
 pub(crate) fn resolve_target(path: &Path) -> Result<std::result::Result<Target, PathBuf>> {
     if path.as_os_str().is_empty() {
         return Err(JetsamError::NotFound(path.to_path_buf()));
     }
     let path = as_windows_reads(path).map_err(|cause| lstat_error(path, cause))?;
     let path = path.as_ref();
-    if let Some(target) = split(path) {
+    if let Some(target) = split(path)
+        && !(goes_through(path.as_os_str().as_encoded_bytes())
+            && fs::symlink_metadata(target.parent.join(&target.name))
+                .is_ok_and(|found| found.file_type().is_symlink()))
+    {
         return Ok(Ok(target));
     }
     // "x/..", "." and the like name a directory only through another one.
@@ -454,6 +464,19 @@ pub(crate) fn resolve_target(path: &Path) -> Result<std::result::Result<Target, 
     fs::metadata(path).map_err(|cause| lstat_error(path, cause))?;
     let canonical = fs::canonicalize(path).map_err(|cause| lstat_error(path, cause))?;
     Ok(split(&canonical).ok_or(canonical))
+}
+
+/// Whether the path whose encoded bytes are `path` goes through its last
+/// name: it ends in a separator of the platform (`/`, and on Windows `\`
+/// too), or in a separator and a `.`, after which POSIX resolves a link in
+/// the last name to what it leads to.
+fn goes_through(path: &[u8]) -> bool {
+    let separator = |byte: &u8| std::path::is_separator(char::from(*byte));
+    match path {
+        [.., last] if separator(last) => true,
+        [.., before, b'.'] => separator(before),
+        _ => false,
+    }
 }
 
 /// Whether an error from `rmdir` means that the directory was not empty
@@ -2106,6 +2129,58 @@ mod tests {
         ] {
             assert!(!exact(normalised.as_bytes()), "{normalised}");
         }
+    }
+
+    /// A path goes through its last name when it ends in a separator, or in
+    /// a separator and a `.`; not when it ends in a name, in `..`, or in a
+    /// `.` that ends a name.
+    #[test]
+    fn paths_that_go_through_their_last_name() {
+        for through in [&b"link/"[..], b"a/link/.", b"/", b"link//"] {
+            assert!(goes_through(through), "{through:?}");
+        }
+        for not in [&b"link"[..], b"a/..", b"a.", b"", b"."] {
+            assert!(!goes_through(not), "{not:?}");
+        }
+    }
+
+    /// A link given with a trailing separator, or with `/.`, names the
+    /// directory it leads to, as POSIX resolves it; without one, it is the
+    /// link, which is refused; a cleaning through it cleans that directory
+    /// and leaves the link (a minor finding of the hostile review of 0.4.0).
+    #[cfg(unix)]
+    #[test]
+    fn links_given_with_a_trailing_separator_lead_to_their_directory() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let real = dir.path().join("real");
+        fs::create_dir(&real).expect("create a folder");
+        fs::write(real.join("a.temp"), b"").expect("create a file");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("create a link");
+        let canonical = fs::canonicalize(&real).expect("canonical");
+        for given in ["link/", "link/.", "link//"] {
+            let target = resolve(&dir.path().join(given)).expect("resolves");
+            assert_eq!(target.parent.join(&target.name), canonical, "{given}");
+        }
+        assert_eq!(
+            resolve(&link).expect("resolves").name,
+            OsString::from("link")
+        );
+        assert!(matches!(
+            crate::check_clean(&link, &crate::Options::new()),
+            Err(JetsamError::NotADirectory { .. })
+        ));
+        let through = dir.path().join("link/");
+        let cleaned = crate::clean_dir(&through, &crate::Options::new()).expect("cleaned");
+        assert_eq!(cleaned.removed, [through.join("a.temp")]);
+        assert!(link.is_symlink() && real.is_dir());
+        // A dangling link leads nowhere.
+        let dangling = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &dangling).expect("a link");
+        assert!(matches!(
+            resolve(&dir.path().join("dangling/")),
+            Err(JetsamError::NotFound(_))
+        ));
     }
 
     /// Both spellings of "not empty" are recognised, and nothing else is.

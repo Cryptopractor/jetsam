@@ -47,11 +47,15 @@ from junk_cleaner import (
     IncompleteCleanError,
     JunkCleanerIOError,
     NonJunkReason,
+    PathNotFoundError,
     Verdict,
     _is_junk,
+    _remove_empty,
+    check_clean,
     classify,
     classify_directory_name,
     classify_name,
+    clean_dir,
     is_junk_file,
     is_junk_name,
 )
@@ -600,3 +604,79 @@ def test_unused_backends_are_named() -> None:
         "WindowsBackend",
         "UnpinnedWindowsBackend",
     }
+
+
+@pytest.mark.skipif(not POSIX, reason="POSIX permissions and descriptors")
+def test_search_only_parents_are_opened_for_search(tmp_path: Path) -> None:  # pragma: not windows
+    """A parent that may be searched but not read is opened for search; its target is cleaned.
+
+    The removal is refused only because the parent cannot be written; the
+    superuser reads every folder, and opens it as usual.
+    """
+    parent = tmp_path / "p"
+    target = parent / "t"
+    target.mkdir(parents=True)
+    made(target, "a.temp")
+    parent.chmod(0o111)
+    refused: JunkCleanerIOError | None = None
+    try:
+        descriptor = FdBackend().open_dir(str(parent))
+        try:
+            assert FdBackend().stat_dir(descriptor).kind is _is_junk.FileKind.DIRECTORY
+        finally:
+            os.close(descriptor)
+        cleaned = _clean(FdBackend(), target, recursive=False, unsafe=False, remove=True)
+        try:
+            _run(FdBackend(), target, False, remove=True)
+        except JunkCleanerIOError as error:
+            refused = error
+    finally:
+        parent.chmod(0o755)
+    assert cleaned.removed == (str(target / "a.temp"),)
+    superuser = sys.platform != "win32" and os.geteuid() == 0
+    assert (refused is None) is superuser
+
+
+def test_paths_that_go_through_their_last_name() -> None:
+    """A separator, or a separator and a ``.``, at the end; not a name, ``..`` or ``name.``."""
+    for through in ("link/", "a/link/.", "/", "link//"):
+        assert _remove_empty._goes_through(through), through
+    for not_through in ("link", "a/..", "a.", "", "."):
+        assert not _remove_empty._goes_through(not_through), not_through
+    # Nothing there, or a path that cannot be asked about, is no link.
+    assert not _remove_empty._is_link("no such folder of these tests/x")
+    assert not _remove_empty._is_link("nul\0inside")
+
+
+@pytest.mark.skipif(not POSIX, reason="POSIX symbolic links")
+def test_links_given_with_a_trailing_separator_lead_to_their_directory(  # pragma: not windows
+    tmp_path: Path,
+) -> None:
+    """``link/`` and ``link/.`` name the directory a link leads to, as POSIX resolves them.
+
+    Without the separator the link is refused; a cleaning through it cleans
+    that directory and leaves the link; a dangling link leads nowhere.
+    """
+    real = tmp_path / "real"
+    real.mkdir()
+    made(real, "a.temp")
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    canonical = os.path.realpath(real)
+    for given in ("link/", "link/.", "link//"):
+        target = _remove_empty._resolve_target(str(tmp_path) + "/" + given)
+        assert isinstance(target, tuple)
+        assert os.path.join(*target) == canonical, given
+    resolved = _remove_empty._resolve_target(str(link))
+    assert isinstance(resolved, tuple)
+    assert resolved[1] == "link"
+    with pytest.raises(NotADirectoryError):
+        check_clean(link)
+    through = str(link) + "/"
+    cleaned = clean_dir(through)
+    assert cleaned.removed == (os.path.join(through, "a.temp"),)
+    assert link.is_symlink()
+    assert real.is_dir()
+    (tmp_path / "dangling").symlink_to(tmp_path / "missing")
+    with pytest.raises(PathNotFoundError):
+        _remove_empty._resolve_target(str(tmp_path / "dangling") + "/")

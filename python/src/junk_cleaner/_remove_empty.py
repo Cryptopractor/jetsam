@@ -610,6 +610,13 @@ def _mount_id(
 #: there: see :func:`_default_backend`).
 _NO_DESCRIPTORS: Final = "Windows has no directory descriptors; FdBackend is for POSIX systems"
 
+#: The flag with which a folder that may be searched but not read is opened
+#: for search alone: ``O_SEARCH`` (macOS), else ``O_PATH`` (Linux); 0 where the
+#: system has neither, and such a folder is refused as before. Its descriptor
+#: serves the ``dir_fd`` calls, ``fstat`` and the reading back of its path,
+#: which are all that the parent of a target needs; it is never listed.
+_SEARCH_ONLY: Final = getattr(os, "O_SEARCH", 0) or getattr(os, "O_PATH", 0)
+
 
 class FdBackend:  # pragma: not windows
     """The POSIX backend: directory descriptors and the ``dir_fd`` functions."""
@@ -632,8 +639,17 @@ class FdBackend:  # pragma: not windows
             # Only the parent of the target is opened by path, following links as
             # a path through a linked folder should. O_DIRECTORY makes the open
             # fail if a file was swapped in; Python opens descriptors
-            # non-inheritable (PEP 446).
-            return os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+            # non-inheritable (PEP 446). A folder that may be searched but not
+            # read (mode 111) is opened for search alone where the system
+            # allows it (O_SEARCH of macOS, O_PATH of Linux): the parent of a
+            # target is never listed, only searched (a minor finding of the
+            # hostile review of 0.4.0), as the Rust crate opens it.
+            try:
+                return os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+            except PermissionError:
+                if not _SEARCH_ONLY:
+                    raise  # pragma: no cover - a POSIX system with neither flag
+                return os.open(path, _SEARCH_ONLY | os.O_DIRECTORY)
         # Never run anywhere: the class is never built on Windows, and this
         # is the only line that mypy, checking as Windows, sees.
         raise OSError(errno.ENOSYS, _NO_DESCRIPTORS, path)  # pragma: no cover
@@ -1118,6 +1134,25 @@ def _resolve(path: str) -> tuple[str, str]:
     return target
 
 
+def _goes_through(path: str) -> bool:
+    r"""Whether ``path`` goes through its last name: it ends in a separator, or in ``/.``.
+
+    After which POSIX resolves a link in the last name to what it leads to.
+    The separators are the platform's (``/``, and on Windows ``\`` too). As
+    the Rust crate's ``goes_through``.
+    """
+    separators = (os.sep, os.altsep or os.sep)
+    return path.endswith(separators) or (path.endswith(".") and path[-2:-1] in separators)
+
+
+def _is_link(path: str) -> bool:
+    """Whether ``path`` names a symbolic link (or on Windows any name surrogate), unfollowed."""
+    try:
+        return _kind_of(os.lstat(_os_path(path))) is FileKind.SYMLINK
+    except (OSError, ValueError):
+        return False
+
+
 def _resolve_target(path: str) -> tuple[str, str] | str:
     r"""Resolve the path given into the parent and name of the directory to work on.
 
@@ -1135,6 +1170,15 @@ def _resolve_target(path: str) -> tuple[str, str] | str:
     ``realpath`` alone differs between Python versions (3.11 and 3.12 drop
     the ``..`` by text, 3.13 and later refuse it), so asking first makes
     every version and platform say "not found".
+
+    The last name is not followed if it is a symbolic link (a link is not a
+    directory), unless the path goes through it: a path that ends in a
+    separator, or in ``/.``, after a link (``link/``, ``link/.``) names, as
+    POSIX resolves it, the directory that the link leads to, and is made
+    canonical like the paths above; the directory so reached is judged by
+    its own name, path and identity as any target, and the link itself is
+    never removed (a minor finding of the hostile review of 0.4.0: such a
+    path was refused as a link).
     """
     if not path:
         raise PathNotFoundError(path)
@@ -1145,7 +1189,7 @@ def _resolve_target(path: str) -> tuple[str, str] | str:
         except OSError as error:
             raise _not_found_or_io(path, error) from error
     target = _split(path)
-    if target is not None:
+    if target is not None and not (_goes_through(path) and _is_link(os.path.join(*target))):
         return target
     try:
         status = os.stat(_os_path(path))

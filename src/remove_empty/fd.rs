@@ -59,6 +59,34 @@ fn directory_flags() -> OFlags {
     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC
 }
 
+/// The flags with which a folder that this process may search but not read
+/// is opened, for search alone: `O_SEARCH` of macOS (`O_EXEC | O_DIRECTORY`,
+/// `O_EXEC` being `0x40000000` in `<sys/fcntl.h>`), never inherited. Such a
+/// descriptor serves the `*at` calls (`fstatat`, `openat`, `unlinkat`,
+/// `faccessat`), `fstat` and `F_GETPATH`, which are all that the parent of
+/// a target needs; it cannot be listed, and the parent never is.
+#[cfg(target_vendor = "apple")]
+fn search_flags() -> Option<OFlags> {
+    /// `O_EXEC` of macOS `<sys/fcntl.h>`.
+    const EXEC: u32 = 0x4000_0000;
+    Some(OFlags::from_bits_retain(EXEC) | OFlags::DIRECTORY | OFlags::CLOEXEC)
+}
+
+/// The flags with which a folder that this process may search but not read
+/// is opened on Linux: `O_PATH`, whose descriptor serves the `*at` calls,
+/// `fstat` and `/proc/self/fd` (see the macOS version).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn search_flags() -> Option<OFlags> {
+    Some(OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC)
+}
+
+/// Other Unix systems: no flag that rustix offers opens a folder for search
+/// alone, so a folder that cannot be read is refused, as before.
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+fn search_flags() -> Option<OFlags> {
+    None
+}
+
 /// Whether a macOS file is marked immutable or append-only, by the user or
 /// by the system (`chflags uchg`, `uappnd`, `schg`, `sappnd`).
 #[cfg(target_vendor = "apple")]
@@ -307,8 +335,21 @@ impl Backend for FdBackend {
     fn open_dir(&self, path: &Path) -> io::Result<OwnedFd> {
         // Used only for the parent of the target, where following links is
         // expected (a path through a linked folder is still that folder).
-        // The `?` turns rustix's Errno into an io::Error with its kind.
-        Ok(rustix::fs::open(path, directory_flags(), Mode::empty())?)
+        // The `?` turns rustix's Errno into an io::Error with its kind. A
+        // folder that this process may search but not read (mode 111) is
+        // opened for search alone, where the system allows it (see
+        // search_flags): the parent of a target is never listed, only
+        // searched (a minor finding of the hostile review of 0.4.0: such a
+        // parent was refused).
+        match (
+            rustix::fs::open(path, directory_flags(), Mode::empty()),
+            search_flags(),
+        ) {
+            (Err(rustix::io::Errno::ACCESS), Some(search)) => {
+                Ok(rustix::fs::open(path, search, Mode::empty())?)
+            }
+            (opened, _) => Ok(opened?),
+        }
     }
 
     fn open_dir_at(&self, dir: &OwnedFd, name: &OsStr) -> io::Result<OwnedFd> {
@@ -470,6 +511,33 @@ mod tests {
         let whiteout: rustix::fs::RawMode = 0o160_000;
         stat.st_mode = (stat.st_mode & !type_mask) | whiteout;
         assert_eq!(meta_of(&stat).kind, FileKind::Other);
+    }
+
+    /// A folder that may be searched but not read (mode 111) is opened for
+    /// search where the system allows it, and serves the parent of a
+    /// target: a cleaning of a folder inside it cleans it, and a removal is
+    /// refused only because the parent cannot be written. The superuser
+    /// reads every folder, and opens it as usual.
+    #[test]
+    fn search_only_parents_are_opened_for_search() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let parent = dir.path().join("p");
+        let target = parent.join("t");
+        std::fs::create_dir_all(&target).expect("create the folders");
+        std::fs::write(target.join("a.temp"), b"").expect("create a file");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o111))
+            .expect("chmod 111");
+        let opened = FdBackend.open_dir(&parent);
+        let cleaned = crate::clean_dir(&target, &crate::Options::new());
+        let removed = crate::remove_empty_dir(&target, &crate::Options::new());
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+        let parent_meta = FdBackend.stat_dir(&opened.expect("opened for search"));
+        assert_eq!(parent_meta.expect("its status").kind, FileKind::Directory);
+        assert_eq!(cleaned.expect("cleaned").removed, [target.join("a.temp")]);
+        let root = rustix::process::geteuid().is_root();
+        assert_eq!(removed.is_err(), !root, "{removed:?}");
     }
 
     /// The `mnt_id` line of a `/proc/self/fdinfo` file is read as the mount
