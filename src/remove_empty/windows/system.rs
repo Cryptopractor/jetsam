@@ -553,7 +553,8 @@ fn session_value(name: &[u16], capacity: usize) -> Result<(usize, Vec<u16>), Fai
 #[cfg(test)]
 mod tests {
     //! Tests of what this module computes itself, at run time as well as
-    //! at compile time, and of a reading of the registry that fails.
+    //! at compile time, and of readings of the registry that fail and that
+    //! succeed.
 
     use super::*;
 
@@ -588,6 +589,27 @@ mod tests {
             info::pending_value(|capacity| session_value(&absent, capacity)).expect("read"),
             None
         );
+    }
+
+    /// A multi-string value that every Windows keeps in the key of the
+    /// session manager, `BootExecute` (by default `autocheck autochk *`,
+    /// the programs that the session manager runs as the system starts),
+    /// is read in full, through the same call as the list of pending
+    /// operations. This tests the reading that succeeds on every machine,
+    /// whether or not a restart is pending on it: the pipeline's runners
+    /// have no such list, so the list's own reading meets only its absence
+    /// there. Nothing is written to the registry.
+    #[test]
+    fn values_that_exist_are_read_in_full() {
+        let present: [u16; 12] = utf16z("BootExecute");
+        let (size, buffer) = session_value(&present, 4096).expect("BootExecute is read");
+        // The call reports the bytes it wrote: whole UTF-16 units, within
+        // the buffer, and at least the NUL that ends every multi-string.
+        assert_eq!(size % 2, 0, "{size}");
+        assert!(size >= 2 && size <= buffer.len() * 2, "{size}");
+        let units = &buffer[..size / 2];
+        assert_eq!(units.last(), Some(&0), "a multi-string ends with a NUL");
+        String::from_utf16(units).expect("the value is UTF-16");
     }
 }
 
