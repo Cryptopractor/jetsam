@@ -1778,8 +1778,10 @@ mod tests {
         let elsewhere_listed = crate::pending::Pending::of(&marker, |_| None);
         assert!(!held_for_restart(&elsewhere_listed, &file));
         assert!(!held_for_restart(&crate::pending::Pending::none(), &file));
-        // A file that cannot be examined is compared by its path alone.
-        assert!(!held_for_restart(&by_identity, &dir.path().join("missing")));
+        // A file of which neither the identity nor the final path can be
+        // had cannot be told from a listed one: taken to be listed (it fails
+        // closed).
+        assert!(held_for_restart(&by_identity, &dir.path().join("missing")));
         // The reading of a companion by path: a path without a name is
         // refused; a bare name is looked for in the current folder.
         assert!(read_file(Path::new("/"), 0, 4).is_err());

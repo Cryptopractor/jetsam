@@ -602,7 +602,10 @@ impl<B: Backend> Walk<'_, B> {
     /// Whether the regular file `name` of the folder of `frame`, examined
     /// as `meta`, is on the list of reboot operations of Windows (see
     /// `crate::pending`): by its identity, or by its final path, read back
-    /// from its folder's handle.
+    /// from its folder's handle, or, by a backend that reads no path back
+    /// (the path-based one), the canonical path of the path at which the
+    /// walk found it; where neither identity nor path can be had, it is
+    /// taken to be listed, and kept (it fails closed).
     pub(super) fn held_for_restart(
         &self,
         frame: &Frame<B::Dir>,
@@ -613,6 +616,7 @@ impl<B: Backend> Walk<'_, B> {
             self.backend
                 .dir_path(&frame.dir)
                 .map(|folder| folder.join(name))
+                .or_else(|| fs::canonicalize(self.shown(&frame.relative.join(name))).ok())
         })
     }
 
