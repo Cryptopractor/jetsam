@@ -66,7 +66,9 @@
 #      the copy, which is never missing. A copy edited by hand by mistake can
 #      therefore always be recovered, even if it was never committed.
 #   5. The Python package is imported from python/src, which validates the
-#      copies by the same schema, and the sizes of its tables are reported.
+#      copies by the same schema, and the sizes of its tables are reported:
+#      extensions, file names, directory names, patterns and (since schema
+#      4, version 2.1.0 of this script) directory patterns.
 #
 #   With --check nothing in the repository is changed: the run fails with
 #   status 3 if any copy is out of date. With --dry-run nothing is changed
@@ -105,7 +107,7 @@ fi
 set -f
 
 script_name='sync-data'
-script_version='2.0.0'
+script_version='2.1.0'
 
 # The temporary file of a copy in progress, removed if the run stops.
 temporary=''
@@ -555,7 +557,18 @@ else
 import sys
 sys.path.insert(0, sys.argv[1])
 import junk_cleaner
-print(len(junk_cleaner.extensions()), "extensions,", len(junk_cleaner.filenames()), "file names,", len(junk_cleaner.directories()), "directory names,", len(junk_cleaner.patterns()), "patterns")
+
+def counted(rules, singular, plural):
+    """The number of rules, grouped in thousands, with the noun it needs."""
+    return f"{len(rules):,} {singular if len(rules) == 1 else plural}"
+
+print(", ".join([
+    counted(junk_cleaner.extensions(), "extension", "extensions"),
+    counted(junk_cleaner.filenames(), "file name", "file names"),
+    counted(junk_cleaner.directories(), "directory name", "directory names"),
+    counted(junk_cleaner.patterns(), "pattern", "patterns"),
+    counted(junk_cleaner.directory_patterns(), "directory pattern", "directory patterns"),
+]))
 ' "${root}/python/src" || fail "the Python package rejected the data (see its message above)"
     tables="$(cat -- "${work}/tables.out")"
     log "the Python package accepts the data: ${tables}"

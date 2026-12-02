@@ -23,9 +23,9 @@
 # along with this program.  If not, see https://www.gnu.org/licenses/.
 # ***************************************************************************
 #
-# SCHEMA (version 3)
+# SCHEMA (version 4)
 #
-#   [meta]         schema = 3, kind = "filenames"
+#   [meta]         schema = 4, kind = "filenames"
 #   [[entry]]      the exact name of a REGULAR FILE, compared case-sensitively:
 #                    name       the whole file name
 #                    category   temp | backup | cache | lock | crash |
@@ -38,12 +38,15 @@
 #                               of its folder is gone or junk; it must be
 #                               safe.
 #                    note       one line; required when safe = false
-#   [[directory]]  the exact name of a DIRECTORY, compared case-sensitively,
-#                  with the same keys as [[entry]]. A safe directory is junk
-#                  as a whole: a removal deletes it with everything in it,
-#                  because the system writes all of it (a describer only
-#                  once nothing it describes is left beside it). An unsafe
-#                  directory stops any removal that meets it.
+#   [[directory]]  the exact name of a DIRECTORY, with the same keys as
+#                  [[entry]]. A safe directory is compared case-sensitively,
+#                  and is junk as a whole: a removal deletes it with
+#                  everything in it, because the system writes all of it (a
+#                  describer only once nothing it describes is left beside
+#                  it). An unsafe directory is compared case-sensitively and
+#                  also without regard to ASCII case, because a
+#                  case-insensitive volume opens .Trashes when asked for
+#                  .trashes; it stops any removal that meets it.
 #   [[pattern]]    a pattern for the names of regular files, compared
 #                  case-sensitively with the whole name; "*" stands for any
 #                  run of characters, including none. "?", "[" and "]" are
@@ -55,19 +58,38 @@
 #                               accompanies, and the companion is junk only
 #                               when that file is gone or is junk itself.
 #                               It must be safe.
+#   [[directory-pattern]]
+#                  a pattern for the names of DIRECTORIES, of the form of a
+#                  [[pattern]], compared without regard to ASCII case with
+#                  the whole name. Its keys are glob, category, safe and
+#                  note (no companion, no describer). It must be unsafe
+#                  (safe = false, with a note): a safe one would remove the
+#                  folders it matches whole, by pattern, which is a separate
+#                  decision for the project owner. It stops any removal
+#                  that meets a folder it matches.
 #
 #   Across tables: a safe [[entry]] may not be matched by an unsafe pattern
-#   or an unsafe extension, because an exact name decides alone.
+#   or an unsafe extension, because an exact name decides alone; and a safe
+#   [[directory]] may not equal an unsafe [[directory]], nor be matched by
+#   an unsafe [[directory-pattern]], without regard to ASCII case, because
+#   unsafe folder rules match in any ASCII case and an exact name decides
+#   alone.
 #
 # HOW A NAME IS DECIDED
 #
 #   A regular file: the exact file name decides alone. Otherwise any
 #   unsafe pattern or unsafe extension (data/extensions.toml) that matches
 #   wins; otherwise the first safe pattern in this file; otherwise a safe
-#   extension. A directory:
-#   the exact directory name only. A name is never matched against a rule of
-#   another form: a file called @eaDir is not the junk folder @eaDir, and a
-#   symbolic link is never junk, whatever its name.
+#   extension. A directory, wherever it is met (the folder a removal is
+#   asked for, every folder above it and every folder inside the tree):
+#   the exact directory name decides alone; otherwise an unsafe directory
+#   name equal to it without regard to ASCII case (the first in this file
+#   of two that are equal so, such as $Recycle.Bin and $RECYCLE.BIN);
+#   otherwise the first unsafe directory pattern that matches it without
+#   regard to ASCII case; otherwise it is unlisted. Only ASCII letters fold.
+#   A name is never matched against a rule of another form: a file called
+#   @eaDir is not the junk folder @eaDir, and a symbolic link is never junk,
+#   whatever its name.
 #
 # WHAT "safe" MEANS
 #
@@ -96,7 +118,7 @@
 #   the Rust crate fails on any schema error, naming the entry.
 
 [meta]
-schema = 3
+schema = 4
 kind = "filenames"
 
 # --- macOS: files ---------------------------------------------------------
@@ -1267,3 +1289,19 @@ companion = false
 note = "JetBrains safe-write copy of the original file; after a failed save it may be the only copy."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # evidence: https://github.com/JetBrains/intellij-community/blob/4ae084075943ed3a3c66d0bca4eca18bf726a77e/platform/util/src/com/intellij/util/io/SafeFileOutputStream.java ; https://raw.githubusercontent.com/JetBrains/intellij-community/4ae084075943ed3a3c66d0bca4eca18bf726a77e/platform/util/src/com/intellij/util/io/SafeFileOutputStream.java ; https://raw.githubusercontent.com/JetBrains/intellij-community/498d04f2294d66c110ae14209d771cf8b3818725/platform/util/src/com/intellij/util/io/SafeFileOutputStream.java ; https://raw.githubusercontent.com/JetBrains/intellij-community/0e94e6c68f0f5481a2552c7b642ee7d0c7b05f22/platform/platform-resources-en/src/messages/CommonBundle.properties
+
+# --- Directory patterns (schema 4, jetsam 0.3.1) ------------------------------
+#
+# Patterns for the names of folders, compared without regard to ASCII case.
+# Every one is unsafe: a removal that meets a folder it matches stops, naming
+# it, as for an unsafe [[directory]]. An exact [[directory]] rule, and an
+# unsafe one in another ASCII case, decide before any of them, so .Trash-0
+# and .Trash-1000 keep their own notes.
+
+[[directory-pattern]]
+glob = ".Trash-*"
+category = "os-metadata"
+safe = false
+note = "Per-user Trash of Linux desktops on a removable or secondary volume, named .Trash-<user number> ($topdir/.Trash-$uid); it holds trashed files that may still be restored."
+# review: added on 2nd December 2026 by decision of the project owner, so that the Trash of every user is refused, not only those of users 0 and 1000; not safe.
+# evidence: https://specifications.freedesktop.org/trash/latest/

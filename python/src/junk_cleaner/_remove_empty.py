@@ -144,12 +144,22 @@ group as it goes:
 What remains is the instant between the last look and the removal itself,
 which no program can close on a live file system.
 
-Junk directories are removed whole only when met *inside* the tree. Named as
-the target itself, a junk directory is judged entry by entry like any other
-(``.AppleDouble`` describes the files beside it, which may still exist). A
-directory listed as unsafe is refused as the target in any ASCII case of its
-name (a case-insensitive volume opens ``.Trashes`` for ``.trashes``), and so
-is any directory inside one (:attr:`NonJunkReason.INSIDE_UNSAFE`). Inside is
+Junk directories are removed whole only when met *inside* the tree, whatever
+their entries are called (a folder named like an unsafe one inside
+``__pycache__`` goes with it: the owner's decision of 2nd December 2026).
+Named as the target itself, a junk directory is judged entry by entry like
+any other (``.AppleDouble`` describes the files beside it, which may still
+exist). Every folder is judged by the one judgement of folder names
+(:func:`~junk_cleaner._is_junk._classify_directory_bytes`): an exact rule
+decides alone; otherwise an unsafe rule whose name equals the folder's
+without regard to ASCII case, or an unsafe directory pattern that matches
+it so, refuses it, so a directory listed as unsafe is refused in any ASCII
+case of its name (a case-insensitive volume opens ``.Trashes`` for
+``.trashes``) wherever it is met: inside the tree, with or without
+``recursive``; as the target; and above the target, so that any directory
+inside one is refused too (:attr:`NonJunkReason.INSIDE_UNSAFE`). The target
+alone is also compared by identity with the directory that each unsafe rule
+names exactly (:func:`_unsafe_by_identity`). Inside is
 decided where the parent that was opened lies, as the system reads its path
 back from the open handle or descriptor (finding RA5: deciding on a second
 resolution of the path given let a toggled junction, a path too long to be
@@ -256,6 +266,7 @@ from ._is_junk import (
     _disposable_by_name,
     _kind_of,
     _os_path,
+    _unsafe_directory_rule,
 )
 from .exceptions import (
     ContainsNonJunkError,
@@ -1053,20 +1064,6 @@ def _f_getpath(descriptor: int) -> str:  # pragma: macos only
     raise OSError(errno.ENOSYS, "F_GETPATH is macOS's")  # pragma: no cover
 
 
-def _unsafe_directory_named(name: bytes) -> Rule | None:
-    """The unsafe directory rule whose name equals ``name`` without regard to ASCII case.
-
-    The rules compare names exactly, but a case-insensitive volume opens
-    ``.Trashes`` when asked for ``.trashes``, so the refusal of an unsafe
-    target must fail closed on any spelling.
-    """
-    folded = name.lower()
-    for rule in directories():
-        if not rule.safe and rule.key.encode("utf-8").lower() == folded:
-            return rule
-    return None
-
-
 def _without_verbatim(path: str) -> str:
     r"""A Windows path read back from the system, without its verbatim prefix.
 
@@ -1088,13 +1085,16 @@ def _enclosing_unsafe(location: str) -> Rule | None:
 
     ``location`` is where the parent of the target lies, as
     :func:`_parent_location` establishes it: every directory above the
-    target, links resolved, as the system names them now.
+    target, links resolved, as the system names them now. Each name is
+    judged as a folder met inside a tree is (:func:`_unsafe_directory_rule`:
+    an exact rule, else an unsafe name in any ASCII case, else an unsafe
+    directory pattern).
     """
     _drive, rest = os.path.splitdrive(_without_verbatim(location))
     for component in _parts(rest):
         if component in ("", ".", ".."):
             continue  # Not a name: a root, the current or the parent directory.
-        rule = _unsafe_directory_named(os.fsencode(component))
+        rule = _unsafe_directory_rule(os.fsencode(component))
         if rule is not None:
             return rule
     return None
@@ -1595,9 +1595,13 @@ class _Walk(Generic[D]):
     ) -> _Frame[D] | None:
         """Refuse or open a subdirectory, returning its frame (marked junk if it is)."""
         shown = self._shown(relative)
-        # Inside a junk directory every subdirectory is junk too. Elsewhere
-        # the directory rules decide; an unlisted directory is entered only by
-        # a recursive removal.
+        # Inside a junk directory every subdirectory is junk too, whatever it
+        # is called (the owner's decision of 2nd December 2026: a junk folder
+        # goes whole). Elsewhere the one judgement of folder names decides: a
+        # folder unsafe by any spelling of its name, or by a directory
+        # pattern, is refused before the test for a recursive removal, so the
+        # refusal names its rule with or without one; an unlisted directory is
+        # entered only by a recursive removal.
         junk = frame.junk
         if not junk:
             verdict = _classify_directory_bytes(os.fsencode(name))
@@ -1891,11 +1895,13 @@ def _open_target(
     """Read the status of the parent and of the target, refusing a target that must not go.
 
     Refused: a target that is not a directory (a link to one included),
-    one whose name an unsafe directory rule lists in any ASCII case, one
-    inside such a directory (decided on where the parent that was opened
-    lies: see :func:`_parent_location`), and one on another device than its
-    parent. Returns the status of the parent and of the target, and where
-    the parent lies.
+    one that the judgement of folder names finds unsafe (an unsafe directory
+    rule in any ASCII case of its name, or an unsafe directory pattern) or
+    that is by its identity the directory an unsafe rule names, one inside
+    such a directory (decided on where the parent that was opened lies: see
+    :func:`_parent_location`), and one on another device than its parent.
+    Returns the status of the parent and of the target, and where the
+    parent lies.
     """
     try:
         parent_meta = backend.stat_dir(parent)
@@ -1911,8 +1917,12 @@ def _open_target(
     if root_meta.kind is not FileKind.DIRECTORY:
         raise NotADirectory(shown, root_meta.kind)
     # A directory listed as unsafe (a volume's .Trashes) is never removed,
-    # even when it is the target itself, however its name is spelled.
-    rule = _unsafe_directory_named(os.fsencode(name)) or _unsafe_by_identity(
+    # even when it is the target itself, however its name is spelled: by the
+    # one judgement of folder names (an exact rule, else an unsafe name in
+    # any ASCII case, else an unsafe directory pattern), which a folder met
+    # inside the tree is judged by too, and by its identity, which catches
+    # what no comparison of names can foresee.
+    rule = _unsafe_directory_rule(os.fsencode(name)) or _unsafe_by_identity(
         backend, parent, root_meta
     )
     if rule is not None:

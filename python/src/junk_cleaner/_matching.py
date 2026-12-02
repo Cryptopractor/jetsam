@@ -34,8 +34,14 @@ both, so the check and the classification cannot drift apart; it lives in
 a module of its own because ``_is_junk`` imports ``_data``, and the reverse
 import would be circular.
 
-Both functions work on bytes, the form in which the operating system
+Every function works on bytes, the form in which the operating system
 stores a name, so that a name that is not valid UTF-8 is matched too.
+
+One pattern matcher serves both kinds of pattern: those for the names of
+regular files match exactly (:func:`glob_matches`), and those for the names
+of folders, which are all listed as not safe, without regard to ASCII case
+(:func:`glob_matches_ignoring_ascii_case`), so that no spelling of an unsafe
+folder escapes them.
 """
 
 from __future__ import annotations
@@ -104,3 +110,25 @@ def glob_matches(glob: bytes, name: bytes) -> bool:
             return False
         position = found + len(piece)
     return True
+
+
+def glob_matches_ignoring_ascii_case(glob: bytes, name: bytes) -> bool:
+    """Whether ``name`` matches ``glob`` without regard to ASCII case.
+
+    Each ``*`` stands for any run of bytes, and every other byte for itself
+    in either ASCII case: only ``A`` to ``Z`` fold (``bytes.lower`` changes
+    nothing else), so no byte outside ASCII, and no part of a character
+    outside it, ever matches another. This is how the patterns for the names
+    of folders match: they are all listed as not safe, and a folder listed
+    as not safe must be refused under every spelling that a
+    case-insensitive volume would open as it (``.trash-1001`` for
+    ``.Trash-1001``). Matching under ASCII case folding is exactly matching
+    the two names folded to lower case, which is what this does; the Rust
+    crate compares byte by byte as it folds, to the same effect.
+
+    >>> glob_matches_ignoring_ascii_case(b".Trash-*", b".trash-1234")
+    True
+    >>> glob_matches_ignoring_ascii_case(b".Trash-*", b".Trashes")
+    False
+    """
+    return glob_matches(glob.lower(), name.lower())

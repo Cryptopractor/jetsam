@@ -31,23 +31,30 @@
 //! The build script validates it and turns it into static tables, so the
 //! crate parses nothing at run time and allocates nothing to look a rule up.
 //!
-//! There are four kinds of [`Rule`]:
+//! There are five kinds of [`Rule`]:
 //!
 //! - **extension** rules, matched case-insensitively (ASCII only) against
 //!   the text after the last dot of a file's name;
 //! - **file-name** rules, matched exactly and case-sensitively against the
 //!   whole name of a regular file;
-//! - **directory** rules, matched exactly and case-sensitively against the
-//!   whole name of a directory: a safe directory rule makes the directory
-//!   junk *as a whole* (it is removed with everything in it, because the
-//!   system writes all of it), and an unsafe one stops any removal that
-//!   meets the directory;
+//! - **directory** rules, matched against the whole name of a directory: a
+//!   safe directory rule, matched exactly and case-sensitively, makes the
+//!   directory junk *as a whole* (it is removed with everything in it,
+//!   because the system writes all of it), and an unsafe one, matched
+//!   exactly or, where no rule names the directory exactly, without regard
+//!   to ASCII case (a case-insensitive volume opens `.Trashes` for
+//!   `.trashes`), stops any removal that meets the directory;
 //! - **pattern** rules, matched case-sensitively against the whole name of
 //!   a regular file, in which `*` stands for any run of characters,
 //!   including none. A *companion* pattern (such as `._*`, the `AppleDouble`
 //!   files of macOS) describes files that accompany another file, named by
 //!   what the `*` matches: a companion is junk only when the file it
-//!   accompanies is gone or is junk itself.
+//!   accompanies is gone or is junk itself;
+//! - **directory-pattern** rules, of the same form as patterns, matched
+//!   without regard to ASCII case against the whole name of a directory
+//!   that no directory rule names: every one is unsafe (the schema refuses
+//!   a safe one), and stops any removal that meets a directory it matches,
+//!   such as `.Trash-*` for the per-user trash folders of Linux desktops.
 //!
 //! A name is never matched against a rule of another form: a regular file
 //! called `@eaDir` is not the junk directory `@eaDir`, and a directory
@@ -164,17 +171,24 @@ pub enum RuleKind {
     Extension,
     /// The whole name of a regular file, compared exactly.
     Filename,
-    /// The whole name of a directory, compared exactly.
+    /// The whole name of a directory, compared exactly, and for a rule that
+    /// is not safe also without regard to ASCII case where no rule names
+    /// the directory exactly.
     Directory,
     /// The whole name of a regular file, compared with a pattern in which
     /// `*` stands for any run of characters.
     Pattern,
+    /// The whole name of a directory, compared without regard to ASCII case
+    /// with a pattern in which `*` stands for any run of characters. Every
+    /// such rule is unsafe.
+    DirectoryPattern,
 }
 
 impl RuleKind {
     /// The name of the kind, as used in the conformance tests and in
-    /// explanations: `"extension"`, `"filename"`, `"directory"` or
-    /// `"pattern"`.
+    /// explanations: `"extension"`, `"filename"`, `"directory"`,
+    /// `"pattern"` or `"directory-pattern"` (the name of its table in the
+    /// data, `[[directory-pattern]]`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -182,6 +196,7 @@ impl RuleKind {
             Self::Filename => "filename",
             Self::Directory => "directory",
             Self::Pattern => "pattern",
+            Self::DirectoryPattern => "directory-pattern",
         }
     }
 }
@@ -220,13 +235,15 @@ pub struct Rule {
 
 impl fmt::Display for Rule {
     /// Describes the rule briefly, such as `extension "tmp"`,
-    /// `file name ".DS_Store"` or `directory name "@eaDir"`.
+    /// `file name ".DS_Store"`, `directory name "@eaDir"` or
+    /// `directory pattern ".Trash-*"`.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self.kind {
             RuleKind::Extension => "extension",
             RuleKind::Filename => "file name",
             RuleKind::Directory => "directory name",
             RuleKind::Pattern => "pattern",
+            RuleKind::DirectoryPattern => "directory pattern",
         };
         write!(formatter, "{kind} {:?}", self.key)
     }
@@ -263,6 +280,22 @@ pub fn directories() -> &'static [Rule] {
 #[must_use]
 pub fn patterns() -> &'static [Rule] {
     &generated::PATTERNS
+}
+
+/// Every directory-pattern rule, in the order of the data file. Every one
+/// is unsafe; when two match a folder name, the order decides which is
+/// reported (see [`classify_directory_name`](crate::classify_directory_name)).
+///
+/// ```
+/// let trash = jetsam::data::directory_patterns()
+///     .iter()
+///     .find(|rule| rule.key == ".Trash-*")
+///     .expect("the per-user trash folders of Linux desktops are listed");
+/// assert!(!trash.safe);
+/// ```
+#[must_use]
+pub fn directory_patterns() -> &'static [Rule] {
+    &generated::DIRECTORY_PATTERNS
 }
 
 /// Looks up the rule for an extension, given without its dot. The lookup is
@@ -320,10 +353,15 @@ pub(crate) fn find_filename_bytes(name: &[u8]) -> Option<&'static Rule> {
 
 /// Looks up the rule for an exact, case-sensitive directory name.
 ///
+/// This is the exact look-up alone: how a folder name is decided, unsafe
+/// rules in any ASCII case and directory patterns included, is
+/// [`classify_directory_name`](crate::classify_directory_name).
+///
 /// ```
 /// let rule = jetsam::data::find_directory("@eaDir").expect("listed");
 /// assert!(rule.safe);
 /// assert!(jetsam::data::find_directory("@eadir").is_none());
+/// assert!(jetsam::data::find_directory(".trashes").is_none());
 /// ```
 #[must_use]
 pub fn find_directory(name: &str) -> Option<&'static Rule> {
@@ -333,6 +371,31 @@ pub fn find_directory(name: &str) -> Option<&'static Rule> {
 /// Looks up the rule for an exact directory name given as bytes.
 pub(crate) fn find_directory_bytes(name: &[u8]) -> Option<&'static Rule> {
     find_exact(&generated::DIRECTORIES, name)
+}
+
+/// Looks up the unsafe directory rule whose name equals `name` without
+/// regard to ASCII case (`.Trashes` for `.trashes` or `.TRASHES`), as the
+/// bytes the operating system stores; of two unsafe rules whose names are
+/// equal so (`$Recycle.Bin` and `$RECYCLE.BIN`), the first in the data
+/// file. Safe directory rules are never found this way: they match their
+/// exact name alone.
+///
+/// A binary search of the index that the build script sorts by the names
+/// folded to ASCII lower case, comparing byte by byte as it folds, so that
+/// nothing is copied or allocated; only the letters `A` to `Z` fold, so a
+/// look-alike outside ASCII (`.Traſhes`, with a long s) never matches.
+pub(crate) fn find_unsafe_directory_folded(name: &[u8]) -> Option<&'static Rule> {
+    generated::FOLDED_UNSAFE_DIRECTORIES
+        .binary_search_by(|rule| {
+            // Both sides folded as they are compared: the order is that of
+            // the folded names, in which the build script sorted the index.
+            rule.key
+                .bytes()
+                .map(|byte| byte.to_ascii_lowercase())
+                .cmp(name.iter().map(u8::to_ascii_lowercase))
+        })
+        .ok()
+        .map(|index| generated::FOLDED_UNSAFE_DIRECTORIES[index])
 }
 
 /// Binary search of a table of exact names (sorted bytewise by build.rs).
@@ -393,11 +456,21 @@ mod tests {
             RuleKind::Filename,
             RuleKind::Directory,
             RuleKind::Pattern,
+            RuleKind::DirectoryPattern,
         ]
         .iter()
         .map(ToString::to_string)
         .collect();
-        assert_eq!(names, ["extension", "filename", "directory", "pattern"]);
+        assert_eq!(
+            names,
+            [
+                "extension",
+                "filename",
+                "directory",
+                "pattern",
+                "directory-pattern"
+            ]
+        );
     }
 
     /// Rules describe themselves by kind and key.
@@ -411,6 +484,13 @@ mod tests {
         assert_eq!(rule.to_string(), "directory name \"@eaDir\"");
         let rule = patterns().first().expect("there are patterns");
         assert_eq!(rule.to_string(), format!("pattern {:?}", rule.key));
+        let rule = directory_patterns()
+            .first()
+            .expect("there are directory patterns");
+        assert_eq!(
+            rule.to_string(),
+            format!("directory pattern {:?}", rule.key)
+        );
     }
 
     /// The tables are sorted (binary search depends on it), unique, and each
@@ -436,12 +516,22 @@ mod tests {
             );
         }
         assert!(patterns().iter().all(|rule| rule.kind == RuleKind::Pattern));
+        // Directory patterns are of their own kind, never safe, and carry
+        // neither flag.
+        assert_ne!(directory_patterns().len(), 0);
+        assert!(directory_patterns().iter().all(|rule| {
+            rule.kind == RuleKind::DirectoryPattern
+                && !rule.safe
+                && !rule.companion
+                && !rule.describer
+        }));
         // Every rule that is not safe says why.
         for rule in extensions()
             .iter()
             .chain(filenames())
             .chain(directories())
             .chain(patterns())
+            .chain(directory_patterns())
         {
             assert!(
                 rule.safe || rule.note.is_some(),
@@ -491,6 +581,61 @@ mod tests {
         assert_eq!(find_filename("@eaDir"), None);
         assert_eq!(find_directory(".DS_Store"), None);
         assert_eq!(find_directory(".appledouble"), None);
+        assert_eq!(find_directory(".trashes"), None);
+    }
+
+    /// The look-up without regard to ASCII case finds every unsafe
+    /// directory rule under every ASCII spelling, the first in the data of
+    /// two that fold alike, and never a safe rule nor a look-alike outside
+    /// ASCII; its index holds every unsafe name but the later of such a
+    /// pair, sorted by the folded names, which its binary search needs.
+    #[test]
+    fn unsafe_directories_are_found_in_any_ascii_case() {
+        for rule in directories().iter().filter(|rule| !rule.safe) {
+            for spelling in [
+                rule.key.to_owned(),
+                rule.key.to_ascii_lowercase(),
+                rule.key.to_ascii_uppercase(),
+            ] {
+                let found = find_unsafe_directory_folded(spelling.as_bytes())
+                    .expect("every unsafe directory is found in any case");
+                assert!(found.key.eq_ignore_ascii_case(&spelling), "{spelling}");
+                assert!(!found.safe);
+            }
+        }
+        // The first of the two in the data file, for any third spelling,
+        // and even for the exact name of the second.
+        for spelling in ["$recycle.bin", "$RECYCLE.BIN", "$Recycle.Bin"] {
+            assert_eq!(
+                find_unsafe_directory_folded(spelling.as_bytes()).map(|rule| rule.key),
+                Some("$Recycle.Bin"),
+                "{spelling}"
+            );
+        }
+        for name in [
+            "@eadir",
+            "@EADIR",
+            ".appledouble",
+            "__PYCACHE__",
+            ".Tra\u{17f}hes",
+            "",
+        ] {
+            assert_eq!(
+                find_unsafe_directory_folded(name.as_bytes()),
+                None,
+                "{name}"
+            );
+        }
+        let index = &generated::FOLDED_UNSAFE_DIRECTORIES;
+        let unsafe_rules = directories().iter().filter(|rule| !rule.safe).count();
+        // $RECYCLE.BIN is the one unsafe name that folds like an earlier one.
+        assert_eq!(index.len(), unsafe_rules - 1);
+        assert!(index.iter().all(|rule| !rule.safe));
+        assert!(
+            index.windows(2).all(|pair| {
+                pair[0].key.to_ascii_lowercase() < pair[1].key.to_ascii_lowercase()
+            })
+        );
     }
 
     /// The canonical decisions that the whole design rests on hold.
@@ -513,6 +658,10 @@ mod tests {
         assert!(find_directory("@eaDir").expect("listed").safe);
         assert!(!find_directory(".fseventsd").expect("listed").safe);
         assert!(!find_directory(".Trashes").expect("listed").safe);
+        // No rule of its own for ".trash": it is refused as ".Trash" (the
+        // owner's decision of 2nd December 2026).
+        assert!(find_directory(".trash").is_none());
+        assert!(!find_directory(".Trash").expect("listed").safe);
         let companion = patterns()
             .iter()
             .find(|rule| rule.key == "._*")

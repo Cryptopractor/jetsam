@@ -26,9 +26,11 @@
 """junk-cleaner: detect junk files by name and remove directories holding nothing else.
 
 The decision rests on one canonical, reviewed data source of junk
-extensions, exact file names, exact directory names and name patterns,
-shared with the Rust crate ``jetsam``. Every rule says whether a match is
-*safe* to delete; a name that matches an unsafe rule is never junk.
+extensions, exact file names, exact directory names and name patterns for
+files and for folders, shared with the Rust crate ``jetsam``. Every rule
+says whether a match is *safe* to delete; a name that matches an unsafe
+rule is never junk, and a folder whose name an unsafe folder rule matches
+in any ASCII case is never removed.
 
 Questions about names (no file system involved)::
 
@@ -41,6 +43,8 @@ Questions about names (no file system involved)::
     'unsafe'
     >>> classify_directory_name("@eaDir").verdict.value
     'describer'
+    >>> classify_directory_name(".trash").rule.key  # In any ASCII case, an unsafe folder.
+    '.Trash'
 
 Questions about files on disk: :func:`is_junk_file` (a yes or no) and
 :func:`classify` (the verdict and the rule, with errors for paths that do not
@@ -54,8 +58,8 @@ Removal: :func:`remove_empty_dir` removes a directory (or, with
 reports what it would remove. Nothing that is not junk is ever removed.
 
 The rules themselves: :func:`extensions`, :func:`filenames`,
-:func:`directories`, :func:`patterns`, :func:`find_extension`,
-:func:`find_filename` and :func:`find_directory`.
+:func:`directories`, :func:`patterns`, :func:`directory_patterns`,
+:func:`find_extension`, :func:`find_filename` and :func:`find_directory`.
 
 Every exception derives from :class:`JunkCleanerError`.
 """
@@ -66,6 +70,7 @@ from ._data import (
     Rule,
     RuleKind,
     directories,
+    directory_patterns,
     extensions,
     filenames,
     find_directory,
@@ -136,6 +141,7 @@ __all__ = [
     "classify_directory_name",
     "classify_name",
     "directories",
+    "directory_patterns",
     "extensions",
     "filenames",
     "find_directory",

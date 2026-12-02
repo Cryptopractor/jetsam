@@ -23,9 +23,13 @@
 # along with this program.  If not, see https://www.gnu.org/licenses/.
 # ***************************************************************************
 #
-# SCHEMA (version 3)
+# SCHEMA (version 4)
 #
-#   [meta]     schema = 3, kind = "extensions"
+#   Both data files share one schema version. Version 4 (jetsam 0.3.1)
+#   added patterns for folder names to data/filenames.toml and changed
+#   nothing in this file.
+#
+#   [meta]     schema = 4, kind = "extensions"
 #   [[entry]]  ext       the extension without its dot: 1 to 32 characters
 #                        from a-z, 0-9, "-" and "_", starting with a letter
 #                        or digit; matched case-insensitively (ASCII) with
@@ -68,5 +72,5 @@
 #   fails on any schema error, naming the entry.
 
 [meta]
-schema = 3
+schema = 4
 kind = "extensions"

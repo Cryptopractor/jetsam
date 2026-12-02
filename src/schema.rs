@@ -33,9 +33,9 @@
 //! The Python package enforces the same rules in `junk_cleaner._data`, and
 //! the two implementations are kept in step by the shared conformance tests.
 //!
-//! # Schema, version 3
+//! # Schema, version 4
 //!
-//! Both data files start with a `[meta]` table holding `schema = 3` and a
+//! Both data files start with a `[meta]` table holding `schema = 4` and a
 //! `kind` naming the file (`"extensions"` or `"filenames"`), so that a file
 //! of one kind can never be read as the other, and a file written for
 //! another version of the schema is refused rather than misread.
@@ -49,20 +49,31 @@
 //! | `safe`     | boolean | required                                                  |
 //! | `note`     | string  | optional when `safe = true`, required when `safe = false` |
 //!
-//! `data/filenames.toml` holds three kinds of table:
+//! `data/filenames.toml` holds four kinds of table:
 //!
 //! - `[[entry]]`, keyed by `name`: an exact, case-sensitive name of a
 //!   **regular file**;
-//! - `[[directory]]`, keyed by `name`: an exact, case-sensitive name of a
-//!   **directory** (a junk directory is removed whole, whatever it holds;
-//!   a directory that is not safe stops any removal that meets it);
+//! - `[[directory]]`, keyed by `name`: an exact name of a **directory** (a
+//!   junk directory is removed whole, whatever it holds; a directory that
+//!   is not safe stops any removal that meets it). A safe one is compared
+//!   case-sensitively; an unsafe one also without regard to ASCII case,
+//!   where no exact rule names the folder, because a case-insensitive
+//!   volume opens `.Trashes` when asked for `.trashes`;
 //! - `[[pattern]]`, keyed by `glob`: a case-sensitive pattern for names of
 //!   regular files, in which `*` stands for any run of characters,
 //!   including none. A pattern also carries the required boolean
 //!   `companion`: a companion pattern has the form `PREFIX*`, and the text
 //!   that `*` matches is the name of the file that the companion
 //!   accompanies (the `AppleDouble` files `._NAME` of macOS are the
-//!   example), which decides whether the companion is junk.
+//!   example), which decides whether the companion is junk;
+//! - `[[directory-pattern]]`, keyed by `glob`: a pattern for names of
+//!   **directories**, of the same form as a `[[pattern]]`, compared without
+//!   regard to ASCII case, with the keys `glob`, `category`, `safe` and
+//!   `note`. It must be unsafe (`safe = false`, and so with a `note`): a
+//!   safe one would remove every folder it matches whole, by pattern, which
+//!   is a separate decision for the project owner, so the schema refuses
+//!   it. It serves names that no list can hold, such as the per-user
+//!   trash folders `.Trash-<user number>` of Linux desktops.
 //!
 //! An `[[entry]]` and a `[[directory]]` also carry the required boolean
 //! `describer`: a describer holds metadata about the other entries of its
@@ -70,13 +81,19 @@
 //! Netatalk), so it is junk only once every other entry of its folder is
 //! gone or junk. The other keys of every table are as for extensions.
 //!
-//! Beyond each table, two rules bind the data as a whole:
+//! Beyond each table, these rules bind the data as a whole:
 //!
 //! - a companion pattern and a describer must be safe (an unsafe one is
 //!   never junk, so the flag could only mislead);
 //! - a safe exact file name may not be matched by an unsafe pattern or an
 //!   unsafe extension: an exact name decides alone, so such a pair would
-//!   silently make junk of a name that another rule calls unsafe.
+//!   silently make junk of a name that another rule calls unsafe;
+//! - a safe exact directory name (junk or describer) may not equal an
+//!   unsafe one without regard to ASCII case, nor be matched by an unsafe
+//!   directory pattern without regard to ASCII case: unsafe folder rules
+//!   match in any ASCII case and an exact name decides alone, so such a
+//!   pair would make junk of one spelling of a folder that is unsafe in
+//!   every other.
 //!
 //! # Version history
 //!
@@ -85,16 +102,22 @@
 //!   `companion` key of patterns.
 //! - **3** (jetsam 0.3.0): adds the required `describer` key of exact file
 //!   names and directory names, and the checks across tables.
+//! - **4** (jetsam 0.3.1): adds `[[directory-pattern]]` tables, patterns
+//!   for the names of folders that are never safe; unsafe directory rules
+//!   match without regard to ASCII case, and the checks across tables
+//!   refuse a safe directory name that an unsafe directory rule so
+//!   matches.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::Deserialize;
 
-use crate::matching::{extension, glob_matches};
+use crate::matching::{extension, glob_matches, glob_matches_ignoring_ascii_case};
 
-/// The only schema version this code understands.
-pub(crate) const SCHEMA_VERSION: i64 = 3;
+/// The only schema version this code understands (jetsam 0.1.0, 0.2.0 and
+/// 0.3.0 wrote 1, 2 and 3; all are refused).
+pub(crate) const SCHEMA_VERSION: i64 = 4;
 
 /// The categories an entry may name, in the order of the documentation.
 pub(crate) const CATEGORIES: [&str; 8] = [
@@ -144,8 +167,8 @@ impl std::error::Error for SchemaError {}
 /// One validated rule, owned, ready to be turned into code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Record {
-    /// The extension, file name, directory name or pattern that the rule
-    /// matches.
+    /// The extension, file name, directory name, pattern or directory
+    /// pattern that the rule matches.
     pub(crate) key: String,
     /// The category, one of [`CATEGORIES`].
     pub(crate) category: String,
@@ -155,8 +178,8 @@ pub(crate) struct Record {
     /// other kind of rule).
     pub(crate) companion: bool,
     /// Whether the rule names a describer, which holds metadata about the
-    /// other entries of its folder (always `false` for extensions and
-    /// patterns).
+    /// other entries of its folder (always `false` for extensions, patterns
+    /// and directory patterns).
     pub(crate) describer: bool,
     /// Why the rule exists, and, for an unsafe rule, why it is unsafe.
     pub(crate) note: Option<String>,
@@ -174,6 +197,13 @@ pub(crate) struct Tables {
     /// The pattern rules, in the order of the data file (the order decides
     /// which of two equally specific matches is reported).
     pub(crate) patterns: Vec<Record>,
+    /// The directory-pattern rules, in the order of the data file (the
+    /// order decides which of two matches is reported).
+    pub(crate) directory_patterns: Vec<Record>,
+    /// The names of the unsafe directory-name rules by which a folder name
+    /// is looked up without regard to ASCII case (see
+    /// [`FilenameTables::folded_unsafe_directories`]).
+    pub(crate) folded_unsafe_directories: Vec<String>,
 }
 
 /// The `[meta]` table that opens every data file.
@@ -235,6 +265,25 @@ struct RawPattern {
     note: Option<String>,
 }
 
+/// A `[[directory-pattern]]` of `data/filenames.toml`, as written.
+///
+/// It has no `companion` key (a companion accompanies a file, not a
+/// folder) and no `describer` key (a describer must be safe, and a
+/// directory pattern never is), so either is refused as unknown.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDirectoryPattern {
+    /// The pattern, in which `*` stands for any run of characters.
+    glob: String,
+    /// The category.
+    category: String,
+    /// Whether deletion is safe: required, like every `safe`, and refused
+    /// unless `false` (see [`check_unsafe_only`]).
+    safe: bool,
+    /// The note, which an unsafe rule must have.
+    note: Option<String>,
+}
+
 /// The whole of `data/extensions.toml`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -261,6 +310,10 @@ struct FilenamesFile {
     /// The `[[pattern]]` tables.
     #[serde(default)]
     pattern: Vec<RawPattern>,
+    /// The `[[directory-pattern]]` tables: patterns for names of
+    /// directories.
+    #[serde(default, rename = "directory-pattern")]
+    directory_pattern: Vec<RawDirectoryPattern>,
 }
 
 /// Builds a [`SchemaError`] for `file` from anything printable.
@@ -371,15 +424,31 @@ pub(crate) fn check_directory(name: &str) -> Result<(), String> {
     check_exact_name("directory name", name)
 }
 
-/// Checks a pattern: at least one `*`, no reserved characters, no `**`,
-/// and enough literal characters to be specific.
+/// Checks a pattern for names of regular files: at least one `*`, no
+/// reserved characters, no `**`, and enough literal characters to be
+/// specific.
 pub(crate) fn check_pattern(glob: &str) -> Result<(), String> {
-    check_name_characters("pattern", glob)?;
+    check_glob("pattern", glob, "an [[entry]]")
+}
+
+/// Checks a pattern for names of directories, by the rules of a pattern
+/// for names of files (see [`check_pattern`]): the two kinds share one
+/// syntax and one matcher, and differ only in what they match and in how
+/// letters compare.
+pub(crate) fn check_directory_pattern(glob: &str) -> Result<(), String> {
+    check_glob("directory pattern", glob, "a [[directory]]")
+}
+
+/// Checks a pattern of either kind, called `what` in messages
+/// (`"pattern"` or `"directory pattern"`), whose exact counterpart belongs
+/// in `exact_table` (`"an [[entry]]"` or `"a [[directory]]"`).
+fn check_glob(what: &str, glob: &str, exact_table: &str) -> Result<(), String> {
+    check_name_characters(what, glob)?;
     // A pattern without '*' would match one name only: that is an exact
     // name, which belongs in the table of exact names.
     if !glob.contains('*') {
         return Err(format!(
-            "pattern {glob:?} has no '*'; an exact name belongs in an [[entry]] table"
+            "{what} {glob:?} has no '*'; an exact name belongs in {exact_table} table"
         ));
     }
     // '?', '[' and ']' have meanings in other glob dialects; reserving them
@@ -390,21 +459,39 @@ pub(crate) fn check_pattern(glob: &str) -> Result<(), String> {
         .find(|character| matches!(character, '?' | '[' | ']'))
     {
         return Err(format!(
-            "pattern {glob:?} contains {bad:?}, which is reserved for a later schema"
+            "{what} {glob:?} contains {bad:?}, which is reserved for a later schema"
         ));
     }
     // "**" means the same as "*" here; the canonical form is enforced so
     // that two spellings of one pattern cannot both be listed.
     if glob.contains("**") {
         return Err(format!(
-            "pattern {glob:?} contains \"**\"; write a single '*'"
+            "{what} {glob:?} contains \"**\"; write a single '*'"
         ));
     }
     let literals = glob.chars().filter(|&character| character != '*').count();
     if literals < MIN_PATTERN_LITERALS {
         return Err(format!(
-            "pattern {glob:?} has {literals} literal character(s); at least {MIN_PATTERN_LITERALS} are required"
+            "{what} {glob:?} has {literals} literal character(s); at least {MIN_PATTERN_LITERALS} are required"
         ));
+    }
+    Ok(())
+}
+
+/// Checks that a directory pattern is unsafe.
+///
+/// A safe directory pattern would make junk of every folder whose name it
+/// matches, and a junk folder is removed whole, whatever it holds: a
+/// pattern would then remove folders that nobody has listed, by their
+/// shape alone. Whether the data may ever do that is a separate decision
+/// for the project owner, which schema 4 does not take, so it admits
+/// directory patterns only as guards that stop a removal.
+pub(crate) fn check_unsafe_only(safe: bool) -> Result<(), String> {
+    if safe {
+        return Err(
+            "a directory pattern must be unsafe (safe = false): a safe one would remove the folders it matches whole, by pattern, which is a separate decision for the project owner"
+                .to_owned(),
+        );
     }
     Ok(())
 }
@@ -493,6 +580,20 @@ impl From<RawPattern> for Record {
     }
 }
 
+impl From<RawDirectoryPattern> for Record {
+    fn from(raw: RawDirectoryPattern) -> Self {
+        Self {
+            key: raw.glob,
+            category: raw.category,
+            safe: raw.safe,
+            // Neither flag exists for a directory pattern (see the raw type).
+            companion: false,
+            describer: false,
+            note: raw.note,
+        }
+    }
+}
+
 /// Checks the flags that change what a match means: a companion or a
 /// describer is junk only under a condition, which means nothing for a rule
 /// that is never junk, so both must be safe.
@@ -536,6 +637,15 @@ fn pattern_rule(record: &Record) -> Result<(), String> {
         check_companion(&record.key)?;
     }
     Ok(())
+}
+
+/// Checks the key of a directory-pattern rule, and that the rule is unsafe
+/// (before the shared fields, as a companion's form is checked: the Python
+/// package checks in the same order, so that both name the same defect of
+/// an entry that has several).
+fn directory_pattern_rule(record: &Record) -> Result<(), String> {
+    check_directory_pattern(&record.key)?;
+    check_unsafe_only(record.safe)
 }
 
 /// Validates one rule as written (`raw`, the `index`-th of `table` in
@@ -621,24 +731,113 @@ pub(crate) struct FilenameTables {
     pub(crate) directories: Vec<Record>,
     /// The patterns, in file order.
     pub(crate) patterns: Vec<Record>,
+    /// The directory patterns, in file order.
+    pub(crate) directory_patterns: Vec<Record>,
+    /// The names of the unsafe exact directory rules by which a folder name
+    /// that no exact rule names is looked up without regard to ASCII case:
+    /// of names that are equal without regard to ASCII case (`$Recycle.Bin`
+    /// and `$RECYCLE.BIN`), only the first in the data file, so that both
+    /// libraries name the same rule for `$recycle.bin`; sorted bytewise by
+    /// the name folded to ASCII lower case, the order of the look-up.
+    pub(crate) folded_unsafe_directories: Vec<String>,
 }
 
-/// Parses and validates the text of `data/filenames.toml`.
+/// Parses and validates the text of `data/filenames.toml`, and the rules
+/// that bind its folder rules together (see [`check_directory_shadowing`]).
 pub(crate) fn parse_filenames(file: &str, text: &str) -> Result<FilenameTables, SchemaError> {
     let parsed: FilenamesFile = toml::from_str(text).map_err(|cause| error(file, cause))?;
     check_meta(file, &parsed.meta, "filenames")?;
     let mut names = validate_table(file, "entry", parsed.entry, filename_rule)?;
     sort_by_key(&mut names);
     let mut directories = validate_table(file, "directory", parsed.directory, directory_rule)?;
+    // The order of the file decides which of two unsafe names that differ
+    // only in ASCII case a folder name in a third spelling finds, so the
+    // index is taken before the table is sorted.
+    let folded_unsafe_directories = fold_unsafe_directories(&directories);
     sort_by_key(&mut directories);
     // Patterns keep the order of the file: among several matching safe
     // patterns, the first in the file decides.
     let patterns = validate_table(file, "pattern", parsed.pattern, pattern_rule)?;
+    // So do directory patterns: of two that match, the first is reported.
+    let directory_patterns = validate_table(
+        file,
+        "directory-pattern",
+        parsed.directory_pattern,
+        directory_pattern_rule,
+    )?;
+    check_directory_shadowing(file, &directories, &directory_patterns)?;
     Ok(FilenameTables {
         names,
         directories,
         patterns,
+        directory_patterns,
+        folded_unsafe_directories,
     })
+}
+
+/// The names of the unsafe rules of `directories` (in the order of the
+/// data file) by which a folder name is looked up without regard to ASCII
+/// case: of names equal in that comparison, the first alone, sorted
+/// bytewise by the name folded to ASCII lower case (see
+/// [`FilenameTables::folded_unsafe_directories`]).
+fn fold_unsafe_directories(directories: &[Record]) -> Vec<String> {
+    let mut folded: BTreeMap<Vec<u8>, &str> = BTreeMap::new();
+    for record in directories.iter().filter(|record| !record.safe) {
+        // The first in the file keeps its place; a later one that folds
+        // alike is never found this way (it is still found exactly).
+        folded
+            .entry(record.key.as_bytes().to_ascii_lowercase())
+            .or_insert(&record.key);
+    }
+    // A BTreeMap iterates in the order of its keys: the folded names,
+    // bytewise, which is the order the binary search of the look-up needs.
+    folded.into_values().map(str::to_owned).collect()
+}
+
+/// Rejects a safe exact directory name (junk or describer) that an unsafe
+/// directory name, or an unsafe directory pattern, matches without regard
+/// to ASCII case.
+///
+/// An unsafe folder rule matches a folder name in any ASCII case, because a
+/// case-insensitive volume opens `.Trashes` when asked for `.trashes`; but
+/// an exact name decides alone, so a safe `.trashes` beside the unsafe
+/// `.Trashes` would make junk of one spelling of a folder that is unsafe in
+/// every other, and nothing at run time would show it. `directories` must
+/// be sorted bytewise, as [`parse_filenames`] sorts them, so that the first
+/// offending pair is the one the Python package reports; an unsafe name is
+/// reported before an unsafe pattern, and patterns in the order of the
+/// data file. Two unsafe rules that differ only in case (`$Recycle.Bin` and
+/// `$RECYCLE.BIN`) are allowed: both refuse.
+pub(crate) fn check_directory_shadowing(
+    file: &str,
+    directories: &[Record],
+    directory_patterns: &[Record],
+) -> Result<(), SchemaError> {
+    for safe in directories.iter().filter(|record| record.safe) {
+        let bytes = safe.key.as_bytes();
+        let by_name = directories
+            .iter()
+            .find(|other| !other.safe && other.key.as_bytes().eq_ignore_ascii_case(bytes))
+            .map(|record| ("directory name", record));
+        let shadowed = by_name.or_else(|| {
+            directory_patterns
+                .iter()
+                .find(|pattern| {
+                    !pattern.safe && glob_matches_ignoring_ascii_case(pattern.key.as_bytes(), bytes)
+                })
+                .map(|record| ("directory pattern", record))
+        });
+        if let Some((kind, record)) = shadowed {
+            return Err(error(
+                file,
+                format!(
+                    "[[directory]] {:?} is safe, but the unsafe {kind} {:?} also matches it, without regard to ASCII case as every unsafe folder rule matches; an exact name decides alone, so it would make junk of one spelling of a folder that is unsafe in every other: mark the name unsafe, or remove it",
+                    safe.key, record.key
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Rejects a safe exact file name that an unsafe pattern or an unsafe
@@ -700,6 +899,8 @@ pub(crate) fn parse(extensions_text: &str, filenames_text: &str) -> Result<Table
         filenames: filenames.names,
         directories: filenames.directories,
         patterns: filenames.patterns,
+        directory_patterns: filenames.directory_patterns,
+        folded_unsafe_directories: filenames.folded_unsafe_directories,
     })
 }
 
@@ -749,6 +950,40 @@ fn render_table(output: &mut String, name: &str, kind: &str, doc: &str, records:
     let _ = writeln!(output);
 }
 
+/// Renders the index by which a folder name is looked up among the unsafe
+/// directory rules without regard to ASCII case: a static array of
+/// references into `DIRECTORIES`, one for each name of `folded` (the names
+/// of [`FilenameTables::folded_unsafe_directories`], in their order), so
+/// that the look-up is a binary search over the rules themselves, with
+/// nothing copied and nothing allocated.
+fn render_folded(output: &mut String, directories: &[Record], folded: &[String]) {
+    use std::fmt::Write as _;
+    // Writing to a String cannot fail, so the results are ignored.
+    let _ = writeln!(
+        output,
+        "/// The unsafe directory-name rules, for the look-up of a folder name without regard to\n\
+         /// ASCII case: references into [`DIRECTORIES`], sorted bytewise by the name folded to ASCII\n\
+         /// lower case; of names equal in that comparison, only the first in the data file."
+    );
+    let _ = writeln!(
+        output,
+        "pub(crate) static FOLDED_UNSAFE_DIRECTORIES: [&Rule; {}] = [",
+        folded.len()
+    );
+    for name in folded {
+        // Every name of the index is the name of a rule of the table, which
+        // is sorted bytewise, so the search always finds it; the index is
+        // the position that the reference names. Were it ever not found,
+        // the build would stop here rather than point at another rule.
+        let index = directories
+            .binary_search_by(|record| record.key.as_bytes().cmp(name.as_bytes()))
+            .expect("every folded name is the name of a directory rule");
+        let _ = writeln!(output, "    &DIRECTORIES[{index}],");
+    }
+    let _ = writeln!(output, "];");
+    let _ = writeln!(output);
+}
+
 /// Renders the validated tables as the Rust source that `src/data.rs`
 /// includes. The output depends only on the data, so it is reproducible.
 pub(crate) fn render(tables: &Tables) -> String {
@@ -757,6 +992,9 @@ pub(crate) fn render(tables: &Tables) -> String {
         "// @generated by build.rs from data/extensions.toml and data/filenames.toml.\n\
          // Do not edit: change the data files instead.\n\n",
     );
+    // The order of the tables is the order of the documentation of the
+    // schema; the index of the unsafe directory names follows the tables it
+    // refers to.
     render_table(
         &mut output,
         "EXTENSIONS",
@@ -785,6 +1023,18 @@ pub(crate) fn render(tables: &Tables) -> String {
         "The pattern rules, in the order of the data file.",
         &tables.patterns,
     );
+    render_table(
+        &mut output,
+        "DIRECTORY_PATTERNS",
+        "DirectoryPattern",
+        "The directory-pattern rules, in the order of the data file.",
+        &tables.directory_patterns,
+    );
+    render_folded(
+        &mut output,
+        &tables.directories,
+        &tables.folded_unsafe_directories,
+    );
     // The longest extension bounds the stack buffer that the case-folding
     // lookup uses, so the lookup never allocates.
     let longest = tables
@@ -810,12 +1060,41 @@ mod tests {
 
     /// A minimal, valid extensions file with the given entries appended.
     fn extensions_file(entries: &str) -> String {
-        format!("[meta]\nschema = 3\nkind = \"extensions\"\n{entries}")
+        format!("[meta]\nschema = 4\nkind = \"extensions\"\n{entries}")
     }
 
     /// A minimal, valid filenames file with the given tables appended.
     fn filenames_file(tables: &str) -> String {
-        format!("[meta]\nschema = 3\nkind = \"filenames\"\n{tables}")
+        format!("[meta]\nschema = 4\nkind = \"filenames\"\n{tables}")
+    }
+
+    /// A directory-pattern table with the given glob and `safe`, and a note.
+    fn directory_pattern(glob: &str, safe: bool) -> String {
+        format!(
+            "[[directory-pattern]]\nglob = \"{glob}\"\ncategory = \"os-metadata\"\nsafe = {safe}\nnote = \"Why.\"\n"
+        )
+    }
+
+    /// A directory table with the given name and `safe` (an unsafe one with
+    /// a note, as the schema demands).
+    fn directory(name: &str, safe: bool) -> String {
+        let note = if safe { "" } else { "note = \"Why.\"\n" };
+        format!(
+            "[[directory]]\nname = \"{name}\"\ncategory = \"os-metadata\"\nsafe = {safe}\ndescriber = false\n{note}"
+        )
+    }
+
+    /// A rule built by hand (a record says nothing of its kind, which its
+    /// table gives), with a note when it is unsafe, as the schema demands.
+    fn record(key: &str, safe: bool) -> Record {
+        Record {
+            key: key.to_owned(),
+            category: "temp".to_owned(),
+            safe,
+            companion: false,
+            describer: false,
+            note: (!safe).then(|| "Why.".to_owned()),
+        }
     }
 
     /// Parses an extensions file and returns the error message, which the
@@ -869,9 +1148,11 @@ mod tests {
             (
                 tables.names.len(),
                 tables.directories.len(),
-                tables.patterns.len()
+                tables.patterns.len(),
+                tables.directory_patterns.len(),
+                tables.folded_unsafe_directories.len()
             ),
-            (0, 0, 0)
+            (0, 0, 0, 0, 0)
         );
     }
 
@@ -885,12 +1166,24 @@ mod tests {
     }
 
     /// The schema version and the kind of the file are both enforced; the
-    /// files of jetsam 0.1.0 and 0.2.0 (versions 1 and 2) are refused.
+    /// files of jetsam 0.1.0, 0.2.0 and 0.3.0 (versions 1, 2 and 3) are
+    /// refused, and so is a version yet to come, as a data file of either
+    /// kind.
     #[test]
     fn meta_is_enforced() {
-        for schema in [1, 2, 4] {
+        for schema in [1, 2, 3, 5] {
             let text = format!("[meta]\nschema = {schema}\nkind = \"extensions\"\n");
             let message = parse_extensions("x.toml", &text)
+                .expect_err("rejected")
+                .to_string();
+            assert!(
+                message.contains(&format!(
+                    "schema = {schema} is not supported; this build understands schema 4 only"
+                )),
+                "{message}"
+            );
+            let text = format!("[meta]\nschema = {schema}\nkind = \"filenames\"\n");
+            let message = parse_filenames("f.toml", &text)
                 .expect_err("rejected")
                 .to_string();
             assert!(
@@ -898,7 +1191,7 @@ mod tests {
                 "{message}"
             );
         }
-        let wrong_kind = parse_extensions("x.toml", "[meta]\nschema = 3\nkind = \"filenames\"\n")
+        let wrong_kind = parse_extensions("x.toml", "[meta]\nschema = 4\nkind = \"filenames\"\n")
             .expect_err("rejected")
             .to_string();
         assert!(
@@ -975,14 +1268,6 @@ mod tests {
     /// name, is not.
     #[test]
     fn shadowing_is_rejected() {
-        let record = |key: &str, safe: bool| Record {
-            key: key.to_owned(),
-            category: "temp".to_owned(),
-            safe,
-            companion: false,
-            describer: false,
-            note: (!safe).then(|| "Why.".to_owned()),
-        };
         let extensions = [record("lock", false), record("temp", true)];
         let patterns = [record("~$*", false), record("._*", true)];
         let message = check_shadowing("f.toml", &[record("x.LOCK", true)], &patterns, &extensions)
@@ -1008,8 +1293,8 @@ mod tests {
             Ok(())
         );
         // parse runs the check over both files.
-        let filenames = "[meta]\nschema = 3\nkind = \"filenames\"\n[[entry]]\nname = \"Cargo.lock\"\ncategory = \"lock\"\nsafe = true\ndescriber = false\n";
-        let extensions = "[meta]\nschema = 3\nkind = \"extensions\"\n[[entry]]\next = \"lock\"\ncategory = \"lock\"\nsafe = false\nnote = \"Why.\"\n";
+        let filenames = "[meta]\nschema = 4\nkind = \"filenames\"\n[[entry]]\nname = \"Cargo.lock\"\ncategory = \"lock\"\nsafe = true\ndescriber = false\n";
+        let extensions = "[meta]\nschema = 4\nkind = \"extensions\"\n[[entry]]\next = \"lock\"\ncategory = \"lock\"\nsafe = false\nnote = \"Why.\"\n";
         let message = parse(extensions, filenames)
             .expect_err("rejected")
             .to_string();
@@ -1017,6 +1302,182 @@ mod tests {
             message.starts_with("data/filenames.toml: [[entry]] \"Cargo.lock\" is safe"),
             "{message}"
         );
+    }
+
+    /// A safe exact directory name that an unsafe directory name equals, or
+    /// an unsafe directory pattern matches, without regard to ASCII case is
+    /// refused, the name before the pattern, in the words of the Python
+    /// package; two unsafe names that differ only in case, a safe name that
+    /// no unsafe rule matches, and an unsafe name matched by a pattern are
+    /// not.
+    #[test]
+    fn directory_shadowing_is_rejected() {
+        let directories = [
+            record("$RECYCLE.BIN", false),
+            record("$Recycle.Bin", false),
+            record(".Trash", false),
+            record("@eaDir", true),
+        ];
+        let patterns = [record(".Trash-*", false), record("@ea*", true)];
+        assert_eq!(
+            check_directory_shadowing("f.toml", &directories, &patterns),
+            Ok(())
+        );
+        let shadowed = |name: &str| {
+            let mut all = directories.to_vec();
+            all.push(record(name, true));
+            sort_by_key(&mut all);
+            check_directory_shadowing("f.toml", &all, &patterns)
+                .expect_err("rejected")
+                .to_string()
+        };
+        assert_eq!(
+            shadowed(".trash"),
+            "f.toml: [[directory]] \".trash\" is safe, but the unsafe directory name \".Trash\" also matches it, without regard to ASCII case as every unsafe folder rule matches; an exact name decides alone, so it would make junk of one spelling of a folder that is unsafe in every other: mark the name unsafe, or remove it"
+        );
+        // Of two unsafe names that fold alike, the first bytewise.
+        assert!(
+            shadowed("$recycle.bin").contains("the unsafe directory name \"$RECYCLE.BIN\""),
+            "{}",
+            shadowed("$recycle.bin")
+        );
+        assert!(shadowed(".TRASH-1001").contains("the unsafe directory pattern \".Trash-*\""));
+        // An exact name and a pattern both match: the name is reported.
+        let mut both = vec![record(".Trash-x", false), record(".trash-X", true)];
+        sort_by_key(&mut both);
+        let message = check_directory_shadowing("f.toml", &both, &patterns)
+            .expect_err("rejected")
+            .to_string();
+        assert!(
+            message.contains("the unsafe directory name \".Trash-x\""),
+            "{message}"
+        );
+        // A safe pattern (which the schema refuses) shadows nothing.
+        let safe_only = [record("@eaDir", true)];
+        assert_eq!(
+            check_directory_shadowing("f.toml", &safe_only, &[record("@EA*", true)]),
+            Ok(())
+        );
+        // parse_filenames runs the check on the file it reads.
+        let message = filenames_error(&(directory(".Trash", false) + &directory(".trash", true)));
+        assert!(
+            message.starts_with(
+                "f.toml: [[directory]] \".trash\" is safe, but the unsafe directory name \".Trash\""
+            ),
+            "{message}"
+        );
+        let message =
+            filenames_error(&(directory(".trash-9", true) + &directory_pattern(".Trash-*", false)));
+        assert!(
+            message.contains("the unsafe directory pattern \".Trash-*\" also matches it"),
+            "{message}"
+        );
+    }
+
+    /// The index of the unsafe directory names for the look-up without
+    /// regard to ASCII case holds the unsafe names alone, the first in the
+    /// file of names that fold alike, sorted by the folded names.
+    #[test]
+    fn unsafe_directories_are_folded_in_the_order_of_the_file() {
+        let tables = parse_filenames(
+            "f.toml",
+            &filenames_file(
+                &(directory("b", false)
+                    + &directory("$Recycle.Bin", false)
+                    + &directory("@eaDir", true)
+                    + &directory("$RECYCLE.BIN", false)
+                    + &directory("A", false)),
+            ),
+        )
+        .expect("valid");
+        assert_eq!(tables.folded_unsafe_directories, ["$Recycle.Bin", "A", "b"]);
+        // The other order in the file keeps the other spelling.
+        let tables = parse_filenames(
+            "f.toml",
+            &filenames_file(
+                &(directory("$RECYCLE.BIN", false) + &directory("$Recycle.Bin", false)),
+            ),
+        )
+        .expect("valid");
+        assert_eq!(tables.folded_unsafe_directories, ["$RECYCLE.BIN"]);
+    }
+
+    /// Directory patterns are parsed in the order of the file, with neither
+    /// flag; a safe one is refused, as are the forms that a pattern for file
+    /// names may not take, the flags of other tables and a missing `safe`.
+    #[test]
+    fn directory_patterns_are_checked() {
+        let tables = parse_filenames(
+            "f.toml",
+            &filenames_file(
+                &(directory_pattern(".Trash-*", false) + &directory_pattern("#snap*", false)),
+            ),
+        )
+        .expect("valid");
+        let keys: Vec<_> = tables
+            .directory_patterns
+            .iter()
+            .map(|record| {
+                (
+                    record.key.as_str(),
+                    record.safe,
+                    record.companion,
+                    record.describer,
+                )
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                (".Trash-*", false, false, false),
+                ("#snap*", false, false, false)
+            ]
+        );
+        assert_eq!(
+            filenames_error(&directory_pattern(".Trash-*", true)),
+            "f.toml: [[directory-pattern]] number 1 (\".Trash-*\"): a directory pattern must be unsafe (safe = false): a safe one would remove the folders it matches whole, by pattern, which is a separate decision for the project owner"
+        );
+        assert_eq!(check_unsafe_only(false), Ok(()));
+        for (glob, expected) in [
+            (
+                ".Trash",
+                "directory pattern \".Trash\" has no '*'; an exact name belongs in a [[directory]] table",
+            ),
+            ("a?*", "reserved"),
+            ("ab**", "\"**\""),
+            ("a*", "1 literal character"),
+            ("a/*", "path separators"),
+        ] {
+            let message = filenames_error(&directory_pattern(glob, false));
+            assert!(message.contains(expected), "{glob:?}: {message}");
+            assert!(
+                message.starts_with("f.toml: [[directory-pattern]] number 1 "),
+                "{message}"
+            );
+        }
+        // The key is checked before the rule is found to be safe.
+        let message = filenames_error(&directory_pattern("x", true));
+        assert!(message.contains("has no '*'"), "{message}");
+        for flag in ["companion = false\n", "describer = false\n"] {
+            let message = filenames_error(&(directory_pattern("ab*", false) + flag));
+            assert!(message.contains("unknown field"), "{message}");
+        }
+        let message = filenames_error(
+            "[[directory-pattern]]\nglob = \"ab*\"\ncategory = \"temp\"\nnote = \"Why.\"\n",
+        );
+        assert!(message.contains("missing field `safe`"), "{message}");
+        let message = filenames_error(
+            "[[directory-pattern]]\nglob = \"ab*\"\ncategory = \"temp\"\nsafe = false\n",
+        );
+        assert!(
+            message.contains("must explain why in its note"),
+            "{message}"
+        );
+        let twice = directory_pattern("ab*", false) + &directory_pattern("ab*", false);
+        assert!(
+            filenames_error(&twice).contains("[[directory-pattern]] \"ab*\" occurs more than once")
+        );
+        assert_eq!(check_directory_pattern(".Trash-*"), Ok(()));
     }
 
     /// Unknown keys, such as a misspelt `safe`, are errors.
@@ -1302,10 +1763,45 @@ mod tests {
             filenames: Vec::new(),
             directories: Vec::new(),
             patterns: Vec::new(),
+            directory_patterns: Vec::new(),
+            folded_unsafe_directories: Vec::new(),
         });
         assert!(output.contains("pub(crate) static EXTENSIONS: [Rule; 0] = [\n];"));
         assert!(output.contains("pub(crate) static DIRECTORIES: [Rule; 0] = [\n];"));
+        assert!(output.contains("pub(crate) static DIRECTORY_PATTERNS: [Rule; 0] = [\n];"));
+        assert!(output.contains("pub(crate) static FOLDED_UNSAFE_DIRECTORIES: [&Rule; 0] = [\n];"));
         assert!(output.contains("LONGEST_EXTENSION: usize = 0;"));
+    }
+
+    /// The index of the unsafe directory names is rendered as references
+    /// to the rules of the sorted directory table, in the order of the
+    /// index, and a directory pattern as a rule of its own kind.
+    #[test]
+    fn rendering_the_folded_index_and_directory_patterns() {
+        let tables = parse(
+            &extensions_file(""),
+            &filenames_file(
+                &(directory("b", false)
+                    + &directory("$RECYCLE.BIN", false)
+                    + &directory("$Recycle.Bin", false)
+                    + &directory("@eaDir", true)
+                    + &directory_pattern(".Trash-*", false)),
+            ),
+        )
+        .expect("valid");
+        let output = render(&tables);
+        // Sorted bytewise: $RECYCLE.BIN (0), $Recycle.Bin (1), @eaDir (2),
+        // b (3); the index holds $RECYCLE.BIN, the first in the file, then b.
+        assert!(
+            output.contains(
+                "pub(crate) static FOLDED_UNSAFE_DIRECTORIES: [&Rule; 2] = [\n    &DIRECTORIES[0],\n    &DIRECTORIES[3],\n];"
+            ),
+            "{output}"
+        );
+        assert!(
+            output.contains("Rule { kind: RuleKind::DirectoryPattern, key: \".Trash-*\""),
+            "{output}"
+        );
     }
 
     /// Errors print as "file: message".

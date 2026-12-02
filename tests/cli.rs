@@ -445,6 +445,47 @@ fn unsafe_folders_are_refused_around_the_target() {
     assert!(inside.exists());
 }
 
+/// A folder listed as unsafe, met in a walk under another spelling of its
+/// name or matched by a directory pattern, refuses the removal with status
+/// 1, in these exact words, and nothing is removed: the reproduction of the
+/// report of 2nd December 2026, in which `remove-empty-dir -r base`, with
+/// `base/.trash` holding only a `.DS_Store`, removed both (status 0,
+/// "removed 2 directories, 1 file").
+#[test]
+fn unsafe_folders_in_another_spelling_are_refused_in_a_walk() {
+    let (_guard, root) = fresh();
+    let base = root.join("base");
+    let trash = base.join(".trash");
+    fs::create_dir_all(&trash).expect("create base/.trash");
+    fs::write(trash.join(".DS_Store"), b"").expect("create a describer");
+    program("remove-empty-dir")
+        .arg("-r")
+        .arg(&base)
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(format!(
+            "remove-empty-dir: not removed: found non-junk entry '{}': directory name \".Trash\" lists it as os-metadata, but not as safe to delete: Trash folder of macOS (~/.Trash) and of Linux desktops at a volume root; it holds trashed files.\n",
+            trash.display()
+        ));
+    assert!(trash.join(".DS_Store").exists(), "nothing may be removed");
+    // The per-user trash of another user of a Linux desktop, by its pattern.
+    fs::remove_dir_all(&trash).expect("clear the folder of the first case");
+    let per_user = base.join(".Trash-1001");
+    fs::create_dir_all(per_user.join("files")).expect("create base/.Trash-1001/files");
+    program("remove-empty-dir")
+        .arg("--dry-run")
+        .arg(&base)
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(format!(
+            "remove-empty-dir: not removed: found non-junk entry '{}': directory pattern \".Trash-*\" lists it as os-metadata, but not as safe to delete: Per-user Trash of Linux desktops on a removable or secondary volume, named .Trash-<user number> ($topdir/.Trash-$uid); it holds trashed files that may still be restored.\n",
+            per_user.display()
+        ));
+    assert!(per_user.join("files").exists(), "nothing may be removed");
+}
+
 /// A missing directory and a file are errors with status 2.
 #[test]
 fn bad_targets_exit_with_two() {

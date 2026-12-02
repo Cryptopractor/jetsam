@@ -86,8 +86,8 @@ def test_copy_is_identical_to_the_repository() -> None:
 
 
 def test_meta() -> None:
-    """The file is a conformance file of schema 3, with enough cases of each kind."""
-    assert CONFORMANCE["meta"] == {"schema": 3, "kind": "conformance"}
+    """The file is a conformance file of schema 4, with enough cases of each kind."""
+    assert CONFORMANCE["meta"] == {"schema": 4, "kind": "conformance"}
     assert len(CONFORMANCE["name"]) >= 50
     assert len(CONFORMANCE["dirname"]) >= 10
     assert len(CONFORMANCE["file"]) >= 10

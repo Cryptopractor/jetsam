@@ -24,7 +24,8 @@
 # along with this program.  If not, see https://www.gnu.org/licenses/.
 # ***************************************************************************
 #
-# Schema version 3. Four kinds of case:
+# Schema version 4 (jetsam 0.3.1), the version of the data files. Four kinds
+# of case:
 #
 # [[name]]     the classification of a FILE name by the rules alone:
 #                name     the file name
@@ -33,7 +34,11 @@
 #                key      the extension, name or pattern that decided (absent
 #                         when unlisted)
 # [[dirname]]  the classification of a DIRECTORY name by the rules alone,
-#              with the same keys (rule is "directory" when present)
+#              with the same keys: rule is "directory" (an exact directory
+#              name, or an unsafe one in another ASCII case, when key is
+#              spelt otherwise than name) or "directory-pattern" (an unsafe
+#              pattern for folder names, matched in any ASCII case) when
+#              present
 # [[file]]     the classification of a file on disk, for companions and
 #              describers, whose verdicts depend on the entries beside them:
 #                description  what the case shows
@@ -43,7 +48,7 @@
 # [[tree]]     the removal of a directory tree (see below)
 
 [meta]
-schema = 3
+schema = 4
 kind = "conformance"
 
 # --- Extensions: matched case-insensitively after the last dot -------------
@@ -831,9 +836,13 @@ verdict = "unsafe"
 rule = "extension"
 key = "db-wal"
 
+# Since 0.3.1 an unsafe folder rule matches a folder name in any ASCII case
+# (see the cases of 0.3.1 below); until then this case said "unlisted".
 [[dirname]]
 name = ".trashes"
-verdict = "unlisted"
+verdict = "unsafe"
+rule = "directory"
+key = ".Trashes"
 
 [[file]]
 description = "A describer alone in its folder is junk."
@@ -1014,3 +1023,166 @@ recursive = true
 expect = "contains-non-junk"
 entry = ".ipynb_checkpoints"
 reason = "unsafe"
+
+# --- Added in 0.3.1 (schema 4): unsafe folders in any ASCII case ------------
+#
+# An unsafe folder rule matches a folder name without regard to ASCII case
+# wherever a folder is judged: as the target, above it, inside the tree and
+# by name alone, because a case-insensitive volume opens .Trashes when asked
+# for .trashes. An exact rule decides first; of two unsafe names that are
+# equal without regard to ASCII case ($Recycle.Bin and $RECYCLE.BIN), the
+# first in data/filenames.toml decides. Junk and describer folders still
+# match their exact names alone, and only ASCII letters fold. Patterns for
+# folder names (schema 4) are all unsafe and match in any ASCII case too.
+# Decided by the project owner on 2nd December 2026.
+
+[[dirname]]
+name = ".trash"
+verdict = "unsafe"
+rule = "directory"
+key = ".Trash"
+
+[[dirname]]
+name = ".TRASH"
+verdict = "unsafe"
+rule = "directory"
+key = ".Trash"
+
+[[dirname]]
+name = ".TRASHES"
+verdict = "unsafe"
+rule = "directory"
+key = ".Trashes"
+
+[[dirname]]
+name = ".TRASH-1000"
+verdict = "unsafe"
+rule = "directory"
+key = ".Trash-1000"
+
+# The first of the two in the data, whatever the spelling...
+[[dirname]]
+name = "$recycle.bin"
+verdict = "unsafe"
+rule = "directory"
+key = "$Recycle.Bin"
+
+# ...but an exact name decides alone.
+[[dirname]]
+name = "$Recycle.Bin"
+verdict = "unsafe"
+rule = "directory"
+key = "$Recycle.Bin"
+
+# A look-alike outside ASCII (the long s, U+017F) does not fold.
+[[dirname]]
+name = ".Tra\u017fhes"
+verdict = "unlisted"
+
+# The per-user trash folders of Linux desktops, .Trash-<user number>.
+[[dirname]]
+name = ".Trash-1001"
+verdict = "unsafe"
+rule = "directory-pattern"
+key = ".Trash-*"
+
+[[dirname]]
+name = ".trash-1234"
+verdict = "unsafe"
+rule = "directory-pattern"
+key = ".Trash-*"
+
+# An exact rule decides before the pattern, with its own note.
+[[dirname]]
+name = ".Trash-1000"
+verdict = "unsafe"
+rule = "directory"
+key = ".Trash-1000"
+
+[[dirname]]
+name = ".Trashes-1000"
+verdict = "unlisted"
+
+[[tree]]
+description = "An unsafe folder in another spelling stops a recursive removal that meets it, as it stops one that names it."
+entries = [".trash/", ".trash/.DS_Store"]
+recursive = true
+expect = "contains-non-junk"
+entry = ".trash"
+reason = "unsafe"
+
+[[tree]]
+description = "Without a recursive removal, an unsafe folder in another spelling is refused as unsafe, not as a subdirectory."
+entries = [".TRASHES/", ".TRASHES/a.temp"]
+recursive = false
+expect = "contains-non-junk"
+entry = ".TRASHES"
+reason = "unsafe"
+
+[[tree]]
+description = "An unsafe folder in another spelling stops the removal deep in the tree, before anything is removed."
+entries = ["a.temp", "sub/", "sub/$recycle.bin/", "sub/$recycle.bin/desktop.ini"]
+recursive = true
+expect = "contains-non-junk"
+entry = "sub/$recycle.bin"
+reason = "unsafe"
+
+[[tree]]
+description = "A folder inside an unsafe folder in another spelling is refused as the target."
+target = ".trash/old"
+entries = ["a.temp"]
+recursive = false
+expect = "contains-non-junk"
+entry = ""
+reason = "inside-unsafe"
+
+[[tree]]
+description = "The per-user trash folder of a Linux desktop stops a recursive removal that meets it."
+entries = [".Trash-1001/", ".Trash-1001/files/", ".Trash-1001/files/report.odt"]
+recursive = true
+expect = "contains-non-junk"
+entry = ".Trash-1001"
+reason = "unsafe"
+
+[[tree]]
+description = "Without a recursive removal, a folder matched by a directory pattern in another spelling is refused as unsafe."
+entries = [".trash-1234/", ".trash-1234/info/"]
+recursive = false
+expect = "contains-non-junk"
+entry = ".trash-1234"
+reason = "unsafe"
+
+[[tree]]
+description = "A folder matched by a directory pattern is refused as the target."
+target = ".Trash-1001"
+entries = ["a.temp"]
+recursive = false
+expect = "contains-non-junk"
+entry = ""
+reason = "unsafe"
+
+[[tree]]
+description = "A folder matched by a directory pattern in another spelling is refused as the target of a recursive removal."
+target = ".trash-1234"
+entries = ["sub/", "sub/a.temp"]
+recursive = true
+expect = "contains-non-junk"
+entry = ""
+reason = "unsafe"
+
+[[tree]]
+description = "A folder inside a folder matched by a directory pattern is refused as the target."
+target = ".Trash-1001/files"
+entries = ["a.temp"]
+recursive = true
+expect = "contains-non-junk"
+entry = ""
+reason = "inside-unsafe"
+
+[[tree]]
+description = "A junk folder is removed whole, unsafe folders inside it included: its entries are not judged by name (the owner's decision of 2nd December 2026)."
+entries = ["__pycache__/", "__pycache__/.Trashes/", "__pycache__/.Trashes/a.txt", "__pycache__/.trash-1001/"]
+recursive = false
+expect = "removed"
+directories = 4
+files = 1

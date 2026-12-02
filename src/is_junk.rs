@@ -58,9 +58,30 @@
 //!
 //! # How a directory name is decided
 //!
-//! By the exact **directory-name** rules alone. A directory can be a
-//! describer too (the `.AppleDouble` folder of Netatalk, the `@eaDir` folder
-//! of a Synology NAS).
+//! By the folder rules alone, in this order, wherever a folder is judged
+//! (the target of a removal, every folder above it, every folder met
+//! inside the tree, and [`classify_directory_name`]):
+//!
+//! 1. an exact **directory-name** rule decides alone, safe or not;
+//! 2. otherwise an **unsafe** directory-name rule whose name equals the
+//!    folder's without regard to ASCII case decides (`.trashes` is the
+//!    unsafe `.Trashes`); of two that are equal so (`$Recycle.Bin` and
+//!    `$RECYCLE.BIN`), the first in the data;
+//! 3. otherwise an unsafe **directory pattern** that matches the name
+//!    without regard to ASCII case decides (`.Trash-1001` matches
+//!    `.Trash-*`), the first in the data;
+//! 4. otherwise the folder is unlisted.
+//!
+//! So when the case of a name leaves any doubt, a removal always refuses
+//! and never removes: a case-insensitive volume opens `.Trashes` when asked
+//! for `.trashes`. Safe folder rules (junk and describers) match their
+//! exact name alone, so `.appledouble` is not the `.AppleDouble` folder,
+//! and the data may not hold a safe folder rule that an unsafe one matches
+//! in another case (the build refuses it). Only ASCII letters fold: a
+//! look-alike outside ASCII (`.Traſhes`, with a long s) is unlisted by
+//! name, though a removal still refuses it as its target by its identity.
+//! A directory can be a describer too (the `.AppleDouble` folder of
+//! Netatalk, the `@eaDir` folder of a Synology NAS).
 //!
 //! # Files on disk
 //!
@@ -78,7 +99,7 @@ use std::path::Path;
 
 use crate::data::{self, Rule};
 use crate::error::{JetsamError, Result};
-use crate::matching::{extension, glob_matches};
+use crate::matching::{extension, glob_matches, glob_matches_ignoring_ascii_case};
 
 /// The verdict on a name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -87,7 +108,10 @@ pub enum NameVerdict {
     /// directory rule, a directory) with this name is junk.
     Junk(&'static Rule),
     /// The name matches a rule marked not safe: the name is known, but what
-    /// carries it is not junk.
+    /// carries it is not junk. A folder name is unsafe under an unsafe
+    /// folder rule in any ASCII case (see [`classify_directory_name`]), so
+    /// the rule's key may be spelt otherwise than the name (`.Trash` for
+    /// `.trash`), or be a directory pattern (`.Trash-*`).
     Unsafe(&'static Rule),
     /// The name is that of a companion file, such as the `AppleDouble` file
     /// `._NAME` that accompanies `NAME`. It is junk only when the file it
@@ -335,9 +359,44 @@ pub(crate) fn classify_bytes(name: &[u8]) -> NameVerdict {
 }
 
 /// Classifies a directory name given as the bytes the operating system
-/// stores: by the exact directory-name rules alone.
+/// stores: the one judgement of folder names, which every place where a
+/// folder is judged uses (see the module docs for the order).
 pub(crate) fn classify_directory_bytes(name: &[u8]) -> NameVerdict {
-    data::find_directory_bytes(name).map_or(NameVerdict::Unlisted, NameVerdict::of_rule)
+    // 1. An exact rule decides alone, safe or not: it is the most specific
+    //    rule there is, and the build refuses a safe one that an unsafe
+    //    rule also matches in another case, so it never hides one.
+    if let Some(rule) = data::find_directory_bytes(name) {
+        return NameVerdict::of_rule(rule);
+    }
+    // 2. An unsafe name in another ASCII case: a case-insensitive volume
+    //    opens the unsafe folder itself under this spelling, so it must be
+    //    refused as that folder (fail closed). The first in the data of
+    //    two that fold alike.
+    if let Some(rule) = data::find_unsafe_directory_folded(name) {
+        return NameVerdict::Unsafe(rule);
+    }
+    // 3. An unsafe directory pattern, in any ASCII case, the first in the
+    //    data. The schema admits no safe one; were one ever compiled in, it
+    //    would decide nothing here, rather than make junk of a folder.
+    data::directory_patterns()
+        .iter()
+        .find(|rule| !rule.safe && glob_matches_ignoring_ascii_case(rule.key.as_bytes(), name))
+        .map_or(NameVerdict::Unlisted, NameVerdict::Unsafe)
+}
+
+/// The unsafe folder rule that the folder name `name` (the bytes the
+/// operating system stores) is judged by, if it is judged unsafe: the rule
+/// of [`classify_directory_bytes`] when its verdict is
+/// [`Unsafe`](NameVerdict::Unsafe), and nothing otherwise.
+///
+/// The removal asks this of its target and of every folder above it, which
+/// are refused under any ASCII spelling of an unsafe name exactly as a
+/// folder met inside the tree is, because all three ask the one judgement.
+pub(crate) fn unsafe_directory_rule(name: &[u8]) -> Option<&'static Rule> {
+    match classify_directory_bytes(name) {
+        NameVerdict::Unsafe(rule) => Some(rule),
+        _ => None,
+    }
 }
 
 /// Whether an entry of a folder may be left to a removal as far as its
@@ -395,15 +454,37 @@ pub fn classify_name(name: impl AsRef<OsStr>) -> NameVerdict {
 }
 
 /// Classifies a directory name (the last component of a path) by the
-/// directory-name rules alone. A junk directory, or a describer directory
-/// whose folder holds nothing else that must stay, is removed whole by
+/// folder rules alone, exactly as [`remove_empty_dir`](crate::remove_empty_dir)
+/// judges its target, the folders above it and every folder it meets:
+///
+/// 1. an exact **directory-name** rule decides alone;
+/// 2. otherwise an **unsafe** directory-name rule whose name equals this one
+///    without regard to ASCII case decides (the first in the data of two
+///    that are equal so: `$recycle.bin` is `$Recycle.Bin`);
+/// 3. otherwise the first unsafe **directory pattern** that matches the name
+///    without regard to ASCII case decides (`.Trash-*`);
+/// 4. otherwise the name is [`Unlisted`](NameVerdict::Unlisted).
+///
+/// A junk directory, or a describer directory whose folder holds nothing
+/// else that must stay, is removed whole by
 /// [`remove_empty_dir`](crate::remove_empty_dir); an unsafe one stops it.
+/// Safe rules match their exact name alone; only ASCII letters fold, so a
+/// look-alike outside ASCII is unlisted.
 ///
 /// ```
 /// use jetsam::{classify_directory_name, NameVerdict};
 ///
 /// assert!(matches!(classify_directory_name("@eaDir"), NameVerdict::Describer(_)));
+/// assert_eq!(classify_directory_name("@eadir"), NameVerdict::Unlisted);
 /// assert!(matches!(classify_directory_name(".Trashes"), NameVerdict::Unsafe(_)));
+/// let NameVerdict::Unsafe(trash) = classify_directory_name(".trash") else {
+///     panic!("a case-insensitive volume opens .Trash for .trash");
+/// };
+/// assert_eq!(trash.key, ".Trash");
+/// let NameVerdict::Unsafe(pattern) = classify_directory_name(".Trash-1001") else {
+///     panic!("the per-user trash of a Linux desktop");
+/// };
+/// assert_eq!(pattern.key, ".Trash-*");
 /// assert_eq!(classify_directory_name("Photos"), NameVerdict::Unlisted);
 /// ```
 #[must_use]
@@ -810,7 +891,10 @@ mod tests {
         assert!(!is_junk_name(".DS_Store"));
     }
 
-    /// Directory names are decided by the directory rules alone.
+    /// Directory names are decided by the folder rules alone, and the rule
+    /// of an unsafe verdict is what the removal refuses a target or a
+    /// folder above it by: an unsafe name in any ASCII case or an unsafe
+    /// directory pattern give one, a safe or an unlisted name none.
     #[test]
     fn directory_names() {
         assert!(matches!(
@@ -819,6 +903,34 @@ mod tests {
         ));
         assert_eq!(classify_directory_name(".DS_Store"), NameVerdict::Unlisted);
         assert_eq!(classify_name("@eaDir"), NameVerdict::Unlisted);
+        for (name, key) in [
+            (&b".Trashes"[..], ".Trashes"),
+            (b".trash", ".Trash"),
+            (b"$RECYCLE.BIN", "$RECYCLE.BIN"),
+            (b"$recycle.bin", "$Recycle.Bin"),
+            (b".TRASH-1000", ".Trash-1000"),
+            (b".trash-1234", ".Trash-*"),
+        ] {
+            assert_eq!(
+                unsafe_directory_rule(name).map(|rule| rule.key),
+                Some(key),
+                "{:?}",
+                String::from_utf8_lossy(name)
+            );
+        }
+        for name in [&b"@eaDir"[..], b"@eadir", b"Photos", b"__pycache__"] {
+            assert_eq!(unsafe_directory_rule(name), None);
+        }
+        // A name that is not UTF-8 is judged as the bytes it is: unlisted.
+        assert_eq!(
+            classify_directory_bytes(b".Trash\xff"),
+            NameVerdict::Unlisted
+        );
+        let verdict = classify_directory_bytes(b".Trash-\xff");
+        assert!(
+            matches!(verdict, NameVerdict::Unsafe(rule) if rule.kind == data::RuleKind::DirectoryPattern),
+            "{verdict:?}"
+        );
     }
 
     /// What a companion or describer may count as beside it.

@@ -43,7 +43,7 @@ use serde::Deserialize;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Meta {
-    /// The schema version; must be 2.
+    /// The schema version; must be 4, the version of the data files.
     schema: i64,
     /// The kind of the file; must be "conformance".
     kind: String,
@@ -122,7 +122,7 @@ struct Conformance {
 fn load() -> Conformance {
     let conformance: Conformance = toml::from_str(include_str!("../data/conformance.toml"))
         .expect("the conformance file parses");
-    assert_eq!(conformance.meta.schema, 3);
+    assert_eq!(conformance.meta.schema, 4);
     assert_eq!(conformance.meta.kind, "conformance");
     conformance
 }

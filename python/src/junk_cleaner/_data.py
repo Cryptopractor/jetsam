@@ -29,31 +29,43 @@ The data files ``extensions.toml`` and ``filenames.toml`` are shipped inside
 the package, in ``junk_cleaner/data``; ``scripts/sync-data`` copies them
 there from the ``data`` folder of the repository, which the Rust crate
 ``jetsam`` compiles in. They are parsed and validated once, at import, by
-the same rules as the Rust build script applies (schema version 3, in
+the same rules as the Rust build script applies (schema version 4, in
 ``src/schema.rs``): every key is required unless stated otherwise, unknown
 keys are errors, ``safe``, ``companion`` and ``describer`` have no default,
 and an entry marked ``safe = false`` must say why in its ``note``. Invalid
 data, and data that cannot be read at all, raises
 :class:`~junk_cleaner.exceptions.DataError`.
 
-There are four kinds of rule (see :class:`RuleKind`): extensions and exact
-names of regular files, exact names of directories, and patterns for the
-names of regular files. Two flags make a safe rule conditional:
+There are five kinds of rule (see :class:`RuleKind`): extensions and exact
+names of regular files, exact names of directories, patterns for the names
+of regular files, and patterns for the names of directories (the table
+``[[directory-pattern]]``, added in schema 4, whose rules must all be
+unsafe: a safe one would remove the folders it matches whole, by pattern,
+which is a separate decision for the project owner). Two flags make a safe
+rule conditional:
 
 - a *companion* pattern (the AppleDouble ``._NAME`` of macOS) names files
   that hold the metadata of the file named after the prefix;
 - a *describer* (an exact file or directory name, such as the ``.DS_Store``
   of the Finder) holds metadata about the other entries of its folder.
 
-Beyond each table, two rules bind the data as a whole, as in the Rust
+Beyond each table, these rules bind the data as a whole, as in the Rust
 crate: a companion pattern and a describer must be safe (an unsafe one is
-never junk, so the flag could only mislead), and a safe exact file name may
-not be matched by an unsafe pattern or an unsafe extension (an exact name
+never junk, so the flag could only mislead); a safe exact file name may not
+be matched by an unsafe pattern or an unsafe extension (an exact name
 decides alone, so such a pair would silently make junk of a name that
-another rule calls unsafe).
+another rule calls unsafe); and a safe exact directory name may not equal
+an unsafe one, nor be matched by an unsafe directory pattern, without
+regard to ASCII case (unsafe folder rules match in any ASCII case, so such
+a pair would make junk of one spelling of a folder that is unsafe in every
+other).
 
 The tables are ordered as in the Rust crate: extensions, file names and
-directory names bytewise by key, patterns in the order of the data file.
+directory names bytewise by key, patterns and directory patterns in the
+order of the data file. Beside them, the unsafe directory names by which a
+folder name is looked up without regard to ASCII case are indexed by their
+names folded to lower case, the first in the data file of names that fold
+alike (``$Recycle.Bin`` before ``$RECYCLE.BIN``).
 """
 
 from __future__ import annotations
@@ -66,12 +78,12 @@ from dataclasses import dataclass
 from importlib import resources
 from typing import Any, Final, NamedTuple
 
-from ._matching import extension, glob_matches
+from ._matching import extension, glob_matches, glob_matches_ignoring_ascii_case
 from .exceptions import DataError
 
-#: The only schema version this code understands (jetsam 0.1.0 used 1 and
-#: jetsam 0.2.0 used 2; both are refused).
-SCHEMA_VERSION: Final = 3
+#: The only schema version this code understands (jetsam 0.1.0, 0.2.0 and
+#: 0.3.0 used 1, 2 and 3; all are refused).
+SCHEMA_VERSION: Final = 4
 #: The longest extension accepted, in bytes.
 MAX_EXTENSION_LEN: Final = 32
 #: The longest file name, directory name or pattern accepted, in bytes.
@@ -111,9 +123,19 @@ class RuleKind(enum.StrEnum):
     FILENAME = "filename"
     """The whole name of a regular file, compared exactly."""
     DIRECTORY = "directory"
-    """The whole name of a directory, compared exactly."""
+    """The whole name of a directory, compared exactly.
+
+    A rule that is not safe is also compared without regard to ASCII case,
+    where no rule names the directory exactly.
+    """
     PATTERN = "pattern"
     """The whole name of a regular file, compared with a ``*`` pattern."""
+    DIRECTORY_PATTERN = "directory-pattern"
+    """The whole name of a directory, compared with a ``*`` pattern without regard to ASCII case.
+
+    Every such rule is unsafe; the value is the name of its table in the
+    data, ``[[directory-pattern]]``.
+    """
 
 
 def _is_control(character: str) -> bool:
@@ -155,12 +177,13 @@ class Rule:
     False for extensions and patterns)."""
 
     def __str__(self) -> str:
-        """Describe the rule briefly, such as ``extension "temp"``."""
+        """Describe the rule briefly, such as ``extension "temp"`` or ``pattern "~$*"``."""
         word = {
             RuleKind.EXTENSION: "extension",
             RuleKind.FILENAME: "file name",
             RuleKind.DIRECTORY: "directory name",
             RuleKind.PATTERN: "pattern",
+            RuleKind.DIRECTORY_PATTERN: "directory pattern",
         }[self.kind]
         return f"{word} {_quote(self.key)}"
 
@@ -222,27 +245,68 @@ def _check_directory(name: str) -> str | None:
 
 
 def _check_pattern(glob: str) -> str | None:
-    """Return why a pattern is invalid, or None if it is valid."""
-    problem = _check_name_characters("pattern", glob)
+    """Return why a pattern for names of regular files is invalid, or None if it is valid."""
+    return _check_glob("pattern", glob, "an [[entry]]")
+
+
+def _check_directory_pattern(glob: str) -> str | None:
+    """Return why a pattern for names of directories is invalid, or None if it is valid.
+
+    The two kinds of pattern share one syntax and one matcher, and differ
+    only in what they match and in how letters compare.
+    """
+    return _check_glob("directory pattern", glob, "a [[directory]]")
+
+
+def _check_glob(what: str, glob: str, exact_table: str) -> str | None:
+    """Return why a pattern of either kind is invalid, or None if it is valid.
+
+    ``what`` names the pattern in messages (``pattern`` or ``directory
+    pattern``), and ``exact_table`` the table where its exact counterpart
+    belongs (``an [[entry]]`` or ``a [[directory]]``); the words are those
+    of ``check_glob`` in ``src/schema.rs``.
+    """
+    problem = _check_name_characters(what, glob)
     if problem is not None:
         return problem
     # Without '*' a pattern names one name: an exact name, which has its table.
     if "*" not in glob:
-        return f"pattern {_quote(glob)} has no '*'; an exact name belongs in an [[entry]] table"
+        return f"{what} {_quote(glob)} has no '*'; an exact name belongs in {exact_table} table"
     # Reserved, so a later schema can give them their usual glob meanings.
     for character in "?[]":
         if character in glob:
             return (
-                f"pattern {_quote(glob)} contains {character!r}, "
+                f"{what} {_quote(glob)} contains {character!r}, "
                 "which is reserved for a later schema"
             )
     if "**" in glob:
-        return f"pattern {_quote(glob)} contains \"**\"; write a single '*'"
+        return f"{what} {_quote(glob)} contains \"**\"; write a single '*'"
     literals = len(glob) - glob.count("*")
     if literals < MIN_PATTERN_LITERALS:
         return (
-            f"pattern {_quote(glob)} has {literals} literal character(s); "
+            f"{what} {_quote(glob)} has {literals} literal character(s); "
             f"at least {MIN_PATTERN_LITERALS} are required"
+        )
+    return None
+
+
+def _check_unsafe_only(safe: object) -> str | None:
+    """Return why a directory pattern may not be safe, if it is; None otherwise.
+
+    A safe directory pattern would make junk of every folder whose name it
+    matches, and a junk folder is removed whole, whatever it holds: a pattern
+    would then remove folders that nobody has listed, by their shape alone.
+    Whether the data may ever do that is a separate decision for the project
+    owner, which schema 4 does not take. Only ``True`` is refused here: a
+    value that is not a boolean is left to :func:`_check_common`, which
+    refuses it, as the Rust crate's parser does before any check. The words
+    are those of ``check_unsafe_only`` in ``src/schema.rs``.
+    """
+    if safe is True:
+        return (
+            "a directory pattern must be unsafe (safe = false): a safe one would remove the "
+            "folders it matches whole, by pattern, which is a separate decision for the "
+            "project owner"
         )
     return None
 
@@ -312,6 +376,7 @@ _KEYS: Final = {
     RuleKind.FILENAME: "name",
     RuleKind.DIRECTORY: "name",
     RuleKind.PATTERN: "glob",
+    RuleKind.DIRECTORY_PATTERN: "glob",
 }
 #: The check that the key of each kind of rule must pass.
 _CHECKS: Final = {
@@ -319,15 +384,19 @@ _CHECKS: Final = {
     RuleKind.FILENAME: _check_filename,
     RuleKind.DIRECTORY: _check_directory,
     RuleKind.PATTERN: _check_pattern,
+    RuleKind.DIRECTORY_PATTERN: _check_directory_pattern,
 }
 #: The flag that each kind of rule must carry, beyond the key, the category
 #: and ``safe``: a pattern says whether it is a companion, an exact name
-#: whether it is a describer, and an extension carries neither.
+#: whether it is a describer, and an extension carries neither; nor does a
+#: directory pattern (a companion accompanies a file, and a describer must
+#: be safe, which a directory pattern never is).
 _FLAGS: Final = {
     RuleKind.EXTENSION: frozenset[str](),
     RuleKind.FILENAME: frozenset({"describer"}),
     RuleKind.DIRECTORY: frozenset({"describer"}),
     RuleKind.PATTERN: frozenset({"companion"}),
+    RuleKind.DIRECTORY_PATTERN: frozenset[str](),
 }
 
 
@@ -377,10 +446,12 @@ def _parse_rule(place: str, kind: RuleKind, raw: dict[str, Any]) -> Rule:
             raise DataError(f"{place}: {flag} must be true or false, not {value!r}")
     safe = raw["safe"]
     # The checks run in the order of validate_record in src/schema.rs: the
-    # key (with the form of a companion), the shared fields, then the flags.
+    # key (with the form of a companion, and for a directory pattern that it
+    # is unsafe), the shared fields, then the flags.
     problem = (
         _CHECKS[kind](key)
         or (_check_companion(key) if flags["companion"] else None)
+        or (_check_unsafe_only(safe) if kind is RuleKind.DIRECTORY_PATTERN else None)
         or _check_common(raw["category"], safe, raw.get("note"))
         or _check_flags(safe=safe, companion=flags["companion"], describer=flags["describer"])
     )
@@ -553,21 +624,66 @@ class FilenameTables(NamedTuple):
     """The exact directory names, sorted bytewise."""
     patterns: tuple[Rule, ...]
     """The patterns, in file order (which breaks ties between them)."""
+    directory_patterns: tuple[Rule, ...]
+    """The directory patterns, in file order (which breaks ties between them)."""
+    folded_unsafe_directories: tuple[Rule, ...]
+    """The unsafe exact directory rules by which a folder name is looked up without regard to case.
+
+    Of rules whose names are equal without regard to ASCII case
+    (``$Recycle.Bin`` and ``$RECYCLE.BIN``), only the first in the data
+    file, so that both libraries name the same rule for ``$recycle.bin``;
+    sorted bytewise by the name folded to ASCII lower case, as the Rust
+    crate's index is.
+    """
 
 
 def parse_filenames(file: str, text: str) -> FilenameTables:
-    """Parse and validate the text of ``filenames.toml``."""
-    names, directories, patterns = _parse(
+    """Parse and validate the text of ``filenames.toml``, and the rules binding its folder rules.
+
+    Raises:
+        DataError: The file breaks the schema, or a safe directory name is
+            shadowed (see :func:`check_directory_shadowing`).
+    """
+    names, directories, patterns, directory_patterns = _parse(
         file,
         text,
         "filenames",
-        {"entry": RuleKind.FILENAME, "directory": RuleKind.DIRECTORY, "pattern": RuleKind.PATTERN},
+        {
+            "entry": RuleKind.FILENAME,
+            "directory": RuleKind.DIRECTORY,
+            "pattern": RuleKind.PATTERN,
+            "directory-pattern": RuleKind.DIRECTORY_PATTERN,
+        },
     )
-    return FilenameTables(
+    # The order of the file decides which of two unsafe names that differ
+    # only in ASCII case a folder name in a third spelling finds, so the
+    # index is taken before the table is sorted.
+    folded = _fold_unsafe_directories(directories)
+    tables = FilenameTables(
         tuple(sorted(names, key=_by_bytes)),
         tuple(sorted(directories, key=_by_bytes)),
         tuple(patterns),
+        tuple(directory_patterns),
+        folded,
     )
+    check_directory_shadowing(file, tables.directories, tables.directory_patterns)
+    return tables
+
+
+def _fold_unsafe_directories(directories: list[Rule]) -> tuple[Rule, ...]:
+    """The unsafe rules of ``directories`` (in file order) for the look-up without regard to case.
+
+    Of names equal without regard to ASCII case, the first in the file
+    alone, sorted bytewise by the name folded to ASCII lower case (see
+    :attr:`FilenameTables.folded_unsafe_directories`).
+    """
+    folded: dict[bytes, Rule] = {}
+    for rule in directories:
+        if not rule.safe:
+            # The first in the file keeps its place; a later one that folds
+            # alike is never found this way (it is still found exactly).
+            folded.setdefault(rule.key.encode("utf-8").lower(), rule)
+    return tuple(folded[key] for key in sorted(folded))
 
 
 def check_shadowing(
@@ -616,6 +732,59 @@ def check_shadowing(
         )
 
 
+def check_directory_shadowing(
+    file: str,
+    directories: tuple[Rule, ...],
+    directory_patterns: tuple[Rule, ...],
+) -> None:
+    """Reject a safe exact directory name that an unsafe folder rule matches in another case.
+
+    An unsafe folder rule matches a folder name without regard to ASCII
+    case, because a case-insensitive volume opens ``.Trashes`` when asked
+    for ``.trashes``; but an exact name decides alone, so a safe ``.trashes``
+    beside the unsafe ``.Trashes`` would make junk of one spelling of a
+    folder that is unsafe in every other, and nothing at run time would show
+    it. ``directories`` are taken in the order given (bytewise, as
+    :func:`parse_filenames` sorts them), the patterns in the order of the
+    data file; an unsafe name is reported before an unsafe pattern. Two
+    unsafe rules that differ only in case are allowed: both refuse. The
+    words are those of ``check_directory_shadowing`` in ``src/schema.rs``.
+
+    Raises:
+        DataError: A safe directory name is shadowed.
+    """
+    for safe in directories:
+        if not safe.safe:
+            continue
+        key = safe.key.encode("utf-8")
+        folded = key.lower()
+        name = next(
+            (
+                ("directory name", rule)
+                for rule in directories
+                if not rule.safe and rule.key.encode("utf-8").lower() == folded
+            ),
+            None,
+        )
+        shadowed = name or next(
+            (
+                ("directory pattern", rule)
+                for rule in directory_patterns
+                if not rule.safe and glob_matches_ignoring_ascii_case(rule.key.encode(), key)
+            ),
+            None,
+        )
+        if shadowed is not None:
+            what, rule = shadowed
+            raise DataError(
+                f"{file}: [[directory]] {_quote(safe.key)} is safe, but the unsafe {what} "
+                f"{_quote(rule.key)} also matches it, without regard to ASCII case as every "
+                "unsafe folder rule matches; an exact name decides alone, so it would make junk "
+                "of one spelling of a folder that is unsafe in every other: mark the name "
+                "unsafe, or remove it"
+            )
+
+
 class Tables(NamedTuple):
     """The validated contents of both data files."""
 
@@ -627,6 +796,13 @@ class Tables(NamedTuple):
     """The exact directory-name rules, sorted bytewise by name."""
     patterns: tuple[Rule, ...]
     """The pattern rules, in the order of the data file."""
+    directory_patterns: tuple[Rule, ...]
+    """The directory-pattern rules, in the order of the data file."""
+    folded_unsafe_directories: tuple[Rule, ...]
+    """The unsafe directory rules for the look-up without regard to ASCII case.
+
+    See :attr:`FilenameTables.folded_unsafe_directories`.
+    """
 
 
 def parse(extensions_text: str, filenames_text: str) -> Tables:
@@ -642,7 +818,14 @@ def parse(extensions_text: str, filenames_text: str) -> Tables:
     extensions = parse_extensions("data/extensions.toml", extensions_text)
     filenames = parse_filenames("data/filenames.toml", filenames_text)
     check_shadowing("data/filenames.toml", filenames.names, filenames.patterns, extensions)
-    return Tables(extensions, filenames.names, filenames.directories, filenames.patterns)
+    return Tables(
+        extensions,
+        filenames.names,
+        filenames.directories,
+        filenames.patterns,
+        filenames.directory_patterns,
+        filenames.folded_unsafe_directories,
+    )
 
 
 # --- The tables -----------------------------------------------------------------
@@ -672,6 +855,12 @@ _TABLES: Final = parse(_read("extensions.toml"), _read("filenames.toml"))
 _EXTENSION_INDEX: Final = {rule.key.encode("ascii"): rule for rule in _TABLES.extensions}
 _FILENAME_INDEX: Final = {rule.key.encode("utf-8"): rule for rule in _TABLES.filenames}
 _DIRECTORY_INDEX: Final = {rule.key.encode("utf-8"): rule for rule in _TABLES.directories}
+#: The unsafe directory rules keyed by their names folded to ASCII lower case
+#: (bytes.lower() folds only A-Z): of names that fold alike, the first in
+#: the data file, as the Rust crate's index holds it.
+_FOLDED_UNSAFE_DIRECTORY_INDEX: Final = {
+    rule.key.encode("utf-8").lower(): rule for rule in _TABLES.folded_unsafe_directories
+}
 #: The longest listed extension, in bytes; longer extensions cannot match.
 _LONGEST_EXTENSION: Final = max((len(key) for key in _EXTENSION_INDEX), default=0)
 
@@ -694,6 +883,17 @@ def directories() -> tuple[Rule, ...]:
 def patterns() -> tuple[Rule, ...]:
     """Every pattern rule, in the order of the data file (which breaks ties)."""
     return _TABLES.patterns
+
+
+def directory_patterns() -> tuple[Rule, ...]:
+    """Every directory-pattern rule, in the order of the data file (which breaks ties).
+
+    Every one is unsafe; see :func:`~junk_cleaner.classify_directory_name`.
+
+    >>> [rule.key for rule in directory_patterns() if rule.key == ".Trash-*"]
+    ['.Trash-*']
+    """
+    return _TABLES.directory_patterns
 
 
 def _find_extension_bytes(ext: bytes) -> Rule | None:
@@ -748,10 +948,27 @@ def find_directory(name: str | bytes) -> Rule | None:
     """Look up the rule for an exact, case-sensitive directory name.
 
     The name is taken as the operating system stores it (``os.fsencode``).
+    This is the exact look-up alone: how a folder name is decided, unsafe
+    rules in any ASCII case and directory patterns included, is
+    :func:`~junk_cleaner.classify_directory_name`.
 
     >>> find_directory("@eaDir").safe
     True
     >>> find_directory("@eadir") is None
     True
+    >>> find_directory(".trashes") is None
+    True
     """
     return _find_directory_bytes(os.fsencode(name))
+
+
+def _find_unsafe_directory_folded(name: bytes) -> Rule | None:
+    """Look up the unsafe directory rule whose name equals ``name`` without regard to ASCII case.
+
+    ``.Trashes`` for ``.trashes`` or ``.TRASHES``; of two unsafe rules whose
+    names are equal so (``$Recycle.Bin`` and ``$RECYCLE.BIN``), the first in
+    the data file. Safe directory rules are never found this way: they match
+    their exact name alone. Only ``A`` to ``Z`` fold, so a look-alike outside
+    ASCII (a long s in ``.Trashes``) never matches.
+    """
+    return _FOLDED_UNSAFE_DIRECTORY_INDEX.get(name.lower())

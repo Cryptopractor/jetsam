@@ -1672,6 +1672,158 @@ both_backends!(
     unsafe_targets_are_refused => unsafe_targets
 );
 
+/// A folder listed as unsafe is refused wherever a walk meets it, under any
+/// ASCII spelling of its name or by a directory pattern, with or without
+/// `recursive`, in the check and in the removal alike, before anything is
+/// removed; the refusal names the folder as it is stored and the rule that
+/// decided. The defect of 2nd December 2026: `base/.trash`, holding only a
+/// `.DS_Store`, was compared exactly with `.Trash`, entered, and removed
+/// with `base`, though named as the target it was refused.
+fn unsafe_folders_met_in_any_spelling<B: Backend>(backend: B) {
+    for (folder, key) in [
+        (".trash", ".Trash"),
+        (".TRASHES", ".Trashes"),
+        ("$recycle.bin", "$Recycle.Bin"),
+        (".Trash-1001", ".Trash-*"),
+        (".trash-1234", ".Trash-*"),
+    ] {
+        for recursive in [false, true] {
+            for remove in [false, true] {
+                let inner = format!("{folder}/");
+                let store = format!("{folder}/.DS_Store");
+                let (_guard, root) = tree(&["a.temp", &inner, &store]);
+                let result = run(&backend, &root, recursive, remove);
+                assert!(
+                    matches!(
+                        &result,
+                        Err(JetsamError::ContainsNonJunk { path, reason: NonJunkReason::Unsafe(rule) })
+                            if *path == root.join(folder) && rule.key == key
+                    ),
+                    "{folder}, recursive {recursive}, remove {remove}: {result:?}"
+                );
+                assert!(
+                    root.join("a.temp").exists() && root.join(&store).exists(),
+                    "{folder}: nothing may be removed"
+                );
+            }
+        }
+    }
+}
+both_backends!(
+    /// Unsafe folders are refused wherever a walk meets them, in any spelling
+    /// and by directory patterns.
+    unsafe_folders_are_refused_in_any_spelling => unsafe_folders_met_in_any_spelling
+);
+
+/// A target refused by name names the rule of the one judgement of folder
+/// names: an unsafe name in another ASCII case, or a directory pattern; a
+/// folder inside one is refused as lying inside it, by the same rule.
+fn unsafe_targets_by_their_rules<B: Backend>(backend: B) {
+    for (target, key, inside) in [
+        (".trash", ".Trash", false),
+        ("$recycle.bin", "$Recycle.Bin", false),
+        (".Trash-1001", ".Trash-*", false),
+        (".trash-1234", ".Trash-*", false),
+        (".trash/old", ".Trash", true),
+        (".TRASH-1001/files", ".Trash-*", true),
+    ] {
+        let guard = tempfile::tempdir().expect("a temporary directory");
+        let root = guard.path().join(target);
+        fs::create_dir_all(&root).expect("create the target");
+        fs::write(root.join("a.temp"), b"").expect("create a junk file");
+        let result = run(&backend, &root, true, true);
+        let refused = match &result {
+            Err(JetsamError::ContainsNonJunk {
+                path,
+                reason: NonJunkReason::Unsafe(rule),
+            }) => Some((path.clone(), rule.key, false)),
+            Err(JetsamError::ContainsNonJunk {
+                path,
+                reason: NonJunkReason::InsideUnsafe(rule),
+            }) => Some((path.clone(), rule.key, true)),
+            _ => None,
+        };
+        assert_eq!(
+            refused,
+            Some((root.clone(), key, inside)),
+            "{target}: {result:?}"
+        );
+        assert!(root.join("a.temp").exists(), "{target}");
+    }
+}
+both_backends!(
+    /// Unsafe targets in another spelling, or matched by a directory
+    /// pattern, are refused by their rules.
+    unsafe_targets_are_refused_by_their_rules => unsafe_targets_by_their_rules
+);
+
+/// Everything inside a junk folder is junk, whatever it is called: a folder
+/// named like an unsafe one inside `__pycache__` goes with it, in any
+/// spelling, with or without `recursive` (the owner's decision of 2nd
+/// December 2026, which keeps the rule that a junk folder goes whole).
+fn unsafe_names_inside_junk_folders<B: Backend>(backend: B) {
+    for recursive in [false, true] {
+        let (_guard, root) = tree(&[
+            "__pycache__/",
+            "__pycache__/.Trashes/",
+            "__pycache__/.Trashes/a.txt",
+            "__pycache__/.trash/",
+            "__pycache__/.Trash-1001/",
+        ]);
+        assert_eq!(
+            counts(run(&backend, &root, recursive, true).expect("removed")),
+            (5, 1)
+        );
+        assert!(!root.exists());
+    }
+}
+both_backends!(
+    /// Unsafe names inside a junk folder go with it.
+    unsafe_names_inside_junk_folders_go_with_it => unsafe_names_inside_junk_folders
+);
+
+/// On the Mac's own volume, which ignores case, `base/.trash` is the very
+/// folder that `base/.Trash` names (the same inode), and removing `base`
+/// recursively is refused at it, by the rule `.Trash`, with nothing
+/// removed: the reproduction of the report of 2nd December 2026, which
+/// found the walk removing it there.
+#[cfg(target_os = "macos")]
+#[test]
+fn another_spelling_of_the_trash_on_the_macs_own_volume() {
+    use std::os::unix::fs::MetadataExt;
+    let guard = tempfile::tempdir().expect("a temporary directory");
+    let base = guard.path().join("base");
+    let trash = base.join(".trash");
+    fs::create_dir_all(&trash).expect("create base/.trash");
+    fs::write(trash.join(".DS_Store"), b"").expect("create a describer");
+    // The case is staged as the report found it, or the test fails: a Mac
+    // whose temporary folder lies on a volume that tells case apart cannot
+    // stage it.
+    let folded = fs::metadata(base.join(".Trash")).expect("the volume ignores case");
+    let stored = fs::metadata(&trash).expect("stat base/.trash");
+    assert_eq!(
+        (folded.dev(), folded.ino()),
+        (stored.dev(), stored.ino()),
+        "the volume opens .trash for .Trash"
+    );
+    for remove in [false, true] {
+        let result = if remove {
+            crate::remove_empty_dir(&base, true)
+        } else {
+            crate::check_removable(&base, true)
+        };
+        assert!(
+            matches!(
+                &result,
+                Err(JetsamError::ContainsNonJunk { path, reason: NonJunkReason::Unsafe(rule) })
+                    if *path == trash && rule.key == ".Trash"
+            ),
+            "{result:?}"
+        );
+    }
+    assert!(trash.join(".DS_Store").exists(), "nothing may be removed");
+}
+
 /// A target that is, by identity, the directory an unsafe rule names is
 /// refused, whatever spelling reached it: staged here by giving `t` the
 /// identity of a real `.Trashes` beside it, as a case-insensitive volume

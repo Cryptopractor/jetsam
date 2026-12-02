@@ -48,12 +48,25 @@ REPOSITORY_DATA = Path(__file__).resolve().parents[2] / "data"
 
 def extensions_file(entries: str = "") -> str:
     """Return a minimal, valid extensions file with the given entries appended."""
-    return f'[meta]\nschema = 3\nkind = "extensions"\n{entries}'
+    return f'[meta]\nschema = 4\nkind = "extensions"\n{entries}'
 
 
 def filenames_file(tables: str = "") -> str:
     """Return a minimal, valid filenames file with the given tables appended."""
-    return f'[meta]\nschema = 3\nkind = "filenames"\n{tables}'
+    return f'[meta]\nschema = 4\nkind = "filenames"\n{tables}'
+
+
+def directory_pattern(glob: str, *, safe: str = "false", extra: str = "") -> str:
+    """Return one [[directory-pattern]] table of a filenames file, with a note."""
+    return (
+        f'[[directory-pattern]]\nglob = "{glob}"\ncategory = "os-metadata"\nsafe = {safe}\n'
+        f'note = "Why."\n{extra}'
+    )
+
+
+def directory(name: str, *, safe: bool) -> str:
+    """Return one [[directory]] table of a filenames file (an unsafe one with a note)."""
+    return name_table("directory", name, "" if safe else 'note = "Why."\n', safe=str(safe).lower())
 
 
 def entry(ext: str = "temp", category: str = "temp", safe: str = "true", extra: str = "") -> str:
@@ -123,7 +136,20 @@ def test_tables_are_sorted_and_consistent() -> None:
     assert not any(rule.describer for rule in _data.extensions())
     assert all(rule.kind is RuleKind.PATTERN for rule in _data.patterns())
     assert not any(rule.describer for rule in _data.patterns())
-    every = (*_data.extensions(), *_data.filenames(), *_data.directories(), *_data.patterns())
+    # Directory patterns are of their own kind, never safe, and carry neither flag.
+    assert _data.directory_patterns()
+    for rule in _data.directory_patterns():
+        assert rule.kind is RuleKind.DIRECTORY_PATTERN
+        assert not rule.safe, rule
+        assert not rule.companion, rule
+        assert not rule.describer, rule
+    every = (
+        *_data.extensions(),
+        *_data.filenames(),
+        *_data.directories(),
+        *_data.patterns(),
+        *_data.directory_patterns(),
+    )
     for rule in every:
         assert rule.safe or rule.note, f"{rule} is unsafe without a note"
         assert rule.safe or not (rule.companion or rule.describer), f"{rule} is unsafe"
@@ -156,8 +182,38 @@ def test_exact_lookups_are_exact() -> None:
         assert _data.find_directory(rule.key.encode()) is rule
     for name in [".DS_STORE", "x.DS_Store", "", "@eaDir"]:
         assert _data.find_filename(name) is None
-    for name in [".DS_Store", ".appledouble"]:
+    for name in [".DS_Store", ".appledouble", ".trashes"]:
         assert _data.find_directory(name) is None
+
+
+def test_unsafe_directories_are_found_in_any_ascii_case() -> None:
+    """Every unsafe directory rule is found under every ASCII spelling, and nothing else is.
+
+    Of two unsafe rules that fold alike, the first in the data is found,
+    for any spelling; a safe rule, and a look-alike outside ASCII, never
+    are. The index holds every unsafe name but the later of such a pair,
+    sorted by the folded names, as the Rust crate's does.
+    """
+    find = _data._find_unsafe_directory_folded
+    unsafe = [rule for rule in _data.directories() if not rule.safe]
+    for rule in unsafe:
+        key = rule.key.encode()
+        for spelling in [key, key.lower(), key.upper()]:
+            found = find(spelling)
+            assert found is not None, spelling
+            assert not found.safe
+            assert found.key.encode().lower() == spelling.lower()
+    for spelling in [b"$recycle.bin", b"$RECYCLE.BIN", b"$Recycle.Bin"]:
+        found = find(spelling)
+        assert found is not None
+        assert found.key == "$Recycle.Bin", spelling
+    for name in ["@eadir", "@EADIR", ".appledouble", "__PYCACHE__", ".Tra\u017fhes", ""]:
+        assert find(os.fsencode(name)) is None, name
+    index = _data._TABLES.folded_unsafe_directories
+    assert len(index) == len(unsafe) - 1  # $RECYCLE.BIN folds like $Recycle.Bin.
+    assert all(not rule.safe for rule in index)
+    folded = [rule.key.encode().lower() for rule in index]
+    assert folded == sorted(set(folded))
 
 
 def names_that_are_not_utf8() -> list[str]:
@@ -223,6 +279,15 @@ def test_canonical_decisions_hold() -> None:
     companion = next(rule for rule in _data.patterns() if rule.key == "._*")
     assert companion.safe
     assert companion.companion
+    # No rule of its own for ".trash": it is refused as ".Trash" (the owner's
+    # decision of 2nd December 2026); every user's Linux Trash has a pattern.
+    assert _data.find_directory(".trash") is None
+    trash = _data.find_directory(".Trash")
+    assert trash is not None
+    assert not trash.safe
+    per_user = next(rule for rule in _data.directory_patterns() if rule.key == ".Trash-*")
+    assert not per_user.safe
+    assert per_user.category is Category.OS_METADATA
 
 
 def test_rules_describe_themselves() -> None:
@@ -234,6 +299,9 @@ def test_rules_describe_themselves() -> None:
         'directory name "@eaDir"'
     )
     assert str(Rule(RuleKind.PATTERN, "~$*", Category.LOCK, False, "x")) == 'pattern "~$*"'
+    assert str(Rule(RuleKind.DIRECTORY_PATTERN, ".Trash-*", Category.OS_METADATA, False, "x")) == (
+        'directory pattern ".Trash-*"'
+    )
 
 
 def test_enumerations_use_the_data_vocabulary() -> None:
@@ -253,6 +321,7 @@ def test_enumerations_use_the_data_vocabulary() -> None:
         "filename",
         "directory",
         "pattern",
+        "directory-pattern",
     ]
 
 
@@ -260,6 +329,7 @@ def test_public_interface() -> None:
     """The package exports the data interface and its version, and hides no built-in."""
     assert junk_cleaner.__version__ == "0.3.0"
     assert junk_cleaner.find_directory is _data.find_directory
+    assert junk_cleaner.directory_patterns is _data.directory_patterns
     assert set(junk_cleaner.__all__) <= set(dir(junk_cleaner))
     # A star import must never replace a built-in name in the importing
     # module; the package's NotADirectoryError stays importable by name.
@@ -289,7 +359,7 @@ def test_valid_extensions_are_sorted() -> None:
 def test_empty_tables_are_valid() -> None:
     """Files without entries are valid and empty."""
     assert _data.parse_extensions("x.toml", extensions_file()) == ()
-    assert _data.parse_filenames("f.toml", filenames_file()) == ((), (), ())
+    assert _data.parse_filenames("f.toml", filenames_file()) == ((), (), (), (), ())
 
 
 def test_malformed_toml_is_rejected() -> None:
@@ -302,19 +372,27 @@ def test_malformed_toml_is_rejected() -> None:
     [
         ('[meta]\nschema = 1\nkind = "extensions"\n', "schema = 1 is not supported"),
         ('[meta]\nschema = 2\nkind = "extensions"\n', "schema = 2 is not supported"),
-        ('[meta]\nschema = 4\nkind = "extensions"\n', "schema = 4 is not supported"),
+        ('[meta]\nschema = 3\nkind = "extensions"\n', "schema = 3 is not supported"),
+        ('[meta]\nschema = 5\nkind = "extensions"\n', "schema = 5 is not supported"),
         ('[meta]\nschema = true\nkind = "extensions"\n', "schema = True is not supported"),
-        ('[meta]\nschema = 3\nkind = "filenames"\n', "must hold kind = 'extensions'"),
-        ("[meta]\nschema = 3\n", "must hold exactly schema and kind"),
+        ('[meta]\nschema = 4\nkind = "filenames"\n', "must hold kind = 'extensions'"),
+        ("[meta]\nschema = 4\n", "must hold exactly schema and kind"),
         (entry(), "missing field `meta`"),
         ("meta = 1\n", "missing field `meta`"),
     ],
 )
 def test_meta_is_enforced(text: str, expected: str) -> None:
-    """The schema version (3 only; the files of 0.1.0 and 0.2.0 are refused) and the kind."""
+    """The schema version (4 only; the files of 0.1.0, 0.2.0 and 0.3.0 are refused) and the kind."""
     message = rejected(text)
     assert expected in message
-    assert "understands schema 3 only" in message or "schema = " not in expected
+    assert "understands schema 4 only" in message or "schema = " not in expected
+
+
+@pytest.mark.parametrize("schema", [1, 2, 3, 5])
+def test_filenames_of_other_schemas_are_refused(schema: int) -> None:
+    """A filenames file of any schema but 4 is refused too, as the Rust crate refuses it."""
+    message = rejected(f'[meta]\nschema = {schema}\nkind = "filenames"\n', filenames=True)
+    assert f"schema = {schema} is not supported; this build understands schema 4 only" in message
 
 
 def test_safe_and_flags_are_required_and_boolean() -> None:
@@ -435,7 +513,146 @@ def test_parse_checks_both_files_together() -> None:
         _data.parse("not toml = =", filenames)
     assert str(bad.value).startswith("data/extensions.toml: ")
     tables = _data.parse(extensions_file(entry()), filenames_file(name_table("entry", "a")))
-    assert [len(table) for table in tables] == [1, 1, 0, 0]
+    assert [len(table) for table in tables] == [1, 1, 0, 0, 0, 0]
+
+
+def test_directory_shadowing_is_rejected() -> None:
+    """A safe directory name that an unsafe folder rule matches in another ASCII case is refused.
+
+    The unsafe name is reported before the unsafe pattern, in the words of
+    the Rust crate; two unsafe names that differ only in case, a safe name
+    that no unsafe rule matches, and a safe pattern (which the schema
+    refuses) are not.
+    """
+    directories = (
+        record("$RECYCLE.BIN", RuleKind.DIRECTORY, safe=False),
+        record("$Recycle.Bin", RuleKind.DIRECTORY, safe=False),
+        record(".Trash", RuleKind.DIRECTORY, safe=False),
+        record("@eaDir", RuleKind.DIRECTORY, safe=True),
+    )
+    patterns = (
+        record(".Trash-*", RuleKind.DIRECTORY_PATTERN, safe=False),
+        record("@ea*", RuleKind.DIRECTORY_PATTERN, safe=True),
+    )
+    _data.check_directory_shadowing("f.toml", directories, patterns)
+
+    def shadowed(name: str) -> str:
+        """Run the check with one more safe directory name, which must be refused."""
+        added = (*directories, record(name, RuleKind.DIRECTORY, safe=True))
+        ordered = tuple(sorted(added, key=lambda rule: rule.key.encode()))
+        with pytest.raises(DataError) as caught:
+            _data.check_directory_shadowing("f.toml", ordered, patterns)
+        return str(caught.value)
+
+    assert shadowed(".trash") == (
+        'f.toml: [[directory]] ".trash" is safe, but the unsafe directory name ".Trash" also '
+        "matches it, without regard to ASCII case as every unsafe folder rule matches; an "
+        "exact name decides alone, so it would make junk of one spelling of a folder that is "
+        "unsafe in every other: mark the name unsafe, or remove it"
+    )
+    # Of two unsafe names that fold alike, the first bytewise.
+    assert 'the unsafe directory name "$RECYCLE.BIN"' in shadowed("$recycle.bin")
+    assert 'the unsafe directory pattern ".Trash-*"' in shadowed(".TRASH-1001")
+    # An exact name and a pattern both match: the name is reported.
+    both = (
+        record(".Trash-x", RuleKind.DIRECTORY, safe=False),
+        record(".trash-X", RuleKind.DIRECTORY, safe=True),
+    )
+    with pytest.raises(DataError) as caught:
+        _data.check_directory_shadowing("f.toml", both, patterns)
+    assert 'the unsafe directory name ".Trash-x"' in str(caught.value)
+    # A safe pattern (which the schema refuses) shadows nothing.
+    safe_only = (record("@eaDir", RuleKind.DIRECTORY, safe=True),)
+    safe_pattern = (record("@EA*", RuleKind.DIRECTORY_PATTERN, safe=True),)
+    _data.check_directory_shadowing("f.toml", safe_only, safe_pattern)
+    # parse_filenames runs the check on the file it reads.
+    text = filenames_file(directory(".Trash", safe=False) + directory(".trash", safe=True))
+    assert rejected(text, filenames=True).startswith(
+        'f.toml: [[directory]] ".trash" is safe, but the unsafe directory name ".Trash"'
+    )
+    text = filenames_file(directory(".trash-9", safe=True) + directory_pattern(".Trash-*"))
+    assert 'the unsafe directory pattern ".Trash-*" also matches it' in rejected(
+        text, filenames=True
+    )
+
+
+def test_unsafe_directories_are_folded_in_the_order_of_the_file() -> None:
+    """The index of unsafe names holds them alone, the first of names that fold alike, sorted."""
+    tables = _data.parse_filenames(
+        "f.toml",
+        filenames_file(
+            directory("b", safe=False)
+            + directory("$Recycle.Bin", safe=False)
+            + directory("@eaDir", safe=True)
+            + directory("$RECYCLE.BIN", safe=False)
+            + directory("A", safe=False)
+        ),
+    )
+    assert [rule.key for rule in tables.folded_unsafe_directories] == ["$Recycle.Bin", "A", "b"]
+    # The other order in the file keeps the other spelling.
+    tables = _data.parse_filenames(
+        "f.toml",
+        filenames_file(
+            directory("$RECYCLE.BIN", safe=False) + directory("$Recycle.Bin", safe=False)
+        ),
+    )
+    assert [rule.key for rule in tables.folded_unsafe_directories] == ["$RECYCLE.BIN"]
+
+
+def test_directory_patterns_are_checked() -> None:
+    """Directory patterns keep their order and carry no flag; a safe one is refused.
+
+    So are the forms that a pattern for file names may not take, the flags
+    of other tables, a missing ``safe`` and a missing note, in the words of
+    the Rust crate.
+    """
+    tables = _data.parse_filenames(
+        "f.toml", filenames_file(directory_pattern(".Trash-*") + directory_pattern("#snap*"))
+    )
+    assert [
+        (rule.key, rule.kind, rule.safe, rule.companion, rule.describer)
+        for rule in tables.directory_patterns
+    ] == [
+        (".Trash-*", RuleKind.DIRECTORY_PATTERN, False, False, False),
+        ("#snap*", RuleKind.DIRECTORY_PATTERN, False, False, False),
+    ]
+    assert rejected(filenames_file(directory_pattern(".Trash-*", safe="true")), filenames=True) == (
+        'f.toml: [[directory-pattern]] number 1 (".Trash-*"): a directory pattern must be unsafe '
+        "(safe = false): a safe one would remove the folders it matches whole, by pattern, "
+        "which is a separate decision for the project owner"
+    )
+    assert _data._check_unsafe_only(False) is None
+    # A value that is not a boolean is left to the check of the shared fields.
+    assert _data._check_unsafe_only("yes") is None
+    message = rejected(filenames_file(directory_pattern("ab*", safe='"yes"')), filenames=True)
+    assert "safe must be true or false" in message
+    assert (
+        "directory pattern \".Trash\" has no '*'; an exact name belongs in a [[directory]] table"
+        in rejected(filenames_file(directory_pattern(".Trash")), filenames=True)
+    )
+    for glob, expected in [
+        ("a?*", "reserved"),
+        ("ab**", '"**"'),
+        ("a*", "1 literal character"),
+        ("a/*", "path separators"),
+    ]:
+        message = rejected(filenames_file(directory_pattern(glob)), filenames=True)
+        assert expected in message, glob
+        assert message.startswith("f.toml: [[directory-pattern]] number 1 "), message
+    # The key is checked before the rule is found to be safe.
+    assert "has no '*'" in rejected(
+        filenames_file(directory_pattern("x", safe="true")), filenames=True
+    )
+    for flag in ["companion = false\n", "describer = false\n"]:
+        message = rejected(filenames_file(directory_pattern("ab*", extra=flag)), filenames=True)
+        assert "unknown field(s)" in message, flag
+    no_safe = '[[directory-pattern]]\nglob = "ab*"\ncategory = "temp"\nnote = "Why."\n'
+    assert "missing field(s) ['safe']" in rejected(filenames_file(no_safe), filenames=True)
+    no_note = '[[directory-pattern]]\nglob = "ab*"\ncategory = "temp"\nsafe = false\n'
+    assert "must explain why in its note" in rejected(filenames_file(no_note), filenames=True)
+    twice = filenames_file(directory_pattern("ab*") + directory_pattern("ab*"))
+    assert '[[directory-pattern]] "ab*" occurs more than once' in rejected(twice, filenames=True)
+    assert _data._check_directory_pattern(".Trash-*") is None
 
 
 @pytest.mark.parametrize(

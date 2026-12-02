@@ -1501,6 +1501,130 @@ def test_unsafe_targets_are_refused(backend: Any, tmp_path: Path, target: str) -
     assert (root / "a.temp").exists()
 
 
+@pytest.mark.parametrize(
+    ("folder", "key"),
+    [
+        (".trash", ".Trash"),
+        (".TRASHES", ".Trashes"),
+        ("$recycle.bin", "$Recycle.Bin"),
+        (".Trash-1001", ".Trash-*"),
+        (".trash-1234", ".Trash-*"),
+    ],
+)
+@pytest.mark.parametrize("recursive", [False, True])
+@pytest.mark.parametrize("remove", [False, True])
+def test_unsafe_folders_are_refused_in_any_spelling(
+    backend: Any, tmp_path: Path, folder: str, key: str, *, recursive: bool, remove: bool
+) -> None:
+    """An unsafe folder met in a walk is refused under any ASCII spelling, or by a pattern.
+
+    With or without ``recursive``, in the check and in the removal alike,
+    before anything is removed; the refusal names the folder as it is stored
+    and the rule that decided, as the Rust crate's does. The defect of 2nd
+    December 2026: ``base/.trash``, holding only a ``.DS_Store``, was compared
+    exactly with ``.Trash``, entered, and removed with ``base``, though named
+    as the target it was refused.
+    """
+    root = tree(tmp_path, ["a.temp", f"{folder}/", f"{folder}/.DS_Store"])
+    with pytest.raises(ContainsNonJunkError) as caught:
+        _run(backend, root, recursive, remove=remove)
+    assert caught.value.reason is NonJunkReason.UNSAFE
+    assert caught.value.rule is not None
+    assert caught.value.rule.key == key
+    assert caught.value.path == str(root / folder)
+    assert caught.value.entry_name == folder
+    assert (root / "a.temp").exists()
+    assert (root / folder / ".DS_Store").exists()
+
+
+@pytest.mark.parametrize(
+    ("target", "key", "inside"),
+    [
+        (".trash", ".Trash", False),
+        ("$recycle.bin", "$Recycle.Bin", False),
+        (".Trash-1001", ".Trash-*", False),
+        (".trash-1234", ".Trash-*", False),
+        (".trash/old", ".Trash", True),
+        (".TRASH-1001/files", ".Trash-*", True),
+    ],
+)
+def test_unsafe_targets_are_refused_by_their_rules(
+    backend: Any, tmp_path: Path, target: str, key: str, *, inside: bool
+) -> None:
+    """A target refused by name names the rule of the one judgement of folder names.
+
+    An unsafe name in another ASCII case, or a directory pattern; a folder
+    inside one is refused as lying inside it, by the same rule.
+    """
+    root = tmp_path.joinpath(*target.split("/"))
+    root.mkdir(parents=True)
+    (root / "a.temp").write_bytes(b"")
+    with pytest.raises(ContainsNonJunkError) as caught:
+        _run(backend, root, True, remove=True)
+    assert caught.value.reason is (NonJunkReason.INSIDE_UNSAFE if inside else NonJunkReason.UNSAFE)
+    assert caught.value.rule is not None
+    assert caught.value.rule.key == key
+    assert caught.value.path == str(root)
+    assert (root / "a.temp").exists()
+
+
+@pytest.mark.parametrize("recursive", [False, True])
+def test_unsafe_names_inside_junk_folders_go_with_them(
+    backend: Any, tmp_path: Path, *, recursive: bool
+) -> None:
+    """Everything inside a junk folder is junk, whatever it is called.
+
+    A folder named like an unsafe one inside ``__pycache__`` goes with it,
+    in any spelling, with or without ``recursive`` (the owner's decision of
+    2nd December 2026, which keeps the rule that a junk folder goes whole).
+    """
+    root = tree(
+        tmp_path,
+        [
+            "__pycache__/",
+            "__pycache__/.Trashes/",
+            "__pycache__/.Trashes/a.txt",
+            "__pycache__/.trash/",
+            "__pycache__/.Trash-1001/",
+        ],
+    )
+    outcome = _run(backend, root, recursive, remove=True)
+    assert (outcome.directories_removed, outcome.files_removed) == (5, 1)
+    assert not root.exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the volume of a Mac that ignores case")
+def test_another_spelling_of_the_trash_on_the_macs_own_volume(tmp_path: Path) -> None:
+    """On the Mac's own volume, ``base/.trash`` is the folder ``base/.Trash``: refused.
+
+    The two names reach the same inode, and removing ``base`` recursively is
+    refused at ``base/.trash``, by the rule ``.Trash``, with nothing removed:
+    the reproduction of the report of 2nd December 2026, which found the
+    walk removing it there. A Mac whose temporary folder lies on a volume
+    that tells case apart cannot stage the case, and fails.
+    """
+    base = tmp_path / "base"
+    trash = base / ".trash"
+    trash.mkdir(parents=True)
+    (trash / ".DS_Store").write_bytes(b"")
+    folded = os.stat(base / ".Trash")
+    stored = os.stat(trash)
+    assert (folded.st_dev, folded.st_ino) == (stored.st_dev, stored.st_ino)
+    for remove in (check_removable, remove_empty_dir):
+        with pytest.raises(ContainsNonJunkError) as caught:
+            remove(str(base), recursive=True)
+        assert caught.value.reason is NonJunkReason.UNSAFE
+        assert caught.value.rule is not None
+        assert caught.value.rule.key == ".Trash"
+        assert caught.value.path == str(trash)
+        assert str(caught.value) == (
+            f"found non-junk entry '{trash}': directory name \".Trash\" lists it as "
+            "os-metadata, but not as safe to delete: Trash folder of macOS (~/.Trash) and of "
+            "Linux desktops at a volume root; it holds trashed files."
+        )
+    assert (trash / ".DS_Store").exists()
+
+
 def test_unsafe_directories_are_recognised_by_identity(backend: Any, tmp_path: Path) -> None:
     """A target that is, by identity, the directory an unsafe rule names is refused.
 

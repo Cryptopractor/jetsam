@@ -363,8 +363,45 @@ def test_extensions_follow_the_last_dot(name: bytes, expected: bytes | None) -> 
     ],
 )
 def test_globs_match_whole_names(glob: str, name: str, *, expected: bool) -> None:
-    """Pattern matching, with the same cases as the Rust crate."""
+    """Pattern matching, with the same cases as the Rust crate, exactly and ignoring case.
+
+    Every match that holds exactly holds without regard to case, and so
+    does every refusal that no letter could change.
+    """
     assert _matching.glob_matches(glob.encode(), name.encode()) is expected
+    assert _matching.glob_matches_ignoring_ascii_case(glob.encode(), name.encode()) is expected
+
+
+@pytest.mark.parametrize(
+    ("glob", "name", "exact", "folded"),
+    [
+        (".Trash-*", ".Trash-1001", True, True),
+        (".Trash-*", ".trash-1234", False, True),
+        (".Trash-*", ".TRASH-0", False, True),
+        (".Trash-*", ".Trash-", True, True),
+        (".Trash-*", ".Trashes", False, False),
+        (".Trash-*", ".Trash", False, False),
+        (".Trash-*", ".Tra\u017fh-1000", False, False),
+        ("*.Bin", "$RECYCLE.BIN", False, True),
+        ("*.Bin", "$RECYCLE.BIX", False, False),
+        ("a*Mid*z", "AxmIdyZ", False, True),
+        ("a*Mid*z", "AxmIyZ", False, False),
+        ("Exact", "eXACT", False, True),
+        ("Exact", "exacts", False, False),
+        ("\u212a*", "k", False, False),
+    ],
+)
+def test_globs_match_without_regard_to_ascii_case(
+    glob: str, name: str, *, exact: bool, folded: bool
+) -> None:
+    """Patterns for folder names match in any ASCII case, and in nothing else (as in Rust).
+
+    A byte outside ASCII matches only itself, so a look-alike of a letter
+    (the Kelvin sign for K, the long s for s) never matches; the exact
+    matcher keeps telling the cases apart.
+    """
+    assert _matching.glob_matches(glob.encode(), name.encode()) is exact
+    assert _matching.glob_matches_ignoring_ascii_case(glob.encode(), name.encode()) is folded
 
 
 # --- The order in which rules decide ----------------------------------------------
@@ -455,6 +492,73 @@ def test_directory_names_are_classified() -> None:
     assert classify_directory_name(".Trashes").verdict is Verdict.UNSAFE
     assert classify_directory_name(".DS_Store").verdict is Verdict.UNLISTED
     assert classify_name("@eaDir").verdict is Verdict.UNLISTED
+
+
+@pytest.mark.parametrize(
+    ("name", "kind", "key"),
+    [
+        (".Trashes", RuleKind.DIRECTORY, ".Trashes"),
+        (".trashes", RuleKind.DIRECTORY, ".Trashes"),
+        (".TRASHES", RuleKind.DIRECTORY, ".Trashes"),
+        (".TRASH", RuleKind.DIRECTORY, ".Trash"),
+        (".trash", RuleKind.DIRECTORY, ".Trash"),
+        ("$recycle.bin", RuleKind.DIRECTORY, "$Recycle.Bin"),
+        ("$RECYCLE.BIN", RuleKind.DIRECTORY, "$RECYCLE.BIN"),
+        (".TRASH-1000", RuleKind.DIRECTORY, ".Trash-1000"),
+        (".Trash-1000", RuleKind.DIRECTORY, ".Trash-1000"),
+        (".Trash-1001", RuleKind.DIRECTORY_PATTERN, ".Trash-*"),
+        (".trash-1234", RuleKind.DIRECTORY_PATTERN, ".Trash-*"),
+        ("lost+FOUND", RuleKind.DIRECTORY, "lost+found"),
+        (b".trash", RuleKind.DIRECTORY, ".Trash"),
+        (b".Trash-\xff", RuleKind.DIRECTORY_PATTERN, ".Trash-*"),
+    ],
+)
+def test_unsafe_folder_names_in_any_ascii_case(name: str | bytes, kind: RuleKind, key: str) -> None:
+    """An unsafe folder rule matches a folder name in any ASCII case, as in the Rust crate.
+
+    The exact rule first, and of two that fold alike the first in the data;
+    an unsafe directory pattern in any ASCII case after them (the owner's
+    decisions of 2nd December 2026). The rule is what a removal refuses its
+    target or a folder above it by.
+    """
+    verdict = classify_directory_name(name)
+    assert verdict.verdict is Verdict.UNSAFE
+    assert verdict.rule is not None
+    assert (verdict.rule.kind, verdict.rule.key, verdict.rule.safe) == (kind, key, False)
+    assert _is_junk._unsafe_directory_rule(os.fsencode(name)) is verdict.rule
+
+
+@pytest.mark.parametrize(
+    "name", [".appledouble", "@EADIR", "@eadir", "__PYCACHE__", ".Tra\u017fhes", ".Trashes-1"]
+)
+def test_safe_folder_names_match_exactly(name: str) -> None:
+    """Junk and describer folder rules match their exact names alone; only ASCII letters fold."""
+    assert classify_directory_name(name).verdict is Verdict.UNLISTED
+    assert _is_junk._unsafe_directory_rule(os.fsencode(name)) is None
+
+
+def test_folder_rules_never_judge_files() -> None:
+    """A file is never judged by a folder rule, in any case, and a safe folder is not unsafe."""
+    assert classify_name(".trash").verdict is Verdict.UNLISTED
+    assert classify_name(".Trash-1001").verdict is Verdict.UNLISTED
+    assert _is_junk._unsafe_directory_rule(b"@eaDir") is None
+
+
+def test_a_safe_directory_pattern_decides_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A safe directory pattern, which the schema refuses, would make junk of nothing.
+
+    Staged by putting one before the real patterns: the folder it matches
+    stays unlisted rather than becoming junk, and the unsafe pattern after it
+    still decides for the names it matches.
+    """
+    safe = Rule(RuleKind.DIRECTORY_PATTERN, "Photo*", Category.CACHE, True, None)
+    monkeypatch.setattr(
+        _is_junk, "_DIRECTORY_PATTERNS", ((b"Photo*", safe), *_is_junk._DIRECTORY_PATTERNS)
+    )
+    assert classify_directory_name("Photos").verdict is Verdict.UNLISTED
+    unsafe = classify_directory_name(".trash-1234")
+    assert unsafe.rule is not None
+    assert unsafe.rule.key == ".Trash-*"
 
 
 def test_disposable_neighbours() -> None:

@@ -39,7 +39,9 @@
 //!      entry by entry; without it, such a directory is refused;
 //!
 //!    and anything else is refused: a file that is not junk, a directory
-//!    whose name is listed as unsafe (`.Trashes`), a symbolic link, a
+//!    whose name is listed as unsafe (`.Trashes`) in any ASCII case of it
+//!    (`.trashes`), or matched by a directory pattern (`.Trash-*`, all of
+//!    which are unsafe), with or without `recursive`, a symbolic link, a
 //!    special file, a mount point, a directory that carries named data
 //!    streams (Windows). The refusals that can be predicted are predicted
 //!    here too: directories this process may not modify, flags, sticky
@@ -182,7 +184,20 @@
 //! Named as the target itself, it is judged entry by entry like any other
 //! directory: `.AppleDouble` holds the metadata of the files beside it,
 //! which may still exist. A directory listed as unsafe is refused even as
-//! the target.
+//! the target, and so is any directory inside one.
+//!
+//! Everything inside a junk directory is junk, whatever it is called: its
+//! entries are not judged by name, so a folder named like an unsafe one
+//! inside `__pycache__` goes with it (the owner's decision of 2nd December
+//! 2026, which keeps the rule that a junk folder is removed whole).
+//!
+//! Every folder is judged by one judgement of folder names
+//! (`classify_directory_bytes`): the target, every folder above it and every
+//! folder met inside the tree alike. An exact rule decides alone; otherwise
+//! an unsafe rule whose name equals the folder's without regard to ASCII
+//! case, or an unsafe directory pattern that matches it so, refuses it.
+//! The target alone is also compared by identity with the directory that
+//! each unsafe rule names exactly (see `unsafe_by_identity`).
 //!
 //! # Order
 //!
@@ -206,7 +221,7 @@ use crate::data::{self, Rule};
 use crate::error::{JetsamError, NonJunkReason, Result};
 use crate::is_junk::{
     FileKind, NameVerdict, accompanied_name, classify_bytes, classify_directory_bytes,
-    disposable_by_name, lstat_error,
+    disposable_by_name, lstat_error, unsafe_directory_rule,
 };
 
 /// The group of an entry in the order of the removal: ordinary entries
@@ -239,10 +254,13 @@ fn group(name: &[u8]) -> Group {
 ///
 /// A volume may reach one directory under many spellings: a case-insensitive
 /// one folds Unicode case (`.Traſhes`, with a long s, opens `.Trashes`), and
-/// Windows resolves 8.3 short names (`TRASHE~1`). No comparison of names can
-/// foresee them all, so the directory each unsafe rule names exactly is
-/// compared with the target by identity (device and inode), where the
-/// platform gives one.
+/// Windows resolves 8.3 short names (`TRASHE~1`). The judgement of the name
+/// ([`unsafe_directory_rule`]) folds ASCII case alone, so the directory each
+/// unsafe rule names exactly is also compared with the target by identity
+/// (device and inode), where the platform gives one. This is the target's
+/// alone: comparing every folder met inside a tree with every unsafe rule
+/// so would cost a look-up of each unsafe name in every folder walked. A
+/// directory pattern names no directory to look up, and has no part here.
 fn unsafe_by_identity<B: Backend>(
     backend: &B,
     parent: &B::Dir,
@@ -260,16 +278,6 @@ fn unsafe_by_identity<B: Backend>(
                         && same(meta.inode, target.inode)
                 })
         })
-}
-
-/// The unsafe directory rule whose name equals `name` without regard to
-/// ASCII case. The rules compare names exactly, but a case-insensitive
-/// volume opens `.Trashes` when asked for `.trashes`, so the refusal of an
-/// unsafe target must fail closed on any spelling.
-fn unsafe_directory_named(name: &[u8]) -> Option<&'static Rule> {
-    data::directories()
-        .iter()
-        .find(|rule| !rule.safe && rule.key.as_bytes().eq_ignore_ascii_case(name))
 }
 
 /// How many times a directory that turns out not to be empty when it is
@@ -987,9 +995,13 @@ impl<B: Backend> Walk<'_, B> {
                 reason,
             })
         };
-        // Inside a junk directory every subdirectory is junk too. Elsewhere
-        // the directory rules decide; an unlisted directory is entered only
-        // by a recursive removal.
+        // Inside a junk directory every subdirectory is junk too, whatever it
+        // is called (the owner's decision of 2nd December 2026: a junk
+        // folder goes whole). Elsewhere the one judgement of folder names
+        // decides: a folder unsafe by any spelling of its name, or by a
+        // directory pattern, is refused before the test for a recursive
+        // removal, so the refusal names its rule with or without one; an
+        // unlisted directory is entered only by a recursive removal.
         let junk = frame.junk
             || match classify_directory_bytes(name.as_encoded_bytes()) {
                 NameVerdict::Junk(_) | NameVerdict::Describer(_) => true,
@@ -1420,8 +1432,12 @@ fn open_target<B: Backend>(backend: &B, path: &Path, target: &Target) -> Result<
         });
     }
     // A directory listed as unsafe (a volume's .Trashes) is never removed,
-    // even when it is the target itself, however its name is spelled.
-    if let Some(rule) = unsafe_directory_named(target.name.as_encoded_bytes())
+    // even when it is the target itself, however its name is spelled: by
+    // the one judgement of folder names (an exact rule, else an unsafe name
+    // in any ASCII case, else an unsafe directory pattern), which a folder
+    // met inside the tree is judged by too, and by its identity, which
+    // catches what no comparison of names can foresee.
+    if let Some(rule) = unsafe_directory_rule(target.name.as_encoded_bytes())
         .or_else(|| unsafe_by_identity(backend, &parent, &root_meta))
     {
         return Err(JetsamError::ContainsNonJunk {
@@ -1431,11 +1447,12 @@ fn open_target<B: Backend>(backend: &B, path: &Path, target: &Target) -> Result<
     }
     // Nor is anything inside one: the folders of a volume's Trash hold
     // files that people may still restore. The path of the very directory
-    // opened decides (see located).
+    // opened decides (see located), each of its names judged as a folder
+    // met inside a tree is.
     let enclosing = ancestors
         .components()
         .find_map(|component| match component {
-            Component::Normal(name) => unsafe_directory_named(name.as_encoded_bytes()),
+            Component::Normal(name) => unsafe_directory_rule(name.as_encoded_bytes()),
             _ => None,
         });
     if let Some(rule) = enclosing {

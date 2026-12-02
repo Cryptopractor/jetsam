@@ -29,6 +29,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use jetsam::data::RuleKind;
 use jetsam::{FileKind, JetsamError, NameVerdict, classify, is_junk_file};
 use tempfile::TempDir;
 
@@ -181,6 +182,56 @@ fn directories_and_companions() {
         !is_junk_file(&companion),
         "a companion of a kept file is kept"
     );
+}
+
+/// An unsafe folder rule matches a folder name without regard to ASCII
+/// case, the exact rule first and of two that fold alike the first in the
+/// data; an unsafe directory pattern matches in any ASCII case after them;
+/// junk and describer folder rules match their exact names alone, and only
+/// ASCII letters fold (the owner's decisions of 2nd December 2026).
+#[test]
+fn unsafe_folder_names_in_any_ascii_case() {
+    for (name, kind, key) in [
+        (".Trashes", RuleKind::Directory, ".Trashes"),
+        (".trashes", RuleKind::Directory, ".Trashes"),
+        (".TRASHES", RuleKind::Directory, ".Trashes"),
+        (".TRASH", RuleKind::Directory, ".Trash"),
+        (".trash", RuleKind::Directory, ".Trash"),
+        ("$recycle.bin", RuleKind::Directory, "$Recycle.Bin"),
+        ("$RECYCLE.BIN", RuleKind::Directory, "$RECYCLE.BIN"),
+        (".TRASH-1000", RuleKind::Directory, ".Trash-1000"),
+        (".Trash-1000", RuleKind::Directory, ".Trash-1000"),
+        (".Trash-1001", RuleKind::DirectoryPattern, ".Trash-*"),
+        (".trash-1234", RuleKind::DirectoryPattern, ".Trash-*"),
+        ("lost+FOUND", RuleKind::Directory, "lost+found"),
+    ] {
+        match jetsam::classify_directory_name(name) {
+            NameVerdict::Unsafe(rule) => {
+                assert_eq!((rule.kind, rule.key), (kind, key), "{name}");
+                assert!(!rule.safe, "{name}");
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+    // Safe folder rules match exactly; look-alikes outside ASCII and names
+    // that no pattern matches stay unlisted.
+    for name in [
+        ".appledouble",
+        "@EADIR",
+        "@eadir",
+        "__PYCACHE__",
+        ".Tra\u{17f}hes",
+        ".Trashes-1",
+    ] {
+        assert_eq!(
+            jetsam::classify_directory_name(name),
+            NameVerdict::Unlisted,
+            "{name}"
+        );
+    }
+    // A file is never judged by a folder rule, in any case.
+    assert_eq!(jetsam::classify_name(".trash"), NameVerdict::Unlisted);
+    assert_eq!(jetsam::classify_name(".Trash-1001"), NameVerdict::Unlisted);
 }
 
 /// A describer on disk is junk alone or beside junk, and kept beside

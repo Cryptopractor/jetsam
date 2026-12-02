@@ -54,8 +54,29 @@ conditional, which the name alone cannot settle:
   junk, because it holds metadata, such as Finder comments, about those
   entries.
 
-A directory name is decided by the exact directory-name rules alone; a
-directory can be a describer too (``.AppleDouble``, ``@eaDir``).
+A directory name is decided by the folder rules alone, in this order,
+wherever a folder is judged (the target of a removal, every folder above
+it, every folder met inside the tree, and :func:`classify_directory_name`):
+
+1. an exact **directory-name** rule decides alone, safe or not;
+2. otherwise an **unsafe** directory-name rule whose name equals the folder's
+   without regard to ASCII case decides (``.trashes`` is the unsafe
+   ``.Trashes``); of two that are equal so (``$Recycle.Bin`` and
+   ``$RECYCLE.BIN``), the first in the data;
+3. otherwise an unsafe **directory pattern** that matches the name without
+   regard to ASCII case decides (``.Trash-1001`` matches ``.Trash-*``), the
+   first in the data;
+4. otherwise the folder is unlisted.
+
+So when the case of a name leaves any doubt, a removal always refuses and
+never removes: a case-insensitive volume opens ``.Trashes`` when asked for
+``.trashes``. Safe folder rules (junk and describers) match their exact
+name alone, so ``.appledouble`` is not the ``.AppleDouble`` folder, and the
+data may not hold a safe folder rule that an unsafe one matches in another
+case (the data is refused at import). Only ASCII letters fold: a look-alike
+outside ASCII (a long s in ``.Trashes``) is unlisted by name, though a
+removal still refuses it as its target by its identity. A directory can be
+a describer too (``.AppleDouble``, ``@eaDir``).
 
 On disk, only a **regular file** is ever junk; symbolic links are never
 followed. :func:`classify` settles a companion by looking beside it for the
@@ -78,9 +99,11 @@ from ._data import (
     _find_directory_bytes,
     _find_extension_bytes,
     _find_filename_bytes,
+    _find_unsafe_directory_folded,
+    directory_patterns,
     patterns,
 )
-from ._matching import extension, glob_matches
+from ._matching import extension, glob_matches, glob_matches_ignoring_ascii_case
 from .exceptions import JunkCleanerIOError, NotAFileError, PathNotFoundError
 
 #: A path as the os module accepts it.
@@ -312,6 +335,10 @@ def _of_rule(rule: Rule) -> NameVerdict:
 
 #: The patterns with their keys encoded, in the order of the data file.
 _PATTERNS: Final = tuple((rule.key.encode("utf-8"), rule) for rule in patterns())
+#: The directory patterns with their keys encoded, in the order of the data file.
+_DIRECTORY_PATTERNS: Final = tuple(
+    (rule.key.encode("utf-8"), rule) for rule in directory_patterns()
+)
 
 
 def _classify_bytes(name: bytes) -> NameVerdict:
@@ -348,9 +375,45 @@ def _classify_bytes(name: bytes) -> NameVerdict:
 
 
 def _classify_directory_bytes(name: bytes) -> NameVerdict:
-    """Classify a directory name given as bytes, by the directory rules alone."""
+    """Classify a directory name given as the bytes the operating system stores.
+
+    The one judgement of folder names, which every place where a folder is
+    judged uses (see the module docstring for the order), as the Rust
+    crate's ``classify_directory_bytes``.
+    """
+    # 1. An exact rule decides alone, safe or not: it is the most specific
+    #    rule there is, and the data may not hold a safe one that an unsafe
+    #    rule also matches in another case, so it never hides one.
     rule = _find_directory_bytes(name)
-    return _UNLISTED if rule is None else _of_rule(rule)
+    if rule is not None:
+        return _of_rule(rule)
+    # 2. An unsafe name in another ASCII case: a case-insensitive volume
+    #    opens the unsafe folder itself under this spelling, so it must be
+    #    refused as that folder (fail closed). The first in the data of two
+    #    that fold alike.
+    rule = _find_unsafe_directory_folded(name)
+    if rule is not None:
+        return NameVerdict(Verdict.UNSAFE, rule)
+    # 3. An unsafe directory pattern, in any ASCII case, the first in the
+    #    data. The schema admits no safe one; were one ever loaded, it would
+    #    decide nothing here, rather than make junk of a folder.
+    for glob, pattern in _DIRECTORY_PATTERNS:
+        if not pattern.safe and glob_matches_ignoring_ascii_case(glob, name):
+            return NameVerdict(Verdict.UNSAFE, pattern)
+    return _UNLISTED
+
+
+def _unsafe_directory_rule(name: bytes) -> Rule | None:
+    """The unsafe folder rule that the folder name ``name`` is judged by, if it is judged unsafe.
+
+    The rule of :func:`_classify_directory_bytes` when its verdict is
+    unsafe, and None otherwise. The removal asks this of its target and of
+    every folder above it, which are refused under any ASCII spelling of an
+    unsafe name exactly as a folder met inside the tree is, because all
+    three ask the one judgement (the Rust crate's ``unsafe_directory_rule``).
+    """
+    verdict = _classify_directory_bytes(name)
+    return verdict.rule if verdict.verdict is Verdict.UNSAFE else None
 
 
 def _disposable_by_name(name: bytes, kind: FileKind) -> bool:
@@ -390,16 +453,31 @@ def classify_name(name: str | bytes) -> NameVerdict:
 
 
 def classify_directory_name(name: str | bytes) -> NameVerdict:
-    """Classify a directory name by the directory-name rules alone.
+    """Classify a directory name by the folder rules alone.
+
+    Exactly as :func:`remove_empty_dir` judges its target, the folders
+    above it and every folder it meets: an exact directory-name rule
+    decides alone; otherwise an unsafe directory-name rule whose name equals
+    this one without regard to ASCII case (the first in the data of two
+    that are equal so: ``$recycle.bin`` is ``$Recycle.Bin``); otherwise the
+    first unsafe directory pattern that matches the name without regard to
+    ASCII case (``.Trash-*``); otherwise the name is unlisted.
 
     A junk directory, or a describer directory whose folder holds nothing
     else that must stay, is removed whole by :func:`remove_empty_dir`; an
-    unsafe one stops it.
+    unsafe one stops it. Safe rules match their exact name alone; only
+    ASCII letters fold, so a look-alike outside ASCII is unlisted.
 
     >>> classify_directory_name("@eaDir").verdict
     <Verdict.DESCRIBER: 'describer'>
+    >>> classify_directory_name("@eadir").verdict
+    <Verdict.UNLISTED: 'unlisted'>
     >>> classify_directory_name(".Trashes").verdict
     <Verdict.UNSAFE: 'unsafe'>
+    >>> classify_directory_name(".trash").rule.key
+    '.Trash'
+    >>> classify_directory_name(".Trash-1001").rule.key
+    '.Trash-*'
     """
     return _classify_directory_bytes(os.fsencode(name))
 

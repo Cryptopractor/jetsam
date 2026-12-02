@@ -76,9 +76,10 @@ contents of files are never read. These are junk:
 
 Anything else stops the removal, and then nothing is removed: a file that is
 not junk; without --recursive, any other subdirectory, even an empty one; a
-folder listed as not safe (.Trashes, .Spotlight-V100), whether it lies in
-the tree, is PATH itself or holds PATH; a symbolic link, which is never
-followed; a special file; the mount point of another file system.
+folder listed as not safe (.Trashes, .Spotlight-V100, the Linux Trash of any
+user, .Trash-1001), in any ASCII case of its name (.trashes), whether it
+lies in the tree, is PATH itself or holds PATH; a symbolic link, which is
+never followed; a special file; the mount point of another file system.
 
 The whole tree is checked before anything is removed, and each entry is
 checked again as it is removed, so a tree that does not change is removed
