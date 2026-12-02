@@ -49,7 +49,7 @@ classify_directory_name(".trash").rule.key  # ".Trash": an unsafe folder, in any
 classify("USB/._holiday.jpg").verdict  # Verdict.COMPANION while holiday.jpg is there
 classify("Photos/.DS_Store").verdict  # Verdict.DESCRIBER while a photo is beside it
 
-print(check_removable("Holiday", recursive=True))  # "2 directories, 3 files"; nothing removed
+print(check_removable("Holiday", recursive=True))  # e.g. "2 directories, 3 files"; nothing removed
 
 try:
     removed = remove_empty_dir("Holiday", recursive=True)
@@ -58,7 +58,7 @@ except ContainsNonJunkError as error:
 else:
     print(f"removed {removed}")
 
-print(check_clean("project", recursive=True))  # "4 files"; nothing removed
+print(check_clean("project", recursive=True))  # e.g. "3 files"; nothing removed
 try:
     cleaned = clean_dir("project", recursive=True)  # every folder stays
 except IncompleteCleanError as error:  # it carried on past each failure
@@ -70,7 +70,7 @@ else:
 | Function | Answers |
 |----------|---------|
 | `is_junk_file(path, *, unsafe=False)` | Is it an existing regular file with a junk name? Any failure answers `False`. |
-| `classify(path)` | The same, with the verdict and the rule (which says whether it is overridable), raising for paths that do not exist or are not regular files. On Windows a file on the system's list of files to rename or delete at the next restart is `Verdict.PENDING_REBOOT`, whatever its name or age, with no rule. |
+| `classify(path)` | The same, with the verdict and the rule (which says whether it is overridable), raising for paths that do not exist or are not regular files. On Windows a file on the system's list of files to rename or delete at the next restart is `Verdict.PENDING_REBOOT`, whatever its name or age, with no rule. A `str` path that the file system cannot encode (a lone surrogate on POSIX) names no file: `classify` raises `JunkCleanerIOError` with `errno` `EINVAL`, and `is_junk_file` answers `False`; the judgements of a name alone judge such a name as Windows would store it (WTF-8), and never raise. |
 | `classify_name(name)`, `is_junk_name(name, *, unsafe=False)` | Decide a file name alone, without touching the file system (so a `.tmp`, whose age a name does not give, is unsafe; and the list of reboot operations, which a name cannot know, is not consulted). |
 | `classify_directory_name(name)` | Decide a folder name alone, exactly as a removal and a cleaning judge every folder. |
 | `remove_empty_dir(path, recursive=False, *, unsafe=False)` | Remove a directory, or a tree, that holds nothing but junk. |
@@ -84,12 +84,19 @@ else:
 - A **regular file** is junk when its name matches a rule marked *safe*. An
   exact file name (`Thumbs.db`, `.directory`) decides alone. Otherwise any
   matching pattern or extension that is not safe wins, so such a name is
-  never junk; then the first matching safe pattern (`.thumbdata*`); then the
-  extension after the last dot, compared without regard to ASCII case
-  (`temp`, `crdownload`).
+  not junk, but where its unsafe rules themselves let the file go (a `.tmp`
+  by its age, below; with `unsafe=True`, the overridable rules); then the
+  first matching safe pattern (`.thumbdata*`); then the extension after the
+  last dot, compared without regard to ASCII case (`temp`, `crdownload`).
 - A **companion** such as `._holiday.jpg`, which macOS writes beside
   `holiday.jpg` on volumes without extended attributes, is junk only once
-  the file it accompanies is gone, or is junk itself.
+  the file it accompanies is gone, or is junk itself (off macOS, also once
+  it is read: see the platform rule below). The companion of a file on
+  Windows' list of files to rename or delete at the next restart is kept,
+  and never read. A name that `._*` matches is a companion first: one that
+  its own unsafe rules let go (an old `._report.tmp`; with `unsafe=True` a
+  `._Makefile~`) goes only if it is released as a companion as well, and
+  its verdict then names that rule of its own.
 - A **describer** holds metadata about the other entries of its folder: the
   `.DS_Store` of the Finder (comments, for example), the `.AppleDouble`
   folder of Netatalk and the `@eaDir` folder of a Synology NAS. It is junk
@@ -106,52 +113,79 @@ else:
   backup that Time Machine is making on an APFS backup disk). `.Trashes`,
   `.Spotlight-V100`, `.fseventsd` and `.vol`, among others, are listed as
   unsafe and stop any removal that meets them under any ASCII spelling of
-  their names, with or without `recursive`, and a folder inside one of them
-  is never removed. Safe folder names match their exact spelling alone,
-  and only the ASCII letters fold.
+  their names, with or without `recursive` (but inside a junk folder, which
+  goes whole with everything in it, whatever its name), and a folder inside
+  one of them is never removed. A junk or describer folder named as the
+  folder to remove or to clean is judged entry by entry, like any other.
+  Safe folder names match their exact spelling alone, and only the ASCII
+  letters fold.
 - **Forms never cross**: a symbolic link, a pipe or a device is never junk,
   a folder named `.DS_Store` is not the junk file, and a file named `@eaDir`
   is not the junk folder.
 - **The unsafe option** (`unsafe=True`): a regular file whose name only
   *overridable* unsafe rules match is junk too. 37 rules are overridable,
-  each reviewed: backups (`*.bak`, `*.old`, `NAME~`), editor and swap copies
-  (Vim's `.swo` and `.swn` files, `#NAME#`, `.NAME.kate-swp`), the
-  configuration copies of package managers (`*.dpkg-old`, `*.rpmnew`,
-  `*.pacnew`…) and the partial downloads of torrent clients (`*.!qB`,
-  `*.!ut`, `*.!bt`, `*.bc!`). It fails closed: a name that any rule that is
-  not overridable also matches stays refused (`.#report.bak`, an Emacs
-  lock; `.notes.swp`, which `*.swp` matches, SOLIDWORKS saving macros so).
-  An exact file name decides alone, and **no folder is ever affected**.
+  each reviewed: backups (`*.bak`, `*.old`, `NAME.EXT~`, the pattern
+  `*.*~`), editor and swap copies (Vim's `.swo` and `.swn` files, `#NAME#`,
+  `.NAME.kate-swp`), the configuration copies of package managers
+  (`*.dpkg-old`, `*.rpmnew`, `*.pacnew`…) and the partial downloads of
+  torrent clients (`*.!qB`, `*.!ut`, `*.!bt`, `*.bc!`); and a `.tmp` goes
+  after 2 days rather than 30. It fails closed: a name that any rule that
+  is not overridable also matches stays refused (`.#report.bak`, an Emacs
+  lock; `.notes.swp`, which `*.swp` matches, SOLIDWORKS saving macros so;
+  `.notes.txt.un~`, Vim's undo history, which `*.un~` keeps). A backup
+  without an extension (`Makefile~`) matches no rule and stays. An exact
+  file name decides alone, and **no folder is ever affected**. On Windows,
+  while the list of reboot operations cannot be read (below), the option
+  is suspended.
 - **`.tmp` by its age**: a `.tmp` file not modified for more than 30 days
   is junk, one not modified for more than 2 days is junk with
   `unsafe=True`, and a younger one is not (it may be the working file of a
   running program, or after a crash the only copy of a document). The age
   is the time since the file's last modification (a copy keeps it); the
-  time it was last read does not count. On Windows a file on the system's
-  list of files to rename or delete at the next restart
-  (`PendingFileRenameOperations`, where installers stage the libraries
-  they replace) is never junk: every judgement of a file on disk consults
-  the list for every verdict, so `classify` answers
+  time it was last read does not count, and a time unknown, in the future
+  or (on Windows) at or before 1601 makes a file young. On Windows a file
+  on the system's list of files to rename or delete at the next restart
+  (`PendingFileRenameOperations` and `PendingFileRenameOperations2`, where
+  installers stage the libraries they replace), or inside a folder named
+  there, is never junk. Both values are read through ctypes
+  (`RegGetValueW`, as the Rust crate reads them), at any size up to
+  64 MiB, every marker that Windows puts before an entry (`*1`, `!`, `@`)
+  stripped and every form of path (`\??\`, `\DosDevices\`, `\GLOBAL??\`,
+  `\Device\…`, Win32 paths) resolved. Every judgement of a file on disk
+  consults the list for every verdict, so `classify` answers
   `Verdict.PENDING_REBOOT`, a removal refuses the file with
   `NonJunkReason.PENDING_REBOOT` whatever its name, and a cleaning keeps
   it, its companion and the describer of its folder; where it cannot be
-  told whether a file is listed, it is taken to be. Where that list cannot
-  be read, ages are reckoned from the newest of the modification, change
-  and creation times instead.
+  told whether a file is listed, it is taken to be. Where the list cannot
+  be read (an entry that cannot be resolved included), ages are reckoned
+  from the newest of the modification, change and creation times instead,
+  and the unsafe option is suspended: a removal refuses what it alone
+  would let go with `NonJunkReason.UNSAFE_SUSPENDED`, and a cleaning keeps
+  it and says so in `CleanOutcome.unsafe_suspended`. A deletion judged by
+  age or contents opens the file sharing reading alone, so that a file
+  that any program holds open for writing is kept.
 - **The platform rule**: `.DS_Store` and `._NAME` keep their protection on
   macOS (`sys.platform == "darwin"`). On every other platform, where only a
   Mac would read them, a `.DS_Store` is plain junk, and a `._NAME` beside a
-  file that stays goes too if it is read with certainty as an AppleDouble
-  file holding no resource fork with content: Samba's `vfs_fruit`, with
-  which Linux servers serve Macs, keeps each file's resource fork in a
-  `._NAME` file
+  file that stays goes too if nothing has touched it for more than ten
+  minutes (the newest of its times: Samba writes a fork after the header)
+  and it is read with certainty as an AppleDouble file holding no resource
+  fork with content: Samba's `vfs_fruit`, with which Linux servers serve
+  Macs, keeps each file's resource fork in a `._NAME` file
   ([its manual](https://www.samba.org/samba/docs/current/man-html/vfs_fruit.8.html)),
-  so one that holds a fork, or cannot be read with certainty, is kept.
-  `.AppleDouble` and `@eaDir`, which Netatalk and Synology DSM read on
-  Linux, keep their protection everywhere.
+  so one that holds a fork, or cannot be read with certainty, is kept. Read
+  with certainty means a consistent table of entries, a file that ends
+  exactly where its last entry ends (save the leftover of Samba's wiping of
+  a blank fork), and a list of extended attributes that names no
+  `com.apple.ResourceFork`; at most its first 64 KiB, and the 286 bytes of
+  a placeholder fork, are read. Such a `._NAME` deleted takes with it the
+  tags, Finder information and other attributes of its file, among them the
+  quarantine attribute of a download, which Gatekeeper reads when the file
+  is next opened on a Mac. `.AppleDouble` and `@eaDir`, which Netatalk and
+  Synology DSM read on Linux, keep their protection everywhere.
 
 The data holds 247 extensions (63 safe), 36 file names (19 safe), 67 folder
-names (20 safe), 30 patterns (9 safe) and 2 folder patterns (folder patterns
+names (20 safe), 31 patterns (9 safe) and 2 folder patterns (folder patterns
 are never safe: removing folders whole by pattern is a separate decision of
 the project owner, and the data is refused if one is). A rule is safe only
 if deleting a match can neither destroy data that exists nowhere else nor
@@ -169,6 +203,19 @@ document) are therefore never junk.
   they describe. On POSIX systems it works through directory descriptors and
   never follows a symbolic link, so a directory swapped for a link cannot
   redirect it, and a file system mounted in the tree is never entered.
+  Before each unlink the folders from the parent of the target down are
+  looked at, and the file's status is taken again (`os.stat` with
+  `dir_fd`, never following a link) and compared with the one it was
+  judged by: its identity, and for a file judged by its age or contents its
+  times. What remains is the interval between that look and the unlink:
+  POSIX has no call that unlinks a name only if it still names a given
+  file, so a process that can write to the folder and renames another file
+  over the name in that interval has that file unlinked in its place.
+- A path that ends in a separator, or in `/.`, after a link (`link/`,
+  `link/.`) names the directory that the link leads to, as POSIX resolves
+  it, and the link stays; `link` alone is refused. A target whose parent
+  may be searched but not read is reached by opening that parent for search
+  alone (`O_SEARCH` on macOS, `O_PATH` on Linux).
 - On Windows it works through directory handles, through ctypes (no
   dependency): every entry is opened by its exact name relative to its
   folder's handle, never following a junction, a symbolic link or any other
@@ -219,14 +266,17 @@ document) are therefore never junk.
   is read as Win32 reads it, unless it is verbatim (`\\?\`) or in the form
   of the NT namespace (`\??\`).
 - A folder listed as unsafe (a Trash, a recycle bin, a snapshot or version
-  store) is never removed, nor anything inside it: it is refused under any
-  ASCII spelling of its name (`.trashes` for `.Trashes`) wherever the
-  removal meets it, and as the folder to remove also by its identity,
-  which catches spellings that ASCII case cannot (a long s on a volume that
-  folds Unicode case, an 8.3 short name on Windows). Inside a junk folder
-  everything is junk, whatever it is called.
+  store) is never removed, nor anything inside it, but for one place: inside
+  a junk folder, where everything is junk, whatever it is called (the
+  owner's decision). Elsewhere it is refused under any ASCII spelling of its
+  name (`.trashes` for `.Trashes`) wherever the removal meets it, and as
+  the folder to remove also by its identity, which catches spellings that
+  ASCII case cannot (a long s on a volume that folds Unicode case, an 8.3
+  short name on Windows).
 - Without `recursive`, any ordinary subdirectory, even an empty one, blocks
-  the removal; junk folders are removed whole either way.
+  the removal; junk folders (`__pycache__`) and describer folders
+  (`.AppleDouble`, `@eaDir`) met inside the tree are removed whole either
+  way, and one named as the folder to remove is judged entry by entry.
 - A removal that is interrupted part-way (the tree changed, another
   program opened one of its entries in a way that the removal cannot share,
   or the system refused something that could not be predicted) raises
@@ -239,16 +289,26 @@ document) are therefore never junk.
 directory is ever removed**, the target included, even an empty one.
 Without `recursive` only the target's own entries are judged; with it,
 every folder of the tree is entered, except a folder listed as unsafe
-(never entered, in any ASCII spelling of its name), a folder on another
-file system and a link. In a junk folder (`__pycache__`) every file goes
-and every folder stays. A describer is judged whole: a `.DS_Store`, on
-macOS, goes only once everything else in its folder goes and the folder
-holds no subfolder; `.AppleDouble` and `@eaDir` are emptied, and kept,
-only so. A file that cannot be removed, or a folder that cannot be
-entered, is passed by, and the cleaning carries on; it ends by raising
+(never entered, in any ASCII spelling of its name, unless it lies inside a
+junk folder), a folder on another file system and a link. In a junk folder
+(`__pycache__`) met below the target every file goes, whatever its name,
+and every folder is entered and stays; a junk folder named as the target is
+judged entry by entry. A describer is judged whole: a `.DS_Store`, on
+macOS, goes only once everything else in its folder is gone or is junk (a
+junk file whose deletion failed counts as junk, and stays, reported) and
+the folder holds no subfolder; `.AppleDouble` and `@eaDir` are emptied, and
+kept, only so. The companion of a folder stays, as every folder does. The
+root of the system is refused, under any path that leads to it (a bind
+mount of `/`), and so is macOS's data volume, `/System/Volumes/Data`. A
+file that cannot be removed, a folder that cannot be entered, and one that
+moves while it is cleaned ("it was moved or replaced while it was being
+cleaned") are passed by, and the cleaning carries on; it ends by raising
 `IncompleteCleanError` with what it removed and every failure. That is the
 deliberate difference from `remove_empty_dir`, which stops at the first
-failure that its check could not foresee.
+failure that its check could not foresee. `check_clean` opens, reads and
+closes, and changes nothing; off macOS it reads the `._NAME` files that a
+cleaning would read, and it reports a folder that may not be written in
+the system's own words (`Permission denied`).
 
 > **Why `clean_dir` on a Mac keeps a `.DS_Store` beside files that stay.**
 > A `.DS_Store` holds the view settings of its folder (icon positions, sort
@@ -258,18 +318,19 @@ failure that its check could not foresee.
 > `com.apple.metadata:kMDItemFinderComment` of its file, but the Finder
 > does not read it: delete the `.DS_Store`, and the comments are gone from
 > the Finder. So on a Mac a `.DS_Store` goes only once everything else in
-> its folder goes and the folder holds no subfolder. **On every other
-> platform, where only a Mac would read it, a `.DS_Store` is plain junk and
-> always goes.**
+> its folder is gone or is junk, and the folder holds no subfolder. **On
+> every other platform, where only a Mac would read it, a `.DS_Store` is
+> plain junk and always goes.**
 
 ## Changes in 0.4.0
 
 ### What is deleted by default changes
 
 **With no option set, 0.4.0 deletes files that 0.3.x kept, and keeps files
-that 0.3.x deleted.** No call breaks in Python, and in Rust only the way
-the options are passed changes (below), but anyone whose scripts defer to
-jetsam or junk-cleaner should read this before upgrading.
+that 0.3.x deleted.** No call breaks in Python (in Rust the way the options
+are passed changes, and a `match` on `NameVerdict` needs a wildcard arm),
+but anyone whose scripts defer to jetsam or junk-cleaner should read this
+before upgrading.
 
 **Deleted by default now, which 0.3.x kept:**
 
@@ -277,18 +338,33 @@ jetsam or junk-cleaner should read this before upgrading.
   time since their last modification, the owner's decision 15). So
   `remove_empty_dir` (`remove-empty-dir`) now removes folders that it used
   to refuse because of an old `.tmp` file in them, and `is_junk_file`
-  answers `true` for such a file. On Windows a file on the system's list
-  of files to rename or delete at the next restart is never junk.
+  answers `True` for such a file. On Windows a file on the system's list
+  of files to rename or delete at the next restart is never junk, and
+  while that list cannot be read an age is reckoned from the newest of a
+  file's modification, change and creation times. A companion whose own
+  name is an old `.tmp` (`._report.tmp`) goes only once it is released as
+  a companion too: its `report.tmp` gone or junk, or, off macOS, its
+  contents read as below.
 - **Off macOS** (Linux, Windows and every other platform):
   - **a `.DS_Store` beside files that stay**, which 0.3.x kept as long as
     anything else was in its folder;
   - **a `._NAME` that holds no resource fork with content, beside the file
-    `NAME` that it accompanies** (one with a resource fork, or one that
-    cannot be read with certainty, is still kept).
+    `NAME` that it accompanies**, once nothing has touched it for ten
+    minutes. It must be read with certainty: an AppleDouble file that ends
+    exactly where its last entry ends and whose list of extended attributes
+    names no resource fork. One with a resource fork, one touched in the
+    last ten minutes, one that cannot be read with certainty, and the
+    companion of a file on Windows' list of reboot operations are still
+    kept.
 
   `is_junk_file` and `classify` answer that they are junk, a removal takes
   them with their folder, and a cleaning removes them. On macOS nothing
   changes for them.
+- **The directory that a link leads to, given as `link/` or `link/.`**
+  (on Windows with a backslash too): such a path now names that directory,
+  as POSIX resolves it, so `remove_empty_dir("link/")` removes it if it
+  holds nothing but junk (the link stays), where 0.3.x refused the path as
+  a link. `link` alone is still refused.
 
 **Kept by default now, which 0.3.x deleted:**
 
@@ -300,14 +376,23 @@ jetsam or junk-cleaner should read this before upgrading.
   ASCII case, where Time Machine writes the backup in progress on an APFS
   backup disk: a removal that meets such a folder stops, a cleaning never
   enters it, and both refuse it, or a folder inside it, as the target (the
-  owner's decision 12 of 2nd December 2026).
+  owner's decision 12 of 2nd December 2026);
+- **on Windows, any file named in the system's list of files to rename or
+  delete at the next restart**, or lying inside a folder named there,
+  whatever its name (a staged `setup.temp` included), and its companion:
+  `is_junk_file` answers `False`, `classify` `Verdict.PENDING_REBOOT`, a
+  removal that meets one stops, and a cleaning keeps it.
 
 **With the unsafe option** (`--unsafe`, `Options::allow_unsafe`,
 `unsafe=True`) **more goes**: the files that the 37 overridable rules alone
 match (backups, editor and swap copies, the configuration copies of
 package managers, the partial downloads of torrent clients `*.!qB`,
 `*.!ut`, `*.!bt` and `*.bc!`), and `.tmp` files not modified for more than
-2 days.
+2 days. Not Vim's undo history `.NAME.un~`, which the overridable `*.*~`
+matches but the new pattern `*.un~` keeps, option or not; a companion that
+the option lets go by its own name (`._Makefile~`) goes only if it is
+released as a companion too; and on Windows, while the list of reboot
+operations cannot be read, the option is suspended.
 
 **To keep the behaviour of 0.3.x**, pin the version: `junk-cleaner<0.4`
 for Python, `jetsam = "0.3"` for Rust.
@@ -315,14 +400,47 @@ for Python, `jetsam = "0.3"` for Rust.
 ### The rest
 
 The `unsafe` option, `.tmp` files judged by their age, the platform rule
-for the metadata of macOS (with the reading of a `._NAME` off macOS),
-`clean_dir` and `check_clean` with `CleanOutcome` and
+for the metadata of macOS (with the reading of a `._NAME` off macOS, and
+its quiet period of ten minutes), `clean_dir` and `check_clean` with
+`CleanOutcome` (`removed`, `files_removed`, `unsafe_suspended`) and
 `IncompleteCleanError`, the verdict `Verdict.PENDING_REBOOT` and the
-reason `NonJunkReason.PENDING_REBOOT` (a file on Windows' list of files to
-rename or delete at the next restart), and the new fields of `Rule`. The
-notes and evidence of 43 rules of the data, and the header of its list of
-extensions, are corrected, changing no verdict. The README of the jetsam
-repository lists them in full.
+reasons `NonJunkReason.PENDING_REBOOT` (a file on Windows' list of files
+to rename or delete at the next restart) and
+`NonJunkReason.UNSAFE_SUSPENDED` (a file that the unsafe option would let
+go, while that list cannot be read), and the new fields of `Rule`. The
+list is read through ctypes (`RegGetValueW`), both of its values, at any
+size up to 64 MiB. The notes and evidence of 43 rules of the data, and the
+header of its list of extensions, are corrected, changing no verdict; the
+pattern `*.un~` is new. Before its release 0.4.0 had a hostile review by
+six independent reviewers, whose findings, all fixed or documented, the
+README of the jetsam repository lists with every other change; for this
+package they include `str` paths that the file system cannot encode (which
+raised `UnicodeEncodeError`), interrupts that could lose a directory's
+descriptor, and the misleading `ENOSPC` of a path deeper than macOS can
+report.
+
+## Limits
+
+- **Interrupts.** Every directory that a removal or a cleaning opens is
+  closed exactly once, whatever single interrupt (`KeyboardInterrupt`, or
+  whatever a signal handler raises) arrives, wherever it arrives: in at
+  least 8,000 runs under real signals on each of Python 3.11 to 3.14,
+  19,078 of them interrupted, no descriptor was lost. Python offers no way
+  to keep an interrupt out of every instruction, so a second interrupt at
+  the very instant at which the clean-up turns back to its closing, after
+  a first, can still leave the directories that it had not closed open, as
+  can a frame-evaluation hook (PEP 523, which some debuggers install).
+- **Paths longer than macOS can report.** macOS cannot read back the path
+  of a folder deeper than 1,024 bytes, and answers `ENOSPC` ("No space left
+  on device"). A target below such a folder is refused, removing nothing,
+  with `errno` `ENAMETOOLONG` and the words "its path is longer than macOS
+  can report (MAXPATHLEN: 1,024 bytes, the terminating NUL included)",
+  never as a full disk.
+- **Another system's Windows disk.** Only the running system's list of
+  reboot operations is known, so cleaning a Windows disk from elsewhere
+  (Linux, macOS, WSL, another installation of Windows) can delete an
+  installer's files queued for that system's next restart; this is
+  documented, not mitigated, by the owner's decision.
 
 ## Exceptions
 
@@ -333,8 +451,15 @@ built-in), `NotAFileError`, `ContainsNonJunkError` (`path`, `entry_name`,
 `reason`, `rule`, `kind`), `JunkCleanerIOError` (also an `OSError`),
 `IncompleteRemovalError` (`removed`, with the cause as `__cause__`),
 `IncompleteCleanError` (`cleaned`, a `CleanOutcome`, and `failures`, the
-errors met) and `DataError`. All of them survive `pickle`, so they cross
-the boundary of a `ProcessPoolExecutor`.
+errors met) and `DataError`. All of them survive `pickle` with their
+attributes and their messages, so they cross the boundary of a
+`ProcessPoolExecutor`. The chained `__cause__` does not, as for every
+Python exception: an `IncompleteRemovalError` unpickled has none, and one
+raised in a pool's worker reaches the caller with the worker's traceback
+as its `__cause__` (a `concurrent.futures.process._RemoteTraceback`),
+whose text holds the cause's type and message, never the cause itself.
+The failures of an `IncompleteCleanError` are attributes, and cross with
+it.
 
 ## More
 
