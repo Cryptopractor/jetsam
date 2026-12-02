@@ -555,16 +555,31 @@ fn bad_targets_exit_with_two() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn folders_of_the_system_are_refused() {
+    // The words that name `folder` as the folder of the system found.
+    let words = |folder: &str| {
+        format!(
+            "it is a folder of the operating system or of installed software ({folder}), \
+             or lies inside one; clean or remove a folder of your own instead"
+        )
+    };
     for name in ["remove-empty-dir", "clean-dir"] {
         for target in ["/usr", "/usr/bin", "/usr/"] {
-            program(name)
+            let output = program(name)
                 .args(["--dry-run", "--recursive", target])
                 .assert()
                 .code(2)
-                .stderr(predicate::str::contains(
-                    "it is a folder of the operating system or of installed software (/usr), \
-                     or lies inside one; clean or remove a folder of your own instead",
-                ));
+                .get_output()
+                .stderr
+                .clone();
+            let stderr = String::from_utf8_lossy(&output);
+            // On a merged /usr (Debian, Ubuntu, Fedora) /bin is /usr/bin, so
+            // the refusal of /usr/bin may name /bin, the first listed folder
+            // that it is by its identity; /usr itself is named only as /usr.
+            assert!(
+                stderr.contains(&words("/usr"))
+                    || (target == "/usr/bin" && stderr.contains(&words("/bin"))),
+                "{name} {target}: {stderr}"
+            );
         }
     }
 }
