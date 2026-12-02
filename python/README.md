@@ -8,7 +8,13 @@ later, no dependencies). It shares one canonical, reviewed data source of
 junk extensions, file names, folder names and name patterns for files and
 for folders with the Rust crate `jetsam`, and both pass the same
 conformance tests, so they give the same answers, down to which offending
-entry a refused removal names first.
+entry a refused removal names first and the order in which a cleaning
+removes its files.
+
+Version 0.4.0 adds the `unsafe` option, `.tmp` files judged by their age,
+the platform rule for the metadata of macOS, and `clean_dir`; every new
+option is a keyword argument whose default behaves as 0.3.1 did, so no
+caller has to change anything.
 
 ## Installation
 
@@ -21,16 +27,21 @@ $ pip install junk-cleaner
 ```python
 from junk_cleaner import (
     ContainsNonJunkError,
+    IncompleteCleanError,
+    check_clean,
     check_removable,
     classify,
     classify_directory_name,
     classify_name,
+    clean_dir,
     is_junk_file,
     remove_empty_dir,
 )
 
 is_junk_file("report.temp")  # True if it is a regular file named like junk
-is_junk_file("~WRD0001.tmp")  # False: a .tmp file can be the only copy of a document
+is_junk_file("~WRD0001.tmp")  # False: a young .tmp file can be the only copy of a document
+is_junk_file("report.bak")  # False: a backup may be the only copy of the previous version
+is_junk_file("report.bak", unsafe=True)  # True: a backup's rule is overridable
 classify_name("Cargo.lock").verdict  # Verdict.UNSAFE: listed, but never junk
 classify_name("Cargo.lock").rule.note  # why: Cargo.lock, yarn.lock... are source files
 classify_directory_name("@eaDir").verdict  # Verdict.DESCRIBER: junk once it describes nothing
@@ -46,16 +57,26 @@ except ContainsNonJunkError as error:
     print(f"kept {error.path}: {error.reason}")  # nothing was removed
 else:
     print(f"removed {removed}")
+
+print(check_clean("project", recursive=True))  # "4 files"; nothing removed
+try:
+    cleaned = clean_dir("project", recursive=True)  # every folder stays
+except IncompleteCleanError as error:  # it carried on past each failure
+    print(f"removed {error.cleaned}; failed: {error.failures}")
+else:
+    print(f"removed {cleaned}")  # cleaned.removed lists the paths
 ```
 
 | Function | Answers |
 |----------|---------|
-| `is_junk_file(path)` | Is it an existing regular file with a junk name? Any failure answers `False`. |
-| `classify(path)` | The same, with the verdict and the rule, raising for paths that do not exist or are not regular files. |
-| `classify_name(name)`, `is_junk_name(name)` | Decide a file name alone, without touching the file system. |
-| `classify_directory_name(name)` | Decide a folder name alone, exactly as a removal judges every folder. |
-| `remove_empty_dir(path, recursive=False)` | Remove a directory, or a tree, that holds nothing but junk. |
-| `check_removable(path, recursive=False)` | What `remove_empty_dir` would remove; changes nothing at all (it opens, reads and closes). |
+| `is_junk_file(path, *, unsafe=False)` | Is it an existing regular file with a junk name? Any failure answers `False`. |
+| `classify(path)` | The same, with the verdict and the rule (which says whether it is overridable), raising for paths that do not exist or are not regular files. |
+| `classify_name(name)`, `is_junk_name(name, *, unsafe=False)` | Decide a file name alone, without touching the file system (so a `.tmp`, whose age a name does not give, is unsafe). |
+| `classify_directory_name(name)` | Decide a folder name alone, exactly as a removal and a cleaning judge every folder. |
+| `remove_empty_dir(path, recursive=False, *, unsafe=False)` | Remove a directory, or a tree, that holds nothing but junk. |
+| `check_removable(path, recursive=False, *, unsafe=False)` | What `remove_empty_dir` would remove; changes nothing at all (it opens, reads and closes). |
+| `clean_dir(path, *, recursive=False, unsafe=False)` | Remove the junk files of a directory, or a tree, and nothing else: no directory is ever removed. Returns a `CleanOutcome` (`removed`, the paths in the order met; `files_removed`). |
+| `check_clean(path, *, recursive=False, unsafe=False)` | What `clean_dir` would remove, and the failures it can foresee; changes nothing at all. |
 | `extensions()`, `filenames()`, `directories()`, `patterns()`, `directory_patterns()`, `find_extension()`, `find_filename()`, `find_directory()` | The rules themselves (`find_directory` is the exact look-up alone). |
 
 ## How a name is decided
@@ -90,6 +111,32 @@ else:
 - **Forms never cross**: a symbolic link, a pipe or a device is never junk,
   a folder named `.DS_Store` is not the junk file, and a file named `@eaDir`
   is not the junk folder.
+- **The unsafe option** (`unsafe=True`): a regular file whose name only
+  *overridable* unsafe rules match is junk too. 34 rules are overridable,
+  each reviewed: backups (`*.bak`, `*.old`, `NAME~`), editor and swap copies
+  (Vim's `.swo` and `.swn` files, `#NAME#`, `.NAME.kate-swp`), the
+  configuration copies of package managers (`*.dpkg-old`, `*.rpmnew`,
+  `*.pacnew`…) and `*.!qB`. It fails closed: a name that any rule that is
+  not overridable also matches stays refused (`.#report.bak`, an Emacs
+  lock; `.notes.swp`, which `*.swp` matches, SOLIDWORKS saving macros so).
+  An exact file name decides alone, and **no folder is ever affected**.
+- **`.tmp` by its age**: a `.tmp` file older than 30 days is junk, one
+  older than 2 days is junk with `unsafe=True`, and a younger one is not
+  (it may be the working file of a running program, a library that an
+  installer staged, or after a crash the only copy of a document). The age
+  is the time since the newest of the file's modification, change and
+  creation times; the time it was last read does not count.
+- **The platform rule**: `.DS_Store` and `._NAME` keep their protection on
+  macOS (`sys.platform == "darwin"`). On every other platform, where only a
+  Mac would read them, a `.DS_Store` is plain junk, and a `._NAME` beside a
+  file that stays goes too if it is read with certainty as an AppleDouble
+  file holding no resource fork with content: Samba's `vfs_fruit`, with
+  which Linux servers serve Macs, keeps each file's resource fork in a
+  `._NAME` file
+  ([its manual](https://www.samba.org/samba/docs/current/man-html/vfs_fruit.8.html)),
+  so one that holds a fork, or cannot be read with certainty, is kept.
+  `.AppleDouble` and `@eaDir`, which Netatalk and Synology DSM read on
+  Linux, keep their protection everywhere.
 
 The data holds 247 extensions (63 safe), 36 file names (19 safe), 67 folder
 names (20 safe), 30 patterns (12 safe) and 1 folder pattern (folder patterns
@@ -174,6 +221,35 @@ document) are therefore never junk.
   `IncompleteRemovalError` with the count of what was removed, all of it
   junk.
 
+## `clean_dir`
+
+`clean_dir` removes the junk files of a directory and nothing else: **no
+directory is ever removed**, the target included, even an empty one.
+Without `recursive` only the target's own entries are judged; with it,
+every folder of the tree is entered, except a folder listed as unsafe
+(never entered, in any ASCII spelling of its name), a folder on another
+file system and a link. In a junk folder (`__pycache__`) every file goes
+and every folder stays. A describer is judged whole: a `.DS_Store`, on
+macOS, goes only once everything else in its folder goes and the folder
+holds no subfolder; `.AppleDouble` and `@eaDir` are emptied, and kept,
+only so. A file that cannot be removed, or a folder that cannot be
+entered, is passed by, and the cleaning carries on; it ends by raising
+`IncompleteCleanError` with what it removed and every failure. That is the
+deliberate difference from `remove_empty_dir`, which stops at the first
+failure that its check could not foresee.
+
+> **Why `clean_dir` on a Mac keeps a `.DS_Store` beside files that stay.**
+> A `.DS_Store` holds the view settings of its folder (icon positions, sort
+> order, window size) and the Finder comments of the files and folders in
+> it, and it is the only copy of those comments that the Finder reads. A
+> second copy of each comment stays in the extended attribute
+> `com.apple.metadata:kMDItemFinderComment` of its file, but the Finder
+> does not read it: delete the `.DS_Store`, and the comments are gone from
+> the Finder. So on a Mac a `.DS_Store` goes only once everything else in
+> its folder goes and the folder holds no subfolder. **On every other
+> platform, where only a Mac would read it, a `.DS_Store` is plain junk and
+> always goes.**
+
 ## Exceptions
 
 All derive from `JunkCleanerError`: `PathNotFoundError` (also a
@@ -181,16 +257,18 @@ All derive from `JunkCleanerError`: `PathNotFoundError` (also a
 name, as `from junk_cleaner import *` leaves it out so as not to hide the
 built-in), `NotAFileError`, `ContainsNonJunkError` (`path`, `entry_name`,
 `reason`, `rule`, `kind`), `JunkCleanerIOError` (also an `OSError`),
-`IncompleteRemovalError` (`removed`, with the cause as `__cause__`) and
-`DataError`. All of them survive `pickle`, so they cross the boundary of a
-`ProcessPoolExecutor`.
+`IncompleteRemovalError` (`removed`, with the cause as `__cause__`),
+`IncompleteCleanError` (`cleaned`, a `CleanOutcome`, and `failures`, the
+errors met) and `DataError`. All of them survive `pickle`, so they cross
+the boundary of a `ProcessPoolExecutor`.
 
 ## More
 
 The README of the jetsam repository documents the decision rules in full,
-the safety policy and every safe rule, the removal algorithm and its
-guarantees, the data schema and how to contribute to it, the platforms
-tested, and the known limitations.
+the safety policy and every safe and overridable rule, the removal and
+cleaning algorithms and their guarantees, the platform rule, the data
+schema and how to contribute to it, the platforms tested, and the known
+limitations.
 
 ## Supporting junk-cleaner
 
