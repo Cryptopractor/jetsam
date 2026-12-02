@@ -329,6 +329,58 @@ def test_readings_of_companions_are_bound() -> None:
     assert not _is_junk._content_releases(path, examined(1, judge.now), judge, never)
 
 
+def test_companions_are_bound_to_an_identity_that_a_reading_can_match(tmp_path: Path) -> None:
+    """On POSIX to ``os.lstat``'s identity; with an engine (Windows) to none, as the Rust crate's.
+
+    With an engine the readings are bound to each other alone: ``os.lstat`` of
+    Python 3.11 on Windows gives another volume serial number and file index
+    than the engine's readings (``FileIdInfo``), and binding to it kept every
+    companion read there (the continuous integration on 3.11 and Windows).
+    Staged on every platform with a reading whose identity is not the
+    status's.
+    """
+    file = made(tmp_path, "._x", appledouble_file(None))
+    status = os.lstat(file)
+    judge = elsewhere()
+    old = judge.now - HOUR
+
+    def engine(_path: str) -> tuple[int | None, int | None]:
+        """An engine's times: both long ago."""
+        return old, old
+
+    assert _is_junk._examined(status, old, None) == _is_junk._Examined(
+        old, status.st_dev, status.st_ino
+    )
+    assert _is_junk._examined(status, old, engine) == _is_junk._Examined(old, None, None)
+    content = appledouble_file(None)
+
+    def read(_path: bytes, offset: int, length: int) -> Excerpt:
+        """A reading whose device is not the status's, as the engine's on Python 3.11."""
+        return Excerpt(content[offset : offset + length], len(content), status.st_dev + 1, 7, old)
+
+    raw = os.fsencode(file)
+    assert _is_junk._content_releases(raw, _is_junk._examined(status, old, engine), judge, read)
+    assert not _is_junk._content_releases(raw, _is_junk._examined(status, old, None), judge, read)
+
+
+def test_the_search_only_flag_is_the_systems() -> None:
+    """``O_SEARCH`` on macOS, by its value where the os module lacks it; ``O_PATH`` on Linux.
+
+    Python 3.11 names no ``O_SEARCH``, and a parent that may be searched but
+    not read was refused on macOS there alone (the continuous integration on
+    3.11 and macOS).
+    """
+    assert _remove_empty._DARWIN_O_SEARCH == 0x4000_0000 | 0x0010_0000
+    if sys.platform == "darwin":
+        assert _remove_empty._SEARCH_ONLY == _remove_empty._DARWIN_O_SEARCH
+        assert (
+            getattr(os, "O_SEARCH", _remove_empty._DARWIN_O_SEARCH)
+            == _remove_empty._DARWIN_O_SEARCH
+        )
+    elif sys.platform.startswith("linux"):
+        assert _remove_empty._SEARCH_ONLY == os.O_PATH
+
+
 def test_describers_of_unlistable_folders_are_kept(tmp_path: Path) -> None:
     """A folder that cannot be listed gives no neighbours: a describer in it is kept."""
     assert _is_junk._listing(os.fsencode(tmp_path / "missing")) is None

@@ -825,6 +825,25 @@ class _Examined:
     """Its identity on that device, where known."""
 
 
+def _examined(status: os.stat_result, newest: int | None, engine: _Engine | None) -> _Examined:
+    """What the judgement binds a reading of the file of ``status`` to (see :class:`_Examined`).
+
+    ``newest``, its newest time as its age was reckoned (see
+    :func:`_times_of`), and its identity where the status gives one that a
+    reading's can be compared with: ``os.lstat``'s device and inode on POSIX.
+    On Windows (an ``engine``) none: the readings are bound to each other
+    alone, as the Rust crate's are, whose standard library gives no stable
+    identity there. ``os.lstat`` of Python 3.11 gives the 32-bit volume
+    serial number and the 64-bit file index, where the engine's readings
+    give ``FileIdInfo``'s 64-bit serial number and 128-bit identifier, so
+    that every companion read there seemed replaced and stayed; from 3.12
+    the two agree. As the Rust crate's ``Examined::of``.
+    """
+    if engine is not None:
+        return _Examined(newest, None, None)
+    return _Examined(newest, status.st_dev, status.st_ino)
+
+
 def _differs(first: int | None, second: int | None) -> bool:
     """Whether two values are both known and differ (an unknown one differs from nothing)."""
     return first is not None and second is not None and first != second
@@ -1715,10 +1734,12 @@ def _classify_in(path: PathArg, judge: _Judge, pending: _Pending, stored: _Store
     # Settling looks beside the file under the name it is judged by; the
     # file itself is judged with its age, from the status just read.
     judged = os.path.join(os.path.dirname(raw), name)
-    age = judge.age_from(*_times_of(raw, status, _time_engine()))
+    engine = _time_engine()
+    modified, newest = _times_of(raw, status, engine)
+    age = judge.age_from(modified, newest)
     verdict = _classify_aged(name, judge, age)
     if verdict.verdict is Verdict.COMPANION and verdict.rule is not None:
-        own = _Examined(_newest_of_status(status), status.st_dev, status.st_ino)
+        own = _examined(status, newest, engine)
         return _resolve_companion(judged, verdict.rule, judge, pending, own, stored)
     if verdict.verdict is Verdict.DESCRIBER and verdict.rule is not None:
         return _resolve_describer(judged, verdict.rule, judge, pending)

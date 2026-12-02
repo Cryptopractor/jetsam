@@ -702,12 +702,23 @@ def _opened(path: str, flags: int, directory: int | None = None) -> int:
 #: there: see :func:`_default_backend`).
 _NO_DESCRIPTORS: Final = "Windows has no directory descriptors; FdBackend is for POSIX systems"
 
+#: ``O_SEARCH`` of macOS ``<sys/fcntl.h>``: ``O_EXEC | O_DIRECTORY``
+#: (``0x40000000 | 0x00100000``), the value that the Rust crate passes. The os
+#: module of Python 3.11 names neither flag, and a folder that may be searched
+#: but not read was then refused there alone.
+_DARWIN_O_SEARCH: Final = 0x4010_0000
+
 #: The flag with which a folder that may be searched but not read is opened
-#: for search alone: ``O_SEARCH`` (macOS), else ``O_PATH`` (Linux); 0 where the
-#: system has neither, and such a folder is refused as before. Its descriptor
-#: serves the ``dir_fd`` calls, ``fstat`` and the reading back of its path,
-#: which are all that the parent of a target needs; it is never listed.
-_SEARCH_ONLY: Final = getattr(os, "O_SEARCH", 0) or getattr(os, "O_PATH", 0)
+#: for search alone: ``O_SEARCH`` (macOS: the os module's, or its value where
+#: the module does not name it), else ``O_PATH`` (Linux); 0 where the system
+#: has neither, and such a folder is refused as before. Its descriptor serves
+#: the ``dir_fd`` calls, ``fstat`` and the reading back of its path, which are
+#: all that the parent of a target needs; it is never listed.
+_SEARCH_ONLY: Final = (
+    getattr(os, "O_SEARCH", 0)
+    or getattr(os, "O_PATH", 0)
+    or (_DARWIN_O_SEARCH if sys.platform == "darwin" else 0)
+)
 
 
 class FdBackend:  # pragma: not windows
