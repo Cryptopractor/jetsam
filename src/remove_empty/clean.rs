@@ -32,7 +32,8 @@
 //! 0.4.0). It reuses the machinery of the removal (`walk.rs`): the target
 //! is resolved and opened as a removal opens it, and refused as a removal
 //! refuses it (an unsafe folder in any ASCII spelling or by a folder
-//! pattern, by its identity, or a folder inside an unsafe folder); every
+//! pattern, by its identity, or a folder inside an unsafe folder), but for
+//! a root (see "Roots" below); every
 //! entry is examined relative to its folder's handle or descriptor and never
 //! followed; every folder entered is opened relative to its parent's
 //! handle, held (pinned, on Windows) while it is walked, and compared with
@@ -40,6 +41,26 @@
 //! whole chain from the parent of the target down is looked at before
 //! every deletion, so that nothing is ever deleted in a folder that has
 //! left the tree.
+//!
+//! # Roots
+//!
+//! A removal opens its target through its parent, which a root does not
+//! have, so it refuses every root. A cleaning never removes its target, and
+//! a root cannot be moved or renamed, so it cleans a root, opened directly:
+//! another drive (`E:\`, a USB stick, the main use of `clean-dir` on
+//! Windows), the root of a share (`\\server\share\`), a volume mounted
+//! without a folder (`\\?\Volume{…}\`), with the rules that hold for
+//! any target (a share whose listings identify nothing is refused as a
+//! removal refuses it). It refuses only **the root of the system** (`/` on
+//! Unix; on Windows the root of the drive that holds Windows, as the system
+//! reports it, `GetSystemWindowsDirectoryW` and the variable `SystemDrive`,
+//! never a letter written here), where a recursive cleaning would sweep the
+//! operating system: by its spelling, and by its volume (a `subst` drive or
+//! a share of the system drive is the system's root all the same), failing
+//! closed where either cannot be told (the decision of the main session of
+//! 2nd December 2026, told to the owner). Where folders are not pinned, the
+//! look that a cleaning takes at the parent of its target before each
+//! deletion is taken at the root itself, by its path.
 //!
 //! # What is entered
 //!
@@ -101,10 +122,10 @@ use std::iter;
 use std::path::{Path, PathBuf};
 
 use super::backend::{Backend, removal_blocker};
-use super::backend::{Meta, differ};
+use super::backend::{Identity, Meta, differ};
 use super::walk::{
     Frame, Opened, Phase, Place, Walk, blocked, crosses, deletion_denied, open_target,
-    opening_error, resolve_as,
+    opening_error, resolve_target,
 };
 use crate::clean::CleanOutcome;
 use crate::data::Rule;
@@ -114,9 +135,10 @@ use crate::is_junk::{
     classify_directory_bytes, describer_released, disposable_by_name, fork_checked, junk_by_age,
 };
 
-/// The refusal of the root of a file system as the directory to clean.
-const ROOT_CLEANED: &str =
-    "the root of a file system cannot be cleaned; clean a folder inside it instead";
+/// The refusal of the root of the system as the directory to clean (see
+/// "Roots" in the module docs).
+pub(crate) const ROOT_CLEANED: &str =
+    "the root of the system cannot be cleaned; clean a folder inside it instead";
 
 /// The message of a folder replaced between its status and its opening.
 const REPLACED: &str = "it was replaced while it was being examined";
@@ -167,11 +189,12 @@ impl<B: Backend> Cleaning<'_, '_, B> {
         self.failures.push(failure);
     }
 
-    /// Walks the tree from `root`, held in `parent`: each turn takes the
-    /// deepest open folder and deals with its next entry; a folder whose
-    /// entries are all dealt with is left (its handle closed), never
-    /// removed. An explicit stack keeps a deep tree off the call stack.
-    fn walk_tree(&mut self, parent: &B::Dir, root: Frame<B::Dir>) {
+    /// Walks the tree from `root`, held in `parent` (`None` for a root of a
+    /// file system, which has none): each turn takes the deepest open
+    /// folder and deals with its next entry; a folder whose entries are all
+    /// dealt with is left (its handle closed), never removed. An explicit
+    /// stack keeps a deep tree off the call stack.
+    fn walk_tree(&mut self, parent: Option<&B::Dir>, root: Frame<B::Dir>) {
         let mut stack = vec![root];
         while let Some(mut frame) = stack.pop() {
             let Some(name) = frame.entries.get(frame.next).cloned() else {
@@ -198,7 +221,7 @@ impl<B: Backend> Cleaning<'_, '_, B> {
     /// first.
     fn visit(
         &mut self,
-        parent: &B::Dir,
+        parent: Option<&B::Dir>,
         above: &[Frame<B::Dir>],
         frame: &Frame<B::Dir>,
         name: &OsStr,
@@ -235,7 +258,7 @@ impl<B: Backend> Cleaning<'_, '_, B> {
     /// and keeps it otherwise.
     fn file(
         &mut self,
-        parent: &B::Dir,
+        parent: Option<&B::Dir>,
         above: &[Frame<B::Dir>],
         frame: &Frame<B::Dir>,
         name: &OsStr,
@@ -320,7 +343,7 @@ impl<B: Backend> Cleaning<'_, '_, B> {
     /// the chain is in place, it goes on.
     fn after_a_gone_entry(
         &mut self,
-        parent: &B::Dir,
+        parent: Option<&B::Dir>,
         above: &[Frame<B::Dir>],
         frame: &Frame<B::Dir>,
     ) -> Step<B::Dir> {
@@ -338,7 +361,7 @@ impl<B: Backend> Cleaning<'_, '_, B> {
     /// otherwise. `None` if the chain is in place.
     fn left_its_place(
         &mut self,
-        parent: &B::Dir,
+        parent: Option<&B::Dir>,
         above: &[Frame<B::Dir>],
         frame: &Frame<B::Dir>,
     ) -> Option<Step<B::Dir>> {
@@ -356,20 +379,30 @@ impl<B: Backend> Cleaning<'_, '_, B> {
     }
 
     /// Looks at the chain of folders that holds `frame`: the parent of the
-    /// target, by its path, then each folder of `above` and `frame`, by its
+    /// target, by its path (or, for a root, which has no parent, the root
+    /// itself), then each folder of `above` and `frame` below it, by its
     /// name in the folder above it (see `Walk::in_place`); returns where it
     /// first fails, with the failure.
     fn chain_in_place(
         &self,
-        parent: &B::Dir,
+        parent: Option<&B::Dir>,
         above: &[Frame<B::Dir>],
         frame: &Frame<B::Dir>,
     ) -> std::result::Result<(), (Level, JetsamError)> {
         self.walk
             .parent_in_place()
             .map_err(|failure| (Level::Parent, failure))?;
-        let mut container = parent;
-        for (level, folder) in above.iter().chain(iter::once(frame)).enumerate() {
+        let mut chain = above.iter().chain(iter::once(frame)).enumerate();
+        // A root was looked at by its path, as a parent is: the chain by
+        // names begins in it.
+        let mut container = match parent {
+            Some(parent) => parent,
+            None => match chain.next() {
+                Some((_, root)) => &root.dir,
+                None => return Ok(()),
+            },
+        };
+        for (level, folder) in chain {
             match self
                 .walk
                 .in_place(container, &folder.name, &folder.meta, &folder.relative)
@@ -389,7 +422,7 @@ impl<B: Backend> Cleaning<'_, '_, B> {
     /// settled in turn), or is a junk or describer folder, stored under
     /// exactly the name the companion implies; off macOS, by decision 14, a
     /// companion that reading shows to hold no resource fork with content.
-    /// A failure to look keeps it, and is recorded.
+    /// A failure to look, or to read it, keeps it, and is recorded.
     fn companion_goes(
         &mut self,
         frame: &Frame<B::Dir>,
@@ -400,18 +433,29 @@ impl<B: Backend> Cleaning<'_, '_, B> {
     ) -> bool {
         match self.accompanied_released(frame, name, rule) {
             Ok(true) => true,
-            Ok(false) => {
-                fork_checked(rule, self.judge().host) && self.walk.fork_is_empty(frame, name, own)
+            Ok(false) if fork_checked(rule, self.judge().host) => {
+                match self.walk.read_fork(frame, name, own) {
+                    Ok(empty) => empty,
+                    // A reading that failed, or that another program held
+                    // beyond the limits (see Backend::read_at): kept, and
+                    // reported.
+                    Err(cause) => self.kept_failing(relative, cause),
+                }
             }
-            Err(cause) => {
-                let path = self.walk.shown(relative);
-                self.fail(JetsamError::Io {
-                    path,
-                    source: cause,
-                });
-                false
-            }
+            Ok(false) => false,
+            Err(cause) => self.kept_failing(relative, cause),
         }
+    }
+
+    /// Records the failure `cause` of the entry at `relative`, which is
+    /// kept: returns `false`, that it does not go.
+    fn kept_failing(&mut self, relative: &Path, cause: io::Error) -> bool {
+        let path = self.walk.shown(relative);
+        self.fail(JetsamError::Io {
+            path,
+            source: cause,
+        });
+        false
     }
 
     /// Whether what the companion `name` of the rule `rule` accompanies lets
@@ -631,8 +675,9 @@ impl<B: Backend> Cleaning<'_, '_, B> {
 ///   removal's;
 /// - [`JetsamError::ContainsNonJunk`] with `Unsafe` or `InsideUnsafe`: the
 ///   target is, or lies inside, an unsafe folder; nothing was removed;
-/// - [`JetsamError::Io`]: the target could not be opened or listed;
-///   nothing was removed;
+/// - [`JetsamError::Io`]: the target is the root of the system
+///   ([`ROOT_CLEANED`]), or could not be opened or listed; nothing was
+///   removed;
 /// - [`JetsamError::IncompleteClean`]: the cleaning met failures, and went
 ///   on; it holds what was removed (or would be) and every failure.
 pub(crate) fn run<B: Backend>(
@@ -641,7 +686,49 @@ pub(crate) fn run<B: Backend>(
     judge: Judge,
     remove: bool,
 ) -> Result<CleanOutcome> {
-    let target = resolve_as(path, ROOT_CLEANED)?;
+    match resolve_target(path)? {
+        Ok(target) => run_below(backend, path, &target, judge, remove),
+        Err(root) => {
+            // Each root of the system, by its spelling and by its identity
+            // as this backend sees it (unknown if it cannot be examined).
+            let systems: Vec<SystemRoot> = system_roots()
+                .iter()
+                .map(|system| SystemRoot {
+                    key: root_key(system.as_os_str().as_encoded_bytes()),
+                    identity: backend
+                        .stat_path(system)
+                        .map_or(UNKNOWN, |meta| meta.identity()),
+                })
+                .collect();
+            run_root(backend, path, &root, judge, remove, &systems)
+        }
+    }
+}
+
+/// A root of the system, as a cleaning compares a root with it (see
+/// [`is_system_root`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SystemRoot {
+    /// Its key (see [`root_key`]).
+    pub(crate) key: Option<Vec<u8>>,
+    /// Its identity, as the backend sees it.
+    pub(crate) identity: Identity,
+}
+
+/// An identity of which nothing is known.
+const UNKNOWN: Identity = Identity {
+    device: None,
+    inode: None,
+};
+
+/// Cleans the directory `target` (named `path`), which has a parent.
+fn run_below<B: Backend>(
+    backend: &B,
+    path: &Path,
+    target: &super::walk::Target,
+    judge: Judge,
+    remove: bool,
+) -> Result<CleanOutcome> {
     // Refused as a removal refuses its target, but for a mount point: the
     // target is never removed, so the root of a mounted volume is cleaned.
     let Opened {
@@ -649,7 +736,7 @@ pub(crate) fn run<B: Backend>(
         parent_meta,
         location,
         root_meta,
-    } = open_target(backend, path, &target, true)?;
+    } = open_target(backend, path, target, true)?;
     let walk = Walk {
         backend,
         display: path,
@@ -676,22 +763,93 @@ pub(crate) fn run<B: Backend>(
     if differ(root_meta.inode, opened.inode) {
         return Err(io_error(io::Error::other(REPLACED)));
     }
+    clean_from(
+        &walk,
+        Some(&parent),
+        root,
+        opened,
+        target.name.clone(),
+        remove,
+    )
+}
+
+/// Cleans the root of a file system `root` (named `path`), which has no
+/// parent: opened directly, refused if it is a root of the system (one of
+/// `systems`; see "Roots" in the module docs), and walked with the root
+/// itself in the place of a parent.
+pub(crate) fn run_root<B: Backend>(
+    backend: &B,
+    path: &Path,
+    root: &Path,
+    judge: Judge,
+    remove: bool,
+    systems: &[SystemRoot],
+) -> Result<CleanOutcome> {
+    let io_error = |source: io::Error| JetsamError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let dir = backend.open_dir(root).map_err(|cause| match cause.kind() {
+        io::ErrorKind::NotFound => JetsamError::NotFound(path.to_path_buf()),
+        _ => opening_error(path.to_path_buf(), cause),
+    })?;
+    let opened = backend.stat_dir(&dir).map_err(io_error)?;
+    if is_system_root(
+        root.as_os_str().as_encoded_bytes(),
+        opened.identity(),
+        systems,
+    ) {
+        return Err(io_error(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            ROOT_CLEANED,
+        )));
+    }
+    let walk = Walk {
+        backend,
+        display: path,
+        judge,
+        euid: backend.effective_uid(),
+        // Where folders are not pinned, the root is looked at by its path
+        // before each deletion, as a parent would be: one that another
+        // volume has taken the place of is left at once.
+        place: (!backend.pins_folders()).then(|| Place {
+            path: root.to_path_buf(),
+            identity: opened.identity(),
+            shown: path.to_path_buf(),
+        }),
+    };
+    clean_from(&walk, None, dir, opened, std::ffi::OsString::new(), remove)
+}
+
+/// Lists the target `root`, opened as `opened`, and cleans the tree below
+/// it through `walk`, `parent` holding it (`None` for a root).
+fn clean_from<B: Backend>(
+    walk: &Walk<'_, B>,
+    parent: Option<&B::Dir>,
+    root: B::Dir,
+    opened: Meta,
+    name: std::ffi::OsString,
+    remove: bool,
+) -> Result<CleanOutcome> {
     let entries = walk
         .list_ordered(&root, Phase::Remove, false)
-        .map_err(io_error)?;
+        .map_err(|source| JetsamError::Io {
+            path: walk.display.to_path_buf(),
+            source,
+        })?;
     let mut cleaning = Cleaning {
-        walk: &walk,
+        walk,
         remove,
         outcome: CleanOutcome::default(),
         failures: Vec::new(),
     };
     // The target is judged entry by entry, whatever its own name.
     cleaning.walk_tree(
-        &parent,
+        parent,
         Frame {
             dir: root,
             meta: opened,
-            name: target.name.clone(),
+            name,
             relative: PathBuf::new(),
             entries,
             next: 0,
@@ -711,4 +869,104 @@ pub(crate) fn run<B: Backend>(
             failures,
         })
     }
+}
+
+/// The roots of the system, as the system reports them: `/` on Unix; on
+/// Windows the root of the drive that holds Windows, from
+/// `GetSystemWindowsDirectoryW` and from the variable `SystemDrive`, each
+/// that can be had (none, and every root is refused: see
+/// [`is_system_root`]).
+#[cfg(not(windows))]
+fn system_roots() -> Vec<PathBuf> {
+    vec![PathBuf::from("/")]
+}
+
+/// The roots of the system on Windows (see the other platforms' version).
+#[cfg(windows)]
+fn system_roots() -> Vec<PathBuf> {
+    super::windows::system_roots()
+}
+
+/// The key that the root of a file system is compared by, from the encoded
+/// bytes of a path on it (`path`), ASCII letters in lower case: `/` for the
+/// root of Unix; a drive's letter and colon (`c:`) for a path on a drive,
+/// written plainly, verbatim (`\\?\C:\`) or in the form of the NT
+/// namespace (`\??\C:\`); `\\server\share` for a path on a share,
+/// written plainly or verbatim (`\\?\UNC\server\share`); and the volume's
+/// name for a verbatim path of a volume (`volume{…}`). `None` for any other
+/// path, which no root of the system is compared equal with by its
+/// spelling. Both separators are read, on every platform, so that the
+/// decision is tested everywhere.
+pub(crate) fn root_key(path: &[u8]) -> Option<Vec<u8>> {
+    if !path.is_empty() && path.iter().all(|&byte| byte == b'/') {
+        return Some(b"/".to_vec());
+    }
+    let path: Vec<u8> = path
+        .iter()
+        .map(|&byte| {
+            if byte == b'/' {
+                b'\\'
+            } else {
+                byte.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    let verbatim = path
+        .strip_prefix(br"\\?\")
+        .or_else(|| path.strip_prefix(br"\??\"));
+    let (rest, unc) = match verbatim {
+        Some(rest) => match rest.strip_prefix(br"unc\") {
+            Some(share) => (share, true),
+            None => (rest, false),
+        },
+        None => match path.strip_prefix(br"\\") {
+            Some(share) => (share, true),
+            None => (path.as_slice(), false),
+        },
+    };
+    if unc {
+        let mut names = rest.split(|&byte| byte == b'\\');
+        let (server, share) = (names.next()?, names.next()?);
+        if server.is_empty() || share.is_empty() {
+            return None;
+        }
+        return Some([br"\\", server, br"\", share].concat());
+    }
+    match rest {
+        [letter, b':', ..] if letter.is_ascii_alphabetic() => Some(vec![*letter, b':']),
+        _ if verbatim.is_some() => {
+            let name = rest.split(|&byte| byte == b'\\').next()?;
+            (!name.is_empty()).then(|| name.to_vec())
+        }
+        _ => None,
+    }
+}
+
+/// Whether the root of a file system written `root` (its encoded bytes),
+/// of the identity `identity`, is a root of the system, which `systems`
+/// gives (see [`SystemRoot`]).
+///
+/// It is, if its key is a system root's (see [`root_key`]), or if it is
+/// the same directory: on the same device, with the same identity on it
+/// (`subst X: C:\`, or the share `\\localhost\C$\`, is the root of `C:`;
+/// `subst Q: C:\stuff`, the same volume but another directory, is not). A
+/// root on another device is not. It fails closed: a root is taken for the
+/// system's where its device or the system root's is unknown, or, on the
+/// same device, either identity on it is; and every root is, where no root
+/// of the system is known.
+pub(crate) fn is_system_root(root: &[u8], identity: Identity, systems: &[SystemRoot]) -> bool {
+    let key = root_key(root);
+    systems.is_empty()
+        || systems.iter().any(|system| {
+            (key.is_some() && key == system.key)
+                || match (identity.device, system.identity.device) {
+                    (Some(device), Some(system_device)) => {
+                        device == system_device
+                            && (identity.inode.is_none()
+                                || system.identity.inode.is_none()
+                                || identity.inode == system.identity.inode)
+                    }
+                    _ => true,
+                }
+        })
 }

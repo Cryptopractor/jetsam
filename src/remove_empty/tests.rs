@@ -4815,6 +4815,118 @@ mod windows {
                 && source.to_string() == WAITED)
     }
 
+    /// The roots of the system name the drive of Windows; that drive's
+    /// root is refused as the target of a cleaning however it is written
+    /// (its letter, verbatim, through the administrative share), and nothing
+    /// is touched; the root of another drive (a subst drive of a temporary
+    /// folder, on the same volume as the system but another directory) is
+    /// cleaned, opened directly, and its folders kept.
+    #[test]
+    fn roots_of_drives_are_cleaned_but_the_systems() {
+        use crate::remove_empty::clean::ROOT_CLEANED;
+        let roots = crate::remove_empty::windows::system_roots();
+        let drive = std::env::var_os("SystemDrive").expect("Windows sets SystemDrive");
+        let drive = drive.to_str().expect("a drive letter").to_owned();
+        assert!(
+            roots
+                .iter()
+                .any(|root| root.to_str() == Some(&format!("{drive}\\"))),
+            "{roots:?}"
+        );
+        let options = mac(Options::new().recursive(true));
+        let mut system = vec![format!("{drive}\\"), format!(r"\\?\{drive}\")];
+        if let Some(share) = through_loopback(Path::new(&format!("{drive}\\"))) {
+            system.push(share.to_string_lossy().into_owned());
+        }
+        for written in system {
+            let refused = crate::remove_empty::clean(Path::new(&written), options, false)
+                .expect_err("the root of the system");
+            assert!(
+                matches!(&refused, JetsamError::Io { source, .. } if source.to_string() == ROOT_CLEANED),
+                "{written}: {refused:?}"
+            );
+        }
+        // Another drive: a subst drive of a temporary folder, at a letter
+        // that names nothing.
+        let (_guard, root) = tree(&["a.temp", "keep.txt", "sub/", "sub/b.temp"]);
+        let letter = ('D'..='Z')
+            .rev()
+            .find(|letter| !Path::new(&format!("{letter}:\\")).exists())
+            .expect("a free drive letter");
+        let made = Command::new("subst")
+            .arg(format!("{letter}:"))
+            .arg(&root)
+            .status()
+            .expect("run subst");
+        assert!(made.success(), "subst {letter}:");
+        let target = PathBuf::from(format!("{letter}:\\"));
+        let cleaned = crate::remove_empty::clean(&target, options, true);
+        let _ = Command::new("subst")
+            .arg(format!("{letter}:"))
+            .arg("/d")
+            .status();
+        let cleaned = cleaned.expect("cleaned");
+        assert_eq!(
+            cleaned.removed,
+            [target.join("a.temp"), target.join("sub").join("b.temp")]
+        );
+        assert!(root.join("keep.txt").exists() && root.join("sub").is_dir());
+    }
+
+    /// The owner's decision of 1st December 2026, for the reading of a
+    /// `._NAME` (decision 14): another program's oplock on it, which an open
+    /// for its data breaks and which that program never lets go of, holds
+    /// neither the reading nor the cleaning beyond the limits: the reading
+    /// fails (or the deletion that follows it is refused), the companion is
+    /// kept, and the cleaning reports it, all within [`BOUND`].
+    #[test]
+    fn oplocks_never_stall_the_reading_of_a_companion() {
+        use oplocks::{HANDLE, READ, WRITE};
+        let (_guard, root) = tree(&["photo.jpg"]);
+        let companion = root.join("._photo.jpg");
+        fs::write(&companion, reading::appledouble_file(None)).expect("write a companion");
+        let (holder, _oplock) = oplocked(&companion, GENERIC_READ, READ | WRITE | HANDLE);
+        // The reading itself, through the engine.
+        let (sender, receiver) = mpsc::channel();
+        let folder = root.clone();
+        std::thread::spawn(move || {
+            let dir = WindowsBackend.open_dir(&folder).expect("open the folder");
+            let read = WindowsBackend.read_at(&dir, OsStr::new("._photo.jpg"), 0, 26);
+            let _ = sender.send(read.map(|excerpt| excerpt.bytes.len()));
+        });
+        let read = receiver.recv_timeout(BOUND).expect("the reading stalled");
+        assert!(
+            matches!(&read, Ok(26)) || matches!(&read, Err(error) if error.to_string() == WAITED),
+            "{read:?}"
+        );
+        // The cleaning, off macOS, where the companion is read.
+        let (sender, receiver) = mpsc::channel();
+        let folder = root.clone();
+        std::thread::spawn(move || {
+            let cleaned = crate::remove_empty::clean::run(
+                &WindowsBackend,
+                &folder,
+                elsewhere(Options::new()),
+                true,
+            );
+            let _ = sender.send(cleaned);
+        });
+        let cleaned = receiver.recv_timeout(BOUND).expect("the cleaning stalled");
+        match cleaned {
+            Err(JetsamError::IncompleteClean { cleaned, failures }) => {
+                assert!(cleaned.removed.is_empty(), "{cleaned:?}");
+                assert!(
+                    matches!(&failures[..], [JetsamError::Io { path, source }]
+                        if path == &companion && source.to_string() == WAITED),
+                    "{failures:?}"
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(companion.exists());
+        drop(holder);
+    }
+
     /// Findings RW-1 and PW1 of the final review: an opportunistic lock that
     /// its holder never lets go of (a reader's read-handle lock, a writer's
     /// write-caching one) on a junk file never stalls a removal. The
@@ -5867,10 +5979,12 @@ mod cleaning {
             clean(&backend, &root.join("plain.temp"), options, true),
             Err(JetsamError::NotADirectory { .. })
         ));
+        // The root of the system (on Windows "/" is the current drive's root,
+        // the system drive's where the tests run).
         let refused = clean(&backend, Path::new("/"), options, false).expect_err("refused");
         assert!(
             matches!(&refused, JetsamError::Io { source, .. }
-                if source.to_string() == "the root of a file system cannot be cleaned; clean a folder inside it instead"),
+                if source.to_string() == "the root of the system cannot be cleaned; clean a folder inside it instead"),
             "{refused:?}"
         );
         // The target itself must open, and be listed.
@@ -6344,6 +6458,226 @@ mod cleaning {
         /// Failures on entering a folder, and a replaced target.
         cleanings_record_folders_they_cannot_enter => entering
     );
+
+    /// The key of a root, and whether a root is a root of the system: pure,
+    /// with injected values, the same on every platform.
+    #[test]
+    fn roots_are_told_from_the_systems() {
+        use crate::remove_empty::backend::Identity;
+        use crate::remove_empty::clean::{SystemRoot, is_system_root, root_key};
+        for (path, key) in [
+            ("/", Some("/")),
+            ("//", Some("/")),
+            (r"C:\", Some("c:")),
+            (r"c:\Windows", Some("c:")),
+            ("C:", Some("c:")),
+            ("C:/x", Some("c:")),
+            (r"\\?\C:\", Some("c:")),
+            (r"\??\D:\", Some("d:")),
+            (r"\\Server\Share\", Some(r"\\server\share")),
+            (r"\\?\UNC\Server\Share\x", Some(r"\\server\share")),
+            ("//server/share", Some(r"\\server\share")),
+            (r"\\?\Volume{0123-ABCD}\", Some("volume{0123-abcd}")),
+            (r"\\server", None),
+            (r"\\server\", None),
+            (r"\\?\", None),
+            ("/var/folders", None),
+            ("relative", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                root_key(path.as_bytes()),
+                key.map(|key| key.as_bytes().to_vec()),
+                "{path}"
+            );
+        }
+        let known = |device, inode| Identity { device, inode };
+        let system = |key: &str, device, inode| SystemRoot {
+            key: root_key(key.as_bytes()),
+            identity: known(device, inode),
+        };
+        let drive = [system(r"C:\", Some(1), Some(5))];
+        // Its spelling, in any form, whatever the identity says.
+        assert!(is_system_root(br"c:\", known(Some(9), Some(9)), &drive));
+        assert!(is_system_root(br"\\?\C:\", known(Some(9), Some(9)), &drive));
+        // Another drive: another device, whatever its identity on it.
+        assert!(!is_system_root(br"E:\", known(Some(2), Some(5)), &drive));
+        assert!(!is_system_root(br"E:\", known(Some(2), None), &drive));
+        // The same directory under another name: a subst drive, the
+        // administrative share.
+        assert!(is_system_root(br"X:\", known(Some(1), Some(5)), &drive));
+        assert!(is_system_root(
+            br"\\localhost\C$\",
+            known(Some(1), Some(5)),
+            &drive
+        ));
+        // Another directory of the same volume (a subst drive of a folder).
+        assert!(!is_system_root(br"Q:\", known(Some(1), Some(6)), &drive));
+        // Failing closed: a device unknown on either side, an identity
+        // unknown on the same device, no root of the system known.
+        assert!(is_system_root(br"E:\", known(None, Some(5)), &drive));
+        assert!(is_system_root(
+            br"E:\",
+            known(Some(2), Some(5)),
+            &[system(r"C:\", None, None)]
+        ));
+        assert!(is_system_root(br"Q:\", known(Some(1), None), &drive));
+        assert!(is_system_root(
+            br"Q:\",
+            known(Some(1), Some(6)),
+            &[system(r"C:\", Some(1), None)]
+        ));
+        assert!(is_system_root(br"E:\", known(Some(2), Some(5)), &[]));
+        // Unix: "/", by its spelling and by its identity.
+        let slash = [system("/", Some(7), Some(2))];
+        assert!(is_system_root(b"/", known(Some(7), Some(2)), &slash));
+        assert!(!is_system_root(
+            b"/Volumes/USB",
+            known(Some(8), Some(2)),
+            &slash
+        ));
+    }
+
+    /// Roots of the system that are not the root of these tests' tree: the
+    /// key of `/`, on a device that nothing is on.
+    fn not_this_tree() -> [crate::remove_empty::clean::SystemRoot; 1] {
+        [crate::remove_empty::clean::SystemRoot {
+            key: Some(b"/".to_vec()),
+            identity: Identity {
+                device: Some(u64::MAX),
+                inode: Some(1),
+            },
+        }]
+    }
+
+    /// A root of a file system, which has no parent, is cleaned opened
+    /// directly (staged with a folder taken for a root, and a root of the
+    /// system that is not it): as any target, the look before each deletion
+    /// being at the root itself; a root of the system, or any root where no
+    /// root of the system is known, is refused, and nothing is removed; so
+    /// is any root on a backend that reports no device (the path-based one
+    /// on Windows), which cannot tell a root from the system's.
+    fn roots<B: Backend + Copy>(backend: B) {
+        use crate::remove_empty::clean::{ROOT_CLEANED, SystemRoot, run_root};
+        let options = mac(Options::new().recursive(true));
+        let refused_so = |result: &crate::error::Result<CleanOutcome>, root: &Path| {
+            matches!(result, Err(JetsamError::Io { path, source })
+                if path == root && source.to_string() == ROOT_CLEANED)
+        };
+        let identity_of = |root: &Path| {
+            let dir = backend.open_dir(root).expect("open the root");
+            backend.stat_dir(&dir).expect("its status").identity()
+        };
+        let (_guard, root) = tree(&["a.temp", "keep.txt", "sub/", "sub/b.temp"]);
+        let result = run_root(&backend, &root, &root, options, true, &not_this_tree());
+        if identity_of(&root).device.is_none() {
+            assert!(refused_so(&result, &root), "{result:?}");
+            assert!(root.join("a.temp").exists());
+            return;
+        }
+        assert_eq!(
+            files(&root, &result.expect("cleaned")),
+            ["a.temp", "sub/b.temp"]
+        );
+        assert!(root.join("keep.txt").exists() && root.join("sub").is_dir());
+        for own in [true, false] {
+            let (_guard, root) = tree(&["a.temp"]);
+            // The root itself among the roots of the system, or none known.
+            let systems = if own {
+                vec![SystemRoot {
+                    key: None,
+                    identity: identity_of(&root),
+                }]
+            } else {
+                vec![]
+            };
+            let refused = run_root(&backend, &root, &root, options, false, &systems);
+            assert!(refused_so(&refused, &root), "{refused:?}");
+            let refused = run_root(&backend, &root, &root, options, true, &systems);
+            assert!(refused_so(&refused, &root), "{refused:?}");
+            assert!(root.join("a.temp").exists());
+        }
+        let (_guard, root) = tree(&[]);
+        let missing = root.join("missing");
+        assert!(matches!(
+            run_root(
+                &backend,
+                &missing,
+                &missing,
+                options,
+                true,
+                &not_this_tree()
+            ),
+            Err(JetsamError::NotFound(_))
+        ));
+        // Where folders are not pinned, the root itself is looked at by its
+        // path before each deletion: found replaced, the cleaning stops,
+        // having removed nothing, with that one failure, naming the root.
+        let (_guard, root) = tree(&["a.temp", "b.temp"]);
+        let lying = Faulty::new(Claiming::<_, false>(backend)).meta(|op, _, mut meta| {
+            if op == Op::StatPath {
+                meta.kind = FileKind::RegularFile;
+            }
+            meta
+        });
+        match run_root(&lying, &root, &root, options, true, &not_this_tree()) {
+            Err(JetsamError::IncompleteClean { cleaned, failures }) => {
+                assert_eq!(cleaned, CleanOutcome::default());
+                assert!(
+                    matches!(&failures[..], [JetsamError::Io { path, source }]
+                        if path == &root && source.to_string() == MOVED),
+                    "{failures:?}"
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(root.join("a.temp").exists() && root.join("b.temp").exists());
+    }
+    both_backends!(
+        /// Roots of file systems are cleaned, but for the system's.
+        roots_of_file_systems_are_cleaned_but_the_systems => roots
+    );
+
+    /// A folder moved out of a root being cleaned is never cleaned again,
+    /// and is reported, the chain below the root being looked at by names
+    /// from the root down, on the backends that do not pin their folders.
+    fn moved_from_roots<B: Backend + Copy>(backend: B) {
+        use crate::remove_empty::clean::run_root;
+        let options = mac(Options::new().recursive(true));
+        let (guard, root) = tree(&["a/", "a/x.temp", "a/y.temp", "b/", "b/z.temp"]);
+        let away = guard.path().join("away");
+        let moved_from = root.join("a");
+        let moved_to = away.clone();
+        let mut done = false;
+        let relocating = Faulty::new(backend).on(move |op, name| {
+            if op == Op::StatAt && name == OsStr::new("y.temp") && !done {
+                done = true;
+                fs::rename(&moved_from, &moved_to).expect("move the folder away");
+            }
+            None
+        });
+        match run_root(&relocating, &root, &root, options, true, &not_this_tree()) {
+            Err(JetsamError::IncompleteClean { cleaned, failures }) => {
+                assert_eq!(files(&root, &cleaned), ["a/x.temp", "b/z.temp"]);
+                assert!(
+                    matches!(&failures[..], [JetsamError::Io { path, source }]
+                        if path == &root.join("a") && source.to_string() == MOVED),
+                    "{failures:?}"
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(away.join("y.temp").exists(), "never cleaned where it went");
+    }
+
+    /// Folders that move out of a root being cleaned, on the backends that
+    /// do not pin them.
+    #[test]
+    fn folders_moved_out_of_roots_are_never_cleaned_again() {
+        moved_from_roots(PortableBackend);
+        #[cfg(unix)]
+        moved_from_roots(FdBackend);
+    }
 
     /// On the Mac's own volume, which ignores case, a folder named `.trash`
     /// is the unsafe `.Trash`, and a cleaning neither enters it nor accepts

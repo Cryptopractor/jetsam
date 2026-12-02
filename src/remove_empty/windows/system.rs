@@ -78,6 +78,7 @@
 //! | [`cancel_synchronous_io`] | `CancelSynchronousIo`         | ends the wait of the waiter's thread on another program's opportunistic lock (see `windows_info::Waiter`) |
 //! | [`query_volume`]     | `NtQueryVolumeInformationFile`     | the characteristics of the volume's device, which tell a network share, and the attributes of its file system, which tell whether it knows POSIX deletion |
 //! | [`final_path`]       | `GetFinalPathNameByHandleW`        | the path of the open parent of the target, read back from its handle |
+//! | [`windows_directory`] | `GetSystemWindowsDirectoryW`      | the folder of Windows, whose drive's root a cleaning refuses as the root of the system |
 //!
 //! The tests add two calls of their own (`oplocks`, compiled for the tests
 //! alone): `DeviceIoControl`, which takes an opportunistic lock as another
@@ -105,6 +106,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandleEx, GetFileType, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::IO::{CancelSynchronousIo, IO_STATUS_BLOCK};
+use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::core::BOOL;
 
 use super::super::windows_info::{self as info, Failure, SingleName};
@@ -449,6 +451,26 @@ pub(super) fn final_path(
             FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
         )
     };
+    // The call returns 0 on failure, and sets the last error.
+    returned_true(BOOL::from(returned != 0))?;
+    Ok((usize::try_from(returned).unwrap_or(usize::MAX), buffer))
+}
+
+/// Asks `GetSystemWindowsDirectoryW` for the path of the folder of Windows
+/// (that of the system, not of a user's session), into a buffer of
+/// `capacity` UTF-16 units. Returns what the call returned (the length of
+/// the path when it fit, or the capacity it needs) and the buffer;
+/// `windows_info::final_path` decides on them, as for the path of a handle.
+pub(super) fn windows_directory(capacity: usize) -> Result<(usize, Vec<u16>), Failure> {
+    #[cfg(test)]
+    journal::note(journal::Call::Query);
+    let mut buffer = vec![0_u16; capacity];
+    let length = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
+    // SAFETY: `buffer` is a live, writable buffer of at least `length`
+    // UTF-16 units, owned by this frame; the call writes at most `length`
+    // units into it (the path and its NUL when they fit, nothing when they
+    // do not), before it returns. It takes no handle.
+    let returned = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), length) };
     // The call returns 0 on failure, and sets the last error.
     returned_true(BOOL::from(returned != 0))?;
     Ok((usize::try_from(returned).unwrap_or(usize::MAX), buffer))

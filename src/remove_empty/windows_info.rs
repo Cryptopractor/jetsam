@@ -68,7 +68,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::backend::{
     CHANGED, DENIED, IN_USE, Identity, LINGERING, LOADED, MOVED, Meta, READ_ONLY, Refusal,
-    SHARE_DENIED, UNANSWERED, WAITED, WRITE_PROTECTED, being_deleted, refusal, refused,
+    SHARE_DENIED, UNANSWERED, UNREAD, WAITED, WRITE_PROTECTED, being_deleted, refusal, refused,
 };
 use crate::is_junk::{FileKind, windows_kind};
 
@@ -352,6 +352,9 @@ pub(crate) const ERROR_LOCK_VIOLATION: u32 = 33;
 /// `ERROR_HANDLE_EOF`: what `FileStreamInfo` reports for an object with no
 /// stream at all (a directory without named streams).
 pub(crate) const ERROR_HANDLE_EOF: u32 = 38;
+/// `ERROR_OPERATION_ABORTED`: a synchronous call that `CancelSynchronousIo`
+/// ended (a reading that waited on another program's opportunistic lock).
+pub(crate) const ERROR_OPERATION_ABORTED: u32 = 995;
 /// `ERROR_NOT_SUPPORTED`.
 pub(crate) const ERROR_NOT_SUPPORTED: u32 = 50;
 /// `ERROR_INVALID_PARAMETER`.
@@ -566,13 +569,30 @@ pub(crate) const fn open_options(share: u32, options: u32) -> u32 {
     }
 }
 
+/// The open options of an open that reads a file's content (a `._NAME`
+/// read off macOS: see `Backend::read_at`): `options`, with
+/// [`FILE_COMPLETE_IF_OPLOCKED`] although it shares everything. An open
+/// for attributes alone breaks no oplock that it could wait for, but an
+/// open for the data does (another program's batch or filter oplock), and
+/// without the flag it would wait for that program to let go for as long
+/// as it pleased (the owner's decision of 1st December 2026: no wait on
+/// another program is unbounded). With it, the open completes at once, or
+/// fails at once with a sharing violation, which [`retrying`] tries again,
+/// as for every open that completes so; the reading that follows is made
+/// through a [`Waiter`] and cancelled within the limits of a deletion.
+pub(crate) const fn reading_options(options: u32) -> u32 {
+    options | FILE_COMPLETE_IF_OPLOCKED
+}
+
 /// Opens through `open`, which asks the system once, retrying an open that
-/// shares no deletion (`share`) as long as another program holds the
-/// object: after a sharing or a lock violation, up to [`HELD_OPEN_RETRIES`]
-/// further attempts, each after `pause` has waited [`HELD_OPEN_PAUSE`]
-/// (about 100 milliseconds in all), after which the refusal stands. Any
-/// other outcome, and every outcome of an open that shares everything, is
-/// returned at once.
+/// completes at once on an oplock (its open options `options` hold
+/// [`FILE_COMPLETE_IF_OPLOCKED`]: see [`open_options`] and
+/// [`reading_options`]) as long as another program holds the object: after
+/// a sharing or a lock violation, up to [`HELD_OPEN_RETRIES`] further
+/// attempts, each after `pause` has waited [`HELD_OPEN_PAUSE`] (about 100
+/// milliseconds in all), after which the refusal stands. Any other outcome,
+/// and every outcome of an open that would wait on an oplock (an open for
+/// attributes alone, which never does), is returned at once.
 ///
 /// Why: with [`FILE_COMPLETE_IF_OPLOCKED`], an open that breaks the
 /// opportunistic lock of a program that shares no deletion fails at once
@@ -584,14 +604,14 @@ pub(crate) const fn open_options(share: u32, options: u32) -> u32 {
 /// milliseconds, never stalling a removal for as long as it likes. `pause`
 /// is the thread's sleep, a parameter so that the tests do not sleep.
 pub(crate) fn retrying<T>(
-    share: u32,
+    options: u32,
     mut open: impl FnMut() -> Result<T, Failure>,
     mut pause: impl FnMut(Duration),
 ) -> Result<T, Failure> {
-    let retries = if share & FILE_SHARE_DELETE == 0 {
-        HELD_OPEN_RETRIES
-    } else {
+    let retries = if options & FILE_COMPLETE_IF_OPLOCKED == 0 {
         0
+    } else {
+        HELD_OPEN_RETRIES
     };
     let mut attempt = 0;
     loop {
@@ -1249,11 +1269,15 @@ pub(crate) type Job<T> = Box<dyn FnOnce() -> T + Send>;
 /// can call it: so the call is made here, and the walk's thread waits for
 /// its answer for [`Limits::wait`], then cancels it.
 ///
-/// Only the removal's dispositions are made here. The check makes no call
-/// that could change anything, and so none that could wait on another
-/// program: it opens, reads and closes (the owner's decision of 1st December
-/// 2026, which removed the mark for deletion that the check used to make,
-/// and to clear, through a thread like this one; see `windows.rs`).
+/// The removal's dispositions are made here, and the readings of a
+/// companion's content (`._NAME` off macOS: the owner's decision 14 of 2nd
+/// December 2026), each through a waiter of its own kind, since a reading
+/// too can wait on another program's opportunistic lock. The check makes
+/// no call that could change anything: it opens, reads and closes (the
+/// owner's decision of 1st December 2026, which removed the mark for
+/// deletion that the check used to make, and to clear, through a thread
+/// like this one; see `windows.rs`); its readings, which change nothing,
+/// are bounded so as well.
 ///
 /// How the race between the call's own completion and its cancellation is
 /// settled: the walk's thread keeps cancelling until the call answers, and
@@ -1347,6 +1371,25 @@ impl<T: Send + 'static> Waiter<T> {
             cancelled = true;
             patience = limits.pause;
         }
+    }
+}
+
+/// Settles what a reading made through a [`Waiter`] answered (see
+/// `Backend::read_at`): its own outcome, but for a reading that was
+/// cancelled (`ERROR_OPERATION_ABORTED`: another program's opportunistic lock
+/// held it, and was not let go of within the limits), which is refused as
+/// [`WAITED`], and one abandoned (the wait could not be cancelled), refused
+/// as [`UNREAD`]. Either way the reading failed, and the file it was for is
+/// kept, as any file that cannot be read with certainty is.
+pub(crate) fn read_settled<T>(waited: Waited<io::Result<T>>) -> io::Result<T> {
+    match waited {
+        Waited::Answered(Err(error))
+            if error.raw_os_error() == i32::try_from(ERROR_OPERATION_ABORTED).ok() =>
+        {
+            Err(refused(io::ErrorKind::ResourceBusy, WAITED))
+        }
+        Waited::Answered(outcome) => outcome,
+        Waited::Abandoned => Err(refused(io::ErrorKind::TimedOut, UNREAD)),
     }
 }
 
@@ -2004,15 +2047,18 @@ mod tests {
         assert_eq!(HELD_OPEN_RETRIES, 5);
         assert_eq!(HELD_OPEN_PAUSE, Duration::from_millis(20));
         // A holder that steps aside after the third attempt, met by the
-        // deletion's open, a folder's pin, or the check's last look.
-        for (share, code) in [
-            (SHARE_KEEP, ERROR_SHARING_VIOLATION),
-            (SHARE_KEEP, ERROR_LOCK_VIOLATION),
-            (SHARE_NONE, ERROR_SHARING_VIOLATION),
+        // deletion's open, a folder's pin, the check's last look, or the
+        // reading of a companion (which shares everything, but completes at
+        // once on an oplock all the same).
+        for (options, code) in [
+            (open_options(SHARE_KEEP, 0), ERROR_SHARING_VIOLATION),
+            (open_options(SHARE_KEEP, 0), ERROR_LOCK_VIOLATION),
+            (open_options(SHARE_NONE, 0), ERROR_SHARING_VIOLATION),
+            (reading_options(0), ERROR_SHARING_VIOLATION),
         ] {
             let (mut attempts, mut pauses) = (0, Vec::new());
             let opened = retrying(
-                share,
+                options,
                 || {
                     attempts += 1;
                     if attempts < 3 {
@@ -2030,7 +2076,7 @@ mod tests {
         // milliseconds in all), and the violation stands.
         let (mut attempts, mut pauses) = (0, Vec::new());
         let refused = retrying(
-            SHARE_KEEP,
+            open_options(SHARE_KEEP, 0),
             || -> Result<(), Failure> {
                 attempts += 1;
                 Err(failure(ERROR_SHARING_VIOLATION))
@@ -2040,17 +2086,18 @@ mod tests {
         assert_eq!(refused, Err(failure(ERROR_SHARING_VIOLATION)));
         assert_eq!(attempts, HELD_OPEN_RETRIES + 1);
         assert_eq!(pauses.iter().sum::<Duration>(), Duration::from_millis(100));
-        // Another failure, and any failure of an open that shares deletion:
-        // at once, no pause.
-        for (share, code) in [
-            (SHARE_KEEP, 5),
-            (SHARE_ALL, ERROR_SHARING_VIOLATION),
-            (SHARE_ALL, ERROR_LOCK_VIOLATION),
+        // Another failure, and any failure of an open that would wait on an
+        // oplock (one that shares deletion, for attributes alone): at once,
+        // no pause.
+        for (options, code) in [
+            (open_options(SHARE_KEEP, 0), 5),
+            (open_options(SHARE_ALL, 0), ERROR_SHARING_VIOLATION),
+            (open_options(SHARE_ALL, 0), ERROR_LOCK_VIOLATION),
         ] {
             // One attempt, so no pause (a pause comes only before a retry).
             let mut attempts = 0;
             let outcome = retrying(
-                share,
+                options,
                 || -> Result<(), Failure> {
                     attempts += 1;
                     Err(failure(code))
@@ -2058,7 +2105,7 @@ mod tests {
                 drop,
             );
             assert_eq!(outcome, Err(failure(code)));
-            assert_eq!(attempts, 1, "{share:#x} {code}");
+            assert_eq!(attempts, 1, "{options:#x} {code}");
         }
         assert!(failure(32).held_open() && failure(33).held_open());
         assert!(!failure(5).held_open() && !failure(145).held_open());
@@ -2086,6 +2133,35 @@ mod tests {
             );
         }
         assert_eq!(open_options(SHARE_ALL, 0), 0);
+        // The reading of a file's content shares everything, but completes
+        // at once on an oplock all the same.
+        for options in [0, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT] {
+            assert_eq!(
+                reading_options(options),
+                options | FILE_COMPLETE_IF_OPLOCKED
+            );
+        }
+    }
+
+    /// A reading made through a waiter answers its own outcome, but for one
+    /// that was cancelled (another program's oplock held it) and one that
+    /// was abandoned: both failures, in their own words, so that the file
+    /// is kept (fail closed).
+    #[test]
+    fn readings_are_bounded_and_settled() {
+        assert_eq!(read_settled(Waited::Answered(Ok(7))).expect("read"), 7);
+        let other = read_settled::<()>(Waited::Answered(Err(io::Error::from_raw_os_error(5))))
+            .expect_err("failed");
+        assert_eq!(other.raw_os_error(), Some(5));
+        let cancelled = read_settled::<()>(Waited::Answered(Err(io::Error::from_raw_os_error(
+            i32::try_from(ERROR_OPERATION_ABORTED).expect("small"),
+        ))))
+        .expect_err("cancelled");
+        assert_eq!(cancelled.kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(cancelled.to_string(), WAITED);
+        let abandoned = read_settled::<()>(Waited::Abandoned).expect_err("abandoned");
+        assert_eq!(abandoned.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(abandoned.to_string(), UNREAD);
     }
 
     /// An open of a folder to be held (pinned) that meets another program's

@@ -382,30 +382,34 @@ fn as_windows_reads(path: &Path) -> io::Result<Cow<'_, Path>> {
 pub(crate) const ROOT_REMOVED: &str = "the root of a file system cannot be removed";
 
 /// Resolves the path given into the directory to remove (see
-/// [`resolve_as`]), refusing the root of a file system as one that cannot
-/// be removed.
+/// [`resolve_target`]), refusing the root of a file system as one that
+/// cannot be removed, since a removal opens its target through its parent,
+/// which a root does not have.
 pub(crate) fn resolve(path: &Path) -> Result<Target> {
-    resolve_as(path, ROOT_REMOVED)
+    resolve_target(path)?.map_err(|_| JetsamError::Io {
+        path: path.to_path_buf(),
+        source: io::Error::new(io::ErrorKind::InvalidInput, ROOT_REMOVED.to_owned()),
+    })
 }
 
 /// Resolves the path given into the directory to work on: to remove, or
-/// to clean.
+/// to clean: `Ok` its parent and its name, or `Err` the canonical path of a
+/// root, which has no parent (`/`; on Windows a drive's root, `E:\`, a
+/// share's, `\\server\share\`, or a volume's, `\\?\Volume{…}\`).
 ///
 /// The last component is not followed if it is a symbolic link (a link is
 /// not a directory). On Windows the path is first read as Windows reads it
 /// (see [`as_windows_reads`]). A path that ends in `.`, `..` or a root is
 /// then made canonical, because those components name a directory only
-/// through another one; the root of a file system is refused, with the
-/// words `root_refusal`, since the target is always opened through its
-/// parent, which a root does not have.
-pub(crate) fn resolve_as(path: &Path, root_refusal: &str) -> Result<Target> {
+/// through another one.
+pub(crate) fn resolve_target(path: &Path) -> Result<std::result::Result<Target, PathBuf>> {
     if path.as_os_str().is_empty() {
         return Err(JetsamError::NotFound(path.to_path_buf()));
     }
     let path = as_windows_reads(path).map_err(|cause| lstat_error(path, cause))?;
     let path = path.as_ref();
     if let Some(target) = split(path) {
-        return Ok(target);
+        return Ok(Ok(target));
     }
     // "x/..", "." and the like name a directory only through another one.
     // The system is asked first, following links, whether the path names a
@@ -417,10 +421,7 @@ pub(crate) fn resolve_as(path: &Path, root_refusal: &str) -> Result<Target> {
     // open_target, which examines the target itself.
     fs::metadata(path).map_err(|cause| lstat_error(path, cause))?;
     let canonical = fs::canonicalize(path).map_err(|cause| lstat_error(path, cause))?;
-    split(&canonical).ok_or_else(|| JetsamError::Io {
-        path: path.to_path_buf(),
-        source: io::Error::new(io::ErrorKind::InvalidInput, root_refusal.to_owned()),
-    })
+    Ok(split(&canonical).ok_or(canonical))
 }
 
 /// Whether an error from `rmdir` means that the directory was not empty
@@ -846,14 +847,35 @@ impl<B: Backend> Walk<'_, B> {
     /// or nothing is certain and the companion is kept, as it is when the
     /// reading fails.
     pub(super) fn fork_is_empty(&self, frame: &Frame<B::Dir>, name: &OsStr, own: &Meta) -> bool {
-        fork_is_empty(|offset, len| {
+        self.read_fork(frame, name, own).unwrap_or(false)
+    }
+
+    /// As [`Self::fork_is_empty`], telling a reading that failed (an error
+    /// of the system, a reading that another program's oplock held beyond
+    /// the limits: see `Backend::read_at`) from one that read with
+    /// certainty, or found the file changed, or gone, which is no failure
+    /// (`Ok(false)`: the companion is kept, or is no longer there): the
+    /// cleaning reports the failures (see `clean.rs`).
+    pub(super) fn read_fork(
+        &self,
+        frame: &Frame<B::Dir>,
+        name: &OsStr,
+        own: &Meta,
+    ) -> io::Result<bool> {
+        let mut changed = false;
+        let read = fork_is_empty(|offset, len| {
             let excerpt = self.backend.read_at(&frame.dir, name, offset, len)?;
             if excerpt.identity.differs(own.identity()) || excerpt.newest != own.newest {
+                changed = true;
                 return Err(io::Error::other(MOVED));
             }
             Ok((excerpt.bytes, excerpt.size))
-        })
-        .unwrap_or(false)
+        });
+        match read {
+            Err(_) if changed => Ok(false),
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => Ok(false),
+            other => other,
+        }
     }
 
     /// Whether the regular file `name` is a companion that the judgement

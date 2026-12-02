@@ -337,7 +337,7 @@ everything else in `project/docs` went with it (`Thumbs.db`, and
 |-------------|--------------------------------------------------------|------------------------------------------------------------------------|-------------|
 | 0           | the file is junk                                       | removed (with `--dry-run`: would be removed)                           | cleaned, with no failure (with `--dry-run`: none foreseen) |
 | 1           | the file is not junk                                   | refused: the tree holds something that is not junk; nothing removed    | refused: `PATH` is, or lies inside, a folder listed as unsafe; nothing removed |
-| 2           | not found, not a regular file, I/O error, usage error  | not found, not a directory, I/O or permission error (a refusal the check predicts included), usage error; nothing removed | not found, not a directory, `PATH` cannot be opened or listed, usage error; nothing removed |
+| 2           | not found, not a regular file, I/O error, usage error  | not found, not a directory, I/O or permission error (a refusal the check predicts included), usage error; nothing removed | not found, not a directory, the root of the system, `PATH` cannot be opened or listed, usage error; nothing removed |
 | 3           | —                                                      | the removal began and stopped part-way; only junk was removed          | the cleaning met failures and carried on: each is printed, and only junk was removed (with `--dry-run`: failures foreseen) |
 
 The status is always that of what the program did. If the answer cannot be
@@ -875,9 +875,23 @@ will be left intact, even empty directories").
 
 **The target** must be a directory, and is refused as a removal refuses its
 target: a folder listed as unsafe, in any ASCII spelling of its name or by
-a folder pattern, or by its identity, and a folder inside one. The root of
-a file system cannot be named (the program says so, in words of its own);
-the root of a mounted volume can, since it is never removed.
+a folder pattern, or by its identity, and a folder inside one. **Roots**,
+which a removal refuses, since it opens its target through a parent that a
+root does not have, are cleaned, opened directly: the root of another drive
+(`E:\`, the USB stick that is the main use of `clean-dir` on Windows), of a
+share (`\\server\share\`) or of a volume mounted without a folder, with the
+rules that hold for any target (a share whose listings identify nothing is
+refused, as a removal refuses it); a cleaning never removes its target, and
+a root cannot be moved or renamed. **Only the root of the system is
+refused** ("the root of the system cannot be cleaned; clean a folder inside
+it instead"), where a recursive cleaning would sweep the operating system:
+`/` on Unix, and on Windows the root of the drive that holds Windows, as the
+system reports it (`GetSystemWindowsDirectoryW`, and the variable
+`SystemDrive`), never a letter written into jetsam. It is recognised by its
+spelling, in any form (`C:\`, `\\?\C:\`), and by its identity (a `subst`
+drive of `C:\`, or the administrative share `\\localhost\C$\`, is the
+same directory; a `subst` drive of a folder of `C:` is not), failing closed
+where an identity cannot be read.
 
 **Without `recursive`** each entry directly in the target is judged, and
 junk files are removed; **no folder is entered**, junk folders included.
@@ -1712,11 +1726,12 @@ at its own acceptance criteria. Each departure, and why:
   is it counted; one that a second of cancelling did not end (none has
   been seen on a local volume) is reported as unanswered, since it may yet
   take effect, and the removal stops there. Reading a `._NAME` off macOS
-  (on Windows only where a Mac's files are kept on a Windows volume) opens
-  it to read its data, which, unlike the examinations, may wait for another
-  program's opportunistic lock on that file to break, outside the timeout
-  and cancellation that guard a deletion; a program that keeps such a lock
-  on a `._NAME` holds the reading for as long as it keeps it.
+  is bounded alike: its open completes at once on another program's
+  opportunistic lock, and is tried again five times, 20 milliseconds
+  apart; the reading is made on a thread of its own and cancelled after the
+  limits of a deletion (a tenth of a second on a local volume, five seconds
+  on a network share). A reading that cannot be made within them has
+  failed: the `._NAME` is kept, and a cleaning reports it.
 - **Slow servers, and programs on a server.** On a network share every
   call is a round trip to the server, which load can slow far beyond a
   tenth of a second, so a deletion there is waited for five seconds before

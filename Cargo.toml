@@ -110,6 +110,9 @@ windows-sys = { version = "0.61.2", features = [
     # FILE_SUPPORTS_POSIX_UNLINK_RENAME, checked at compile time against the
     # value that windows_info.rs writes out.
     "Win32_System_SystemServices",
+    # GetSystemWindowsDirectoryW, whose drive's root a cleaning refuses as
+    # the root of the system.
+    "Win32_System_SystemInformation",
 ] }
 
 # The data files are parsed and validated at build time only; the library

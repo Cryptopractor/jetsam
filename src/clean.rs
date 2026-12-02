@@ -70,8 +70,10 @@ impl fmt::Display for CleanOutcome {
 ///   [`remove_empty_dir`](crate::remove_empty_dir) refuses its target: an
 ///   unsafe folder in any ASCII spelling of its name or by a folder
 ///   pattern, by its identity, or a folder inside an unsafe folder. The
-///   root of a mounted volume may be cleaned; the root of a file system
-///   cannot be named.
+///   root of a drive, a share or a volume (`E:\`, `\\server\share\`) is
+///   cleaned like any folder; only the root of the system is refused (`/`
+///   on Unix, and the root of the drive that holds Windows), where a
+///   recursive cleaning would sweep the operating system.
 /// - Without [`Options::recursive`], only the target's own entries are
 ///   judged: no subfolder is entered, junk folders included.
 /// - With it, every subfolder is entered, except unsafe folders (never

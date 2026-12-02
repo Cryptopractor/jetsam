@@ -29,6 +29,7 @@
 //! private module `walk` for the algorithm.
 
 use std::fmt;
+use std::io;
 use std::path::Path;
 
 use crate::error::Result;
@@ -186,6 +187,27 @@ impl fmt::Display for RemoveOutcome {
 /// ```
 pub fn remove_empty_dir(path: impl AsRef<Path>, options: &Options) -> Result<RemoveOutcome> {
     remove(path.as_ref(), Judge::here(*options), true)
+}
+
+/// Reads up to `len` bytes of the regular file at `path` from `offset`, with
+/// the file's size, through the backend of this platform: its folder
+/// opened by path, and the file relative to it, never following a link (on
+/// Unix never waiting on a pipe put in its place; on Windows through the
+/// engine, whose reading another program's oplock holds only within the
+/// limits of a deletion's wait). The reading of a companion by
+/// [`classify`](crate::classify), which works through paths.
+pub(crate) fn read_beside(path: &Path, offset: u64, len: usize) -> io::Result<(Vec<u8>, u64)> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let folder = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let backend = DefaultBackend::default();
+    let dir = backend::Backend::open_dir(&backend, folder)?;
+    let excerpt = backend::Backend::read_at(&backend, &dir, name, offset, len)?;
+    Ok((excerpt.bytes, excerpt.size))
 }
 
 /// Removes the directory at `path` (or, unless `remove`, checks whether it

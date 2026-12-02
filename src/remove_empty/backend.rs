@@ -107,6 +107,17 @@ pub(crate) const WAITED: &str =
 #[cfg(any(windows, test))]
 pub(crate) const UNANSWERED: &str = "the system did not answer the request to delete it, and its wait could not be cancelled: it may yet be deleted";
 
+/// The system did not answer the reading of a file's content (a `._NAME`
+/// read off macOS: see the owner's decision 14 of 2nd December 2026),
+/// although it was cancelled again and again within the limits of a
+/// deletion's wait (the owner's decision of 1st December 2026 that no wait
+/// on another program is unbounded), so it was left to the thread that made
+/// it. A reading changes nothing, so nothing may yet happen: the file is
+/// kept, as any file that cannot be read with certainty is. `TimedOut`.
+#[cfg(any(windows, test))]
+pub(crate) const UNREAD: &str =
+    "the system did not answer the reading of it, and its wait could not be cancelled";
+
 /// On a volume where a deletion takes effect only once every handle to the
 /// entry has closed (FAT, exFAT, a network share), another program holds
 /// the entry open: deleted, it would stay in its folder, marked, until that

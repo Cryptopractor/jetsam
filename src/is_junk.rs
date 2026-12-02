@@ -152,7 +152,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
-use std::io::{self, Read as _, Seek as _, SeekFrom};
+use std::io;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -288,35 +288,11 @@ pub(crate) fn fork_is_empty(
     })
 }
 
-/// Reads up to `len` bytes of the regular file at `path` from `offset`, never
-/// following a link (and on Unix never waiting on a pipe put in its place),
-/// and returns them with the file's size: the reading of a companion by
-/// [`classify`], which works through paths.
+/// Reads up to `len` bytes of the regular file at `path` from `offset`, with
+/// the file's size: the reading of a companion by [`classify`], through the
+/// backend of the platform (see `remove_empty::read_beside`).
 fn read_file(path: &Path, offset: u64, len: usize) -> io::Result<(Vec<u8>, u64)> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
-        options.custom_flags(flags.bits().cast_signed());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        /// `FILE_FLAG_OPEN_REPARSE_POINT`: the link itself, never its target.
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let mut file = options.open(path)?;
-    let metadata = file.metadata()?;
-    if FileKind::of(&metadata) != FileKind::RegularFile {
-        return Err(io::Error::other("it is not a regular file"));
-    }
-    file.seek(SeekFrom::Start(offset))?;
-    let mut bytes = Vec::new();
-    file.take(len as u64).read_to_end(&mut bytes)?;
-    Ok((bytes, metadata.len()))
+    crate::remove_empty::read_beside(path, offset, len)
 }
 
 /// How names are judged: the options of the caller, and the platform the

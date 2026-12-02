@@ -108,8 +108,13 @@ file goes, whatever its name, at any depth, and every folder stays. A
 describer folder (.AppleDouble, @eaDir) is emptied, and kept, only once
 everything else beside it goes and its folder holds no other subfolder;
 otherwise it is not entered. PATH itself is refused if it is, or lies
-inside, a folder listed as not safe; the root of a mounted volume may be
-cleaned.
+inside, a folder listed as not safe.
+
+PATH may be the root of a drive, a share or a volume (E:\\, a USB stick,
+\\\\server\\share\\), which is cleaned like any folder and never removed. Only
+the root of the system is refused: / on Unix, and on Windows the root of
+the drive that holds Windows, however it is written, where a recursive
+cleaning would sweep the operating system.
 
 Each file is examined through its folder, never following a link, and judged
 again as it is removed, and nothing is removed in a folder that has left the
@@ -123,8 +128,8 @@ Exit status:
   0  cleaned, with no failure; with --dry-run, it would be
   1  not cleaned: PATH is, or lies inside, a folder listed as not safe;
      nothing was removed
-  2  PATH does not exist, is not a directory or cannot be read, or a usage
-     error; nothing was removed
+  2  PATH does not exist, is not a directory, is the root of the system or
+     cannot be read, or a usage error; nothing was removed
   3  the cleaning met failures and carried on: each is printed, and only
      junk was removed; with --dry-run, failures are foreseen
 
