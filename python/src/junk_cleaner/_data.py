@@ -48,10 +48,12 @@ An unsafe file rule that is not overridable may also carry
 (the owner's decision 9 of 2nd December 2026): positive whole numbers of
 hours, after which a file the rule matches is junk without the ``unsafe``
 option, or with it; when both are given, ``overridable-after-hours`` must be
-the smaller. A file's age is the time since the newest of its modification,
-change and creation times. They are refused on a safe rule, on an
-overridable rule and on every folder rule. They are set on the extension
-``tmp`` alone (720 and 48).
+the smaller. A file's age is the time since its last modification (the
+owner's decision 15 of 2nd December 2026), and only where Windows' list of
+files to rename or delete at the next restart cannot be read, the time since
+the newest of its modification, change and creation times. They are refused
+on a safe rule, on an overridable rule and on every folder rule. They are
+set on the extension ``tmp`` alone (720 and 48).
 
 A companion or a describer rule may also carry ``protected-on``, added in
 schema 5 too, whose one value is ``"macos"`` (:class:`Platform`): the
@@ -280,7 +282,8 @@ class Rule:
     unsafe rule for files can be overridable, each reviewed and marked in
     the data; a safe rule and every rule for folders never are. A name that
     several unsafe rules match counts as junk with the option only if every
-    one of them is overridable.
+    one of them lets it go: is overridable, or judges the file by its age and
+    finds it old enough.
     """
     protected_on: Platform | None = None
     """The one platform on which the protection of a companion or a describer applies.
@@ -297,10 +300,13 @@ class Rule:
     The key ``junk-after-hours`` of the data, for an unsafe rule that is not
     overridable: the extension ``tmp`` alone, 720 hours (30 days), by the
     owner's decision 9 of 2nd December 2026. A file's age is the time since
-    the newest of its modification, change and creation times (never its
-    access time); a timestamp in the future makes it young. Only the
-    functions that look at a file on disk can judge an age: to the
-    judgement of a name alone, such a file is unsafe.
+    its last modification (the owner's decision 15: a copy keeps that time;
+    never its access time), and only where Windows' list of files to rename
+    or delete at the next restart cannot be read, the time since the newest
+    of its modification, change and creation times; a timestamp in the
+    future, or none known (on Windows, one at or before 1st January 1601),
+    makes it young. Only the functions that look at a file on disk can
+    judge an age: to the judgement of a name alone, such a file is unsafe.
     """
     overridable_after_hours: int | None = None
     """The age in hours after which a file this rule matches is junk with the unsafe option.

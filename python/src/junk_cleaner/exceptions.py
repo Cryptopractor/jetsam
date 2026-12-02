@@ -34,7 +34,14 @@ Every exception survives :mod:`pickle` and :mod:`copy` with its attributes
 and its message, so that it can cross the boundary of a process (a
 ``concurrent.futures.ProcessPoolExecutor`` that checks many trees, for
 example). As for every Python exception, the chained ``__cause__`` and the
-traceback are not carried across.
+traceback are not pickled: an :class:`IncompleteRemovalError` unpickled has
+no ``__cause__``. Across a ``ProcessPoolExecutor`` the cause survives as
+text alone: the pool sets the ``__cause__`` of the exception it raises in
+the parent to a ``concurrent.futures.process._RemoteTraceback``, whose text
+is the worker's traceback, the cause's type and message included
+(``JunkCleanerIOError: [Errno 1] Operation not permitted: 't/a.temp'``),
+never the cause itself. The failures of an :class:`IncompleteCleanError`
+are attributes, and cross with it, each with its own message.
 """
 
 from __future__ import annotations
@@ -292,7 +299,10 @@ class IncompleteRemovalError(JunkCleanerError):
     """A removal began and stopped before it finished.
 
     The tree changed, or the system refused an operation that could not be
-    predicted. Only junk was removed. ``__cause__`` says why it stopped.
+    predicted. Only junk was removed. ``__cause__`` says why it stopped, in
+    the process that raised it; pickled, the error keeps ``removed`` and its
+    message but not its cause, which a ``ProcessPoolExecutor`` carries as
+    the text of the worker's traceback alone (see the module docs).
 
     Attributes:
         removed: What had been removed when the removal stopped.

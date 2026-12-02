@@ -2852,22 +2852,29 @@ def remove_empty_dir(
 ) -> RemoveOutcome:
     """Remove the directory at ``path`` if it holds nothing but junk files.
 
-    Without ``recursive``, the directory may hold only junk files and junk
-    directories (``.AppleDouble``, ``@eaDir``, removed whole); any other
-    subdirectory, even an empty one, makes it not removable. With
+    Without ``recursive``, the directory may hold only junk files, junk
+    directories (``__pycache__``) and describer directories
+    (``.AppleDouble``, ``@eaDir``), these removed whole, whatever they hold,
+    directories named like unsafe ones included (the owner's decision); any
+    other subdirectory, even an empty one, makes it not removable. With
     ``recursive``, every directory of the tree may hold only junk and
     directories that satisfy the same rule. A companion (``._NAME``) and a
     describer (``.DS_Store``) count as junk, since whatever they describe
     must itself be junk for the removal to go ahead; the removal takes them
     last, and looks again before it does. Symbolic links, special files,
     mount points and directories listed as unsafe (``.Trashes``) are never
-    junk; ``path`` itself must be a directory, not a link, and may be
-    neither an unsafe directory nor inside one.
+    junk, but inside a junk or describer directory, which goes whole with
+    everything in it; ``path`` itself must be a directory, not a link (but
+    ``link/`` and ``link/.``, and on Windows the same with a backslash, name
+    the directory that the link leads to, as POSIX resolves them, and the
+    link stays), and may be neither an unsafe directory nor inside one. A
+    junk or describer directory given as ``path`` is judged entry by entry,
+    like any other.
 
     With ``unsafe``, a regular file whose name only overridable unsafe rules
     match counts as junk (see :func:`~junk_cleaner.is_junk_name`); a folder
     never does, so an unsafe folder (``.Trashes``) still refuses the
-    removal.
+    removal, unless it lies inside a junk or describer directory.
 
     Nothing that is not junk is ever removed. A tree that does not change is
     removed all or nothing; see the module documentation for the guarantees.
@@ -2893,7 +2900,9 @@ def remove_empty_dir(
         JunkCleanerIOError: The system refused an operation, or the check
             predicted it would; nothing was removed.
         IncompleteRemovalError: Removal began and stopped; only junk was
-            removed, and ``__cause__`` says why it stopped.
+            removed, and ``__cause__`` says why it stopped (in the process
+            that raised it: see :mod:`junk_cleaner.exceptions` for what
+            crosses to another).
     """
     return _run(_default_backend(), path, recursive, remove=True, unsafe=unsafe)
 

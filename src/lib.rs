@@ -30,8 +30,13 @@
 //! The decision rests on one canonical, reviewed data source of junk
 //! extensions, exact file names and name patterns, shared with the Python
 //! package `junk-cleaner` (see [`data`]). Every rule says whether a match is
-//! *safe* to delete, under every common meaning of the name; a name that
-//! matches an unsafe rule is never junk.
+//! *safe* to delete, under every common meaning of the name. A name that
+//! matches an unsafe rule is not junk, but where its unsafe rules
+//! themselves let the file go: with the unsafe option
+//! ([`Options::allow_unsafe`]), a file that only overridable rules match;
+//! and a file that a rule judges by its age once it is old enough (`.tmp`,
+//! after 30 days, or 2 with the option: see
+//! [`Rule::junk_after_hours`](data::Rule::junk_after_hours)).
 //!
 //! ```
 //! use jetsam::{classify_name, is_junk_name, NameVerdict, Options};
@@ -97,8 +102,10 @@
 //! [`clean_dir`] removes the junk files of a directory, or with
 //! [`recursive`](Options::recursive) of a whole tree, and nothing else: no
 //! directory is ever removed, the target included. In a junk folder
-//! (`__pycache__`) every file goes and every folder stays; unsafe folders
-//! are never entered. On macOS a `.DS_Store` beside files that stay is
+//! (`__pycache__`) met inside the target every file goes and every folder
+//! stays, a folder named like an unsafe one included; anywhere else unsafe
+//! folders are never entered, and a junk folder named as the target is
+//! judged entry by entry. On macOS a `.DS_Store` beside files that stay is
 //! kept, since it holds the only copy of their Finder comments that the
 //! Finder reads; on every other platform it goes. Unlike a removal, a
 //! cleaning carries on past failures and reports every one at the end

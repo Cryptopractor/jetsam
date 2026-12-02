@@ -83,14 +83,17 @@ impl fmt::Display for CleanOutcome {
 /// - Without [`Options::recursive`], only the target's own entries are
 ///   judged: no subfolder is entered, junk folders included.
 /// - With it, every subfolder is entered, except unsafe folders (never
-///   entered), folders on another device or mount (never crossed into),
-///   and links and junctions (never followed). Inside a junk folder
-///   (`__pycache__`) every file is removed, at any depth, and every folder
-///   kept. A describer (`.DS_Store`; the folders `.AppleDouble` and
-///   `@eaDir`) is judged whole: it goes only once every other entry of its
-///   folder is gone or junk and the folder holds no other subfolder (which
-///   stays, and may be described); a describer folder that goes so is
-///   emptied of its files and kept.
+///   entered, but inside a junk folder), folders on another device or mount
+///   (never crossed into), and links and junctions (never followed). Inside
+///   a junk folder (`__pycache__`) met below the target every file is
+///   removed, at any depth, whatever its name, and every folder entered and
+///   kept, one named like an unsafe folder included; a junk folder named as
+///   the target is judged entry by entry, like any target. A describer
+///   (`.DS_Store`; the folders `.AppleDouble` and `@eaDir`) is judged whole:
+///   it goes only once every other entry of its folder is gone or junk (a
+///   junk file whose deletion failed counts as junk) and the folder holds
+///   no other subfolder (which stays, and may be described); a describer
+///   folder that goes so is emptied of its files and kept.
 /// - Elsewhere a file is judged as [`is_junk_file`](crate::is_junk_file)
 ///   judges it: by its name, its age where a rule judges age (`.tmp`), the
 ///   [`Options::allow_unsafe`] option, the file a companion accompanies,
@@ -108,7 +111,8 @@ impl fmt::Display for CleanOutcome {
 ///
 /// The cleaning carries on: a file that cannot be removed is skipped, a
 /// folder that cannot be entered is skipped, a folder that moved or was
-/// replaced while the cleaning was inside it is never entered again, and
+/// replaced while the cleaning was inside it is never entered again (its
+/// failure says "it was moved or replaced while it was being cleaned"), and
 /// the cleaning goes on everywhere else; each file is removed or untouched,
 /// never half-removed. If anything failed, the result is
 /// [`JetsamError::IncompleteClean`](crate::JetsamError::IncompleteClean),
@@ -163,9 +167,12 @@ pub fn clean_dir(path: impl AsRef<Path>, options: &Options) -> Result<CleanOutco
 /// Checks what [`clean_dir`] would remove from the directory at `path`
 /// under `options`, removing nothing: it walks the same way, and reports
 /// the files that would be removed and every failure that can be predicted
-/// (flags, sticky directories, access control lists, and on Windows the
-/// refusals that the check of a removal predicts). It opens, reads and
-/// closes, and never asks the system to delete, mark or write anything.
+/// (a folder that this process may not write, in the system's words; flags,
+/// sticky directories, access control lists, and on Windows the refusals
+/// that the check of a removal predicts). It opens, reads and closes, and
+/// never asks the system to delete, mark or write anything; off macOS it
+/// reads the `._NAME` files that their content may release, as the
+/// cleaning reads them.
 ///
 /// # Errors
 ///
