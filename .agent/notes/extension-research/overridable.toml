@@ -101,7 +101,7 @@ review = "false by the review that the owner approved on 2nd December 2026 (deci
 [[rule]]
 ext = "wbk"
 overridable = false
-review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 8): Besides the Word backup, .wbk is the WordPerfect Workbook, a container of the user's documents (a second use that the rule's note omits)."
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 8): Besides the Word backup, .wbk is the WordPerfect Workbook, a container of the user's documents (a second use that the rule's note omitted until it was corrected the same day)."
 
 [[rule]]
 ext = "lic"
@@ -141,7 +141,7 @@ review = "false by the review that the owner approved on 2nd December 2026 (deci
 [[rule]]
 ext = "umb"
 overridable = true
-review = "true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 16): Both documented uses are backups: MS-DOS MemMaker's copy of the original startup files, and MikroTik User Manager database saves (a use the note omits); deleting one loses only a backup."
+review = "true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 16): Both documented uses are backups: MS-DOS MemMaker's copy of the original startup files, and MikroTik User Manager database saves (a use the note omitted until it was corrected the same day); deleting one loses only a backup."
 
 [[rule]]
 ext = "lhx"
@@ -926,12 +926,12 @@ review = "false by the review that the owner approved on 2nd December 2026 (deci
 [[rule]]
 ext = "peak"
 overridable = false
-review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 173): The note describes a rebuildable waveform cache, yet the rule is unsafe for a reason that the data does not record; an unrecorded reason cannot be settled, and a cache is not a temporary or backup copy in the owner's sense."
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 173): The note described a rebuildable waveform cache, yet the rule was unsafe for a reason that the data did not record; an unrecorded reason cannot be settled, and a cache is not a temporary or backup copy in the owner's sense. The note, corrected the same day, now records the reason: Altair OptiStruct's .peak analysis results, which are user output."
 
 [[rule]]
 ext = "kicad_prl"
 overridable = false
-review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 174): Per-user project view settings, not a temporary or backup copy; the rule is unsafe for a reason that its note does not give."
+review = "false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 174): Per-user project view settings, not a temporary or backup copy; the rule was unsafe for a reason that its note did not give, which the note, corrected the same day, now gives: the Git settings (in KiCad 8 the password) that the file holds."
 
 [[rule]]
 ext = "lrprev"
