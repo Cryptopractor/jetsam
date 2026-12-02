@@ -328,20 +328,22 @@ fn help_of_remove_empty_dir_says_what_is_removed() {
         .assert()
         .code(0)
         .stdout(
-            predicate::str::contains("A junk folder (__pycache__, .mypy_cache) or a describer folder")
-                .and(predicate::str::contains(
-                    "removed whole, with everything in it",
-                ))
-                .and(predicate::str::contains("A companion, ._NAME"))
-                .and(predicate::str::contains("a describer, .DS_Store"))
-                .and(predicate::str::contains("A .tmp file"))
-                .and(predicate::str::contains("Named as PATH itself"))
-                .and(predicate::str::contains(".Trashes"))
-                .and(predicate::str::contains("Exit status:"))
-                .and(predicate::str::contains(
-                    "3  the removal began and stopped part-way",
-                ))
-                .and(predicate::str::contains("a closed pipe, a full disk")),
+            predicate::str::contains(
+                "A junk folder (__pycache__, .mypy_cache) or a describer folder",
+            )
+            .and(predicate::str::contains(
+                "removed whole, with everything in it",
+            ))
+            .and(predicate::str::contains("A companion, ._NAME"))
+            .and(predicate::str::contains("a describer, .DS_Store"))
+            .and(predicate::str::contains("A .tmp file"))
+            .and(predicate::str::contains("Named as PATH itself"))
+            .and(predicate::str::contains(".Trashes"))
+            .and(predicate::str::contains("Exit status:"))
+            .and(predicate::str::contains(
+                "3  the removal began and stopped part-way",
+            ))
+            .and(predicate::str::contains("a closed pipe, a full disk")),
         );
     program("remove-empty-dir")
         .arg("-h")

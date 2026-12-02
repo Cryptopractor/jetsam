@@ -110,20 +110,28 @@ impl fmt::Display for RemoveOutcome {
 /// under `options`.
 ///
 /// - Without [`Options::recursive`], the directory may hold only junk
-///   files and junk folders (`@eaDir`, `__pycache__`, removed whole); any
-///   other subdirectory, even an empty one, makes it not removable.
+///   files, junk folders (`__pycache__`) and describer folders (`@eaDir`),
+///   these removed whole, whatever they hold, folders named like unsafe ones
+///   included (the owner's decision); any other subdirectory, even an empty
+///   one, makes it not removable.
 /// - With it, every directory of the tree may hold only junk files and
 ///   directories that satisfy the same rule.
 /// - With [`Options::allow_unsafe`], a regular file whose name only
 ///   overridable unsafe rules match counts as junk (see
 ///   [`is_junk_name`](crate::is_junk_name)); a folder never changes, so an
-///   unsafe folder (`.Trashes`) still refuses the removal.
+///   unsafe folder (`.Trashes`) still refuses the removal, unless it lies
+///   inside a junk or describer folder, which goes whole, option or not.
 ///
 /// A junk file is a regular file whose name is junk by the rules of
 /// [`data`](crate::data) (see [`is_junk_file`](crate::is_junk_file)).
 /// Anything else — a file that is not junk, a symbolic link, a special
 /// file, a mount point of another file system — makes the tree not
-/// removable. `path` itself must be a directory and not a symbolic link.
+/// removable. `path` itself must be a directory and not a symbolic link
+/// (`link/` and `link/.`, and on Windows `link\` and `link\.`, a junction
+/// included, name, as POSIX resolves them, the directory the link leads
+/// to, which is judged and removed as any target, the link itself staying);
+/// a junk or describer folder given as `path` is judged entry by entry,
+/// like any other.
 ///
 /// # Guarantees
 ///

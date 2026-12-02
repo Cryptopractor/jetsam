@@ -45,8 +45,10 @@
 //!    (`name.`).
 //!
 //! A safe rule makes the name junk, an unsafe rule makes it listed but not
-//! junk, and no rule leaves it unlisted. Two kinds of safe rule make junk
-//! conditional, which the name alone cannot settle:
+//! junk (by the rules alone: the unsafe option, and the age of a file on
+//! disk, may let such a file go, as the sections below say), and no rule
+//! leaves it unlisted. Two kinds of safe rule make junk conditional, which
+//! the name alone cannot settle:
 //!
 //! - a *companion* pattern (the `AppleDouble` `._NAME` of macOS) makes the
 //!   name a [`Companion`](NameVerdict::Companion): junk only when the file
@@ -70,7 +72,9 @@
 //! count as junk. The classifications ([`classify_name`], [`classify`],
 //! [`classify_directory_name`]) take no options and report the verdict of
 //! the rules alone; the predicates ([`is_junk_name`], [`is_junk_file`])
-//! apply the option.
+//! apply the option. On Windows, while the list of reboot operations cannot
+//! be read (see `crate::pending`), the option is suspended
+//! ([`Judge::allows_unsafe`]): what it alone would let go stays.
 //!
 //! # The platform rule
 //!
@@ -130,8 +134,10 @@
 //! which it is junk with the unsafe option
 //! ([`Rule::overridable_after_hours`]): the extension `tmp` alone, 720
 //! hours (30 days) and 48 (2 days), by the owner's decision 9 of 2nd
-//! December 2026. A file's age is the time since the newest of its
-//! modification, change and creation times (see the private module `age`).
+//! December 2026. A file's age is the time since its last modification (the
+//! owner's decision 15; see the private module `age`), and only where the
+//! list of reboot operations of Windows cannot be read, the time since the
+//! newest of its modification, change and creation times ([`AgeBy`]).
 //! A name that several unsafe rules match is junk only if every one of them
 //! lets it go, each by its own condition (overridable with the option, or
 //! old enough). Only the functions that look at a file on disk know an age;
@@ -1083,10 +1089,12 @@ pub fn classify_name(name: impl AsRef<OsStr>) -> NameVerdict {
 /// 4. otherwise the name is [`Unlisted`](NameVerdict::Unlisted).
 ///
 /// A junk directory, or a describer directory whose folder holds nothing
-/// else that must stay, is removed whole by
-/// [`remove_empty_dir`](crate::remove_empty_dir); an unsafe one stops it.
-/// Safe rules match their exact name alone; only ASCII letters fold, so a
-/// look-alike outside ASCII is unlisted.
+/// else that must stay, met inside a tree, is removed whole by
+/// [`remove_empty_dir`](crate::remove_empty_dir), whatever it holds
+/// (named as its target, it is judged entry by entry); an unsafe one stops
+/// it, but inside a junk directory, where everything is junk. Safe rules
+/// match their exact name alone; only ASCII letters fold, so a look-alike
+/// outside ASCII is unlisted.
 ///
 /// ```
 /// use jetsam::{classify_directory_name, NameVerdict};
@@ -1551,7 +1559,8 @@ fn judged_name(path: &Path) -> Option<OsString> {
 /// once for each call. A list that cannot be read makes the age of a file
 /// that a rule judges by its age the time since the newest of its
 /// modification, change and creation times, rather than since its last
-/// modification (the owner's decision 15).
+/// modification (the owner's decision 15). Off macOS a `._NAME` beside a
+/// file that stays is settled by reading it, as [`is_junk_file`] says.
 ///
 /// The classification takes no options: it reports the verdict of the
 /// rules alone, and the rule that decided it, which says whether it is
@@ -1736,7 +1745,7 @@ fn classify_stored(
 /// (`.tmp`: see [`Rule::junk_after_hours`]) is junk once it is old enough,
 /// its age being the time since its last modification (the newest of its
 /// modification, change and creation times where Windows' list of reboot
-/// operations cannot be read).
+/// operations cannot be read, which also suspends the unsafe option).
 ///
 /// The name is judged as given; on a case-insensitive volume, give it as
 /// the volume stores it (from a directory listing, for example).
