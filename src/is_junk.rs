@@ -72,6 +72,20 @@
 //! the rules alone; the predicates ([`is_junk_name`], [`is_junk_file`])
 //! apply the option.
 //!
+//! # The platform rule
+//!
+//! A companion or a describer rule may name the one platform on which its
+//! protection applies ([`Rule::protected_on`]): `.DS_Store` and `._*`, which
+//! macOS alone writes and reads, are protected when jetsam runs on macOS,
+//! and on every other platform a name they match is plain
+//! [`Junk`](NameVerdict::Junk), whatever lies beside it (the owner's
+//! decision 7 of 2nd December 2026). `.AppleDouble` and `@eaDir` are
+//! protected everywhere: Netatalk and Synology DSM read them on Linux. The
+//! judgement takes the platform as an input of its own (a [`Judge`]); only
+//! the public functions supply the platform jetsam runs on
+//! ([`Platform::current`]), so that the judgement of every platform is
+//! tested on every platform.
+//!
 //! # How a directory name is decided
 //!
 //! By the folder rules alone, in this order, wherever a folder is judged
@@ -113,7 +127,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use crate::data::{self, Rule};
+use crate::data::{self, Platform, Rule};
 use crate::error::{JetsamError, Result};
 use crate::matching::{extension, glob_matches, glob_matches_ignoring_ascii_case};
 use crate::options::Options;
@@ -155,10 +169,15 @@ pub enum NameVerdict {
 }
 
 impl NameVerdict {
-    /// The verdict that a rule gives on its own.
-    const fn of_rule(rule: &'static Rule) -> Self {
+    /// The verdict that a rule gives on its own, judged for `host`, the
+    /// platform the judgement is made for: a companion or a describer whose
+    /// protection applies on another platform alone is plain junk (see
+    /// [`protected_here`]).
+    const fn of_rule(rule: &'static Rule, host: Option<Platform>) -> Self {
         if !rule.safe {
             Self::Unsafe(rule)
+        } else if !protected_here(rule, host) {
+            Self::Junk(rule)
         } else if rule.companion {
             Self::Companion(rule)
         } else if rule.describer {
@@ -183,6 +202,49 @@ impl NameVerdict {
             | Self::Companion(rule)
             | Self::Describer(rule) => Some(rule),
             Self::Unlisted => None,
+        }
+    }
+}
+
+/// Whether the protection of `rule` (as a companion or a describer)
+/// applies on `host`, the platform a judgement is made for: everywhere for
+/// a rule that names no platform, and on the platform it names alone for
+/// one that does (`protected-on`; the owner's decision 7 of 2nd December
+/// 2026). `host` is `None` for a platform that no rule can name.
+const fn protected_here(rule: &Rule, host: Option<Platform>) -> bool {
+    // A rule that names no platform is protected everywhere; one that names
+    // macOS, when the judgement is made for macOS. (Platform has one
+    // variant today; a rule naming another would be protected only there.)
+    match (rule.protected_on, host) {
+        (None, _) | (Some(Platform::MacOs), Some(Platform::MacOs)) => true,
+        (Some(_), _) => false,
+    }
+}
+
+/// How names are judged: the options of the caller, and the platform the
+/// judgement is made for.
+///
+/// The platform is an input of its own, so that the judgement of every
+/// platform (macOS, where `.DS_Store` and `._NAME` are protected, and every
+/// other, where they are plain junk) is tested on every platform; only the
+/// public functions make a judge for the platform jetsam runs on
+/// ([`Judge::here`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Judge {
+    /// The options of the caller (only `allow_unsafe` changes a verdict).
+    pub(crate) options: Options,
+    /// The platform the judgement is made for, as the data names platforms
+    /// (`None` for one that no rule can name).
+    pub(crate) host: Option<Platform>,
+}
+
+impl Judge {
+    /// The judgement of the public functions: the caller's options, on the
+    /// platform that jetsam runs on.
+    pub(crate) const fn here(options: Options) -> Self {
+        Self {
+            options,
+            host: Platform::current(),
         }
     }
 }
@@ -344,12 +406,14 @@ pub(crate) fn companion_target<'name>(rule: &Rule, name: &'name [u8]) -> Option<
     (!matches!(target, b"" | b"." | b"..")).then_some(target)
 }
 
-/// Classifies a file name given as the bytes the operating system stores.
-pub(crate) fn classify_bytes(name: &[u8]) -> NameVerdict {
+/// Classifies a file name given as the bytes the operating system stores,
+/// for `host`, the platform the judgement is made for (see
+/// [`protected_here`]).
+pub(crate) fn classify_bytes(name: &[u8], host: Option<Platform>) -> NameVerdict {
     // 1. An exact file name is the most specific rule there is, and the
     //    build guarantees that no unsafe rule contradicts a safe one.
     if let Some(rule) = data::find_filename_bytes(name) {
-        return NameVerdict::of_rule(rule);
+        return NameVerdict::of_rule(rule, host);
     }
     // 2. Patterns: any unsafe match decides at once (fail closed); the first
     //    safe match is kept until the extension has had its say.
@@ -378,7 +442,9 @@ pub(crate) fn classify_bytes(name: &[u8]) -> NameVerdict {
     // 4. A safe pattern, then a safe extension.
     first_safe
         .or(extension_rule)
-        .map_or(NameVerdict::Unlisted, NameVerdict::of_rule)
+        .map_or(NameVerdict::Unlisted, |rule| {
+            NameVerdict::of_rule(rule, host)
+        })
 }
 
 /// Of the rules that match a file name (`exact`, its exact file-name rule;
@@ -426,15 +492,15 @@ fn refusing_rule(name: &[u8]) -> Option<&'static Rule> {
 }
 
 /// Classifies a file name given as the bytes the operating system stores,
-/// under `options`: [`classify_bytes`], and, with the unsafe option, a name
-/// whose verdict is [`Unsafe`](NameVerdict::Unsafe) made
-/// [`Junk`](NameVerdict::Junk) (with the rule that decided it) when every
-/// unsafe rule that matches it is overridable, or else reported with the
-/// rule that refuses it (see [`refusing_among`]). Only the unsafe option
-/// changes a verdict; `recursive` means nothing to a name.
-pub(crate) fn classify_bytes_with(name: &[u8], options: Options) -> NameVerdict {
-    match classify_bytes(name) {
-        NameVerdict::Unsafe(rule) if options.allows_unsafe() => {
+/// as `judge` judges: [`classify_bytes`] for its platform, and, with the
+/// unsafe option, a name whose verdict is [`Unsafe`](NameVerdict::Unsafe)
+/// made [`Junk`](NameVerdict::Junk) (with the rule that decided it) when
+/// every unsafe rule that matches it is overridable, or else reported with
+/// the rule that refuses it (see [`refusing_among`]). Of the options, only
+/// the unsafe option changes a verdict; `recursive` means nothing to a name.
+pub(crate) fn classify_bytes_with(name: &[u8], judge: Judge) -> NameVerdict {
+    match classify_bytes(name, judge.host) {
+        NameVerdict::Unsafe(rule) if judge.options.allows_unsafe() => {
             refusing_rule(name).map_or(NameVerdict::Junk(rule), NameVerdict::Unsafe)
         }
         verdict => verdict,
@@ -442,14 +508,17 @@ pub(crate) fn classify_bytes_with(name: &[u8], options: Options) -> NameVerdict 
 }
 
 /// Classifies a directory name given as the bytes the operating system
-/// stores: the one judgement of folder names, which every place where a
-/// folder is judged uses (see the module docs for the order).
-pub(crate) fn classify_directory_bytes(name: &[u8]) -> NameVerdict {
+/// stores, for `host`, the platform the judgement is made for: the one
+/// judgement of folder names, which every place where a folder is judged
+/// uses (see the module docs for the order). No folder rule of the data
+/// names a platform, so `host` changes nothing today; it is taken for a
+/// folder describer that one day might.
+pub(crate) fn classify_directory_bytes(name: &[u8], host: Option<Platform>) -> NameVerdict {
     // 1. An exact rule decides alone, safe or not: it is the most specific
     //    rule there is, and the build refuses a safe one that an unsafe
     //    rule also matches in another case, so it never hides one.
     if let Some(rule) = data::find_directory_bytes(name) {
-        return NameVerdict::of_rule(rule);
+        return NameVerdict::of_rule(rule, host);
     }
     // 2. An unsafe name in another ASCII case: a case-insensitive volume
     //    opens the unsafe folder itself under this spelling, so it must be
@@ -475,28 +544,30 @@ pub(crate) fn classify_directory_bytes(name: &[u8]) -> NameVerdict {
 /// The removal asks this of its target and of every folder above it, which
 /// are refused under any ASCII spelling of an unsafe name exactly as a
 /// folder met inside the tree is, because all three ask the one judgement.
+/// Whether a folder is unsafe does not depend on the platform (only the
+/// protection of a safe rule does), so it is asked for none.
 pub(crate) fn unsafe_directory_rule(name: &[u8]) -> Option<&'static Rule> {
-    match classify_directory_bytes(name) {
+    match classify_directory_bytes(name, None) {
         NameVerdict::Unsafe(rule) => Some(rule),
         _ => None,
     }
 }
 
 /// Whether an entry of a folder may be left to a removal as far as its
-/// neighbours are concerned, judged by its stored name and kind alone,
-/// under `options`: a regular file whose name is junk (an overridable one
-/// with the unsafe option) or a describer, or a directory whose name is a
-/// junk directory or a describer (folders are never overridable). Used to
-/// settle companions and describers, which depend on what lies beside
-/// them.
-pub(crate) fn disposable_by_name(name: &[u8], kind: FileKind, options: Options) -> bool {
+/// neighbours are concerned, judged by its stored name and kind alone, as
+/// `judge` judges: a regular file whose name is junk (an overridable one
+/// with the unsafe option; a `.DS_Store` off macOS) or a describer, or a
+/// directory whose name is a junk directory or a describer (folders are
+/// never overridable). Used to settle companions and describers, which
+/// depend on what lies beside them.
+pub(crate) fn disposable_by_name(name: &[u8], kind: FileKind, judge: Judge) -> bool {
     match kind {
         FileKind::RegularFile => matches!(
-            classify_bytes_with(name, options),
+            classify_bytes_with(name, judge),
             NameVerdict::Junk(_) | NameVerdict::Describer(_)
         ),
         FileKind::Directory => matches!(
-            classify_directory_bytes(name),
+            classify_directory_bytes(name, judge.host),
             NameVerdict::Junk(_) | NameVerdict::Describer(_)
         ),
         _ => false,
@@ -523,19 +594,25 @@ pub(crate) fn disposable_by_name(name: &[u8], kind: FileKind, options: Options) 
 /// [`Companion`](NameVerdict::Companion) and a safe describer
 /// [`Describer`](NameVerdict::Describer) (junk only under a condition that
 /// needs [`classify`] to tell), and no rule [`Unlisted`](NameVerdict::Unlisted).
+/// The name is judged for the platform this program runs on: off macOS a
+/// `.DS_Store` and a `._NAME` are plain junk (see the platform rule in the
+/// documentation of this module, and [`Rule::protected_on`]).
 ///
 /// ```
 /// use jetsam::{classify_name, NameVerdict};
 ///
 /// assert!(classify_name("report.TEMP").is_junk());
 /// assert!(matches!(classify_name("Cargo.lock"), NameVerdict::Unsafe(_)));
-/// assert!(matches!(classify_name("._photo.jpg"), NameVerdict::Companion(_)));
-/// assert!(matches!(classify_name(".DS_Store"), NameVerdict::Describer(_)));
 /// assert_eq!(classify_name("main.rs"), NameVerdict::Unlisted);
+/// // Protected on macOS alone, where only the Finder reads them.
+/// let on_macos = cfg!(target_os = "macos");
+/// assert_eq!(matches!(classify_name("._photo.jpg"), NameVerdict::Companion(_)), on_macos);
+/// assert_eq!(matches!(classify_name(".DS_Store"), NameVerdict::Describer(_)), on_macos);
+/// assert_eq!(classify_name(".DS_Store").is_junk(), !on_macos);
 /// ```
 #[must_use]
 pub fn classify_name(name: impl AsRef<OsStr>) -> NameVerdict {
-    classify_bytes(name.as_ref().as_encoded_bytes())
+    classify_bytes(name.as_ref().as_encoded_bytes(), Platform::current())
 }
 
 /// Classifies a directory name (the last component of a path) by the
@@ -574,7 +651,7 @@ pub fn classify_name(name: impl AsRef<OsStr>) -> NameVerdict {
 /// ```
 #[must_use]
 pub fn classify_directory_name(name: impl AsRef<OsStr>) -> NameVerdict {
-    classify_directory_bytes(name.as_ref().as_encoded_bytes())
+    classify_directory_bytes(name.as_ref().as_encoded_bytes(), Platform::current())
 }
 
 /// Whether a file with this name would be junk, by the rules alone, under
@@ -602,7 +679,7 @@ pub fn classify_directory_name(name: impl AsRef<OsStr>) -> NameVerdict {
 /// ```
 #[must_use]
 pub fn is_junk_name(name: impl AsRef<OsStr>, options: &Options) -> bool {
-    classify_bytes_with(name.as_ref().as_encoded_bytes(), *options).is_junk()
+    classify_bytes_with(name.as_ref().as_encoded_bytes(), Judge::here(*options)).is_junk()
 }
 
 /// Turns an error of [`fs::symlink_metadata`] on `path` into the error of
@@ -716,8 +793,8 @@ fn stored_exactly(dir: &Path, name: &[u8]) -> bool {
 /// gone, or is a junk regular file, a junk directory, or a describer.
 /// Anything else that is there keeps the companion, which would otherwise
 /// lose that thing's metadata.
-fn resolve_companion(path: &Path, rule: &'static Rule, options: Options) -> NameVerdict {
-    resolve_companion_with(path, rule, options, |own| fs::symlink_metadata(own))
+fn resolve_companion(path: &Path, rule: &'static Rule, judge: Judge) -> NameVerdict {
+    resolve_companion_with(path, rule, judge, |own| fs::symlink_metadata(own))
 }
 
 /// [`resolve_companion`], reading the status of the accompanied file with
@@ -727,7 +804,7 @@ fn resolve_companion(path: &Path, rule: &'static Rule, options: Options) -> Name
 fn resolve_companion_with(
     path: &Path,
     rule: &'static Rule,
-    options: Options,
+    judge: Judge,
     lstat: impl Fn(&Path) -> io::Result<fs::Metadata>,
 ) -> NameVerdict {
     let kept = NameVerdict::Companion(rule);
@@ -752,7 +829,7 @@ fn resolve_companion_with(
         // Present but unreadable: the companion is kept, as nothing can be
         // known about the file it describes.
         Err(_) => return kept,
-        Ok(metadata) => accompanied_disposable(&own, target, FileKind::of(&metadata), options),
+        Ok(metadata) => accompanied_disposable(&own, target, FileKind::of(&metadata), judge),
     };
     // The file found must be stored under exactly the name the companion
     // implies: on a case-insensitive volume "._desktop.ini" finds
@@ -770,10 +847,10 @@ fn resolve_companion_with(
 /// or describer settled in turn), a folder only if it is a junk or a
 /// describer folder, whose metadata is no more worth keeping than the
 /// folder; anything else (a link, a reparse point, a special file) never.
-fn accompanied_disposable(own: &Path, target: &[u8], kind: FileKind, options: Options) -> bool {
+fn accompanied_disposable(own: &Path, target: &[u8], kind: FileKind, judge: Judge) -> bool {
     match kind {
-        FileKind::RegularFile => classify_with(own, options).is_ok_and(NameVerdict::is_junk),
-        FileKind::Directory => disposable_by_name(target, FileKind::Directory, options),
+        FileKind::RegularFile => classify_with(own, judge).is_ok_and(NameVerdict::is_junk),
+        FileKind::Directory => disposable_by_name(target, FileKind::Directory, judge),
         _ => false,
     }
 }
@@ -784,8 +861,8 @@ fn accompanied_disposable(own: &Path, target: &[u8], kind: FileKind, options: Op
 /// companion that accompanies nothing that must stay. Anything else keeps
 /// the describer, whose metadata (Finder comments, resource forks,
 /// extended attributes) may exist nowhere else.
-fn resolve_describer(path: &Path, rule: &'static Rule, options: Options) -> NameVerdict {
-    resolve_describer_with(path, rule, options, listing)
+fn resolve_describer(path: &Path, rule: &'static Rule, judge: Judge) -> NameVerdict {
+    resolve_describer_with(path, rule, judge, listing)
 }
 
 /// [`resolve_describer`], listing the folder with `list` (the tests pass a
@@ -794,7 +871,7 @@ fn resolve_describer(path: &Path, rule: &'static Rule, options: Options) -> Name
 fn resolve_describer_with(
     path: &Path,
     rule: &'static Rule,
-    options: Options,
+    judge: Judge,
     list: impl Fn(&Path) -> Option<Vec<(Vec<u8>, FileKind)>>,
 ) -> NameVerdict {
     let kept = NameVerdict::Describer(rule);
@@ -810,7 +887,7 @@ fn resolve_describer_with(
         if name.as_slice() == own {
             return true;
         }
-        match (*kind, classify_bytes(name)) {
+        match (*kind, classify_bytes(name, judge.host)) {
             // A companion counts if what it accompanies is this describer,
             // is gone, or is itself disposable.
             (FileKind::RegularFile, NameVerdict::Companion(companion)) => {
@@ -818,10 +895,10 @@ fn resolve_describer_with(
                     target == own
                         || kinds
                             .get(target)
-                            .is_none_or(|&kind| disposable_by_name(target, kind, options))
+                            .is_none_or(|&kind| disposable_by_name(target, kind, judge))
                 })
             }
-            _ => disposable_by_name(name, *kind, options),
+            _ => disposable_by_name(name, *kind, judge),
         }
     });
     if all_disposable {
@@ -866,20 +943,20 @@ fn judged_name(path: &Path) -> Option<OsString> {
 /// - [`JetsamError::Io`] if the file system cannot be asked, for example for
 ///   lack of permission.
 pub fn classify(path: impl AsRef<Path>) -> Result<NameVerdict> {
-    classify_with(path.as_ref(), Options::new())
+    classify_with(path.as_ref(), Judge::here(Options::new()))
 }
 
-/// Classifies the file at `path` as [`classify`] does, under `options`: a
+/// Classifies the file at `path` as [`classify`] does, as `judge` judges: a
 /// name that the unsafe option makes junk is junk (see
-/// [`classify_bytes_with`]), and companions and describers are settled
-/// with the same options, so that an overridable file beside a describer
-/// counts as junk there too. What [`is_junk_file`] answers, and what
-/// `is-junk-file --unsafe` explains.
+/// [`classify_bytes_with`]), a `.DS_Store` or a `._NAME` off macOS is junk,
+/// and companions and describers are settled by the same judge, so that an
+/// overridable file beside a describer counts as junk there too. What
+/// [`is_junk_file`] answers, and what `is-junk-file --unsafe` explains.
 ///
 /// # Errors
 ///
 /// As [`classify`].
-pub(crate) fn classify_with(path: &Path, options: Options) -> Result<NameVerdict> {
+pub(crate) fn classify_with(path: &Path, judge: Judge) -> Result<NameVerdict> {
     // symlink_metadata is lstat: the link itself, never its target.
     let metadata = fs::symlink_metadata(path).map_err(|cause| lstat_error(path, cause))?;
     match FileKind::of(&metadata) {
@@ -891,7 +968,7 @@ pub(crate) fn classify_with(path: &Path, options: Options) -> Result<NameVerdict
             let name = judged_name(path);
             #[cfg(not(windows))]
             let name = Some(path.file_name().unwrap_or_default().to_owned());
-            Ok(classify_stored(path, name.as_deref(), options))
+            Ok(classify_stored(path, name.as_deref(), judge))
         }
         kind => Err(JetsamError::NotAFile {
             path: path.to_path_buf(),
@@ -904,15 +981,15 @@ pub(crate) fn classify_with(path: &Path, options: Options) -> Result<NameVerdict
 /// system stores for it, under `options`, settling a companion or a
 /// describer by looking beside it under that name. `None`, a stored name
 /// that cannot be known, keeps the file (the safe outcome).
-fn classify_stored(path: &Path, name: Option<&OsStr>, options: Options) -> NameVerdict {
+fn classify_stored(path: &Path, name: Option<&OsStr>, judge: Judge) -> NameVerdict {
     let Some(name) = name else {
         return NameVerdict::Unlisted;
     };
     // Settling looks beside the file under the name it is judged by.
     let path = path.with_file_name(name);
-    match classify_bytes_with(name.as_encoded_bytes(), options) {
-        NameVerdict::Companion(rule) => resolve_companion(&path, rule, options),
-        NameVerdict::Describer(rule) => resolve_describer(&path, rule, options),
+    match classify_bytes_with(name.as_encoded_bytes(), judge) {
+        NameVerdict::Companion(rule) => resolve_companion(&path, rule, judge),
+        NameVerdict::Describer(rule) => resolve_describer(&path, rule, judge),
         verdict => verdict,
     }
 }
@@ -950,7 +1027,7 @@ fn classify_stored(path: &Path, name: Option<&OsStr>, options: Options) -> NameV
 /// ```
 #[must_use]
 pub fn is_junk_file(path: impl AsRef<Path>, options: &Options) -> bool {
-    classify_with(path.as_ref(), *options).is_ok_and(NameVerdict::is_junk)
+    classify_with(path.as_ref(), Judge::here(*options)).is_ok_and(NameVerdict::is_junk)
 }
 
 #[cfg(test)]
@@ -960,6 +1037,24 @@ mod tests {
     //! `crate::matching`.
 
     use super::*;
+
+    /// The judgement on macOS, where `.DS_Store` and `._NAME` are
+    /// protected, with `options`.
+    const fn mac(options: Options) -> Judge {
+        Judge {
+            options,
+            host: Some(Platform::MacOs),
+        }
+    }
+
+    /// The judgement on every other platform, where they are plain junk,
+    /// with `options`.
+    const fn elsewhere(options: Options) -> Judge {
+        Judge {
+            options,
+            host: None,
+        }
+    }
 
     /// An exact name outranks patterns and extensions; a matching unsafe
     /// pattern or extension outranks safe ones; a safe pattern outranks a
@@ -998,21 +1093,21 @@ mod tests {
         }
     }
 
-    /// Companion names: the `AppleDouble` pattern yields to unsafe rules,
-    /// and needs a real name after its prefix.
+    /// Companion names (judged as on macOS, where companions are protected):
+    /// the `AppleDouble` pattern yields to unsafe rules, and needs a real
+    /// name after its prefix.
     #[test]
     fn companion_names() {
-        let verdict = classify_name("._photo.jpg");
+        let mac = |name: &str| classify_bytes(name.as_bytes(), Some(Platform::MacOs));
+        let verdict = mac("._photo.jpg");
         assert!(
             matches!(verdict, NameVerdict::Companion(rule) if rule.key == "._*"),
             "{verdict:?}"
         );
         assert!(!verdict.is_junk());
-        assert!(matches!(
-            classify_name("._notes.swp"),
-            NameVerdict::Unsafe(_)
-        ));
+        assert!(matches!(mac("._notes.swp"), NameVerdict::Unsafe(_)));
         for name in ["._", "._.", "._.."] {
+            assert_eq!(mac(name), NameVerdict::Unlisted, "{name:?}");
             assert_eq!(classify_name(name), NameVerdict::Unlisted, "{name:?}");
         }
         let rule = verdict.rule().expect("a rule");
@@ -1020,11 +1115,12 @@ mod tests {
         assert_eq!(companion_target(rule, b"x._a"), None);
     }
 
-    /// Describers are conditional by name, as files and as directories.
+    /// Describers are conditional by name (on macOS, for `.DS_Store`), as
+    /// files and as directories.
     #[test]
     fn describer_names() {
         for verdict in [
-            classify_name(".DS_Store"),
+            classify_bytes(b".DS_Store", Some(Platform::MacOs)),
             classify_directory_name(".AppleDouble"),
             classify_directory_name("@eaDir"),
         ] {
@@ -1032,7 +1128,8 @@ mod tests {
             assert!(!verdict.is_junk());
             assert!(verdict.rule().is_some_and(|rule| rule.describer));
         }
-        assert!(!is_junk_name(".DS_Store", &Options::new()));
+        assert!(!classify_bytes_with(b".DS_Store", mac(Options::new())).is_junk());
+        assert!(classify_bytes_with(b".DS_Store", elsewhere(Options::new())).is_junk());
     }
 
     /// Directory names are decided by the folder rules alone, and the rule
@@ -1067,10 +1164,10 @@ mod tests {
         }
         // A name that is not UTF-8 is judged as the bytes it is: unlisted.
         assert_eq!(
-            classify_directory_bytes(b".Trash\xff"),
+            classify_directory_bytes(b".Trash\xff", None),
             NameVerdict::Unlisted
         );
-        let verdict = classify_directory_bytes(b".Trash-\xff");
+        let verdict = classify_directory_bytes(b".Trash-\xff", None);
         assert!(
             matches!(verdict, NameVerdict::Unsafe(rule) if rule.kind == data::RuleKind::DirectoryPattern),
             "{verdict:?}"
@@ -1079,49 +1176,97 @@ mod tests {
 
     /// What a companion or describer may count as beside it, with and
     /// without the unsafe option, which makes an overridable file count and
-    /// never a folder.
+    /// never a folder, on macOS and elsewhere.
     #[test]
     fn disposable_neighbours() {
         let plain = Options::new();
         let allowing = Options::new().allow_unsafe(true);
-        for options in [plain, allowing] {
-            assert!(disposable_by_name(
-                b"a.temp",
-                FileKind::RegularFile,
-                options
-            ));
-            assert!(disposable_by_name(
-                b".DS_Store",
-                FileKind::RegularFile,
-                options
-            ));
-            assert!(disposable_by_name(b"@eaDir", FileKind::Directory, options));
-            assert!(!disposable_by_name(b"a.temp", FileKind::Directory, options));
-            assert!(!disposable_by_name(
-                b"main.rs",
-                FileKind::RegularFile,
-                options
-            ));
-            assert!(!disposable_by_name(b"._x", FileKind::RegularFile, options));
-            assert!(!disposable_by_name(b"a.temp", FileKind::Symlink, options));
-            assert!(!disposable_by_name(
-                b"a.tmp",
-                FileKind::RegularFile,
-                options
-            ));
-            assert!(!disposable_by_name(
-                b".Trashes",
-                FileKind::Directory,
-                options
+        for judge in [
+            mac(plain),
+            mac(allowing),
+            elsewhere(plain),
+            elsewhere(allowing),
+        ] {
+            let file = |name: &[u8]| disposable_by_name(name, FileKind::RegularFile, judge);
+            let folder = |name: &[u8]| disposable_by_name(name, FileKind::Directory, judge);
+            assert!(file(b"a.temp") && file(b".DS_Store"));
+            assert!(folder(b"@eaDir") && folder(b".AppleDouble"));
+            assert!(!folder(b"a.temp") && !folder(b".Trashes"));
+            assert!(!file(b"main.rs") && !file(b"a.tmp"));
+            assert!(!disposable_by_name(b"a.temp", FileKind::Symlink, judge));
+            assert!(!folder(b"a.bak"));
+        }
+        // A companion counts by its name only off macOS, where it is junk.
+        assert!(!disposable_by_name(
+            b"._x",
+            FileKind::RegularFile,
+            mac(plain)
+        ));
+        assert!(disposable_by_name(
+            b"._x",
+            FileKind::RegularFile,
+            elsewhere(plain)
+        ));
+        // An overridable file counts with the unsafe option alone.
+        for judge in [mac(plain), elsewhere(plain)] {
+            assert!(!disposable_by_name(b"a.bak", FileKind::RegularFile, judge));
+        }
+        for judge in [mac(allowing), elsewhere(allowing)] {
+            assert!(disposable_by_name(b"a.bak", FileKind::RegularFile, judge));
+        }
+    }
+
+    /// The platform rule: `.DS_Store` and `._NAME` keep their protection on
+    /// macOS alone and are plain junk elsewhere, by the rule that names the
+    /// platform; the folder describers are protected everywhere; nothing
+    /// unsafe changes; the public classification is that of the platform it
+    /// runs on.
+    #[test]
+    fn the_macos_metadata_is_protected_on_macos_alone() {
+        for name in [".DS_Store", "._photo.jpg"] {
+            let protected = classify_bytes(name.as_bytes(), Some(Platform::MacOs));
+            assert!(
+                matches!(
+                    protected,
+                    NameVerdict::Describer(_) | NameVerdict::Companion(_)
+                ),
+                "{protected:?}"
+            );
+            let elsewhere = classify_bytes(name.as_bytes(), None);
+            assert!(
+                matches!(elsewhere, NameVerdict::Junk(rule) if rule.protected_on == Some(Platform::MacOs)),
+                "{elsewhere:?}"
+            );
+            #[cfg(target_os = "macos")]
+            assert_eq!(classify_name(name), protected);
+            #[cfg(not(target_os = "macos"))]
+            assert_eq!(classify_name(name), elsewhere);
+        }
+        for name in [&b".AppleDouble"[..], b"@eaDir"] {
+            for host in [Some(Platform::MacOs), None] {
+                assert!(matches!(
+                    classify_directory_bytes(name, host),
+                    NameVerdict::Describer(rule) if rule.protected_on.is_none()
+                ));
+            }
+        }
+        // Unsafe names are unsafe everywhere, a companion's guard included.
+        for host in [Some(Platform::MacOs), None] {
+            assert!(matches!(
+                classify_bytes(b"._notes.swn", host),
+                NameVerdict::Unsafe(rule) if rule.key == "swn"
             ));
         }
-        assert!(!disposable_by_name(b"a.bak", FileKind::RegularFile, plain));
-        assert!(disposable_by_name(
-            b"a.bak",
-            FileKind::RegularFile,
-            allowing
-        ));
-        assert!(!disposable_by_name(b"a.bak", FileKind::Directory, allowing));
+        // A rule that names no platform is protected everywhere; one that
+        // names macOS, there alone.
+        let describer = data::find_filename(".DS_Store").expect("listed");
+        let mut everywhere = *describer;
+        everywhere.protected_on = None;
+        assert!(protected_here(&everywhere, None));
+        assert!(protected_here(&everywhere, Some(Platform::MacOs)));
+        assert!(protected_here(describer, Some(Platform::MacOs)));
+        assert!(!protected_here(describer, None));
+        assert_eq!(Judge::here(Options::new()).host, Platform::current());
     }
 
     /// With the unsafe option a name counts as junk only if every unsafe
@@ -1136,7 +1281,7 @@ mod tests {
             ("notes.txt~", "*.*~"),
             ("ARCHIVE.BAK", "bak"),
         ] {
-            let verdict = classify_bytes_with(name.as_bytes(), allowing);
+            let verdict = classify_bytes_with(name.as_bytes(), mac(allowing));
             assert!(
                 matches!(verdict, NameVerdict::Junk(rule) if rule.key == key && !rule.safe && rule.overridable),
                 "{name}: {verdict:?}"
@@ -1158,7 +1303,7 @@ mod tests {
             (".swp", ".swp"),
             ("._x.swn", "swn"),
         ] {
-            let verdict = classify_bytes_with(name.as_bytes(), allowing);
+            let verdict = classify_bytes_with(name.as_bytes(), mac(allowing));
             assert!(
                 matches!(verdict, NameVerdict::Unsafe(rule) if rule.key == key && !rule.overridable),
                 "{name}: {verdict:?}"
@@ -1168,11 +1313,19 @@ mod tests {
         // Everything else is as the classification has it, with or without
         // the option: junk, companions, describers and unlisted names.
         for name in ["x.temp", "._photo.jpg", ".DS_Store", "main.rs", ""] {
-            assert_eq!(
-                classify_bytes_with(name.as_bytes(), allowing),
-                classify_name(name),
-                "{name}"
-            );
+            for host in [Some(Platform::MacOs), None] {
+                assert_eq!(
+                    classify_bytes_with(
+                        name.as_bytes(),
+                        Judge {
+                            options: allowing,
+                            host
+                        }
+                    ),
+                    classify_bytes(name.as_bytes(), host),
+                    "{name}"
+                );
+            }
         }
         // The option recursive means nothing to a name.
         let recursive = allowing.recursive(true);
@@ -1194,6 +1347,7 @@ mod tests {
             companion: false,
             describer: false,
             overridable,
+            protected_on: None,
             note: None,
         };
         let open = rule("open", false, true);
@@ -1229,7 +1383,7 @@ mod tests {
         let plain = Options::new();
         assert!(is_junk_name("x.TEMP", &plain));
         assert!(!is_junk_name("x.lock", &plain));
-        assert!(!is_junk_name("._x", &plain));
+        assert!(!classify_bytes_with(b"._x", mac(plain)).is_junk());
         assert!(!is_junk_name("x.tmp", &plain));
     }
 
@@ -1359,40 +1513,40 @@ mod tests {
             &junk,
             b"a.temp",
             FileKind::RegularFile,
-            plain
+            mac(plain)
         ));
         assert!(!accompanied_disposable(
             &kept,
             b"notes.txt",
             FileKind::RegularFile,
-            plain
+            mac(plain)
         ));
         // An overridable file lets its companion go with the option alone.
         assert!(!accompanied_disposable(
             &backup,
             b"notes.bak",
             FileKind::RegularFile,
-            plain
+            mac(plain)
         ));
         assert!(accompanied_disposable(
             &backup,
             b"notes.bak",
             FileKind::RegularFile,
-            plain.allow_unsafe(true)
+            mac(plain.allow_unsafe(true))
         ));
         let folder = Path::new("d/__pycache__");
         assert!(accompanied_disposable(
             folder,
             b"__pycache__",
             FileKind::Directory,
-            plain
+            mac(plain)
         ));
         let photos = Path::new("d/Photos");
         assert!(!accompanied_disposable(
             photos,
             b"Photos",
             FileKind::Directory,
-            plain
+            mac(plain)
         ));
         for kind in [
             FileKind::Symlink,
@@ -1404,7 +1558,7 @@ mod tests {
             FileKind::Other,
         ] {
             assert!(
-                !accompanied_disposable(&junk, b"a.temp", kind, plain),
+                !accompanied_disposable(&junk, b"a.temp", kind, mac(plain)),
                 "{kind:?}"
             );
         }
@@ -1417,7 +1571,9 @@ mod tests {
         let rule = classify_name(".DS_Store").rule().expect("a describer rule");
         assert!(rule.describer);
         let verdict =
-            resolve_describer_with(Path::new("d/.DS_Store"), rule, Options::new(), |_| None);
+            resolve_describer_with(Path::new("d/.DS_Store"), rule, mac(Options::new()), |_| {
+                None
+            });
         assert_eq!(verdict, NameVerdict::Describer(rule));
     }
 
@@ -1427,8 +1583,11 @@ mod tests {
     fn files_of_unknowable_names_are_kept() {
         let path = Path::new("d/a.temp");
         let plain = Options::new();
-        assert_eq!(classify_stored(path, None, plain), NameVerdict::Unlisted);
-        assert!(classify_stored(path, Some(OsStr::new("a.temp")), plain).is_junk());
+        assert_eq!(
+            classify_stored(path, None, mac(plain)),
+            NameVerdict::Unlisted
+        );
+        assert!(classify_stored(path, Some(OsStr::new("a.temp")), mac(plain)).is_junk());
     }
 
     /// A companion whose file is there but cannot be examined is kept.
@@ -1438,10 +1597,12 @@ mod tests {
             .rule()
             .expect("a companion rule");
         assert!(rule.companion);
-        let verdict =
-            resolve_companion_with(Path::new("d/._photo.jpg"), rule, Options::new(), |_| {
-                Err(io::Error::from(io::ErrorKind::PermissionDenied))
-            });
+        let verdict = resolve_companion_with(
+            Path::new("d/._photo.jpg"),
+            rule,
+            mac(Options::new()),
+            |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        );
         assert_eq!(verdict, NameVerdict::Companion(rule));
     }
 
@@ -1462,7 +1623,7 @@ mod tests {
         // Search but not read: the describer can be examined, its folder not
         // listed. The permission is restored before any assertion can fail.
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o111)).expect("chmod 111");
-        let verdict = classify(&store);
+        let verdict = classify_with(&store, mac(Options::new()));
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).expect("chmod 755");
         assert_eq!(
             matches!(verdict, Ok(NameVerdict::Describer(_))),

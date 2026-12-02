@@ -32,6 +32,7 @@ use std::fmt;
 use std::path::Path;
 
 use crate::error::Result;
+use crate::is_junk::Judge;
 use crate::options::Options;
 
 mod backend;
@@ -183,7 +184,12 @@ impl fmt::Display for RemoveOutcome {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn remove_empty_dir(path: impl AsRef<Path>, options: &Options) -> Result<RemoveOutcome> {
-    walk::run(&DefaultBackend::default(), path.as_ref(), *options, true)
+    walk::run(
+        &DefaultBackend::default(),
+        path.as_ref(),
+        Judge::here(*options),
+        true,
+    )
 }
 
 /// Checks whether [`remove_empty_dir`] would remove the directory at
@@ -195,5 +201,10 @@ pub fn remove_empty_dir(path: impl AsRef<Path>, options: &Options) -> Result<Rem
 /// As [`remove_empty_dir`], except that the error is never
 /// [`Incomplete`](crate::JetsamError::Incomplete).
 pub fn check_removable(path: impl AsRef<Path>, options: &Options) -> Result<RemoveOutcome> {
-    walk::run(&DefaultBackend::default(), path.as_ref(), *options, false)
+    walk::run(
+        &DefaultBackend::default(),
+        path.as_ref(),
+        Judge::here(*options),
+        false,
+    )
 }

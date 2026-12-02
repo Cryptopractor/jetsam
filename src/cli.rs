@@ -58,6 +58,7 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::Path;
 
+use crate::data::Platform;
 use crate::{JetsamError, NameVerdict, Options, RemoveOutcome};
 
 /// The version line and licence, as `-v` and `--version` print them after
@@ -888,7 +889,7 @@ pub fn render_error(error: &JetsamError, grouping: Grouping) -> String {
 ///
 /// As [`classify`](crate::classify).
 pub fn classify(path: &Path, options: &Options) -> crate::Result<NameVerdict> {
-    crate::is_junk::classify_with(path, *options)
+    crate::is_junk::classify_with(path, crate::is_junk::Judge::here(*options))
 }
 
 /// Explains a verdict of [`classify`] in one line: the rule that decided
@@ -899,12 +900,36 @@ pub fn classify(path: &Path, options: &Options) -> crate::Result<NameVerdict> {
 /// verdict is also given, failing closed, when what lies beside it could
 /// not be examined. A file that the unsafe option makes junk is explained
 /// as such: its rule is not safe, but overridable.
+///
+/// The explanation is that of the platform the program runs on: off macOS,
+/// a `.DS_Store` or a `._NAME` is junk because only macOS reads it, and the
+/// explanation says so (see [`explain_for`]).
 #[must_use]
 pub fn explain(verdict: NameVerdict) -> String {
+    explain_for(verdict, Platform::current())
+}
+
+/// Explains a verdict as [`explain`] does, for `host`, the platform it was
+/// judged for (`None` for one that no rule can name): a junk verdict whose
+/// companion or describer rule is protected on another platform alone says
+/// that it is safe to delete here for that reason, since its note speaks of
+/// the condition that keeps it there.
+#[must_use]
+pub fn explain_for(verdict: NameVerdict, host: Option<Platform>) -> String {
     // The verdict, not the rule alone, decides the wording: a companion's
     // rule is safe, yet a companion whose file is still there is kept.
     let (rule, meaning) = match verdict {
         NameVerdict::Unlisted => return "no rule matches this name".to_owned(),
+        // Junk by a rule protected on another platform alone: the platform
+        // rule of decision 7 made it so.
+        NameVerdict::Junk(rule)
+            if rule.safe && rule.protected_on.is_some() && rule.protected_on != host =>
+        {
+            (
+                rule,
+                "safe to delete here, since only macOS reads it, and it is kept there while it may be needed",
+            )
+        }
         // Junk by an unsafe rule: only the unsafe option makes it so, and
         // only for a rule that is overridable.
         NameVerdict::Junk(rule) if !rule.safe => (
@@ -1541,10 +1566,22 @@ mod tests {
             ),
             "{kept}"
         );
-        let gone = explain(NameVerdict::Junk(describer));
+        let gone = explain_for(NameVerdict::Junk(describer), Some(Platform::MacOs));
         assert!(
             gone.starts_with("file name \".DS_Store\", os-metadata, safe to delete: "),
             "{gone}"
+        );
+        // Off macOS the platform rule made it junk, and says so.
+        let elsewhere = explain_for(NameVerdict::Junk(describer), None);
+        assert!(
+            elsewhere.starts_with(
+                "file name \".DS_Store\", os-metadata, safe to delete here, since only macOS reads it, and it is kept there while it may be needed: "
+            ),
+            "{elsewhere}"
+        );
+        assert_eq!(
+            explain(NameVerdict::Junk(describer)),
+            explain_for(NameVerdict::Junk(describer), Platform::current())
         );
         // A file that the unsafe option makes junk says so.
         let backup = classify_name("x.bak").rule().expect("a rule");

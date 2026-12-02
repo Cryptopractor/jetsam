@@ -37,7 +37,7 @@
 //!      whatever it holds;
 //!    - with `recursive`, any other directory, which is entered and judged
 //!      entry by entry; without it, such a directory is refused;
-//!    - with the unsafe option ([`Options::allow_unsafe`]), a regular file
+//!    - with the unsafe option ([`Options::allow_unsafe`](crate::Options::allow_unsafe)), a regular file
 //!      whose name only overridable unsafe rules match (`report.bak`); a
 //!      folder is never affected by it;
 //!
@@ -220,13 +220,13 @@ use super::RemoveOutcome;
 use super::backend::{
     Backend, DENIED, Identity, MOVED, Meta, differ, refusal, removal_blocker, same,
 };
+use crate::data::Platform;
 use crate::data::{self, Rule};
 use crate::error::{JetsamError, NonJunkReason, Result};
 use crate::is_junk::{
-    FileKind, NameVerdict, accompanied_name, classify_bytes, classify_bytes_with,
+    FileKind, Judge, NameVerdict, accompanied_name, classify_bytes, classify_bytes_with,
     classify_directory_bytes, disposable_by_name, lstat_error, unsafe_directory_rule,
 };
-use crate::options::Options;
 
 /// The group of an entry in the order of the removal: ordinary entries
 /// first, then companions, then describers (see the module docs).
@@ -241,12 +241,17 @@ enum Group {
 }
 
 /// The group of the entry `name`, by its name alone (as a file or as a
-/// directory, whichever it turns out to be).
-fn group(name: &[u8]) -> Group {
-    if matches!(classify_directory_bytes(name), NameVerdict::Describer(_)) {
+/// directory, whichever it turns out to be), judged for `host`, the
+/// platform the removal is made for: off macOS a `.DS_Store` and a `._NAME`
+/// are plain junk, and so ordinary entries.
+fn group(name: &[u8], host: Option<Platform>) -> Group {
+    if matches!(
+        classify_directory_bytes(name, host),
+        NameVerdict::Describer(_)
+    ) {
         return Group::Describer;
     }
-    match classify_bytes(name) {
+    match classify_bytes(name, host) {
         NameVerdict::Companion(_) => Group::Companion,
         NameVerdict::Describer(_) => Group::Describer,
         _ => Group::Ordinary,
@@ -564,10 +569,10 @@ struct Walk<'a, B: Backend> {
     backend: &'a B,
     /// The path as given, from which the paths in errors are built.
     display: &'a Path,
-    /// The options of the removal: whether directories that are not junk
-    /// directories are entered, and whether overridable unsafe files count
-    /// as junk.
-    options: Options,
+    /// How the removal judges names: its options (whether directories that
+    /// are not junk directories are entered, and whether overridable unsafe
+    /// files count as junk), and the platform it judges for.
+    judge: Judge,
     /// The effective user of the process, for the sticky rule.
     euid: Option<u32>,
     /// Where the parent of the target lies, looked at with the rest of the
@@ -595,7 +600,7 @@ impl<B: Backend> Walk<'_, B> {
         names.sort_unstable_by(|left, right| left.as_encoded_bytes().cmp(right.as_encoded_bytes()));
         if phase == Phase::Remove && !junk {
             // A stable sort keeps the bytewise order within each group.
-            names.sort_by_key(|name| group(name.as_encoded_bytes()));
+            names.sort_by_key(|name| group(name.as_encoded_bytes(), self.judge.host));
         }
         Ok(names)
     }
@@ -680,7 +685,7 @@ impl<B: Backend> Walk<'_, B> {
         // decides (an overridable one too, with the unsafe option), and
         // companions and describers count as junk (see the module docs).
         if !frame.junk {
-            let reason = match classify_bytes_with(name.as_encoded_bytes(), self.options) {
+            let reason = match classify_bytes_with(name.as_encoded_bytes(), self.judge) {
                 // In the removal, a companion is looked at once more, just
                 // before it is unlinked.
                 NameVerdict::Companion(rule) if phase == Phase::Remove => {
@@ -784,9 +789,12 @@ impl<B: Backend> Walk<'_, B> {
         // file with the unsafe option).
         let bytes = target.as_encoded_bytes();
         let disposable = stored
-            && (disposable_by_name(bytes, meta.kind, self.options)
+            && (disposable_by_name(bytes, meta.kind, self.judge)
                 || (meta.kind == FileKind::RegularFile
-                    && matches!(classify_bytes(bytes), NameVerdict::Companion(_))));
+                    && matches!(
+                        classify_bytes(bytes, self.judge.host),
+                        NameVerdict::Companion(_)
+                    )));
         Ok((!disposable).then_some(NonJunkReason::Accompanies(rule)))
     }
 
@@ -967,7 +975,7 @@ impl<B: Backend> Walk<'_, B> {
             })?;
         if entries
             .iter()
-            .all(|name| group(name.as_encoded_bytes()) == Group::Describer)
+            .all(|name| group(name.as_encoded_bytes(), self.judge.host) == Group::Describer)
         {
             frame.gated = true;
             return Ok(());
@@ -1010,10 +1018,10 @@ impl<B: Backend> Walk<'_, B> {
         // removal, so the refusal names its rule with or without one; an
         // unlisted directory is entered only by a recursive removal.
         let junk = frame.junk
-            || match classify_directory_bytes(name.as_encoded_bytes()) {
+            || match classify_directory_bytes(name.as_encoded_bytes(), self.judge.host) {
                 NameVerdict::Junk(_) | NameVerdict::Describer(_) => true,
                 NameVerdict::Unsafe(rule) => return refuse(NonJunkReason::Unsafe(rule)),
-                _ if !self.options.is_recursive() => {
+                _ if !self.judge.options.is_recursive() => {
                     return refuse(NonJunkReason::Subdirectory);
                 }
                 _ => false,
@@ -1283,7 +1291,7 @@ impl<B: Backend> Walk<'_, B> {
                 // the target), which holds it.
                 let describer = phase == Phase::Remove
                     && !frame.junk
-                    && group(name.as_encoded_bytes()) == Group::Describer;
+                    && group(name.as_encoded_bytes(), self.judge.host) == Group::Describer;
                 if describer && !frame.gated {
                     if let Err(error) = self.gate(parent, &stack, &mut frame) {
                         return Err(Self::interrupted(phase, error, outcome));
@@ -1526,13 +1534,13 @@ fn open_root<B: Backend>(
     Ok((root, opened))
 }
 
-/// Checks the tree at `path` and, if `remove` is set, removes it, under
-/// `options` (whether the removal is recursive, and whether overridable
-/// unsafe files count as junk).
+/// Checks the tree at `path` and, if `remove` is set, removes it, as
+/// `judge` judges (whether the removal is recursive, whether overridable
+/// unsafe files count as junk, and the platform it judges for).
 pub(crate) fn run<B: Backend>(
     backend: &B,
     path: &Path,
-    options: Options,
+    judge: Judge,
     remove: bool,
 ) -> Result<RemoveOutcome> {
     // Find and open the target; every refusal here happens before anything
@@ -1547,7 +1555,7 @@ pub(crate) fn run<B: Backend>(
     let walk = Walk {
         backend,
         display: path,
-        options,
+        judge,
         euid: backend.effective_uid(),
         // A backend that does not pin its folders looks at the parent, by
         // the path at which it was located, with the rest of the chain.

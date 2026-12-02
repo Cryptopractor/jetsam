@@ -52,8 +52,9 @@ use super::portable::PortableBackend;
 use super::walk::{self, MAX_RELISTS};
 #[cfg(windows)]
 use super::windows::WindowsBackend;
+use crate::data::Platform;
 use crate::error::{JetsamError, NonJunkReason};
-use crate::is_junk::FileKind;
+use crate::is_junk::{FileKind, Judge};
 use crate::options::Options;
 
 /// The operations of a [`Backend`], as the hooks see them.
@@ -323,16 +324,41 @@ fn tree(spec: &[&str]) -> (tempfile::TempDir, PathBuf) {
     (guard, root)
 }
 
+/// The judgement on macOS, where `.DS_Store` and `._NAME` are protected
+/// (the judgement that the scenarios of 0.3.x were written for, run so on
+/// every platform), with `options`.
+const fn mac(options: Options) -> Judge {
+    Judge {
+        options,
+        host: Some(Platform::MacOs),
+    }
+}
+
+/// The judgement on every other platform, where `.DS_Store` and `._NAME`
+/// are plain junk, with `options`.
+const fn elsewhere(options: Options) -> Judge {
+    Judge {
+        options,
+        host: None,
+    }
+}
+
 /// Runs the removal of the tree at `path` through `backend`, recursive or
-/// not, removing (`remove`) or checking only, and nothing unsafe allowed:
-/// the scenarios of 0.3.x, written before the options, which they keep.
+/// not, removing (`remove`) or checking only, nothing unsafe allowed, as on
+/// macOS: the scenarios of 0.3.x, written before the options and the
+/// platform rule, which they keep on every platform.
 fn run<B: Backend>(
     backend: &B,
     path: &Path,
     recursive: bool,
     remove: bool,
 ) -> crate::error::Result<RemoveOutcome> {
-    walk::run(backend, path, Options::new().recursive(recursive), remove)
+    walk::run(
+        backend,
+        path,
+        mac(Options::new().recursive(recursive)),
+        remove,
+    )
 }
 
 /// The counts as a pair, for brief assertions.
@@ -416,24 +442,24 @@ fn unsafe_option<B: Backend>(backend: B) {
     let (_guard, root) = tree(&spec);
     // Depth first, in bytewise order: the backup in "deep" is met first.
     assert!(matches!(
-        walk::run(&backend, &root, plain.recursive(true), true),
+        walk::run(&backend, &root, mac(plain.recursive(true)), true),
         Err(JetsamError::ContainsNonJunk { path, reason: NonJunkReason::Unsafe(rule) })
             if rule.key == "bak" && path == root.join("deep").join("old.bak")
     ));
     assert!(root.join("report.bak").exists(), "nothing removed");
     assert_eq!(
-        counts(walk::run(&backend, &root, allowing.recursive(true), false).expect("checked")),
+        counts(walk::run(&backend, &root, mac(allowing.recursive(true)), false).expect("checked")),
         (2, 4)
     );
     assert!(root.join("report.bak").exists(), "a check removes nothing");
     assert_eq!(
-        counts(walk::run(&backend, &root, allowing.recursive(true), true).expect("removed")),
+        counts(walk::run(&backend, &root, mac(allowing.recursive(true)), true).expect("removed")),
         (2, 4)
     );
     assert!(!root.exists());
     // Fail closed: an Emacs lock is not overridable, whatever else matches.
     let (_guard, root) = tree(&["report.bak", ".#report.bak"]);
-    match walk::run(&backend, &root, allowing, true) {
+    match walk::run(&backend, &root, mac(allowing), true) {
         Err(JetsamError::ContainsNonJunk {
             path,
             reason: NonJunkReason::Unsafe(rule),
@@ -452,7 +478,7 @@ fn unsafe_option<B: Backend>(backend: B) {
             let (_guard, root) = tree(&["report.bak", folder]);
             assert!(
                 matches!(
-                    walk::run(&backend, &root, allowing.recursive(recursive), true),
+                    walk::run(&backend, &root, mac(allowing.recursive(recursive)), true),
                     Err(JetsamError::ContainsNonJunk { reason: NonJunkReason::Unsafe(rule), .. })
                         if rule.kind == crate::data::RuleKind::Directory
                 ),
@@ -464,7 +490,7 @@ fn unsafe_option<B: Backend>(backend: B) {
     // Without recursion an ordinary subfolder still refuses the tree.
     let (_guard, root) = tree(&["report.bak", "sub/"]);
     assert!(matches!(
-        walk::run(&backend, &root, allowing, true),
+        walk::run(&backend, &root, mac(allowing), true),
         Err(JetsamError::ContainsNonJunk {
             reason: NonJunkReason::Subdirectory,
             ..
@@ -475,6 +501,56 @@ both_backends!(
     /// The unsafe option removes overridable files, and nothing else that
     /// is unsafe.
     the_unsafe_option_removes_overridable_files_only => unsafe_option
+);
+
+/// The platform rule in a removal: a tree of a `.DS_Store`, companions and
+/// junk is removed alike on macOS and elsewhere (off macOS the two are
+/// ordinary junk, taken with the ordinary entries); a describer folder is
+/// protected everywhere; whatever is not junk refuses the tree on both. On
+/// macOS the describer waits for a fresh look at its folder (one listing
+/// more than elsewhere), and elsewhere it does not.
+fn platforms<B: Backend + Copy>(backend: B) {
+    for judge in [mac(Options::new()), elsewhere(Options::new())] {
+        let (_guard, root) = tree(&[".DS_Store", "._a.temp", "a.temp", "._gone"]);
+        assert_eq!(
+            counts(walk::run(&backend, &root, judge, true).expect("removed")),
+            (1, 4),
+            "{judge:?}"
+        );
+        let (_guard, root) = tree(&[".DS_Store", "keep.txt"]);
+        assert!(matches!(
+            walk::run(&backend, &root, judge, true),
+            Err(JetsamError::ContainsNonJunk {
+                reason: NonJunkReason::Unlisted,
+                ..
+            })
+        ));
+        assert!(root.join(".DS_Store").exists(), "nothing removed");
+    }
+    // The listings of a removal: the target's first listing in each phase,
+    // and on macOS one more, before the describer goes.
+    let listings = |judge: Judge| {
+        let (_guard, root) = tree(&[".DS_Store", "a.temp"]);
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = std::rc::Rc::clone(&seen);
+        let faulty = Faulty::new(backend).on(move |op, _| {
+            if op == Op::List {
+                count.set(count.get() + 1);
+            }
+            None
+        });
+        walk::run(&faulty, &root, judge, true).expect("removed");
+        seen.get()
+    };
+    assert_eq!(
+        listings(mac(Options::new())),
+        listings(elsewhere(Options::new())) + 1
+    );
+}
+both_backends!(
+    /// `.DS_Store` and `._NAME` are protected on macOS alone, in a removal
+    /// as everywhere, and the removal of a tree of junk is the same on both.
+    the_platform_rule_holds_in_a_removal => platforms
 );
 
 /// Checking counts what would be removed and changes nothing.

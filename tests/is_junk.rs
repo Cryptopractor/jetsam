@@ -33,6 +33,15 @@ use jetsam::data::RuleKind;
 use jetsam::{FileKind, JetsamError, NameVerdict, Options, classify, is_junk_file};
 use tempfile::TempDir;
 
+/// Whether these tests run on macOS, where `.DS_Store` and `._NAME` keep
+/// their protection (a describer kept while anything it may describe
+/// stays, a companion while its file stays); on every other platform they
+/// are plain junk, whatever lies beside them (the owner's decision 7 of
+/// 2nd December 2026). The library judges each platform's case on every
+/// platform; the public functions tested here judge for the one they run
+/// on.
+const MAC: bool = cfg!(target_os = "macos");
+
 /// Creates an empty regular file called `name` in `dir`, returning its path.
 fn touch(dir: &Path, name: &str) -> PathBuf {
     let path = dir.join(name);
@@ -205,9 +214,10 @@ fn directories_and_companions() {
         "an orphaned companion is junk"
     );
     touch(dir.path(), "photo.jpg");
-    assert!(
-        !is_junk_file(&companion, &Options::new()),
-        "a companion of a kept file is kept"
+    assert_eq!(
+        is_junk_file(&companion, &Options::new()),
+        !MAC,
+        "a companion of a kept file is kept on macOS, and junk elsewhere"
     );
 }
 
@@ -279,15 +289,17 @@ fn describers_are_settled_by_their_folder() {
         "beside junk only, it describes nothing worth keeping"
     );
     let photo = touch(dir.path(), "photo.jpg");
-    assert!(
+    assert_eq!(
         matches!(classify(&store), Ok(NameVerdict::Describer(_))),
-        "beside a photo, it may hold the photo's Finder comment"
+        MAC,
+        "beside a photo, it may hold the photo's Finder comment (on macOS)"
     );
     fs::remove_file(&photo).expect("remove the photo");
     fs::create_dir(dir.path().join("sub")).expect("create a subdirectory");
-    assert!(
-        !is_junk_file(&store, &Options::new()),
-        "a subdirectory is described too"
+    assert_eq!(
+        is_junk_file(&store, &Options::new()),
+        !MAC,
+        "a subdirectory is described too (on macOS)"
     );
 }
 
@@ -349,17 +361,17 @@ mod unix {
         touch(dir.path(), "target.txt");
         symlink(dir.path().join("target.txt"), dir.path().join("link")).expect("create a link");
         let companion = touch(dir.path(), "._link");
-        assert!(matches!(
-            classify(&companion),
-            Ok(NameVerdict::Companion(_))
-        ));
+        assert_eq!(
+            matches!(classify(&companion), Ok(NameVerdict::Companion(_))),
+            MAC
+        );
         let status = Command::new("mkfifo")
             .arg(dir.path().join("pipe"))
             .status()
             .expect("run mkfifo");
         assert!(status.success());
         let companion = touch(dir.path(), "._pipe");
-        assert!(!is_junk_file(&companion, &Options::new()));
+        assert_eq!(is_junk_file(&companion, &Options::new()), !MAC);
     }
 
     /// A named pipe and a socket are never junk, whatever their names.
@@ -488,11 +500,33 @@ fn the_unsafe_option_judges_overridable_files_as_junk() {
     // A describer beside the backup: kept while the backup is not junk, and
     // junk with the option, which makes the backup junk too.
     let store = touch(dir.path(), ".DS_Store");
-    assert!(!is_junk_file(&store, &plain));
+    assert_eq!(is_junk_file(&store, &plain), !MAC);
     assert!(is_junk_file(&store, &allowing));
     // Fail closed: an Emacs lock beside them is not overridable, and keeps
     // the describer with the option too.
     let lock = touch(dir.path(), ".#report.bak");
     assert!(!is_junk_file(&lock, &allowing));
-    assert!(!is_junk_file(&store, &allowing));
+    assert_eq!(is_junk_file(&store, &allowing), !MAC);
+}
+
+/// Off macOS a `.DS_Store` and a `._NAME` are plain junk whatever lies
+/// beside them, and on macOS they keep their protection; the folder
+/// describers are describers everywhere.
+#[test]
+fn the_macos_metadata_is_protected_on_macos_alone() {
+    let dir = scratch();
+    touch(dir.path(), "notes.txt");
+    let store = touch(dir.path(), ".DS_Store");
+    let companion = touch(dir.path(), "._notes.txt");
+    let plain = Options::new();
+    assert_eq!(is_junk_file(&store, &plain), !MAC);
+    assert_eq!(is_junk_file(&companion, &plain), !MAC);
+    assert_eq!(jetsam::is_junk_name(".DS_Store", &plain), !MAC);
+    assert_eq!(jetsam::is_junk_name("._notes.txt", &plain), !MAC);
+    for name in [".AppleDouble", "@eaDir"] {
+        assert!(matches!(
+            jetsam::classify_directory_name(name),
+            NameVerdict::Describer(rule) if rule.protected_on.is_none()
+        ));
+    }
 }

@@ -37,6 +37,13 @@
 #                               so it is junk only once every other entry
 #                               of its folder is gone or junk; it must be
 #                               safe.
+#                    protected-on
+#                               "macos", on a describer alone (and a
+#                               companion pattern): its protection then
+#                               applies only when jetsam runs on macOS, and
+#                               on every other platform a name it matches is
+#                               plain junk (see THE PLATFORM RULE); refused
+#                               on every other rule, as is any other value
 #                    overridable
 #                               true or false; required when safe = false,
 #                               refused when safe = true (see WHAT
@@ -62,13 +69,14 @@
 #                               name of the file that the companion
 #                               accompanies, and the companion is junk only
 #                               when that file is gone or is junk itself.
-#                               It must be safe.
+#                               It must be safe. A companion pattern may
+#                               carry protected-on, as a describer may.
 #   [[directory-pattern]]
 #                  a pattern for the names of DIRECTORIES, of the form of a
 #                  [[pattern]], compared without regard to ASCII case with
 #                  the whole name. Its keys are glob, category, safe and
-#                  note (no companion, no describer, no overridable). It
-#                  must be unsafe
+#                  note (no companion, no describer, no overridable, no
+#                  protected-on). It must be unsafe
 #                  (safe = false, with a note): a safe one would remove the
 #                  folders it matches whole, by pattern, which is a separate
 #                  decision for the project owner. It stops any removal
@@ -127,6 +135,19 @@
 #   of every unsafe file rule (.agent/notes/0.4.0-overridable-review.md):
 #   the pattern *.*~ and the extension bak are true, every other false.
 #
+# THE PLATFORM RULE (schema 5, jetsam 0.4.0)
+#
+#   .DS_Store (a describer) and ._* (a companion) are written and read by
+#   macOS alone. By the owner's decision 7 of 2nd December 2026, reaffirmed
+#   the same day, they carry protected-on = "macos": they keep their
+#   protection when jetsam runs on macOS, and are plain junk on every other
+#   platform, where nothing reads them. So off macOS a USB drive or share
+#   used by a Mac loses its .DS_Store view settings (and the Finder's own
+#   copy of Finder comments) and the ._NAME attributes of its files when it
+#   is cleaned. .AppleDouble and @eaDir carry no protected-on: Netatalk and
+#   Synology DSM, which serve Macs from Linux, write and read them, so they
+#   are protected on every platform.
+#
 # SOURCES
 #
 #   The names of the original brief, and the table of what the system writes
@@ -152,7 +173,10 @@ name = ".DS_Store"
 category = "os-metadata"
 safe = true
 describer = true
+protected-on = "macos"
 note = "macOS Finder metadata about the entries of its folder: icon positions, view settings and Finder comments, which may exist nowhere else; junk once nothing it describes is left beside it."
+# review: protected-on = "macos" by the owner's decision 7 of 2nd December 2026, reaffirmed the same day with the cost known: only macOS reads .DS_Store, so it keeps its describer protection there and is plain junk elsewhere. Deleting it loses view settings and the Finder's own copy of Finder comments; a second copy of each comment stays in the extended attribute com.apple.metadata:kMDItemFinderComment, which the Finder does not read.
+# evidence: https://eclecticlight.co/2020/11/06/finder-comments-worth-avoiding/ ; the applescript-users list of Apple, February 2012
 
 [[entry]]
 name = ".localized"
@@ -385,7 +409,9 @@ glob = "._*"
 category = "os-metadata"
 safe = true
 companion = true
+protected-on = "macos"
 note = "AppleDouble file that macOS writes on volumes without extended attributes: ._NAME holds the extended attributes and resource fork of NAME, so it is junk only once NAME is gone or is junk itself."
+# review: protected-on = "macos" by the owner's decision 7 of 2nd December 2026: only macOS writes and reads ._NAME, so it keeps its companion protection there and is plain junk elsewhere, where deleting it loses NAME's tags, Finder information and resource fork for a Mac that meets the volume later. (.AppleDouble and @eaDir stay protected everywhere: Netatalk and Synology DSM read them on Linux.)
 
 [[pattern]]
 glob = ".thumbdata*"

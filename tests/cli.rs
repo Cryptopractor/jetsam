@@ -177,11 +177,19 @@ fn explain_names_the_rule() {
             "extension \"lock\", lock, not safe to delete: ",
         ),
         // A describer: the folder already holds Cargo.lock, which is not
-        // junk, so the .DS_Store that may describe it is kept.
+        // junk, so the .DS_Store that may describe it is kept on macOS; on
+        // every other platform it is plain junk.
+        #[cfg(target_os = "macos")]
         (
             ".DS_Store",
             1,
             "file name \".DS_Store\", os-metadata, kept until everything else in its folder is gone or is junk: ",
+        ),
+        #[cfg(not(target_os = "macos"))]
+        (
+            ".DS_Store",
+            0,
+            "file name \".DS_Store\", os-metadata, safe to delete here, since only macOS reads it, and it is kept there while it may be needed: ",
         ),
         ("notes.txt", 1, "no rule matches this name"),
     ] {
@@ -213,9 +221,11 @@ fn explain_resolves_describers() {
         .arg(&describer)
         .assert()
         .code(0)
-        .stdout(predicate::str::starts_with(
-            "true\nfile name \".DS_Store\", os-metadata, safe to delete: ",
-        ));
+        .stdout(predicate::str::starts_with(if cfg!(target_os = "macos") {
+            "true\nfile name \".DS_Store\", os-metadata, safe to delete: "
+        } else {
+            "true\nfile name \".DS_Store\", os-metadata, safe to delete here, since only macOS reads it, and it is kept there while it may be needed: "
+        }));
 }
 
 /// --explain on a companion says whether the file it accompanies keeps it.
@@ -230,12 +240,16 @@ fn explain_resolves_companions() {
         .arg(&companion)
         .assert()
         .code(0)
-        .stdout(predicate::str::starts_with(
-            "true\npattern \"._*\", os-metadata, safe to delete: ",
-        ));
+        .stdout(predicate::str::starts_with(if cfg!(target_os = "macos") {
+            "true\npattern \"._*\", os-metadata, safe to delete: "
+        } else {
+            "true\npattern \"._*\", os-metadata, safe to delete here, since only macOS reads it, and it is kept there while it may be needed: "
+        }));
     // Then with photo.jpg beside it: the companion now holds the metadata
-    // of a file that is kept, so it is kept too.
+    // of a file that is kept, so it is kept too, on macOS; on every other
+    // platform it is plain junk.
     fs::write(root.join("photo.jpg"), b"").expect("create a file");
+    #[cfg(target_os = "macos")]
     program("is-junk-file")
         .arg("--explain")
         .arg(&companion)
@@ -243,6 +257,15 @@ fn explain_resolves_companions() {
         .code(1)
         .stdout(predicate::str::starts_with(
             "false\npattern \"._*\", os-metadata, kept until the file it accompanies is gone or is junk: ",
+        ));
+    #[cfg(not(target_os = "macos"))]
+    program("is-junk-file")
+        .arg("--explain")
+        .arg(&companion)
+        .assert()
+        .code(0)
+        .stdout(predicate::str::starts_with(
+            "true\npattern \"._*\", os-metadata, safe to delete here, since only macOS reads it, and it is kept there while it may be needed: ",
         ));
 }
 

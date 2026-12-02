@@ -95,6 +95,15 @@
 //! every folder rule (`[[directory]]`, `[[directory-pattern]]`): the
 //! `unsafe` option never removes a folder.
 //!
+//! A companion or a describer rule may also carry `protected-on`, added in
+//! schema 5 too, whose one value is `"macos"`: the rule's protection (a
+//! companion kept while its file stays, a describer kept while anything it
+//! may describe stays) applies only when jetsam runs on that platform, and
+//! on every other platform a name the rule matches is plain junk (the
+//! owner's decision 7 of 2nd December 2026, for `.DS_Store` and `._*`,
+//! which only macOS reads). It is refused on every other rule, and so is
+//! any other value.
+//!
 //! Beyond each table, these rules bind the data as a whole:
 //!
 //! - a companion pattern and a describer must be safe (an unsafe one is
@@ -123,7 +132,9 @@
 //!   matches.
 //! - **5** (jetsam 0.4.0): adds the key `overridable`, required on every
 //!   unsafe file rule and refused on every other rule, which says whether
-//!   the `unsafe` option may delete what the rule matches.
+//!   the `unsafe` option may delete what the rule matches; and the key
+//!   `protected-on`, allowed on companion and describer rules alone, which
+//!   limits their protection to one platform.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -175,6 +186,15 @@ pub(crate) const OVERRIDABLE_ON_SAFE: &str = "overridable belongs to unsafe file
 /// same words as the Python package's).
 pub(crate) const OVERRIDABLE_ON_FOLDER: &str =
     "a folder rule is never overridable: the unsafe option never removes a folder, so drop the key";
+
+/// The platforms that `protected-on` may name, as written in the data: the
+/// one value of schema 5 is `"macos"` (the owner's decision 7 of 2nd
+/// December 2026).
+pub(crate) const PLATFORMS: [&str; 1] = ["macos"];
+
+/// The refusal of `protected-on` on a rule that is neither a companion nor
+/// a describer (the same words as the Python package's).
+pub(crate) const PROTECTED_ON_MISPLACED: &str = "protected-on belongs to companion and describer rules only: it limits their protection to one platform, and this rule has none";
 
 /// The two forms of thing that a rule can match, which decide whether the
 /// rule may carry the key `overridable` (see [`check_overridable`]).
@@ -229,6 +249,10 @@ pub(crate) struct Record {
     /// `None` on every other rule (where it is refused), once the rule is
     /// validated (see [`check_overridable`]).
     pub(crate) overridable: Option<bool>,
+    /// The one platform on which the protection of a companion or a
+    /// describer applies, as written (`"macos"`), or `None` where it applies
+    /// everywhere (see [`check_protected_on`]).
+    pub(crate) protected_on: Option<String>,
     /// Why the rule exists, and, for an unsafe rule, why it is unsafe.
     pub(crate) note: Option<String>,
 }
@@ -277,6 +301,11 @@ struct RawExtension {
     /// Whether the `unsafe` option may delete a match: required when `safe`
     /// is `false`, refused otherwise (see [`check_overridable`]).
     overridable: Option<bool>,
+    /// Never allowed on an extension, which is neither a companion nor a
+    /// describer; read so that it is refused in the words of the other
+    /// tables (see [`check_protected_on`]).
+    #[serde(rename = "protected-on")]
+    protected_on: Option<String>,
     /// The optional note.
     note: Option<String>,
 }
@@ -299,6 +328,10 @@ struct RawName {
     /// unsafe `[[entry]]`, refused on a safe one and on every `[[directory]]`
     /// (see [`check_overridable`]).
     overridable: Option<bool>,
+    /// The platform on which the protection of a describer applies (see
+    /// [`check_protected_on`]).
+    #[serde(rename = "protected-on")]
+    protected_on: Option<String>,
     /// The optional note.
     note: Option<String>,
 }
@@ -319,6 +352,10 @@ struct RawPattern {
     /// Whether the `unsafe` option may delete a match: required when `safe`
     /// is `false`, refused otherwise (see [`check_overridable`]).
     overridable: Option<bool>,
+    /// The platform on which the protection of a companion applies (see
+    /// [`check_protected_on`]).
+    #[serde(rename = "protected-on")]
+    protected_on: Option<String>,
     /// The optional note.
     note: Option<String>,
 }
@@ -343,6 +380,11 @@ struct RawDirectoryPattern {
     /// refuse it on a `[[directory]]`, rather than as an unknown key (see
     /// [`check_overridable`]).
     overridable: Option<bool>,
+    /// Never allowed: a directory pattern is never a describer. Read so that
+    /// it is refused in the words of the other tables (see
+    /// [`check_protected_on`]).
+    #[serde(rename = "protected-on")]
+    protected_on: Option<String>,
     /// The note, which an unsafe rule must have.
     note: Option<String>,
 }
@@ -613,6 +655,7 @@ impl From<RawExtension> for Record {
             companion: false,
             describer: false,
             overridable: raw.overridable,
+            protected_on: raw.protected_on,
             note: raw.note,
         }
     }
@@ -627,6 +670,7 @@ impl From<RawName> for Record {
             companion: false,
             describer: raw.describer,
             overridable: raw.overridable,
+            protected_on: raw.protected_on,
             note: raw.note,
         }
     }
@@ -641,6 +685,7 @@ impl From<RawPattern> for Record {
             companion: raw.companion,
             describer: false,
             overridable: raw.overridable,
+            protected_on: raw.protected_on,
             note: raw.note,
         }
     }
@@ -656,6 +701,7 @@ impl From<RawDirectoryPattern> for Record {
             companion: false,
             describer: false,
             overridable: raw.overridable,
+            protected_on: raw.protected_on,
             note: raw.note,
         }
     }
@@ -702,6 +748,28 @@ pub(crate) fn check_overridable(
     }
 }
 
+/// Checks the key `protected-on` of a rule that is a companion or a
+/// describer, or neither (schema 5; the owner's decision 7 of 2nd December
+/// 2026).
+///
+/// It limits the protection of a companion or a describer to one platform,
+/// so it means nothing on any other rule, and is refused there first; its
+/// value must then be a platform that this schema knows ([`PLATFORMS`]).
+pub(crate) fn check_protected_on(
+    companion: bool,
+    describer: bool,
+    protected_on: Option<&str>,
+) -> Result<(), String> {
+    match protected_on {
+        None => Ok(()),
+        Some(_) if !(companion || describer) => Err(PROTECTED_ON_MISPLACED.to_owned()),
+        Some(platform) if PLATFORMS.contains(&platform) => Ok(()),
+        Some(platform) => Err(format!(
+            "protected-on = {platform:?} names no platform that this schema knows: the only value is \"macos\""
+        )),
+    }
+}
+
 /// The check that the key of one kind of rule must pass.
 type KeyCheck = fn(&Record) -> Result<(), String>;
 
@@ -745,7 +813,7 @@ fn directory_pattern_rule(record: &Record) -> Result<(), String> {
 ///
 /// The checks run in this order, which the Python package follows, so that
 /// both name the same defect of an entry that has several: the key, the
-/// shared fields, the flags, and then `overridable`.
+/// shared fields, the flags, `overridable`, and then `protected-on`.
 fn validate_record(
     file: &str,
     table: &str,
@@ -768,6 +836,7 @@ fn validate_record(
     check_common(&raw.category, raw.safe, raw.note.as_deref()).map_err(place)?;
     check_flags(raw.safe, raw.companion, raw.describer).map_err(place)?;
     check_overridable(form, raw.safe, raw.overridable).map_err(place)?;
+    check_protected_on(raw.companion, raw.describer, raw.protected_on.as_deref()).map_err(place)?;
     Ok(raw)
 }
 
@@ -1021,6 +1090,17 @@ fn category_variant(category: &str) -> &'static str {
     }
 }
 
+/// The Rust expression of a validated `protected-on`: `None`, or the
+/// `Platform` variant that its value names ([`PLATFORMS`] holds only
+/// `"macos"`).
+fn platform_expression(protected_on: Option<&str>) -> &'static str {
+    match protected_on {
+        None => "None",
+        // check_protected_on admits no other value.
+        Some(_) => "Some(Platform::MacOs)",
+    }
+}
+
 /// Renders one table of rules as a documented Rust `static` array.
 fn render_table(output: &mut String, name: &str, kind: &str, doc: &str, records: &[Record]) {
     use std::fmt::Write as _;
@@ -1040,7 +1120,7 @@ fn render_table(output: &mut String, name: &str, kind: &str, doc: &str, records:
             .map_or_else(|| "None".to_owned(), |text| format!("Some({text:?})"));
         let _ = writeln!(
             output,
-            "    Rule {{ kind: RuleKind::{kind}, key: {:?}, category: Category::{}, safe: {}, companion: {}, describer: {}, overridable: {}, note: {note} }},",
+            "    Rule {{ kind: RuleKind::{kind}, key: {:?}, category: Category::{}, safe: {}, companion: {}, describer: {}, overridable: {}, protected_on: {}, note: {note} }},",
             record.key,
             category_variant(&record.category),
             record.safe,
@@ -1048,6 +1128,7 @@ fn render_table(output: &mut String, name: &str, kind: &str, doc: &str, records:
             record.describer,
             // Validated: true only on an unsafe file rule so marked.
             record.overridable == Some(true),
+            platform_expression(record.protected_on.as_deref()),
         );
     }
     let _ = writeln!(output, "];");
@@ -1199,6 +1280,7 @@ mod tests {
             companion: false,
             describer: false,
             overridable: None,
+            protected_on: None,
             note: (!safe).then(|| "Why.".to_owned()),
         }
     }
@@ -1703,6 +1785,113 @@ mod tests {
         }
     }
 
+    /// `protected-on` is allowed on a companion and on a describer, file or
+    /// folder, with the one value "macos", and kept as written and rendered;
+    /// it is refused on every other rule of every table, in the words of
+    /// the Python package, and so is any other value; it is checked last.
+    #[test]
+    fn protected_on_is_checked() {
+        let tables = parse_filenames(
+            "f.toml",
+            &filenames_file(
+                "[[entry]]\nname = \".DS_Store\"\ncategory = \"os-metadata\"\nsafe = true\ndescriber = true\nprotected-on = \"macos\"\n\
+                 [[directory]]\nname = \"@eaDir\"\ncategory = \"os-metadata\"\nsafe = true\ndescriber = true\nprotected-on = \"macos\"\n\
+                 [[pattern]]\nglob = \"._*\"\ncategory = \"os-metadata\"\nsafe = true\ncompanion = true\nprotected-on = \"macos\"\n",
+            ),
+        )
+        .expect("valid");
+        for record in [
+            &tables.names[0],
+            &tables.directories[0],
+            &tables.patterns[0],
+        ] {
+            assert_eq!(
+                record.protected_on.as_deref(),
+                Some("macos"),
+                "{}",
+                record.key
+            );
+        }
+        let output = render(&Tables {
+            extensions: Vec::new(),
+            filenames: tables.names,
+            directories: tables.directories,
+            patterns: tables.patterns,
+            directory_patterns: Vec::new(),
+            folded_unsafe_directories: Vec::new(),
+        });
+        assert!(
+            output.contains("describer: true, overridable: false, protected_on: Some(Platform::MacOs), note: None }"),
+            "{output}"
+        );
+        // Refused on a rule that is neither a companion nor a describer.
+        let place = |table: &str, key: &str| format!("[[{table}]] number 1 ({key:?}): ");
+        assert_eq!(
+            extensions_error(
+                "[[entry]]\next = \"temp\"\ncategory = \"temp\"\nsafe = true\nprotected-on = \"macos\"\n"
+            ),
+            format!("x.toml: {}{PROTECTED_ON_MISPLACED}", place("entry", "temp"))
+        );
+        for (table, key, text) in [
+            (
+                "entry",
+                "Thumbs.db",
+                "[[entry]]\nname = \"Thumbs.db\"\ncategory = \"cache\"\nsafe = true\ndescriber = false\nprotected-on = \"macos\"\n",
+            ),
+            (
+                "directory",
+                "__pycache__",
+                "[[directory]]\nname = \"__pycache__\"\ncategory = \"cache\"\nsafe = true\ndescriber = false\nprotected-on = \"macos\"\n",
+            ),
+            (
+                "pattern",
+                "*.!ut",
+                "[[pattern]]\nglob = \"*.!ut\"\ncategory = \"download\"\nsafe = true\ncompanion = false\nprotected-on = \"macos\"\n",
+            ),
+        ] {
+            assert_eq!(
+                filenames_error(text),
+                format!("f.toml: {}{PROTECTED_ON_MISPLACED}", place(table, key))
+            );
+        }
+        let text = directory_pattern(".x-*", false) + "protected-on = \"macos\"\n";
+        assert_eq!(
+            filenames_error(&text),
+            format!(
+                "f.toml: {}{PROTECTED_ON_MISPLACED}",
+                place("directory-pattern", ".x-*")
+            )
+        );
+        // Refused with any other value, in its own words.
+        for value in ["linux", "darwin", "MacOS", ""] {
+            let text = format!(
+                "[[pattern]]\nglob = \"._*\"\ncategory = \"os-metadata\"\nsafe = true\ncompanion = true\nprotected-on = {value:?}\n"
+            );
+            assert_eq!(
+                filenames_error(&text),
+                format!(
+                    "f.toml: {}protected-on = {value:?} names no platform that this schema knows: the only value is \"macos\"",
+                    place("pattern", "._*")
+                )
+            );
+        }
+        // Checked last: an unsafe rule without overridable is refused for that.
+        let message = filenames_error(
+            "[[entry]]\nname = \"x\"\ncategory = \"temp\"\nsafe = false\ndescriber = false\nprotected-on = \"macos\"\nnote = \"Why.\"\n",
+        );
+        assert!(message.ends_with(OVERRIDABLE_MISSING), "{message}");
+        // The check alone.
+        assert_eq!(check_protected_on(false, false, None), Ok(()));
+        assert_eq!(check_protected_on(true, false, Some("macos")), Ok(()));
+        assert_eq!(check_protected_on(false, true, Some("macos")), Ok(()));
+        assert_eq!(
+            check_protected_on(false, false, Some("macos")),
+            Err(PROTECTED_ON_MISPLACED.to_owned())
+        );
+        assert_eq!(platform_expression(None), "None");
+        assert_eq!(platform_expression(Some("macos")), "Some(Platform::MacOs)");
+    }
+
     /// Unknown keys, such as a misspelt `safe`, are errors.
     #[test]
     fn unknown_keys_are_rejected() {
@@ -2037,7 +2226,7 @@ mod tests {
         .expect("valid");
         assert!(
             render(&tables).contains(
-                "Rule { kind: RuleKind::Extension, key: \"bak\", category: Category::Backup, safe: false, companion: false, describer: false, overridable: true, note: Some(\"Why.\") },"
+                "Rule { kind: RuleKind::Extension, key: \"bak\", category: Category::Backup, safe: false, companion: false, describer: false, overridable: true, protected_on: None, note: Some(\"Why.\") },"
             ),
             "{}",
             render(&tables)
