@@ -163,11 +163,10 @@
 #
 # SOURCES
 #
-#   The names of the original brief, and the table of what the system writes
-#   into a folder by itself in the Script Authoring Standards of Xanagobe
-#   Development Operations, version 3.0, page 7: .DS_Store, .directory,
-#   Thumbs.db, ehthumbs.db, ehthumbs_vista.db, ._<name>, .AppleDouble and
-#   @eaDir.
+#   The names of the original brief, and the names that operating systems
+#   and file managers write into a folder by themselves: .DS_Store,
+#   .directory, Thumbs.db, ehthumbs.db, ehthumbs_vista.db, ._<name>,
+#   .AppleDouble and @eaDir.
 #
 # CONTRIBUTING
 #

@@ -42,7 +42,7 @@ cleaning removes its files.
 7. [How a removal works, and what it guarantees](#how-a-removal-works-and-what-it-guarantees)
 8. [How a cleaning works, and why it differs from a removal](#how-a-cleaning-works-and-why-it-differs-from-a-removal)
 9. [The hostile review of 30th November 2026](#the-hostile-review-of-30th-november-2026)
-10. [The Script Authoring Standards](#the-script-authoring-standards)
+10. [What systems write into folders by themselves](#what-systems-write-into-folders-by-themselves)
 11. [Architecture](#architecture)
 12. [The data, and how to contribute to it](#the-data-and-how-to-contribute-to-it)
 13. [Platforms](#platforms)
@@ -1106,37 +1106,40 @@ proof that deleting a match loses user data or damages a system.
   the file unmarked, and through `\\localhost\C$` none of 150 was answered
   as cancelled at all).
 
-## The Script Authoring Standards
+## What systems write into folders by themselves
 
-The *Script Authoring Standards* of Xanagobe Development Operations,
-version 3.0, list on page 7 what the system writes into a folder by itself,
-which does not keep a folder from being empty. Every name of that table is
-in the data:
+Operating systems and file managers write some files and folders into a
+folder of their own accord, and these do not keep a folder from being
+empty. Every one of them is in the data:
 
-| Name of the table   | Kind   | In jetsam                                                   |
+| Name                | Kind   | In jetsam                                                   |
 |---------------------|--------|-------------------------------------------------------------|
-| `.DS_Store`         | File   | file name, safe, a describer                                |
+| `.DS_Store`         | File   | file name, safe, a describer on macOS; plain junk on every other platform ([The platform rule](#the-platform-rule)) |
 | `.directory`        | File   | file name, safe                                             |
 | `Thumbs.db`         | File   | file name, safe                                             |
 | `ehthumbs.db`       | File   | file name, safe                                             |
 | `ehthumbs_vista.db` | File   | file name, safe                                             |
-| `._<name>`          | File   | companion pattern `._*`, safe once `<name>` is gone or junk |
+| `._<name>`          | File   | companion pattern `._*`, safe once `<name>` is gone or junk; off macOS also beside `<name>`, unless it holds a resource fork with content |
 | `.AppleDouble`      | Folder | directory name, safe, a describer: removed whole            |
 | `@eaDir`            | Folder | directory name, safe, a describer: removed whole            |
 
-As the standards require, nothing of those names counts in any other form —
-a link, or a file named like a folder — and a companion counts only once
-its own file is gone (or, in jetsam, is junk itself, which deleting its
-companion with it cannot harm).
+None of these names counts in any other form — a link, or a file named
+like a folder — and a companion counts only once its own file is gone or
+is junk itself, which deleting its companion with it cannot harm (off
+macOS, a `._<name>` that holds no resource fork goes even beside its file).
 
-Page 6 of the standards also names files that must **not** count:
-`<name>~`, `.<name>.swp`, logs such as `npm-debug.log`, `Icon` followed by a
-carriage return, `desktop.ini` and `.LSOverride`, `.Trashes` and
-`.Spotlight-V100`, and the folder `__MACOSX`. jetsam agrees on all of them
-but two, **by decision of the project owner**:
+Other names that turn up in folders are **not** junk by default: an
+editor's backup `<name>~` and swap file `.<name>.swp`, which may hold the
+only copy of a version or of unsaved work (with
+[the unsafe option](#the-unsafe-option) a backup such as `report.txt~`
+goes, but a `.<name>.swp` stays even then), logs such as `npm-debug.log`,
+`Icon` followed by a carriage return (a folder's custom icon on macOS),
+`.LSOverride`, `.Trashes` and `.Spotlight-V100`. Two names need a word of
+their own, **by decision of the project owner**:
 
-- **`desktop.ini` is safe in jetsam**, as in the original brief, where the
-  standards would keep it as a setting a person chose for a folder;
+- **`desktop.ini` is safe**, as in the original brief: deleting it only
+  resets how Explorer shows the folder, although that can be a setting a
+  person chose for it, such as its icon;
 - **`__MACOSX` has no rule.** Its files are companions of the files that an
   archive unpacked into the folder *above* it, so judged against their
   neighbours inside `__MACOSX` they look orphaned, and a `__MACOSX` folder
@@ -1148,9 +1151,9 @@ but two, **by decision of the project owner**:
   (those files are not junk). Adding `__MACOSX` as an unsafe folder rule
   would change this.
 
-The standards also deal with folders named `.trash`, into which whatever
-would be deleted is moved instead, renamed `<name>.<YYYYMMDDTHHMMSS>`, so
-that it may still be restored. Since 0.3.1 jetsam refuses such a folder
+Some tools keep folders named `.trash`, into which whatever would be
+deleted is moved instead, renamed `<name>.<YYYYMMDDTHHMMSS>`, so that it
+may still be restored. Since 0.3.1 jetsam refuses such a folder
 wherever it meets one, as the unsafe `.Trash` in another case, so a
 recursive removal of a project never takes its `.trash` folder with it
 (0.3.0 refused one named as the target, but removed one met inside a tree
@@ -1701,7 +1704,7 @@ The changes of the hostile review of 30th November 2026:
 
 ### 0.2.0 (30th November 2026)
 
-- Every name of the page 7 table of the Script Authoring Standards v3.0:
+- The names that systems write into folders by themselves:
   `.directory` (file), `.AppleDouble` and `@eaDir` (folders, removed whole),
   `._<name>` (companion pattern).
 - Directory rules: junk folders are removed whole; unsafe folders stop a
@@ -1732,7 +1735,7 @@ at its own acceptance criteria. Each departure, and why:
 | Sample code follows symbolic links | Links are never followed | The brief's edge-case table requires it. |
 | Validate, then delete the tree | Validate, then remove re-checking every entry, through directory handles on Unix and Windows | Deleting the tree after validating would delete files that appeared in between. |
 | "All or nothing" | Nothing but junk is ever removed; all or nothing for a tree that does not change; `Incomplete` otherwise | Strict all-or-nothing is impossible on a live file system; the error says what happened. |
-| `scripts/sync-data.sh` (bash) validating only | `scripts/sync-data` (POSIX sh) that validates, then copies | The project's script standards; a script named "sync" should sync. |
+| `scripts/sync-data.sh` (bash) validating only | `scripts/sync-data` (POSIX sh) that validates, then copies | POSIX sh runs on every system the project supports, where bash may be missing; a script named "sync" should sync. |
 | Three exit statuses for `remove-empty-dir` | Four (3: stopped part-way) | Callers must be able to tell a partial removal from a refusal. |
 | — | `--explain`, `--dry-run`, `check_removable`, `classify`, locale-aware counts | To explain refusals, preview removals and follow the project's formatting rules. |
 
@@ -1913,7 +1916,7 @@ at its own acceptance criteria. Each departure, and why:
   resource fork (tags and Finder information): the owner's decision 7,
   taken with this cost known. A `._NAME` that cannot be read with certainty
   is kept.
-- **`__MACOSX`** — see [The Script Authoring Standards](#the-script-authoring-standards).
+- **`__MACOSX`** — see [What systems write into folders by themselves](#what-systems-write-into-folders-by-themselves).
 - **Depth.** Each level of a tree being removed holds one open directory
   handle; a tree deeper than the process's limit on open files fails in the
   check, before anything is removed.

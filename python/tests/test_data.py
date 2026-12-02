@@ -315,7 +315,7 @@ def test_lookups_accept_names_that_are_not_utf8() -> None:
 
 
 def test_canonical_decisions_hold() -> None:
-    """The decisions the design rests on hold, page 7 of the standards included."""
+    """The decisions the design rests on hold, the names systems write into folders included."""
     # "tmp" can be the only copy of a document after a crash; "temp" has never
     # been shown to be.
     for ext, safe in {"tmp": False, "temp": True, "lock": False, "db-wal": False}.items():

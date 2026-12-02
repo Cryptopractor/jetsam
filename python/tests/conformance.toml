@@ -374,7 +374,7 @@ key = "~$*"
 name = "~notes.txt"
 verdict = "unlisted"
 
-# --- Added in schema 2: the names of the Script Authoring Standards ---------
+# --- Added in schema 2: what systems write into folders by themselves -------
 
 [[name]]
 name = ".directory"
