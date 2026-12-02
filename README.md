@@ -423,7 +423,7 @@ rules of its own form:
 | pattern           | the whole name of a **regular file**        | `*` stands for any run of characters         | `~$*`, `*.!ut`, `._*` (companion) |
 | extension         | the text after the last dot of a **regular file**'s name | case-insensitive, ASCII letters only | `temp`, `crdownload`, `lock` |
 | directory         | the whole name of a **directory**           | exact, case-sensitive; an unsafe folder name also without regard to ASCII case | `@eaDir`, `__pycache__`, `.Trashes` |
-| directory pattern | the whole name of a **directory**           | `*` stands for any run of characters, without regard to ASCII case; never safe | `.Trash-*` |
+| directory pattern | the whole name of a **directory**           | `*` stands for any run of characters, without regard to ASCII case; never safe | `.Trash-*`, `*.inprogress` |
 
 **A regular file** is compared as the bytes the operating system stores, so
 names that are not valid UTF-8 are classified too:
@@ -459,7 +459,9 @@ the tree, and `classify_directory_name`:
 3. otherwise the first unsafe **directory pattern** that matches the name
    without regard to ASCII case decides: `.Trash-1001` and `.trash-1234`
    match `.Trash-*`, the Trash of every user of a Linux desktop on a
-   removable volume;
+   removable volume, and `2026-12-02-143000.inprogress` matches
+   `*.inprogress`, the backup that Time Machine is making on an APFS backup
+   disk;
 4. otherwise the folder is unlisted.
 
 So when the case of a folder's name leaves any doubt, a removal always
@@ -511,7 +513,7 @@ link is never junk whatever its name — nor are pipes, sockets or devices.
 Every unsafe *file* rule says whether the only risk of deleting what it
 matches is the loss of a temporary or backup copy: `overridable = true` or
 `false`, with no default, each reviewed with evidence, as every rule is
-(see [What "safe" means](#what-safe-means) for the 34 that are). With the
+(see [What "safe" means](#what-safe-means) for the 37 that are). With the
 unsafe option a regular file whose name only overridable rules match counts
 as junk; without it, they are refused, as in 0.3. The judgement **fails
 closed**: a name that an overridable rule and any rule that is not
@@ -660,8 +662,8 @@ their note, so that every refusal can explain itself.
 | Extensions         | 247   | 63   | 184      | 17                   |
 | File names         | 36    | 19   | 17       | 9                    |
 | Directory names    | 67    | 20   | 47       | never                |
-| Patterns           | 30    | 12   | 18       | 8                    |
-| Directory patterns | 1     | 0    | 1        | never                |
+| Patterns           | 30    | 9    | 21       | 11                   |
+| Directory patterns | 2     | 0    | 2        | never                |
 
 The safe ones:
 
@@ -689,18 +691,21 @@ The safe ones:
   `__pycache__`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `.tox`,
   `.nox`, `.parcel-cache`, `.svelte-kit`, `.zig-cache`, `zig-cache`,
   `.ccls-cache`, `ipch` and `dist-newstyle`;
-- **patterns** (12): `._*` (companion), `.thumbdata*`, the partial
-  downloads of torrent and sync clients `*.!ut`, `*.!bt`, `*.bc!`,
-  `*.!sync`, `*.part-Frag*` and `*.conda_trash*`, the Explorer caches
+- **patterns** (9): `._*` (companion), `.thumbdata*`, the unfinished
+  transfers of Resilio Sync and yt-dlp `*.!sync` and `*.part-Frag*`, the
+  files that conda could not delete `*.conda_trash*`, the Explorer caches
   `thumbcache_*.db` and `iconcache_*.db`, and the Windows Media Player
   covers `AlbumArt_{*}_Large.jpg` and `AlbumArt_{*}_Small.jpg`.
 
-The overridable ones (34), which the unsafe option counts as junk when no
-other unsafe rule matches the name, were proposed by a review of all 219
-unsafe file rules and approved by the owner on 2nd December 2026:
+The overridable ones (37), which the unsafe option counts as junk when no
+other unsafe rule matches the name: 34 were proposed by a review of all
+219 unsafe file rules and approved by the owner on 2nd December 2026, and
+the owner's decision 13 of the same day made three more so, the partial
+downloads of uTorrent, BitTorrent and BitComet, which were safe until then:
 
 - **extensions** (17): the backups `bak`, `old`, `umb` (MemMaker's copy of
-  `CONFIG.SYS` and `AUTOEXEC.BAT`), `sik` (the German Sicherungskopie of
+  `CONFIG.SYS` and `AUTOEXEC.BAT`, or a MikroTik User Manager database
+  save), `sik` (the German Sicherungskopie of
   older Word) and `orig` (left by `patch` and merge tools); the editor
   copies `swo`, `swn` (Vim's second and third swap files), `kate-swp` and
   `autosave`; the configuration files that a package manager kept or set
@@ -709,11 +714,13 @@ unsafe file rules and approved by the owner on 2nd December 2026:
   (VirtualBox's previous machine settings);
 - **file names** (9): the Vim swap files of a buffer without a name, `.swp`
   and `.swo` to `.swi`;
-- **patterns** (8): the Vim swap files of hidden files `.*.swp` and of any
-  file `*.swo`; `*.!qB` (a partial download of qBittorrent); GLib's
-  interrupted save `.goutputstream-*`; the editor backups `*.*~` and
-  `#*#`; and the safe-write copies of JetBrains IDEs, `*___jb_tmp___` and
-  `*___jb_old___`.
+- **patterns** (11): the Vim swap files of hidden files `.*.swp` and of any
+  file `*.swo`; the partial downloads of torrent clients, `*.!qB`
+  (qBittorrent), `*.!ut` (uTorrent), `*.!bt` (BitTorrent) and `*.bc!`
+  (BitComet), which can be fetched again only while the swarm lives;
+  GLib's interrupted save `.goutputstream-*`; the editor backups `*.*~`
+  and `#*#`; and the safe-write copies of JetBrains IDEs, `*___jb_tmp___`
+  and `*___jb_old___`.
 
 Every other unsafe file rule is not overridable, among them `*.swp` (also
 SOLIDWORKS macros), `log`, `lock`, `db-wal`, `wbk`, `sav`, `pyc` and `tmp`
@@ -735,12 +742,17 @@ version; `bak` and `old` are overridable), `sav` (game saves, SPSS data),
 placeholder deletes the document from iCloud); the folders `.Trashes`,
 `$RECYCLE.BIN`, `.Trash`, `lost+found`, `.DocumentRevisions-V100`,
 `.snapshot`, `Windows.old` and `.ipynb_checkpoints`, each in any ASCII case
-of its name; the folder pattern `.Trash-*` (the Trash of each user of a
+of its name; the folder patterns `.Trash-*` (the Trash of each user of a
 Linux desktop on a removable volume, beside the exact names `.Trash-0` and
-`.Trash-1000`); and the patterns
+`.Trash-1000`) and `*.inprogress` (the backup that Time Machine is making:
+on an HFS+ backup disk it lies inside the unsafe `Backups.backupdb`, but on
+an APFS one it is `<datestamp>.inprogress` at the root of the volume; the
+owner's decision 12 of 2nd December 2026); and the patterns
 `~$*` and `.~lock.*` (office lock files), `#*#` and `*.*~` (editor
 backups, overridable), `.goutputstream-*` (an interrupted save of GLib,
-overridable), `._sync_*.db*`
+overridable), `*.!qB`, `*.!ut`, `*.!bt` and `*.bc!` (the partial
+downloads of torrent clients, which may be the only copy of what a swarm
+that has died gave; overridable), `._sync_*.db*`
 (the sync journal of ownCloud and Nextcloud) and `.__afs*`.
 
 ## How a removal works, and what it guarantees
@@ -1234,9 +1246,9 @@ jetsam/
 The data is validated twice, by two independent implementations of one
 schema, and both must accept it: the Rust build fails on any defect, naming
 the entry, and the Python package refuses to import. The conformance file
-then holds both implementations to the same observable behaviour: 101 file
-names, 26 folder names, 34 files beside their neighbours, 53 removals and
-29 cleanings, each judged as on macOS and as on every other platform unless
+then holds both implementations to the same observable behaviour: 110 file
+names, 31 folder names, 38 files beside their neighbours, 67 removals and
+43 cleanings, each judged as on macOS and as on every other platform unless
 it names one, with the unsafe option and the age of its files where it
 gives them, and with the bytes of the files whose contents matter (the
 AppleDouble files of the platform rule) in hexadecimal.
@@ -1491,18 +1503,20 @@ jetsam or junk-cleaner should read this before upgrading.
 
 - **`*.!ut`, `*.!bt` and `*.bc!`**, the partial downloads of uTorrent,
   BitTorrent and BitComet, which may be the only copy of what was fetched
-  from a swarm that has died (they go with the unsafe option);
-- **anything inside a folder whose name matches `*.inprogress`**, where
-  Time Machine writes the backup in progress on an APFS backup disk.
-
-Both are part of 0.4.0, and arrive with the correction of its data that
-follows the owner's decisions 12 and 13 of 2nd December 2026.
+  from a swarm that has died (they go with the unsafe option, as those of
+  qBittorrent, `*.!qB`, do; the owner's decision 13 of 2nd December 2026);
+- **anything inside a folder whose name matches `*.inprogress`**, in any
+  ASCII case, where Time Machine writes the backup in progress on an APFS
+  backup disk: a removal that meets such a folder stops, a cleaning never
+  enters it, and both refuse it, or a folder inside it, as the target (the
+  owner's decision 12 of 2nd December 2026).
 
 **With the unsafe option** (`--unsafe`, `Options::allow_unsafe`,
-`unsafe=True`) **more goes**: the files that the 34 overridable rules alone
+`unsafe=True`) **more goes**: the files that the 37 overridable rules alone
 match (backups, editor and swap copies, the configuration copies of
-package managers, `*.!qB`), and `.tmp` files not modified for more than 2
-days.
+package managers, the partial downloads of torrent clients `*.!qB`,
+`*.!ut`, `*.!bt` and `*.bc!`), and `.tmp` files not modified for more than
+2 days.
 
 **To keep the behaviour of 0.3.x**, pin the version: `junk-cleaner<0.4`
 for Python, `jetsam = "0.3"` for Rust.
@@ -1525,7 +1539,9 @@ section above says.
   match is junk. Data schema 5 requires `overridable` on every unsafe file
   rule; the review of all 219 of them made 34 overridable (backups,
   editor and swap copies, the configuration copies of package managers,
-  `*.!qB`), approved by the owner. It fails closed (a name that any rule
+  `*.!qB`), approved by the owner, and the owner's decision 13 made three
+  more so, `*.!ut`, `*.!bt` and `*.bc!`, safe until then: 37 in all. It
+  fails closed (a name that any rule
   that is not overridable also matches stays refused, so `.NAME.swp` does,
   by `*.swp`), an exact name decides alone, and no folder is ever
   affected. `Rule::overridable` (Python `Rule.overridable`) says which;
@@ -1581,12 +1597,18 @@ section above says.
 - **Unchanged, by decision:** a removal still stops at the first failure
   that its check could not foresee (decision 5); describers keep the rule
   of 0.3.1, judged whole (decision 6).
+- **The data's notes and evidence corrected** (decisions 10 and 11), in 43
+  rules and the header of `data/extensions.toml`: notes that omitted a
+  second use (`wbk`, `*.swp`, the Vim swap extensions), did not say why
+  the rule is unsafe (`peak`, `kicad_prl`, `aria2`, `*.!qB`) or
+  contradicted their evidence (`xdv`), and evidence for the 19 unsafe
+  rules that had none. No verdict was changed by the corrections.
 - The conformance file (schema 5) gains the keys `platform`, `unsafe`,
   `age-hours`, `contents` (bytes in hexadecimal) and `listed` (the entries
   that an injected list of reboot operations names, on every platform),
-  and `[[clean]]` cases: 101 file names, 26 folder names, 38 files, 55
-  removals and 31 cleanings. The Rust runner moves into the crate, so that every case runs
-  under both platforms on every platform. The extension assembler (2.2.0)
+  and `[[clean]]` cases: 110 file names, 31 folder names, 38 files, 67
+  removals and 43 cleanings. The Rust runner moves into the crate, so that
+  every case runs under both platforms on every platform. The extension assembler (2.2.0)
   takes `overridable` and the keys of age from the notes, and `sync-data`
   (2.2.0) reports the overridable rules.
 
