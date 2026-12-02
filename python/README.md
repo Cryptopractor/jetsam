@@ -102,7 +102,8 @@ else:
   decides (`.trash` is the unsafe `.Trash`, and of `$Recycle.Bin` and
   `$RECYCLE.BIN` the first in the data decides for `$recycle.bin`), then
   an unsafe folder pattern in any ASCII case (`.Trash-*`, the Trash of every
-  user of a Linux desktop on a removable volume). `.Trashes`,
+  user of a Linux desktop on a removable volume, and `*.inprogress`, the
+  backup that Time Machine is making on an APFS backup disk). `.Trashes`,
   `.Spotlight-V100`, `.fseventsd` and `.vol`, among others, are listed as
   unsafe and stop any removal that meets them under any ASCII spelling of
   their names, with or without `recursive`, and a folder inside one of them
@@ -112,11 +113,12 @@ else:
   a folder named `.DS_Store` is not the junk file, and a file named `@eaDir`
   is not the junk folder.
 - **The unsafe option** (`unsafe=True`): a regular file whose name only
-  *overridable* unsafe rules match is junk too. 34 rules are overridable,
+  *overridable* unsafe rules match is junk too. 37 rules are overridable,
   each reviewed: backups (`*.bak`, `*.old`, `NAME~`), editor and swap copies
   (Vim's `.swo` and `.swn` files, `#NAME#`, `.NAME.kate-swp`), the
   configuration copies of package managers (`*.dpkg-old`, `*.rpmnew`,
-  `*.pacnew`…) and `*.!qB`. It fails closed: a name that any rule that is
+  `*.pacnew`…) and the partial downloads of torrent clients (`*.!qB`,
+  `*.!ut`, `*.!bt`, `*.bc!`). It fails closed: a name that any rule that is
   not overridable also matches stays refused (`.#report.bak`, an Emacs
   lock; `.notes.swp`, which `*.swp` matches, SOLIDWORKS saving macros so).
   An exact file name decides alone, and **no folder is ever affected**.
@@ -149,7 +151,7 @@ else:
   Linux, keep their protection everywhere.
 
 The data holds 247 extensions (63 safe), 36 file names (19 safe), 67 folder
-names (20 safe), 30 patterns (12 safe) and 1 folder pattern (folder patterns
+names (20 safe), 30 patterns (9 safe) and 2 folder patterns (folder patterns
 are never safe: removing folders whole by pattern is a separate decision of
 the project owner, and the data is refused if one is). A rule is safe only
 if deleting a match can neither destroy data that exists nowhere else nor
@@ -292,18 +294,20 @@ jetsam or junk-cleaner should read this before upgrading.
 
 - **`*.!ut`, `*.!bt` and `*.bc!`**, the partial downloads of uTorrent,
   BitTorrent and BitComet, which may be the only copy of what was fetched
-  from a swarm that has died (they go with the unsafe option);
-- **anything inside a folder whose name matches `*.inprogress`**, where
-  Time Machine writes the backup in progress on an APFS backup disk.
-
-Both are part of 0.4.0, and arrive with the correction of its data that
-follows the owner's decisions 12 and 13 of 2nd December 2026.
+  from a swarm that has died (they go with the unsafe option, as those of
+  qBittorrent, `*.!qB`, do; the owner's decision 13 of 2nd December 2026);
+- **anything inside a folder whose name matches `*.inprogress`**, in any
+  ASCII case, where Time Machine writes the backup in progress on an APFS
+  backup disk: a removal that meets such a folder stops, a cleaning never
+  enters it, and both refuse it, or a folder inside it, as the target (the
+  owner's decision 12 of 2nd December 2026).
 
 **With the unsafe option** (`--unsafe`, `Options::allow_unsafe`,
-`unsafe=True`) **more goes**: the files that the 34 overridable rules alone
+`unsafe=True`) **more goes**: the files that the 37 overridable rules alone
 match (backups, editor and swap copies, the configuration copies of
-package managers, `*.!qB`), and `.tmp` files not modified for more than 2
-days.
+package managers, the partial downloads of torrent clients `*.!qB`,
+`*.!ut`, `*.!bt` and `*.bc!`), and `.tmp` files not modified for more than
+2 days.
 
 **To keep the behaviour of 0.3.x**, pin the version: `junk-cleaner<0.4`
 for Python, `jetsam = "0.3"` for Rust.
@@ -315,8 +319,10 @@ for the metadata of macOS (with the reading of a `._NAME` off macOS),
 `clean_dir` and `check_clean` with `CleanOutcome` and
 `IncompleteCleanError`, the verdict `Verdict.PENDING_REBOOT` and the
 reason `NonJunkReason.PENDING_REBOOT` (a file on Windows' list of files to
-rename or delete at the next restart), and the new fields of `Rule`. The README of the jetsam repository lists them in
-full.
+rename or delete at the next restart), and the new fields of `Rule`. The
+notes and evidence of 43 rules of the data, and the header of its list of
+extensions, are corrected, changing no verdict. The README of the jetsam
+repository lists them in full.
 
 ## Exceptions
 

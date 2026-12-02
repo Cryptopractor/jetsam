@@ -90,8 +90,10 @@
 #
 # PROVENANCE
 #
-#   The 150 extensions are the canonical list of the project brief, which
-#   matches the "Temporary files" category of file-extensions.org. Every
+#   The first 150 extensions are the canonical list of the project brief,
+#   which matches the "Temporary files" category of file-extensions.org; the
+#   extensions that follow them, each group under its heading, were added
+#   after the hostile review of 30th November 2026. Every
 #   extension was researched for its junk meaning and for every other common
 #   meaning; the evidence and the confidence of each finding are recorded in
 #   the comments below, and the full research, with the decisions taken in
@@ -209,17 +211,19 @@ ext = "wbk"
 category = "backup"
 safe = false
 overridable = false
-note = "Microsoft Word backup copy made when Always create backup copy is on; it is the only copy of the previous version and Microsoft cites it as a recovery source."
+note = "Microsoft Word backup copy made when Always create backup copy is on, the only copy of the previous version; also the WordPerfect Workbook of WordPerfect 5 and 6, a container of the user's documents."
+# review: note corrected on 2nd December 2026: it now names the second use (the WordPerfect Workbook) that the review of the overridable rules found; the verdict is unchanged.
 # confidence: high
-# evidence: https://fileinfo.com/extension/wbk ; https://learn.microsoft.com/en-us/office/troubleshoot/word/recover-lost-unsaved-corrupted-document
-# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 8): Besides the Word backup, .wbk is the WordPerfect Workbook, a container of the user's documents (a second use that the rule's note omits).
+# evidence: https://learn.microsoft.com/en-us/office/troubleshoot/word/recover-lost-unsaved-corrupted-document ; https://fileinfo.com/extension/wbk
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 8): Besides the Word backup, .wbk is the WordPerfect Workbook, a container of the user's documents (a second use that the rule's note omitted until it was corrected the same day).
 
 [[entry]]
 ext = "lic"
 category = "temp"
 safe = false
 overridable = false
-note = "Software licence file (VMware, Autodesk, Citrix, FlexNet and others) and Lic LEGO instruction projects; deleting one can stop licensed software from running."
+note = "No temporary meaning verified; .lic is the licence file of VMware, Autodesk, Citrix, FlexNet and others and the Lic LEGO instruction project, and deleting one can stop licensed software from running."
+# review: note corrected on 2nd December 2026: no source describes .lic as temporary; the category records only the list that put it here.
 # confidence: low
 # evidence: https://fileinfo.com/extension/lic
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 9): A licence file; deleting it can stop licensed software from running.
@@ -289,10 +293,11 @@ ext = "umb"
 category = "backup"
 safe = false
 overridable = true
-note = "MS-DOS MemMaker copy of the original CONFIG.SYS and AUTOEXEC.BAT, used to undo its changes; it is the only copy of those original startup files."
+note = "MS-DOS MemMaker copy of the original CONFIG.SYS and AUTOEXEC.BAT, used to undo its changes; also the MikroTik User Manager database save (database save name=NAME writes NAME.umb). Either may be the only copy of what it holds."
+# review: note corrected on 2nd December 2026: it now names the second use (MikroTik User Manager database saves) that the review of the overridable rules found; the verdict is unchanged.
 # confidence: medium
-# evidence: https://www.file-extensions.org/extension/umb ; https://www.vogons.org/viewtopic.php?p=831537 (no fileinfo.com page: HTTP 404)
-# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 16): Both documented uses are backups: MS-DOS MemMaker's copy of the original startup files, and MikroTik User Manager database saves (a use the note omits); deleting one loses only a backup.
+# evidence: https://www.file-extensions.org/extension/umb ; https://www.vogons.org/viewtopic.php?p=831537 ; https://forum.mikrotik.com/t/usermanager-database-backup/48328 (no fileinfo.com page: HTTP 404)
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 16): Both documented uses are backups: MS-DOS MemMaker's copy of the original startup files, and MikroTik User Manager database saves (a use the note omitted until it was corrected the same day); deleting one loses only a backup.
 
 [[entry]]
 ext = "lhx"
@@ -399,7 +404,8 @@ ext = "cln"
 category = "backup"
 safe = false
 overridable = false
-note = "Windows 3.x configuration backup (SYSTEM.CLN, WIN.CLN, PROTOCOL.CLN); a backup copy of configuration that may exist nowhere else."
+note = "Windows 3.x configuration backup (SYSTEM.CLN, WIN.CLN, PROTOCOL.CLN) that may exist nowhere else; filext.com also associates .cln with HTTP Injector configurations, Vendui settings backups and cash-register data stores, which cannot be ruled out."
+# review: note corrected on 2nd December 2026: it now names the second use (the HTTP Injector, Vendui and cash-register uses that filext.com lists) that the review of the overridable rules found; the verdict is unchanged.
 # confidence: medium
 # evidence: https://www.file-extensions.org/extension/cln ; https://filext.com/file-extension/CLN (no fileinfo.com page: HTTP 404)
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 27): The Windows 3.x configuration backup is the only verified meaning, but filext.com associates .cln chiefly with HTTP Injector configurations and with cash-register data stores, which cannot be ruled out.
@@ -1053,7 +1059,8 @@ ext = "temporaryitems"
 category = "os-metadata"
 safe = false
 overridable = false
-note = "macOS .TemporaryItems folder at a volume root; apps stage safe-saves there, and macOS keeps orphaned temporary files as Recovered Files rather than deleting them."
+note = "No file of this extension is known: .TemporaryItems is a folder at the root of a volume, where applications stage saves, and the folder rule of that name covers it; a file NAME.temporaryitems is kept because its meaning is unknown."
+# review: note corrected on 2nd December 2026: the extension describes a folder, which the folder rule .TemporaryItems covers; the verdict is unchanged.
 # confidence: medium
 # evidence: https://www.file-extensions.org/extension/temporaryitems ; https://support.apple.com/guide/mac-help/mchlp2919/mac ; https://forums.macrumors.com/threads/how-to-access-folder-temporatyitems-folders-501.2122122 ; fileinfo.com has no page
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 79): The note describes a folder (.TemporaryItems, which a folder rule covers); no file of this extension is documented, so its risk cannot be settled.
@@ -1436,9 +1443,10 @@ ext = "inprogress"
 category = "backup"
 safe = false
 overridable = false
-note = "Time Machine in-progress backup folder that is resumed on the next run; Apache Spark also leaves .inprogress event logs that are the only record."
+note = "Apache Spark event log of an application that did not end normally (APPID.inprogress), the only record of its history; also the name of Time Machine's in-progress backup folder, which an extension rule cannot match and the folder pattern *.inprogress protects."
+# review: note corrected on 2nd December 2026: it now leads with the file meaning that the rule matches; the Time Machine meaning is a folder, which the folder pattern *.inprogress protects since the owner's decision 12 of that day.
 # confidence: high
-# evidence: https://fileinfo.com/extension/inprogress https://www.file-extensions.org/extension/inprogress https://issues.apache.org/jira/browse/SPARK-17119
+# evidence: https://issues.apache.org/jira/browse/SPARK-17119 ; https://eclecticlight.co/2021/03/17/time-machine-to-apfs-backing-up/ ; https://fileinfo.com/extension/inprogress ; https://www.file-extensions.org/extension/inprogress
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 108): Apache Spark .inprogress event logs are the only record, and the Time Machine meaning is a backup folder.
 
 [[entry]]
@@ -1577,10 +1585,10 @@ ext = "swm"
 category = "temp"
 safe = false
 overridable = false
-note = "Vim fourth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
-# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+note = "Vim fourth swap file, holding unsaved edits for crash recovery; also the split Windows image (install.swm, install2.swm and so on) that Windows Setup and DISM need. Deleting either can lose work or break an installation."
+# review: note corrected on 2nd December 2026: it now names the second use (split Windows images) that the review of the overridable rules found; the verdict is unchanged.
 # confidence: high
-# evidence: https://vimhelp.org/recover.txt.html
+# evidence: https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/split-a-windows-image--wim--file-to-span-across-multiple-dvds ; https://vimhelp.org/recover.txt.html
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 121): Also split Windows image files (install.swm, install2.swm), which Windows Setup and DISM need.
 
 [[entry]]
@@ -1588,10 +1596,10 @@ ext = "swl"
 category = "temp"
 safe = false
 overridable = false
-note = "Vim fifth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
-# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+note = "Vim fifth swap file, holding unsaved edits for crash recovery; also an alternate Macromedia Flash format according to file-extensions.org, a person's own content. Deleting either can lose work."
+# review: note corrected on 2nd December 2026: it now names the second use (an alternate Macromedia Flash format) that the review of the overridable rules found; the verdict is unchanged.
 # confidence: high
-# evidence: https://vimhelp.org/recover.txt.html
+# evidence: https://vimhelp.org/recover.txt.html ; https://www.file-extensions.org/extension/swl
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 122): Also an alternate Macromedia Flash format according to file-extensions.org.
 
 [[entry]]
@@ -1599,10 +1607,10 @@ ext = "swk"
 category = "temp"
 safe = false
 overridable = false
-note = "Vim sixth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
-# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+note = "Vim sixth swap file, holding unsaved edits for crash recovery; also the StudyWorks save file, a person's own work. Deleting either can lose work."
+# review: note corrected on 2nd December 2026: it now names the second use (StudyWorks save files) that the review of the overridable rules found; the verdict is unchanged.
 # confidence: high
-# evidence: https://vimhelp.org/recover.txt.html
+# evidence: https://vimhelp.org/recover.txt.html ; https://fileinfo.com/extension/swk
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 123): Also StudyWorks save files: user content.
 
 [[entry]]
@@ -1610,10 +1618,10 @@ ext = "swj"
 category = "temp"
 safe = false
 overridable = false
-note = "Vim seventh swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
-# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+note = "Vim seventh swap file, holding unsaved edits for crash recovery; also the SolidWorks journal, the record of a session. Deleting either can lose work or a record found nowhere else."
+# review: note corrected on 2nd December 2026: it now names the second use (the SolidWorks journal) that the review of the overridable rules found; the verdict is unchanged.
 # confidence: high
-# evidence: https://vimhelp.org/recover.txt.html
+# evidence: https://vimhelp.org/recover.txt.html ; https://fileinfo.com/extension/swj
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 124): Also the SolidWorks journal, a log of a session.
 
 [[entry]]
@@ -1621,10 +1629,10 @@ ext = "swi"
 category = "temp"
 safe = false
 overridable = false
-note = "Vim eighth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
-# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+note = "Vim eighth swap file, holding unsaved edits for crash recovery; also the SWiSH Max project file, a person's own content. Deleting either can lose work."
+# review: note corrected on 2nd December 2026: it now names the second use (SWiSH Max projects) that the review of the overridable rules found; the verdict is unchanged.
 # confidence: high
-# evidence: https://vimhelp.org/recover.txt.html
+# evidence: https://vimhelp.org/recover.txt.html ; https://fileinfo.com/extension/swi
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 125): Also SWiSH Max project files: user content.
 
 [[entry]]
@@ -1632,10 +1640,10 @@ ext = "swh"
 category = "temp"
 safe = false
 overridable = false
-note = "Vim ninth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
-# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+note = "Vim ninth swap file, holding unsaved edits for crash recovery; also the SmartWhois archive of saved query results. Deleting either can lose work."
+# review: note corrected on 2nd December 2026: it now names the second use (SmartWhois archives) that the review of the overridable rules found; the verdict is unchanged.
 # confidence: high
-# evidence: https://vimhelp.org/recover.txt.html
+# evidence: https://vimhelp.org/recover.txt.html ; https://www.tamos.com/docs/sw51.pdf (SmartWhois 5.1 manual: SWH, the SmartWhois archive format)
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 126): Also the SmartWhois archive format: saved user data.
 
 [[entry]]
@@ -1643,10 +1651,10 @@ ext = "swg"
 category = "temp"
 safe = false
 overridable = false
-note = "Vim tenth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
-# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+note = "Vim tenth swap file, holding unsaved edits for crash recovery; also SWAG collections of Pascal source snippets. Deleting either can lose work."
+# review: note corrected on 2nd December 2026: it now names the second use (SWAG Pascal snippet collections) that the review of the overridable rules found; the verdict is unchanged.
 # confidence: high
-# evidence: https://vimhelp.org/recover.txt.html
+# evidence: https://vimhelp.org/recover.txt.html ; https://www.file-extensions.org/extension/swg
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 127): Also SWAG Pascal snippet collections: source code.
 
 [[entry]]
@@ -1665,10 +1673,10 @@ ext = "swe"
 category = "temp"
 safe = false
 overridable = false
-note = "Vim twelfth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
-# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+note = "Vim twelfth swap file, holding unsaved edits for crash recovery; also a Super Mario Maker World Engine level, a person's own content. Deleting either can lose work."
+# review: note corrected on 2nd December 2026: it now names the second use (Super Mario Maker World Engine levels) that the review of the overridable rules found; the verdict is unchanged.
 # confidence: high
-# evidence: https://vimhelp.org/recover.txt.html
+# evidence: https://vimhelp.org/recover.txt.html ; https://fileinfo.com/extension/swe
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 129): Also Super Mario Maker World Engine levels: user content.
 
 [[entry]]
@@ -1676,10 +1684,10 @@ ext = "swd"
 category = "temp"
 safe = false
 overridable = false
-note = "Vim thirteenth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
-# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+note = "Vim thirteenth swap file, holding unsaved edits for crash recovery; also the Flash debug file that accompanies a compiled movie and is rebuilt only from its source. Deleting either can lose work."
+# review: note corrected on 2nd December 2026: it now names the second use (Flash debug files) that the review of the overridable rules found; the verdict is unchanged.
 # confidence: high
-# evidence: https://vimhelp.org/recover.txt.html
+# evidence: https://vimhelp.org/recover.txt.html ; https://fileinfo.com/extension/swd
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 130): Also the Flash debug file that accompanies a compiled movie, rebuilt only from its source with a discontinued tool; not a temporary or backup copy.
 
 [[entry]]
@@ -1698,10 +1706,10 @@ ext = "swb"
 category = "temp"
 safe = false
 overridable = false
-note = "Vim fifteenth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
-# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+note = "Vim fifteenth swap file, holding unsaved edits for crash recovery; also legacy SOLIDWORKS macros and Sketchware Pro project files, a person's own work. Deleting either can lose work."
+# review: note corrected on 2nd December 2026: it now names the second use (SOLIDWORKS macros and Sketchware Pro projects) that the review of the overridable rules found; the verdict is unchanged.
 # confidence: high
-# evidence: https://vimhelp.org/recover.txt.html
+# evidence: https://vimhelp.org/recover.txt.html ; https://help.solidworks.com/2019/English/SolidWorks/Sldworks/c_recording_playing_macros.htm ; https://fileinfo.com/extension/swb
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 132): Also legacy SolidWorks Basic macros and Sketchware Pro project files: user content.
 
 [[entry]]
@@ -1709,10 +1717,10 @@ ext = "swa"
 category = "temp"
 safe = false
 overridable = false
-note = "Vim sixteenth swap file, used when the earlier ones exist (.swp, .swo, .swn and so on down to .swa); it holds unsaved edits for crash recovery, so deleting it can lose work."
-# review: added on 30th November 2026; the hostile review showed Vim writes ._NAME.swn and later names for files beginning with an underscore.
+note = "Vim sixteenth swap file, holding unsaved edits for crash recovery; also Shockwave Audio, a person's own media. Deleting either can lose work."
+# review: note corrected on 2nd December 2026: it now names the second use (Shockwave Audio) that the review of the overridable rules found; the verdict is unchanged.
 # confidence: high
-# evidence: https://vimhelp.org/recover.txt.html
+# evidence: https://vimhelp.org/recover.txt.html ; https://fileinfo.com/extension/swa
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 133): Also Shockwave Audio: user media.
 
 [[entry]]
@@ -1762,10 +1770,10 @@ ext = "aria2"
 category = "download"
 safe = false
 overridable = false
-note = "aria2 (and uGet with its aria2 plug-in) control file holding the progress of an unfinished download; deleted on completion, so a leftover only loses the ability to resume."
-# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+note = "aria2 (and uGet with its aria2 plug-in) control file of an unfinished download; aria2 writes into the final file name, preallocated at full size, so this file is the only mark that the download is incomplete, and without it the download cannot be resumed."
+# review: note corrected on 2nd December 2026: it now gives the reason the rule is unsafe, unlike the safe ytdl, whose partial data keeps a .part name; the verdict is unchanged.
 # confidence: high
-# evidence: https://fileinfo.com/extension/aria2 ; https://www.file-extensions.org/extension/aria2 ; https://aria2.github.io/manual/en/html/aria2c.html ; https://raw.githubusercontent.com/aria2/aria2/master/src/RequestGroup.cc
+# evidence: https://aria2.github.io/manual/en/html/aria2c.html ; https://raw.githubusercontent.com/aria2/aria2/master/src/RequestGroup.cc ; https://fileinfo.com/extension/aria2 ; https://www.file-extensions.org/extension/aria2
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 136): The control file is the only record that the file beside it is incomplete: aria2 writes into the final name, preallocated at full size by default, and without the control file the download cannot be resumed, so a deletion leaves a truncated file that looks complete.
 
 [[entry]]
@@ -1899,10 +1907,10 @@ ext = "xdv"
 category = "build-artifact"
 safe = false
 overridable = false
-note = "XeTeX extended DVI intermediate (xelatex -no-pdf), normally turned into PDF by xdvipdfmx and regenerated from the .tex source; no other use is known."
-# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+note = "XeTeX extended DVI intermediate (xelatex -no-pdf), regenerated from the .tex source; but csr-spi-ftdi also saves CSR BlueCore firmware backups as a .xpv and .xdv pair, so a file may be firmware."
+# review: note corrected on 2nd December 2026: it said that no other use was known, although its evidence shows CSR BlueCore firmware backups; the verdict is unchanged.
 # confidence: high
-# evidence: https://www.file-extensions.org/extension/xdv ; https://fileinfo.com/extension/xdv ; https://file.org/extension/xdv ; https://github.com/lorf/csr-spi-ftdi
+# evidence: https://github.com/lorf/csr-spi-ftdi ; https://www.file-extensions.org/extension/xdv ; https://file.org/extension/xdv (no fileinfo.com page: HTTP 404)
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 137): Besides the XeTeX intermediate, the rule's own evidence (csr-spi-ftdi) shows .xdv as half of a CSR BlueCore firmware backup (.xpv and .xdv): firmware.
 
 [[entry]]
@@ -2394,11 +2402,11 @@ ext = "peak"
 category = "cache"
 safe = false
 overridable = false
-note = "Peak (waveform display) file of Steinberg Cubase and Nuendo, Ardour and Harrison Mixbus, and Adobe Soundbooth; it holds no audio and is rebuilt on demand."
-# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+note = "Peak (waveform display) file of Steinberg Cubase and Nuendo, Ardour, Harrison Mixbus and Adobe Soundbooth, rebuilt on demand; but Altair OptiStruct also writes random-response analysis results as .peak, which are user output."
+# review: note corrected on 2nd December 2026: it now gives the reason the rule is unsafe, Altair OptiStruct's .peak results files; the verdict is unchanged.
 # confidence: high
-# evidence: https://fileinfo.com/extension/peak ; https://www.file-extensions.org/extension/peak ; https://manual.ardour.org/working-with-sessions/cleaning_up/ ; https://manual.ardour.org/working-with-sessions/whats-in-a-session
-# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 173): The note describes a rebuildable waveform cache, yet the rule is unsafe for a reason that the data does not record; an unrecorded reason cannot be settled, and a cache is not a temporary or backup copy in the owner's sense.
+# evidence: https://help.altair.com/hwsolvers/os/topics/solvers/os/peak_file.htm ; https://fileinfo.com/extension/peak ; https://www.file-extensions.org/extension/peak ; https://manual.ardour.org/working-with-sessions/cleaning_up/ ; https://manual.ardour.org/working-with-sessions/whats-in-a-session
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 173): The note described a rebuildable waveform cache, yet the rule was unsafe for a reason that the data did not record; an unrecorded reason cannot be settled, and a cache is not a temporary or backup copy in the owner's sense. The note, corrected the same day, now records the reason: Altair OptiStruct's .peak analysis results, which are user output.
 
 [[entry]]
 ext = "sfap1"
@@ -2441,11 +2449,11 @@ ext = "kicad_prl"
 category = "cache"
 safe = false
 overridable = false
-note = "KiCad project local settings (layer visibility, selection filter, panel state); KiCad does not need it to load a project and recreates it."
-# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+note = "KiCad project local settings: view state that KiCad recreates, but also the project's Git integration settings (user name, SSH key and, in KiCad 8, the password) and, in KiCad's development version, this copy's Design Workspace checkouts and their base revisions."
+# review: note corrected on 2nd December 2026: it now gives the reason the rule is unsafe, the Git settings and workspace checkouts the file holds; the verdict is unchanged.
 # confidence: high
-# evidence: https://docs.kicad.org/8.0/en/kicad/kicad.html ; https://gitlab.com/kicad/code/kicad/-/raw/master/common/project/project_local_settings.cpp ; https://gitlab.com/kicad/code/kicad/-/raw/master/include/project/project_local_settings.h ; https://gitlab.com/kicad/code/kicad/-/raw/10.0/common/project/project_local_settings.cpp
-# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 174): Per-user project view settings, not a temporary or backup copy; the rule is unsafe for a reason that its note does not give.
+# evidence: https://gitlab.com/kicad/code/kicad/-/raw/8.0/include/project/project_local_settings.h ; https://gitlab.com/kicad/code/kicad/-/raw/10.0/include/project/project_local_settings.h ; https://gitlab.com/kicad/code/kicad/-/raw/master/include/project/project_local_settings.h ; https://docs.kicad.org/8.0/en/kicad/kicad.html
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 174): Per-user project view settings, not a temporary or backup copy; the rule was unsafe for a reason that its note did not give, which the note, corrected the same day, now gives: the Git settings (in KiCad 8 the password) that the file holds.
 
 [[entry]]
 ext = "schdocpreview"
@@ -2470,10 +2478,10 @@ ext = "lrprev"
 category = "cache"
 safe = false
 overridable = false
-note = "Adobe Lightroom Classic preview inside the catalog's Previews.lrdata folder; previews are a cache that Lightroom rebuilds from the photographs."
-# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
+note = "Adobe Lightroom Classic preview inside the catalog's Previews.lrdata folder; Lightroom rebuilds it from the photograph, but when the original is lost the preview is its only remaining copy, which Adobe's ExtractPreviews script recovers."
+# review: note corrected on 2nd December 2026: it now gives the reason the rule is unsafe, previews as the last copy of lost originals; the verdict is unchanged.
 # confidence: high
-# evidence: https://www.file-extensions.org/extension/lrprev ; https://community.adobe.com/t5/lightroom-classic-discussions/should-i-delete-lr-catalog-previews-lrdata-file-to-free-space-in-harddrive/m-p/10543030/highlight/true ; https://community.adobe.com/t5/lightroom-classic-discussions/good-way-to-clean-up-old-previews/m-p/14845339 ; https://helpx.adobe.com/lightroom-classic/kb/extract-previews-for-lost-images-lightroom.html
+# evidence: https://helpx.adobe.com/lightroom-classic/kb/extract-previews-for-lost-images-lightroom.html ; https://community.adobe.com/t5/lightroom-classic-bugs/p-extractpreviews-script-in-help-article-always-fails/m-p/15001831 ; https://www.howtogeek.com/364408/how-to-recover-your-images-from-your-lightroom-preview-files/ ; https://www.file-extensions.org/extension/lrprev
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 175): A preview inside a live Lightroom catalogue, which Adobe documents as a way to recover photographs whose originals are lost; not a temporary or backup copy.
 
 [[entry]]

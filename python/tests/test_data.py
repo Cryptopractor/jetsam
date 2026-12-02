@@ -160,7 +160,9 @@ def test_tables_are_sorted_and_consistent() -> None:
 
 
 #: The 34 rules of the review that the owner approved on 2nd December 2026
-#: (decision 8), as the Rust crate's test of the same name lists them.
+#: (decision 8), and the three partial downloads of torrent clients of
+#: decision 13 (*.!ut, *.!bt and *.bc!), 37 in all, as the Rust crate's test
+#: of the same name lists them.
 APPROVED_OVERRIDABLE = sorted(
     [
         *(
@@ -178,8 +180,8 @@ APPROVED_OVERRIDABLE = sorted(
         *(
             f'pattern "{key}"'
             for key in (
-                ".*.swp", "*.swo", "*.!qB", ".goutputstream-*", "*.*~", "#*#",
-                "*___jb_tmp___", "*___jb_old___",
+                ".*.swp", "*.swo", "*.!qB", "*.!ut", "*.!bt", "*.bc!", ".goutputstream-*",
+                "*.*~", "#*#", "*___jb_tmp___", "*___jb_old___",
             )
         ),
     ]
@@ -187,11 +189,13 @@ APPROVED_OVERRIDABLE = sorted(
 
 
 def test_the_approved_overridable_rules_hold() -> None:
-    """The 34 rules of the approved review are overridable, and nothing else; tmp alone ages.
+    """The 37 rules of the review and of decision 13 are overridable, and nothing else.
 
     *.swp is not overridable (SOLIDWORKS saves VBA macros as .swp), so a
     Vim swap of a named file, which it matches too, stays refused even with
-    the option; tmp is judged by its age, 720 hours and 48 (decision 9).
+    the option; the partial downloads of uTorrent, BitTorrent and BitComet
+    are kept by default, as those of qBittorrent are (decision 13); tmp
+    alone is judged by its age, 720 hours and 48 (decision 9).
     """
     every = (
         *_data.extensions(),
@@ -200,8 +204,19 @@ def test_the_approved_overridable_rules_hold() -> None:
         *_data.patterns(),
         *_data.directory_patterns(),
     )
-    assert len(APPROVED_OVERRIDABLE) == 34
+    assert len(APPROVED_OVERRIDABLE) == 37
     assert sorted(str(rule) for rule in every if rule.overridable) == APPROVED_OVERRIDABLE
+    torrents = [
+        (rule.key, rule.safe, rule.overridable)
+        for rule in _data.patterns()
+        if rule.key in ("*.!qB", "*.!ut", "*.!bt", "*.bc!")
+    ]
+    assert torrents == [
+        ("*.!ut", False, True),
+        ("*.!qB", False, True),
+        ("*.!bt", False, True),
+        ("*.bc!", False, True),
+    ]
     swp = next(rule for rule in _data.patterns() if rule.key == "*.swp")
     assert not swp.overridable
     log = _data.find_extension("log")

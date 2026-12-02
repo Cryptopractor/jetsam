@@ -861,8 +861,10 @@ mod tests {
     }
 
     /// The overridable rules are the 34 of the review that the owner
-    /// approved on 2nd December 2026 (decision 8), and nothing else; `tmp`
-    /// alone is judged by age (decision 9), 720 hours and 48.
+    /// approved on 2nd December 2026 (decision 8) and the three partial
+    /// downloads of torrent clients of decision 13 (`*.!ut`, `*.!bt` and
+    /// `*.bc!`, no longer safe), 37 in all, and nothing else; `tmp` alone
+    /// is judged by age (decision 9), 720 hours and 48.
     #[test]
     fn the_approved_overridable_rules_hold() {
         let overridable: Vec<String> = extensions()
@@ -907,6 +909,9 @@ mod tests {
                 ".*.swp",
                 "*.swo",
                 "*.!qB",
+                "*.!ut",
+                "*.!bt",
+                "*.bc!",
                 ".goutputstream-*",
                 "*.*~",
                 "#*#",
@@ -920,7 +925,24 @@ mod tests {
         let mut overridable = overridable;
         overridable.sort();
         expected.sort();
+        assert_eq!(expected.len(), 37);
         assert_eq!(overridable, expected);
+        // Decision 13: the partial downloads of uTorrent, BitTorrent and
+        // BitComet are kept by default, as those of qBittorrent are.
+        let torrents: Vec<_> = patterns()
+            .iter()
+            .filter(|rule| ["*.!qB", "*.!ut", "*.!bt", "*.bc!"].contains(&rule.key))
+            .map(|rule| (rule.key, rule.safe, rule.overridable))
+            .collect();
+        assert_eq!(
+            torrents,
+            [
+                ("*.!ut", false, true),
+                ("*.!qB", false, true),
+                ("*.!bt", false, true),
+                ("*.bc!", false, true),
+            ]
+        );
         // *.swp is not overridable (SOLIDWORKS macros), so a Vim swap of a
         // named file, which it matches too, stays refused.
         let swp = patterns()

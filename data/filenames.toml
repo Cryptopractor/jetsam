@@ -137,9 +137,11 @@
 #   decides alone. Folders are never overridable: the option never removes
 #   one. Each rule says why in a comment "# overridable:", from the review
 #   of every unsafe file rule that the owner approved on 2nd December 2026
-#   (.agent/notes/0.4.0-overridable-review.md): 34 rules are overridable,
-#   the Vim swap files (.swp and the others of its exact names, .*.swp and
-#   *.swo, though *.swp is not, since SOLIDWORKS saves macros so), *.!qB,
+#   (.agent/notes/0.4.0-overridable-review.md), and the owner's decision 13
+#   of the same day: 37 rules are overridable, the Vim swap files (.swp and
+#   the others of its exact names, .*.swp and *.swo, though *.swp is not,
+#   since SOLIDWORKS saves macros so), the partial downloads of torrent
+#   clients *.!qB, *.!ut, *.!bt and *.bc! (the last three by decision 13),
 #   .goutputstream-*, *.*~, #*#, *___jb_tmp___ and *___jb_old___ here, and
 #   17 extensions in data/extensions.toml.
 #
@@ -204,12 +206,14 @@ safe = false
 overridable = false
 describer = false
 note = "Custom icon of a volume, an image that a person chose and may hold nowhere else."
+# review: evidence recorded on 2nd December 2026.
+# evidence: https://raw.githubusercontent.com/Kitware/CMake/master/Source/CPack/cmCPackDragNDropGenerator.cxx (copies the chosen icon to .VolumeIcon.icns at the volume root and sets the custom-icon flag with SetFile -a C) ; https://docs.rs/crate/arcbox-agent/0.6.3/source/src/volume_icon.rs
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 185): A custom volume icon that the user chose: user content.
 
 # --- macOS: folders at the root of a volume -------------------------------
 #
 # These are folders, so they are directory rules. None is safe: a removal
 # that meets one stops, naming it.
-# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 185): A custom volume icon that the user chose: user content.
 
 [[directory]]
 name = ".fseventsd"
@@ -324,11 +328,13 @@ safe = false
 overridable = false
 describer = false
 note = "Adobe Bridge exported folder cache; it can hold labels and ratings that are stored nowhere else."
+# review: evidence recorded on 2nd December 2026.
+# evidence: https://fileinfo.com/extension/bridgecache (exported metadata of the files in the folder)
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 186): Holds labels and ratings stored nowhere else: user metadata, not a copy.
 
 # --- Android Gallery image cache ---------------------------------------------
 #
 # Exact names: an open pattern would also match source files (imgcache.js).
-# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 186): Holds labels and ratings stored nowhere else: user metadata, not a copy.
 
 [[entry]]
 name = "imgcache.0"
@@ -360,6 +366,8 @@ safe = false
 overridable = true
 describer = false
 note = "Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: evidence recorded on 2nd December 2026.
+# evidence: https://raw.githubusercontent.com/vim/vim/master/src/memline.c (the recovery listing looks for .sw? in the current directory: the swap files of buffers without a name) ; https://vimhelp.org/recover.txt.html
 # overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 187): An exact name, which decides alone: Vim's swap file of an unnamed buffer, unsaved edits kept for crash recovery; a file of a second use carries a base name and is not matched.
 
 [[entry]]
@@ -369,6 +377,8 @@ safe = false
 overridable = true
 describer = false
 note = "Second Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: evidence recorded on 2nd December 2026.
+# evidence: https://raw.githubusercontent.com/vim/vim/master/src/memline.c (the recovery listing looks for .sw? in the current directory: the swap files of buffers without a name) ; https://vimhelp.org/recover.txt.html
 # overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 188): An exact name, which decides alone: Vim's swap file of an unnamed buffer, unsaved edits kept for crash recovery; a file of a second use carries a base name and is not matched.
 
 [[entry]]
@@ -378,6 +388,8 @@ safe = false
 overridable = true
 describer = false
 note = "Third Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: evidence recorded on 2nd December 2026.
+# evidence: https://raw.githubusercontent.com/vim/vim/master/src/memline.c (the recovery listing looks for .sw? in the current directory: the swap files of buffers without a name) ; https://vimhelp.org/recover.txt.html
 # overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 189): An exact name, which decides alone: Vim's swap file of an unnamed buffer, unsaved edits kept for crash recovery; a file of a second use carries a base name and is not matched.
 
 [[entry]]
@@ -387,6 +399,8 @@ safe = false
 overridable = true
 describer = false
 note = "Fourth Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: evidence recorded on 2nd December 2026.
+# evidence: https://raw.githubusercontent.com/vim/vim/master/src/memline.c (the recovery listing looks for .sw? in the current directory: the swap files of buffers without a name) ; https://vimhelp.org/recover.txt.html
 # overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 190): An exact name, which decides alone: Vim's swap file of an unnamed buffer, unsaved edits kept for crash recovery; a file of a second use carries a base name and is not matched. Split Windows images are named install.swm, install2.swm and so on, and are not matched.
 
 [[entry]]
@@ -396,6 +410,8 @@ safe = false
 overridable = true
 describer = false
 note = "Fifth Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: evidence recorded on 2nd December 2026.
+# evidence: https://raw.githubusercontent.com/vim/vim/master/src/memline.c (the recovery listing looks for .sw? in the current directory: the swap files of buffers without a name) ; https://vimhelp.org/recover.txt.html
 # overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 191): An exact name, which decides alone: Vim's swap file of an unnamed buffer, unsaved edits kept for crash recovery; a file of a second use carries a base name and is not matched.
 
 [[entry]]
@@ -405,6 +421,8 @@ safe = false
 overridable = true
 describer = false
 note = "Sixth Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: evidence recorded on 2nd December 2026.
+# evidence: https://raw.githubusercontent.com/vim/vim/master/src/memline.c (the recovery listing looks for .sw? in the current directory: the swap files of buffers without a name) ; https://vimhelp.org/recover.txt.html
 # overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 192): An exact name, which decides alone: Vim's swap file of an unnamed buffer, unsaved edits kept for crash recovery; a file of a second use carries a base name and is not matched.
 
 [[entry]]
@@ -414,6 +432,9 @@ safe = false
 overridable = true
 describer = false
 note = "Ninth Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: evidence recorded on 2nd December 2026.
+# evidence: https://raw.githubusercontent.com/vim/vim/master/src/memline.c (the recovery listing looks for .sw? in the current directory: the swap files of buffers without a name) ; https://vimhelp.org/recover.txt.html
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 193): An exact name, which decides alone: Vim's swap file of an unnamed buffer, unsaved edits kept for crash recovery; a file of a second use carries a base name and is not matched. The extension rule swh is not overridable, but the exact name decides alone.
 
 # --- Patterns ---------------------------------------------------------------
 #
@@ -423,7 +444,6 @@ note = "Ninth Vim swap file of an unnamed buffer; it holds unsaved edits for cra
 # no such extension. (The exact names imgcache.0, imgcache.1 and
 # imgcache.idx do the same for "imgcache"; an open pattern imgcache.* once
 # stood here, and made junk of source files such as imgcache.js.)
-# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 193): An exact name, which decides alone: Vim's swap file of an unnamed buffer, unsaved edits kept for crash recovery; a file of a second use carries a base name and is not matched. The extension rule swh is not overridable, but the exact name decides alone.
 
 [[pattern]]
 glob = "._*"
@@ -450,7 +470,9 @@ category = "lock"
 safe = false
 overridable = false
 companion = false
-note = "Sync journal of the ownCloud desktop client before 2.6 and of Nextcloud desktop (._sync_<hash>.db with -wal and -shm); deleting it loses sync state and committed transactions."
+note = "Sync journal of the ownCloud desktop client before 2.6 and of Nextcloud desktop before 3.2 (._sync_<hash>.db with -wal and -shm); deleting it loses sync state and committed transactions."
+# review: evidence recorded and note made precise on 2nd December 2026: later clients name the journal .sync_<hash>.db, which no rule matches.
+# evidence: https://raw.githubusercontent.com/owncloud/client/v2.5.0/src/common/syncjournaldb.cpp ; https://raw.githubusercontent.com/nextcloud/desktop/v3.1.0/src/common/syncjournaldb.cpp ; https://raw.githubusercontent.com/nextcloud/desktop/v3.2.0/src/common/syncjournaldb.cpp ; https://docs.nextcloud.com/server/stable/admin_manual/desktop/troubleshooting.html
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 194): A live synchronisation database with its WAL and shared memory.
 
 [[pattern]]
@@ -460,6 +482,8 @@ safe = false
 overridable = false
 companion = false
 note = "AFS stand-in for a file deleted while still open (.__afsXXXX, the AFS counterpart of .nfs*); deleting it can break the program that has it open."
+# review: evidence recorded on 2nd December 2026.
+# evidence: https://raw.githubusercontent.com/openafs/openafs/master/src/afs/VNOPS/afs_vnop_remove.c (afs_newname, used when a removed file is still open)
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 195): A live stand-in for a file still open.
 
 [[pattern]]
@@ -469,6 +493,8 @@ safe = false
 overridable = false
 companion = false
 note = "NFS client stand-in for a file deleted while still open; deleting it can break the program that has it open."
+# review: evidence recorded on 2nd December 2026.
+# evidence: https://raw.githubusercontent.com/torvalds/linux/master/fs/nfs/unlink.c (nfs_sillyrename)
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 196): A live stand-in for a file still open.
 
 [[pattern]]
@@ -478,6 +504,8 @@ safe = false
 overridable = false
 companion = false
 note = "FUSE stand-in for a file deleted while still open (for example on NTFS-3G); deleting it can break the program that has it open."
+# review: evidence recorded on 2nd December 2026.
+# evidence: https://raw.githubusercontent.com/libfuse/libfuse/master/include/fuse.h (hard_remove) ; https://blog.hartwork.org/posts/fuse_hidden-files/
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 197): A live stand-in for a file still open.
 
 [[pattern]]
@@ -487,6 +515,8 @@ safe = false
 overridable = false
 companion = false
 note = "Microsoft Office owner file marking a document as open; deleting it while the document is open lets another person overwrite it."
+# review: evidence recorded on 2nd December 2026.
+# evidence: https://support.microsoft.com/en-us/kb/313472 ; https://mskb.pkisolutions.com/kb/211632
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 198): An owner (lock) file of an open Office document.
 
 [[pattern]]
@@ -496,6 +526,8 @@ safe = false
 overridable = false
 companion = false
 note = "LibreOffice lock file (.~lock.NAME#) marking a document as open; deleting it while the document is open lets another person overwrite it."
+# review: evidence recorded on 2nd December 2026.
+# evidence: https://raw.githubusercontent.com/LibreOffice/core/master/svl/source/misc/documentlockfile.cxx ; https://raw.githubusercontent.com/LibreOffice/core/master/svl/source/misc/lockfilecommon.cxx
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 199): A lock file of an open LibreOffice document.
 
 [[pattern]]
@@ -505,6 +537,8 @@ safe = false
 overridable = false
 companion = false
 note = "Emacs lock (usually a symbolic link) marking a file as being edited; removing it lets two sessions overwrite each other's changes."
+# review: evidence recorded on 2nd December 2026.
+# evidence: https://www.gnu.org/software/emacs/manual/html_node/emacs/Interlocking.html ; https://raw.githubusercontent.com/emacs-mirror/emacs/master/src/filelock.c (a symbolic link .#FN, or a regular file where links do not work)
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 200): An Emacs lock.
 
 [[pattern]]
@@ -514,6 +548,8 @@ safe = false
 overridable = true
 companion = false
 note = "Vim swap file of a named buffer (.NAME.swp); it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: evidence recorded on 2nd December 2026.
+# evidence: https://vimhelp.org/recover.txt.html ; https://raw.githubusercontent.com/vim/vim/master/src/memline.c
 # overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 201): Vim's swap file of a named buffer: unsaved edits kept for crash recovery. Moot while `*.swp` is not overridable, since every name it matches also matches `*.swp`.
 
 [[pattern]]
@@ -522,8 +558,10 @@ category = "temp"
 safe = false
 overridable = false
 companion = false
-note = "Vim swap file; it holds unsaved edits for crash recovery, so deleting it can lose work."
-# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 202): SOLIDWORKS saves its VBA macros as .swp: user code that the pattern cannot tell from a Vim swap file (a second use that the note omits).
+note = "Vim swap file, holding unsaved edits for crash recovery; also the SOLIDWORKS VBA macro (*.swp), a person's own code. Deleting either can lose work."
+# review: note corrected and evidence recorded on 2nd December 2026: the note now names SOLIDWORKS VBA macros, the second use that the review of the overridable rules found.
+# evidence: https://vimhelp.org/recover.txt.html ; https://help.solidworks.com/2021/English/api/sldworksapiprogguide/GettingStarted/Record_Solidworks_Macro.htm ; https://help.solidworks.com/2019/English/SolidWorks/Sldworks/c_recording_playing_macros.htm
+# overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 202): SOLIDWORKS saves its VBA macros as .swp: user code that the pattern cannot tell from a Vim swap file (a second use that the note omitted until it was corrected the same day).
 
 [[pattern]]
 glob = "*.swo"
@@ -532,6 +570,9 @@ safe = false
 overridable = true
 companion = false
 note = "Second Vim swap file of a buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
+# review: evidence recorded on 2nd December 2026.
+# evidence: https://vimhelp.org/recover.txt.html ; https://raw.githubusercontent.com/vim/vim/master/src/memline.c ; https://www.file-extensions.org/extension/swo
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 203): Vim's second swap file: unsaved edits kept for crash recovery; no second use is documented.
 
 # --- Candidates of the hostile review of 30th November 2026 --------------------
 #
@@ -540,7 +581,6 @@ note = "Second Vim swap file of a buffer; it holds unsaved edits for crash recov
 # is a describer: the safe folders hold only what their programs rebuild.
 
 # Exact file names.
-# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 203): Vim's second swap file: unsaved edits kept for crash recovery; no second use is documented.
 
 [[entry]]
 name = "fp-info-cache"
@@ -611,9 +651,9 @@ category = "os-metadata"
 safe = false
 overridable = false
 describer = false
-note = "Adobe Bridge manual sort order of a folder; deleting it only resets the order Bridge shows, as with .DS_Store."
-# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
-# evidence: https://www.dpreview.com/forums/threads/bridge-sorting-question.3750586/ ; https://community.adobe.com/questions-558/can-i-backup-the-manual-sorting-order-of-a-folder-in-bridge-170427 ; https://community.adobe.com/questions-558/copy-sort-order-between-folder-170550 ; https://forum.daminion.net/topic/5261-how-to-get-bridgesort-sort-order-into-daminion-nifty-trick/
+note = "Adobe Bridge manual sort order of a folder, which the user arranges by hand and Bridge keeps only in this file; deleting it loses that order."
+# review: note corrected on 2nd December 2026: it read as if the file were safe; the manual order is made by hand and kept in this file alone.
+# evidence: https://community.adobe.com/questions-558/can-i-backup-the-manual-sorting-order-of-a-folder-in-bridge-170427 ; https://community.adobe.com/questions-558/copy-sort-order-between-folder-170550 ; https://www.dpreview.com/forums/threads/bridge-sorting-question.3750586/ ; https://forum.daminion.net/topic/5261-how-to-get-bridgesort-sort-order-into-daminion-nifty-trick/
 # overridable: false by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 204): The manual sort order that the user made in Bridge: user work, not a copy.
 
 [[entry]]
@@ -691,10 +731,10 @@ describer = false
 note = "Eighth Vim swap file of an unnamed buffer; it holds unsaved edits for crash recovery, so deleting it can lose work."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # evidence: https://raw.githubusercontent.com/vim/vim/master/src/memline.c ; https://raw.githubusercontent.com/vim/vim/master/src/fileio.c
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 211): An exact name, which decides alone: Vim's swap file of an unnamed buffer, unsaved edits kept for crash recovery; a file of a second use carries a base name and is not matched.
 
 # Folders. The unsafe ones stop a removal that meets them: trash and
 # recycle folders, version stores, snapshots and recovery folders.
-# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 211): An exact name, which decides alone: Vim's swap file of an unnamed buffer, unsaved edits kept for crash recovery; a file of a second use carries a base name and is not matched.
 
 [[directory]]
 name = ".stfolder"
@@ -1268,11 +1308,13 @@ note = "File that conda could not delete and renamed (NAME.conda_trash, NAME.con
 [[pattern]]
 glob = "*.!ut"
 category = "download"
-safe = true
+safe = false
+overridable = true
 companion = false
-note = "uTorrent incomplete download (NAME.!ut, with Append .!ut to incomplete files); the suffix is removed on completion, and the data can be fetched again."
-# review: added on 30th November 2026 from the hostile review, verified independently.
+note = "uTorrent incomplete download (NAME.!ut, with Append .!ut to incomplete files); the data can be fetched again only while peers still hold it, so if the swarm has died the partial file is the only copy of what was fetched. The unsafe option deletes it."
+# review: added on 30th November 2026 from the hostile review, verified independently, as safe; made unsafe and overridable on 2nd December 2026 by the owner's decision 13 of that day (.agent/notes/0.4.0-design.md), like *.!qB: kept by default, deleted with the unsafe option.
 # evidence: https://fileinfo.com/extension/!ut ; https://www.file-extensions.org/extension/!ut ; https://filext.com/file-extension/!UT ; https://www.file-extensions.org/extension/%21ut
+# overridable: true by the owner's decision 13 of 2nd December 2026: a partial download, a staged copy of data that can be fetched again while the swarm lives, as *.!qB.
 
 [[pattern]]
 glob = "*.!qB"
@@ -1280,28 +1322,32 @@ category = "download"
 safe = false
 overridable = true
 companion = false
-note = "qBittorrent incomplete download (NAME.!qB, with Append .!qB extension to incomplete files); the suffix is removed on completion, and the data can be fetched again."
-# review: added on 30th November 2026 from the hostile review, verified independently; not safe.
-# evidence: https://raw.githubusercontent.com/qbittorrent/qBittorrent/master/src/base/bittorrent/common.h ; https://raw.githubusercontent.com/qbittorrent/qBittorrent/master/src/base/bittorrent/torrentimpl.cpp ; https://raw.githubusercontent.com/qbittorrent/qBittorrent/master/src/base/bittorrent/sessionimpl.cpp ; https://raw.githubusercontent.com/qbittorrent/qBittorrent/release-3.3.0/src/core/bittorrent/torrenthandle.cpp
-# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 212): qBittorrent adds .!qB only to a file of non-zero size that is not yet complete, so a match is always a partial download, a staged copy of data that can be fetched again (as the safe `*.!ut`).
+note = "qBittorrent incomplete download (NAME.!qB, with Append .!qB extension to incomplete files); the data can be fetched again only while peers still hold it, and deleting it under a running qBittorrent puts the torrent into an error state."
+# review: note corrected on 2nd December 2026: it now gives the reason the rule is unsafe; the suffix marks only incomplete files of non-zero size (TorrentImpl::makeActualPath).
+# evidence: https://raw.githubusercontent.com/qbittorrent/qBittorrent/master/src/base/bittorrent/torrentimpl.cpp ; https://raw.githubusercontent.com/qbittorrent/qBittorrent/master/src/base/bittorrent/common.h ; https://raw.githubusercontent.com/qbittorrent/qBittorrent/master/src/base/bittorrent/sessionimpl.cpp ; https://raw.githubusercontent.com/qbittorrent/qBittorrent/release-3.3.0/src/core/bittorrent/torrenthandle.cpp
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 212): qBittorrent adds .!qB only to a file of non-zero size that is not yet complete, so a match is always a partial download, a staged copy of data that can be fetched again (as `*.!ut`, then safe, and overridable with `*.!bt` and `*.bc!` since the owner's decision 13 of the same day).
 
 [[pattern]]
 glob = "*.!bt"
 category = "download"
-safe = true
+safe = false
+overridable = true
 companion = false
-note = "BitTorrent (Windows) incomplete download (optional .!bt suffix, removed on completion); the data can be fetched again from the swarm."
-# review: added on 30th November 2026 from the hostile review, verified independently.
+note = "BitTorrent (Windows) incomplete download (optional .!bt suffix, removed on completion); the data can be fetched again only while peers still hold it, so if the swarm has died the partial file is the only copy of what was fetched. The unsafe option deletes it."
+# review: added on 30th November 2026 from the hostile review, verified independently, as safe; made unsafe and overridable on 2nd December 2026 by the owner's decision 13 of that day (.agent/notes/0.4.0-design.md), like *.!qB: kept by default, deleted with the unsafe option.
 # evidence: https://fileinfo.com/extension/!bt ; https://www.file-extensions.org/extension/%21bt
+# overridable: true by the owner's decision 13 of 2nd December 2026: a partial download, a staged copy of data that can be fetched again while the swarm lives, as *.!qB.
 
 [[pattern]]
 glob = "*.bc!"
 category = "download"
-safe = true
+safe = false
+overridable = true
 companion = false
-note = "BitComet incomplete download (optional .bc! suffix, removed on completion); the data can be fetched again from the swarm."
-# review: added on 30th November 2026 from the hostile review, verified independently.
+note = "BitComet incomplete download (optional .bc! suffix, removed on completion); the data can be fetched again only while peers still hold it, so if the swarm has died the partial file is the only copy of what was fetched. The unsafe option deletes it."
+# review: added on 30th November 2026 from the hostile review, verified independently, as safe; made unsafe and overridable on 2nd December 2026 by the owner's decision 13 of that day (.agent/notes/0.4.0-design.md), like *.!qB: kept by default, deleted with the unsafe option.
 # evidence: https://fileinfo.com/extension/bc! ; https://www.file-extensions.org/extension/bc%21 ; https://filext.com/file-extension/BC! ; https://cometforums.com/t/red-x-already-tried-faq-help/920
+# overridable: true by the owner's decision 13 of 2nd December 2026: a partial download, a staged copy of data that can be fetched again while the swarm lives, as *.!qB.
 
 [[pattern]]
 glob = "thumbcache_*.db"
@@ -1423,6 +1469,7 @@ companion = false
 note = "JetBrains safe-write copy of the original file; after a failed save it may be the only copy."
 # review: added on 30th November 2026 from the hostile review, verified independently; not safe.
 # evidence: https://github.com/JetBrains/intellij-community/blob/4ae084075943ed3a3c66d0bca4eca18bf726a77e/platform/util/src/com/intellij/util/io/SafeFileOutputStream.java ; https://raw.githubusercontent.com/JetBrains/intellij-community/4ae084075943ed3a3c66d0bca4eca18bf726a77e/platform/util/src/com/intellij/util/io/SafeFileOutputStream.java ; https://raw.githubusercontent.com/JetBrains/intellij-community/498d04f2294d66c110ae14209d771cf8b3818725/platform/util/src/com/intellij/util/io/SafeFileOutputStream.java ; https://raw.githubusercontent.com/JetBrains/intellij-community/0e94e6c68f0f5481a2552c7b642ee7d0c7b05f22/platform/platform-resources-en/src/messages/CommonBundle.properties
+# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 219): JetBrains safe-write copy of the original: an earlier version.
 
 # --- Directory patterns (schema 4, jetsam 0.3.1) ------------------------------
 #
@@ -1431,7 +1478,6 @@ note = "JetBrains safe-write copy of the original file; after a failed save it m
 # it, as for an unsafe [[directory]]. An exact [[directory]] rule, and an
 # unsafe one in another ASCII case, decide before any of them, so .Trash-0
 # and .Trash-1000 keep their own notes.
-# overridable: true by the review that the owner approved on 2nd December 2026 (decision 8; .agent/notes/0.4.0-overridable-review.md, row 219): JetBrains safe-write copy of the original: an earlier version.
 
 [[directory-pattern]]
 glob = ".Trash-*"
@@ -1440,3 +1486,11 @@ safe = false
 note = "Per-user Trash of Linux desktops on a removable or secondary volume, named .Trash-<user number> ($topdir/.Trash-$uid); it holds trashed files that may still be restored."
 # review: added on 2nd December 2026 by decision of the project owner, so that the Trash of every user is refused, not only those of users 0 and 1000; not safe.
 # evidence: https://specifications.freedesktop.org/trash/latest/
+
+[[directory-pattern]]
+glob = "*.inprogress"
+category = "backup"
+safe = false
+note = "Time Machine backup in progress on an APFS backup disk, a folder <datestamp>.inprogress at the root of the backup volume into which the backup being made is copied; deleting anything from it damages that backup."
+# review: added on 2nd December 2026 by the owner's decision 12 of that day (.agent/notes/0.4.0-design.md): on an HFS+ backup disk the folder lies inside Backups.backupdb, which is refused already, but on an APFS one it lies at the root of the volume, where no rule protected it, so a recursive cleaning would have deleted the junk copies inside a backup being made; not safe, and matched in any ASCII case, as every folder pattern is.
+# evidence: https://eclecticlight.co/2021/03/17/time-machine-to-apfs-backing-up/ (Copying source: ... to destination: /Volumes/[backup volname]/[datestamp].inprogress) ; https://eclecticlight.co/2021/03/04/time-machine-to-apfs-evolution/ (the local snapshot is copied to an .inprogress folder on the backup volume)
