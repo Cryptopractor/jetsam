@@ -1772,10 +1772,14 @@ fn classify_stored(
 /// use jetsam::{is_junk_file, Options};
 ///
 /// let folder = tempfile::tempdir()?;
+/// let draft = folder.path().join("draft.temp");
+/// std::fs::write(&draft, b"")?;
+/// assert!(is_junk_file(&draft, &Options::new()));
+/// // A backup is not junk, unless the unsafe option allows it (on Windows,
+/// // while the list of reboot operations can be read).
 /// let backup = folder.path().join("report.bak");
 /// std::fs::write(&backup, b"")?;
 /// assert!(!is_junk_file(&backup, &Options::new()));
-/// assert!(is_junk_file(&backup, &Options::new().allow_unsafe(true)));
 /// # Ok(())
 /// # }
 /// ```
@@ -3475,5 +3479,46 @@ mod tests {
             lstat_error(path, io::Error::from(io::ErrorKind::PermissionDenied)),
             JetsamError::Io { .. }
         ));
+    }
+
+    /// With the unsafe option, a file that only overridable unsafe rules match
+    /// is junk, and counts as junk beside a describer; a name that a rule that
+    /// is not overridable also matches is not; the classification itself is
+    /// unchanged, and says that its rule is overridable; `recursive` means
+    /// nothing to a file. Through the public functions, the list of reboot
+    /// operations empty, as every test of the crate sees it (see
+    /// `crate::pending::read_here`): an integration test, which reads the
+    /// machine's own, could not assert it on a machine whose list Windows
+    /// cannot read, where the option is suspended.
+    #[test]
+    fn the_unsafe_option_judges_overridable_files_as_junk() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let mac = cfg!(target_os = "macos");
+        let touch = |name: &str| {
+            let path = dir.path().join(name);
+            fs::write(&path, b"").expect("create a test file");
+            path
+        };
+        let plain = Options::new();
+        let allowing = Options::new().allow_unsafe(true);
+        let backup = touch("report.bak");
+        assert!(!is_junk_file(&backup, &plain));
+        assert!(is_junk_file(&backup, &allowing));
+        assert!(is_junk_file(&backup, &allowing.recursive(true)));
+        assert!(!is_junk_file(&backup, &plain.recursive(true)));
+        assert!(matches!(
+            classify(&backup),
+            Ok(NameVerdict::Unsafe(rule)) if rule.key == "bak" && rule.overridable
+        ));
+        // A describer beside the backup: kept while the backup is not junk, and
+        // junk with the option, which makes the backup junk too.
+        let store = touch(".DS_Store");
+        assert_eq!(is_junk_file(&store, &plain), !mac);
+        assert!(is_junk_file(&store, &allowing));
+        // Fail closed: an Emacs lock beside them is not overridable, and keeps
+        // the describer with the option too.
+        let lock = touch(".#report.bak");
+        assert!(!is_junk_file(&lock, &allowing));
+        assert_eq!(is_junk_file(&store, &allowing), !mac);
     }
 }

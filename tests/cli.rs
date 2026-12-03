@@ -942,9 +942,54 @@ const BAK_NOTE: &str = "Backup copy made by AutoCAD, Chromium browsers, SQL Serv
 /// matches even with --unsafe.
 const EMACS_LOCK_NOTE: &str = "Emacs lock (usually a symbolic link) marking a file as being edited; removing it lets two sessions overwrite each other's changes.";
 
+/// What `is-junk-file --explain` and `clean-dir` say where the unsafe option
+/// they were given is suspended: on Windows, where the system's list of
+/// files to rename or delete at the next restart cannot be read.
+const SUSPENDED: &str = jetsam::cli::UNSAFE_SUSPENDED;
+
+/// What a refusal of `remove-empty-dir` says of a file that the unsafe
+/// option alone would let go, where the option is suspended (after the rule
+/// and its category).
+const SUSPENDED_REFUSAL: &str = "the unsafe option would let it go, but it is suspended: the system's list of files to rename or delete at the next restart could not be read";
+
+/// The text of a stream of a run's output.
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Whether the unsafe option given to the run of `output` was suspended, as
+/// the run itself says: the programs read the machine's own list of reboot
+/// operations (they are the crate as its users have it), and where Windows
+/// cannot read it they suspend the option and say so, from the same
+/// reading. What the list holds is the machine's, not the test's, so a test
+/// of the option asserts exactly the outcome of the state that its run says
+/// it met; only Windows keeps the list, so elsewhere the option is never
+/// suspended (asserted).
+fn said_suspended(output: &Output) -> bool {
+    let said = [text(&output.stdout), text(&output.stderr)]
+        .iter()
+        .any(|stream| stream.contains(SUSPENDED) || stream.contains(SUSPENDED_REFUSAL));
+    assert!(
+        cfg!(windows) || !said,
+        "only Windows keeps the list: {output:?}"
+    );
+    said
+}
+
+/// The status, standard output and standard error of a run.
+fn outcome(output: &Output) -> (Option<i32>, String, String) {
+    (
+        output.status.code(),
+        text(&output.stdout),
+        text(&output.stderr),
+    )
+}
+
 /// is-junk-file --unsafe: a backup, which only an overridable rule matches,
 /// is junk with the option alone, and --explain says why in its words; a
 /// name that a rule that is not overridable also matches stays not junk.
+/// Where the option is suspended (see [`said_suspended`]), the backup stays
+/// not junk, and --explain says why the option did not apply.
 #[test]
 fn unsafe_makes_overridable_files_junk() {
     let (_guard, root) = fresh();
@@ -958,27 +1003,52 @@ fn unsafe_makes_overridable_files_junk() {
         .stdout(format!(
             "false\nextension \"bak\", backup, not safe to delete: {BAK_NOTE}\n"
         ));
-    program("is-junk-file")
+    let output = program("is-junk-file")
         .arg("--unsafe")
         .arg("--explain")
         .arg(&backup)
-        .assert()
-        .code(0)
-        .stdout(format!(
-            "true\nextension \"bak\", backup, not safe to delete, but overridable, so --unsafe counts it as junk: {BAK_NOTE}\n"
-        ));
+        .output()
+        .expect("run");
+    let expected = if said_suspended(&output) {
+        (
+            Some(1),
+            format!(
+                "false\nextension \"bak\", backup, not safe to delete: {BAK_NOTE}; {SUSPENDED}\n"
+            ),
+        )
+    } else {
+        (
+            Some(0),
+            format!(
+                "true\nextension \"bak\", backup, not safe to delete, but overridable, so --unsafe counts it as junk: {BAK_NOTE}\n"
+            ),
+        )
+    };
+    assert_eq!(outcome(&output), (expected.0, expected.1, String::new()));
     // Fail closed: an Emacs lock is not overridable, whatever else matches.
     let lock = root.join(".#report.bak");
     fs::write(&lock, b"").expect("create a lock");
-    program("is-junk-file")
+    let output = program("is-junk-file")
         .arg("--unsafe")
         .arg("--explain")
         .arg(&lock)
-        .assert()
-        .code(1)
-        .stdout(format!(
-            "false\npattern \".#*\", lock, not safe to delete: {EMACS_LOCK_NOTE}\n"
-        ));
+        .output()
+        .expect("run");
+    let suffix = if said_suspended(&output) {
+        format!("; {SUSPENDED}")
+    } else {
+        String::new()
+    };
+    assert_eq!(
+        outcome(&output),
+        (
+            Some(1),
+            format!(
+                "false\npattern \".#*\", lock, not safe to delete: {EMACS_LOCK_NOTE}{suffix}\n"
+            ),
+            String::new()
+        )
+    );
     // A .tmp file stays not junk: its rule is not overridable.
     let tmp = root.join("~WRD0001.tmp");
     fs::write(&tmp, b"").expect("create a temporary file");
@@ -993,7 +1063,10 @@ fn unsafe_makes_overridable_files_junk() {
 /// remove-empty-dir --unsafe: a folder holding backups is refused without
 /// the option, in the words of the rule, and removed with it; a name that a
 /// rule that is not overridable matches stops it even with the option, and
-/// so does an unsafe folder.
+/// so does an unsafe folder. Where the option is suspended (see
+/// [`said_suspended`]), the first backup stops the removal, and the refusal
+/// says why the option did not apply; the other two refusals are the same
+/// either way.
 #[test]
 fn unsafe_removes_overridable_files_and_never_folders() {
     let (_guard, root) = fresh();
@@ -1009,20 +1082,30 @@ fn unsafe_removes_overridable_files_and_never_folders() {
             "remove-empty-dir: not removed: found non-junk entry '{}': pattern \"*.*~\" lists it as backup, but not as safe to delete: Editor backup of a file's previous version (NAME~, written by Vim, Emacs, gedit and Kate); it may be the only copy of that version.\n",
             printed(&shown)
         ));
-    program("remove-empty-dir")
-        .arg("--unsafe")
-        .arg("--dry-run")
-        .arg(&root)
-        .assert()
-        .code(0)
-        .stdout("would remove 1 directory, 2 files\n");
-    program("remove-empty-dir")
-        .arg("--unsafe")
-        .arg(&root)
-        .assert()
-        .code(0)
-        .stdout("removed 1 directory, 2 files\n");
-    assert!(!root.exists());
+    let suspended_refusal = format!(
+        "remove-empty-dir: not removed: found non-junk entry '{}': pattern \"*.*~\" lists it as backup; {SUSPENDED_REFUSAL}\n",
+        printed(&shown)
+    );
+    for (dry_run, verb) in [(true, "would remove"), (false, "removed")] {
+        let mut run = program("remove-empty-dir");
+        run.arg("--unsafe");
+        if dry_run {
+            run.arg("--dry-run");
+        }
+        let output = run.arg(&root).output().expect("run");
+        let suspended = said_suspended(&output);
+        let expected = if suspended {
+            (Some(1), String::new(), suspended_refusal.clone())
+        } else {
+            (
+                Some(0),
+                format!("{verb} 1 directory, 2 files\n"),
+                String::new(),
+            )
+        };
+        assert_eq!(outcome(&output), expected, "--dry-run {dry_run}");
+        assert_eq!(root.exists(), dry_run || suspended, "--dry-run {dry_run}");
+    }
 
     // Fail closed: the Emacs lock stops the removal, with --unsafe.
     let (_guard, root) = fresh();
@@ -1336,7 +1419,9 @@ fn paths_longer_than_macos_reports_are_refused_in_their_own_words() {
 }
 
 /// --unsafe makes clean-dir remove overridable files, and nothing that any
-/// other unsafe rule matches.
+/// other unsafe rule matches. Where the option is suspended (see
+/// [`said_suspended`]), nothing that it alone lets go is removed either, and
+/// clean-dir says so.
 #[test]
 fn clean_dir_follows_unsafe() {
     let (_guard, root) = fresh();
@@ -1348,12 +1433,27 @@ fn clean_dir_follows_unsafe() {
         .assert()
         .code(0)
         .stdout("removed 0 files\n");
-    program("clean-dir")
+    let output = program("clean-dir")
         .arg("--unsafe")
         .arg(&root)
-        .assert()
-        .code(0)
-        .stdout(cleaning_report("removed", &[root.join("report.bak")]));
+        .output()
+        .expect("run");
+    let suspended = said_suspended(&output);
+    let expected = if suspended {
+        (
+            Some(0),
+            cleaning_report("removed", &[]),
+            format!("clean-dir: {SUSPENDED}\n"),
+        )
+    } else {
+        (
+            Some(0),
+            cleaning_report("removed", &[root.join("report.bak")]),
+            String::new(),
+        )
+    };
+    assert_eq!(outcome(&output), expected);
+    assert_eq!(root.join("report.bak").exists(), suspended);
     assert!(root.join(".#report.bak").exists() && root.join("notes.log").exists());
 }
 

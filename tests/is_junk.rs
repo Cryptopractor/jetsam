@@ -479,36 +479,13 @@ mod unix {
     }
 }
 
-/// With the unsafe option, a file that only overridable unsafe rules match
-/// is junk, and counts as junk beside a describer; a name that a rule that
-/// is not overridable also matches is not; the classification itself is
-/// unchanged, and says that its rule is overridable; `recursive` means
-/// nothing to a file.
-#[test]
-fn the_unsafe_option_judges_overridable_files_as_junk() {
-    let dir = tempfile::tempdir().expect("a temporary directory");
-    let plain = Options::new();
-    let allowing = Options::new().allow_unsafe(true);
-    let backup = touch(dir.path(), "report.bak");
-    assert!(!is_junk_file(&backup, &plain));
-    assert!(is_junk_file(&backup, &allowing));
-    assert!(is_junk_file(&backup, &allowing.recursive(true)));
-    assert!(!is_junk_file(&backup, &plain.recursive(true)));
-    assert!(matches!(
-        classify(&backup),
-        Ok(NameVerdict::Unsafe(rule)) if rule.key == "bak" && rule.overridable
-    ));
-    // A describer beside the backup: kept while the backup is not junk, and
-    // junk with the option, which makes the backup junk too.
-    let store = touch(dir.path(), ".DS_Store");
-    assert_eq!(is_junk_file(&store, &plain), !MAC);
-    assert!(is_junk_file(&store, &allowing));
-    // Fail closed: an Emacs lock beside them is not overridable, and keeps
-    // the describer with the option too.
-    let lock = touch(dir.path(), ".#report.bak");
-    assert!(!is_junk_file(&lock, &allowing));
-    assert_eq!(is_junk_file(&store, &allowing), !MAC);
-}
+// The unsafe option's judgement of a file on disk is tested in the crate's
+// own tests (`src/is_junk.rs`, `the_unsafe_option_judges_overridable_files_as_junk`),
+// where the system's list of reboot operations is pinned empty: here, in a
+// build of the crate as its users have it, `is_junk_file` reads the
+// machine's own list, and where Windows cannot read it the option is
+// suspended, which `is_junk_file` cannot say (its answer is a bool), so no
+// assertion of the option's effect could hold on every machine.
 
 /// Off macOS a `.DS_Store` is plain junk whatever lies beside it, and a
 /// `._NAME` beside a file that stays is read once its quiet period has

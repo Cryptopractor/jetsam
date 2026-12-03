@@ -113,6 +113,14 @@ fn junk_files_go_and_folders_stay() {
 
 /// The unsafe option removes overridable files alone, and never enters an
 /// unsafe folder; a `.tmp` just made is young, and stays either way.
+///
+/// The cleaning reads the machine's own list of reboot operations (this is
+/// the crate as its users build it): where Windows cannot read it, the
+/// option is suspended, which the cleaning says (`unsafe_suspended`, from
+/// the same reading), and nothing that the option alone lets go is removed.
+/// The outcome of whichever state the cleaning says it met is asserted
+/// exactly; only Windows keeps the list, so elsewhere the option is never
+/// suspended.
 #[test]
 fn the_unsafe_option_and_the_age_of_tmp_files() {
     let (_guard, root) = tree(&[
@@ -123,12 +131,24 @@ fn the_unsafe_option_and_the_age_of_tmp_files() {
         ".Trashes/old.bak",
     ]);
     let deep = Options::new().recursive(true);
-    assert_eq!(clean_dir(&root, &deep).expect("cleaned").files_removed(), 0);
+    let plain = clean_dir(&root, &deep).expect("cleaned");
+    assert_eq!(plain.files_removed(), 0);
+    assert!(!plain.unsafe_suspended, "never without the option");
     let cleaned = clean_dir(&root, &deep.allow_unsafe(true)).expect("cleaned");
-    assert_eq!(cleaned.removed, under(&root, &["report.bak"]));
+    assert!(
+        cfg!(windows) || !cleaned.unsafe_suspended,
+        "only Windows keeps the list"
+    );
+    let removed: &[&str] = if cleaned.unsafe_suspended {
+        &[]
+    } else {
+        &["report.bak"]
+    };
+    assert_eq!(cleaned.removed, under(&root, removed));
     for kept in [".#report.bak", "fresh.tmp", ".Trashes/old.bak"] {
         assert!(root.join(kept).exists(), "{kept} stays");
     }
+    assert_eq!(root.join("report.bak").exists(), cleaned.unsafe_suspended);
 }
 
 /// On macOS a `.DS_Store` and a `._NAME` beside a file that stays are

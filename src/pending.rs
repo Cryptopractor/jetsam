@@ -935,10 +935,79 @@ fn examination<B: Backend>(backend: &B, path: &Path) -> io::Result<(Identity, bo
         .map(|meta| (meta.identity(), meta.kind == FileKind::Directory))
 }
 
+/// The value of the list as every judgement of a file on disk reads it,
+/// once per call: the system's (see [`read_system`]).
+#[cfg(not(test))]
+pub(crate) fn read_here() -> io::Result<Option<Vec<u16>>> {
+    read_system()
+}
+
+/// The value of the list as every judgement of a file on disk reads it, in
+/// the crate's own tests: none (both values absent, as on most machines:
+/// nothing is listed, ages are reckoned from the modification time, and
+/// the unsafe option is in force), unless the thread reads the system's
+/// own while a [`SystemList`] lives. What the machine's list holds is its
+/// state, which its own services change while the tests run (a list that
+/// names a folder above a test's tree holds the whole tree; one that cannot
+/// be read reckons every age from the newest of a file's times and suspends
+/// the unsafe option): no outcome of a test may depend on it, and a test
+/// that means another list gives it (`prepare` with the value it means, or
+/// a walk's `run_listed`). The programs, the integration tests and the
+/// examples of the documentation build the crate without `cfg(test)`, and
+/// read the system's.
+#[cfg(test)]
+pub(crate) fn read_here() -> io::Result<Option<Vec<u16>>> {
+    if SYSTEM_LIST.get() {
+        read_system()
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether the crate's tests on this thread read the system's own list
+    /// (see [`read_here`] and [`SystemList`]); false, the list empty, by
+    /// default, on every thread, those that a test starts included.
+    static SYSTEM_LIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, the crate's tests on the thread that made it read the
+/// system's own list of reboot operations (the registry of Windows), as the
+/// programs do, rather than none (see [`read_here`]). Taken only by the
+/// tests that prove the reading against the live registry, which assert
+/// only what holds on any machine (a value or none, or a failure to read
+/// it, and what follows from whichever it is), never what the list holds.
+/// Dropped, it restores what the thread read before.
+#[cfg(test)]
+#[must_use = "the system's list is read only while the guard lives"]
+pub(crate) struct SystemList {
+    /// What the thread read before the guard was made.
+    previous: bool,
+}
+
+#[cfg(test)]
+impl SystemList {
+    /// Reads the system's own list on this thread until the guard is
+    /// dropped.
+    pub(crate) fn read() -> Self {
+        Self {
+            previous: SYSTEM_LIST.replace(true),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for SystemList {
+    fn drop(&mut self) {
+        SYSTEM_LIST.set(self.previous);
+    }
+}
+
 /// The value as this platform reads it: on Windows, the registry's two
 /// values, merged (see `remove_empty::windows::pending_value`).
 #[cfg(windows)]
-pub(crate) fn read_here() -> io::Result<Option<Vec<u16>>> {
+fn read_system() -> io::Result<Option<Vec<u16>>> {
     crate::remove_empty::pending_value()
 }
 
@@ -949,7 +1018,7 @@ pub(crate) fn read_here() -> io::Result<Option<Vec<u16>>> {
     clippy::unnecessary_wraps,
     reason = "the signature is that of the Windows function, which can fail"
 )]
-pub(crate) const fn read_here() -> io::Result<Option<Vec<u16>>> {
+const fn read_system() -> io::Result<Option<Vec<u16>>> {
     Ok(None)
 }
 
@@ -1640,38 +1709,76 @@ mod tests {
         #[cfg(windows)]
         assert!(pending.holds(identity, || None), "fails closed");
         assert!(pending.holds(identity, || Some(file.clone())));
+        // The system's own reading, off Windows: none, on any machine.
         #[cfg(not(windows))]
         {
+            let _system = SystemList::read();
             assert!(matches!(read_here(), Ok(None)));
             assert_eq!(devices_here().expect("no devices"), Devices::new());
         }
     }
 
+    /// Every test sees the system's list empty unless it reads the system's
+    /// own while a [`SystemList`] lives: both values absent, so that nothing
+    /// is listed and ages are reckoned from the modification time, on every
+    /// platform and every thread, those that a test starts while it reads
+    /// the system's included; a guard restores, dropped, what its thread
+    /// read before, nested or not.
+    #[test]
+    fn every_test_sees_the_list_empty() {
+        assert!(matches!(read_here(), Ok(None)));
+        assert_eq!(
+            crate::remove_empty::pending_here(),
+            (Pending::none(), AgeBy::Modified)
+        );
+        assert!(!SYSTEM_LIST.get());
+        let outer = SystemList::read();
+        assert!(SYSTEM_LIST.get());
+        let started = std::thread::spawn(|| (SYSTEM_LIST.get(), matches!(read_here(), Ok(None))));
+        assert_eq!(started.join().expect("the thread ends"), (false, true));
+        let inner = SystemList::read();
+        drop(inner);
+        assert!(
+            SYSTEM_LIST.get(),
+            "the outer guard still reads the system's"
+        );
+        drop(outer);
+        assert!(!SYSTEM_LIST.get());
+        assert!(matches!(read_here(), Ok(None)));
+    }
+
     /// The system's own list, read from the registry as every judgement of
-    /// a file on disk reads it (Windows alone; nothing is written: the values
-    /// are usually absent, and only an administrator may write them): both
-    /// values are readable without privilege, every entry resolves, and the
-    /// temporary folder of the test is on none of it.
+    /// a file on disk reads it (Windows alone, while a [`SystemList`]
+    /// lives; nothing is written: the values are usually absent, and only an
+    /// administrator may write them). It asserts only what holds on any
+    /// machine, never what the list holds: the reading gives a value, or
+    /// none, or fails; the list prepared from a reading that fails, or that
+    /// holds an entry that cannot be resolved, names nothing and reckons
+    /// every age from the newest of a file's times; one whose every entry
+    /// resolves reckons them from the modification time, and names something
+    /// exactly where it holds an entry. What a list holds is tested with the
+    /// values that the tests give.
     #[cfg(windows)]
     #[test]
     fn the_systems_list_is_read_from_the_registry() {
         use crate::remove_empty::portable::PortableBackend;
-        let value = read_here().expect("the session manager's key is readable by every user");
+        let _system = SystemList::read();
+        let read = read_here();
+        let (pending, by) = prepare(&PortableBackend, || match &read {
+            Ok(value) => Ok(value.clone()),
+            Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+        });
         // Resolved whether or not the values are there (an absent list is an
-        // empty one), so that the test runs alike on every machine.
-        let paths = win32_paths(value.as_deref().unwrap_or_default(), devices_here)
-            .expect("every entry resolves");
-        let (pending, by) = prepare(&PortableBackend, || Ok(value.clone()));
-        assert_eq!(by, AgeBy::Modified);
-        assert_eq!(pending.is_empty(), paths.is_empty());
-        let dir = tempfile::tempdir().expect("a temporary directory");
-        let file = dir.path().join("a.temp");
-        std::fs::write(&file, b"").expect("create a file");
-        let identity = crate::remove_empty::identity_at(&file).expect("its identity");
-        assert!(
-            !pending.holds(identity, || std::fs::canonicalize(&file).ok()),
-            "a file just made is on no list"
-        );
+        // empty one).
+        let resolved = read
+            .as_ref()
+            .map(|value| win32_paths(value.as_deref().unwrap_or_default(), devices_here));
+        if let Ok(Ok(paths)) = resolved {
+            assert_eq!(by, AgeBy::Modified);
+            assert_eq!(pending.is_empty(), paths.is_empty());
+        } else {
+            assert_eq!((pending, by), (Pending::none(), AgeBy::Newest));
+        }
         // The device of the system's drive maps to that drive.
         let map = devices_here().expect("the map of devices");
         let drive = std::env::var("SystemDrive").expect("Windows sets SystemDrive");

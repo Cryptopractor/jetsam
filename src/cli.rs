@@ -2009,7 +2009,9 @@ mod tests {
 
     /// The classification of a file and the suspension of the unsafe option
     /// are had from one reading of the list: the verdict that `classify`
-    /// gives, and, off Windows, no suspension, given the option or not.
+    /// gives, and no suspension, given the option or not, the list empty
+    /// (as every test of the crate sees the system's; see
+    /// `crate::pending::read_here`) on every platform.
     #[test]
     fn classifications_say_whether_the_option_is_suspended() {
         let dir = tempfile::tempdir().expect("a temporary directory");
@@ -2018,17 +2020,16 @@ mod tests {
         for options in [Options::new(), Options::new().allow_unsafe(true)] {
             let (verdict, suspended) = classify_suspended(&file, &options).expect("classified");
             assert_eq!(verdict, classify(&file, &options).expect("classified"));
-            #[cfg(not(windows))]
             assert!(!suspended);
-            #[cfg(windows)]
-            assert_eq!(suspended, unsafe_suspended(&options));
+            assert!(!unsafe_suspended(&options));
         }
         assert!(classify_suspended(&dir.path().join("missing"), &Options::new()).is_err());
     }
 
     /// A suspended unsafe option is said, on standard error and in an
-    /// explanation; nothing is said of one that is not suspended, and off
-    /// Windows the option is never suspended, given or not.
+    /// explanation; nothing is said of one that is not suspended; the option
+    /// is never suspended without being given, nor, the list empty (as every
+    /// test of the crate sees the system's), given.
     #[test]
     fn suspensions_are_said() {
         assert_eq!(suspension_suffix(false), "");
@@ -2036,7 +2037,6 @@ mod tests {
         report_suspension("jetsam-test", false);
         report_suspension("jetsam-test", true);
         assert!(!unsafe_suspended(&Options::new()));
-        #[cfg(not(windows))]
         assert!(!unsafe_suspended(&Options::new().allow_unsafe(true)));
     }
 

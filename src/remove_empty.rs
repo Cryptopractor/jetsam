@@ -193,12 +193,21 @@ impl fmt::Display for RemoveOutcome {
 /// assert_eq!(outcome.to_string(), "1 directory, 2 files");
 /// assert!(!tree.exists());
 ///
-/// // A backup is not junk, unless the unsafe option allows it.
+/// // A backup is not junk, unless the unsafe option allows it; on Windows
+/// // the option is suspended while the system's list of files to rename or
+/// // delete at the next restart cannot be read, and the refusal says so.
 /// std::fs::create_dir(&tree)?;
 /// std::fs::write(tree.join("draft.bak"), b"")?;
 /// assert!(jetsam::remove_empty_dir(&tree, &jetsam::Options::new()).is_err());
 /// let allowing = jetsam::Options::new().allow_unsafe(true);
-/// assert_eq!(jetsam::remove_empty_dir(&tree, &allowing)?.to_string(), "1 directory, 1 file");
+/// match jetsam::remove_empty_dir(&tree, &allowing) {
+///     Ok(outcome) => assert_eq!(outcome.to_string(), "1 directory, 1 file"),
+///     Err(jetsam::JetsamError::ContainsNonJunk {
+///         reason: jetsam::NonJunkReason::UnsafeSuspended(rule),
+///         ..
+///     }) => assert!(cfg!(windows) && rule.key == "bak" && tree.exists()),
+///     Err(error) => return Err(error.into()),
+/// }
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn remove_empty_dir(path: impl AsRef<Path>, options: &Options) -> Result<RemoveOutcome> {
