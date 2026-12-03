@@ -1255,8 +1255,11 @@ impl Protected {
     /// The words of the refusal of the folder at `path`, on the device
     /// `device`, if it lies on a share that a target may not be reached
     /// through (see [`refused_share`]), mounted: by a mount of the table
-    /// with its device (the one that holds `path`, where there are several),
-    /// or, where `ask` and the system is asked (macOS), by the file system
+    /// with its device (the one that holds `path`, where there are several);
+    /// where the device is not known (a backend that reads none, as the path
+    /// backend on Windows), by the mount whose point is the longest that
+    /// holds `path`, as the folders of the system are then compared by their
+    /// paths; or, where `ask` and the system is asked (macOS), by the file system
     /// that the system reports for it. A share is told by the source of a
     /// mount of the kernel's SMB client ([`source_share`]), or by the path
     /// below the folder of a FUSE client that shows shares ([`gvfs_share`],
@@ -1265,11 +1268,14 @@ impl Protected {
         let found = || {
             self.mounts
                 .iter()
-                .filter(|mount| Some(mount.device) == device)
+                .filter(move |mount| device.is_none_or(|device| mount.device == device))
         };
+        // The longest mount that holds the path; where the device is known,
+        // any mount of it else (a bind mount of it elsewhere).
         let tabled = found()
-            .find(|mount| holds(&mount.point, path))
-            .or_else(|| found().next())
+            .filter(|mount| holds(&mount.point, path))
+            .max_by_key(|mount| mount.point.components().count())
+            .or_else(|| device.and_then(|_| found().next()))
             .cloned();
         let mount = match tabled {
             Some(mount) => mount,

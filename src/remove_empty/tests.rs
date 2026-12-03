@@ -9740,6 +9740,46 @@ broken line
         );
     }
 
+    /// Where the device of a folder is not known (a backend that reads none,
+    /// as the path backend on Windows), the mount that holds its path, the
+    /// longest, decides; a mount that does not hold it does not, whatever
+    /// its device; where the device is known, a mount of another device
+    /// does not, whatever its point.
+    #[test]
+    fn mounts_are_told_by_their_paths_where_no_device_is_known() {
+        let mount = |device: u64, point: &str, source: &str| Mount {
+            device,
+            point: PathBuf::from(point),
+            kind: "cifs".to_owned(),
+            source: source.to_owned(),
+            ..Mount::default()
+        };
+        let protected = Protected {
+            mounts: vec![
+                mount(7, "/mnt", "//nas/photos"),
+                mount(8, "/mnt/x", "//nas/C$"),
+                mount(9, "/elsewhere", "//nas/ADMIN$"),
+            ],
+            ..Protected::default()
+        };
+        let unknown = Identity {
+            device: None,
+            inode: None,
+        };
+        let words = mounted_words("//nas/C$", Path::new("/mnt/x"));
+        assert_eq!(
+            protected.entered(Path::new("/mnt/x/y"), unknown),
+            Some(words)
+        );
+        assert_eq!(protected.entered(Path::new("/mnt/y"), unknown), None);
+        assert_eq!(protected.entered(Path::new("/other"), unknown), None);
+        let photos = Identity {
+            device: Some(7),
+            inode: Some(1),
+        };
+        assert_eq!(protected.entered(Path::new("/mnt/x/y"), photos), None);
+    }
+
     /// A target that lies on a mounted share that a target may not be
     /// reached through, or below a folder that lies on one, is refused,
     /// naming the share and the mount, never the user or the password of
