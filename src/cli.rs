@@ -1948,6 +1948,45 @@ mod tests {
         assert!(root.join("keep.txt").exists() && !root.join("a.temp").exists());
     }
 
+    /// A walk told to stop before its first entry stops there, on every
+    /// platform: the check and the cleaning return what they found or
+    /// removed (nothing), telling the hook of nothing, and leave every file;
+    /// the check and the removal of a folder are refused as interrupted,
+    /// leaving it whole. The programs' signals reach these paths only where
+    /// a test can send one (Unix, in `tests/cli.rs`); here every platform,
+    /// Windows included, runs them.
+    #[test]
+    fn walks_told_to_stop_stop_before_their_first_entry() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let root = dir.path().join("t");
+        std::fs::create_dir(&root).expect("create the folder");
+        std::fs::write(root.join("a.temp"), b"").expect("create a file");
+        for remove in [false, true] {
+            let mut told = Vec::new();
+            let cleaned = clean_reporting(
+                &root,
+                &Options::new(),
+                remove,
+                &mut |path| {
+                    told.push(path.to_path_buf());
+                },
+                &|| true,
+            )
+            .expect("a cleaning that stopped is no failure");
+            assert!(cleaned.removed.is_empty(), "{remove}: {cleaned:?}");
+            assert!(told.is_empty(), "{remove}: {told:?}");
+            let refused = remove_stopping(&root, &Options::new(), remove, &|| true)
+                .expect_err("a removal that stopped is refused");
+            match refused {
+                JetsamError::Io { source, .. } => {
+                    assert_eq!(source.kind(), io::ErrorKind::Interrupted, "{remove}");
+                }
+                other => panic!("{remove}: an interruption, not {other:?}"),
+            }
+        }
+        assert!(root.join("a.temp").exists(), "nothing removed");
+    }
+
     /// A program that no signal stopped ends with its own status; one that a
     /// signal stopped, with the signal's, as shells give it.
     #[test]
