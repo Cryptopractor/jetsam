@@ -8144,9 +8144,13 @@ mod second_review {
         clean_listed(backend, root, judge, remove, pending, &mut |_| {})
     }
 
+    /// The operations that a recording saw, each with the name it concerned,
+    /// in order.
+    type Recorded = Rc<RefCell<Vec<(Op, OsString)>>>;
+
     /// `backend`, recording the name of every file it unlinks, in order,
     /// and of every entry it examines (`stat_at`), in order.
-    fn recording<B: Backend>(backend: B) -> (Faulty<B>, Rc<RefCell<Vec<(Op, OsString)>>>) {
+    fn recording<B: Backend>(backend: B) -> (Faulty<B>, Recorded) {
         let operations = Rc::new(RefCell::new(Vec::new()));
         let seen = Rc::clone(&operations);
         let recorder = Faulty::new(backend).on(move |op, name| {
@@ -8240,7 +8244,8 @@ mod second_review {
             assert_eq!(names_of(&operations.borrow(), Op::Unlink), wanted);
             let (_guard, root) = tree(&names);
             let (recorder, operations) = recording(backend);
-            let cleaned = cleaning(&recorder, &root, judge, true, Pending::none()).expect("cleaned");
+            let cleaned =
+                cleaning(&recorder, &root, judge, true, Pending::none()).expect("cleaned");
             let shown: Vec<PathBuf> = order.iter().map(|name| root.join(name)).collect();
             assert_eq!(cleaned.removed, shown);
             assert_eq!(names_of(&operations.borrow(), Op::Unlink), wanted);
@@ -8426,7 +8431,8 @@ mod second_review {
                     options: judge.options.recursive(recursive),
                     ..judge
                 };
-                let cleaned = cleaning(&backend, &root, judge, true, pending.clone()).expect("cleaned");
+                let cleaned =
+                    cleaning(&backend, &root, judge, true, pending.clone()).expect("cleaned");
                 assert_eq!(cleaned, CleanOutcome::default(), "{base} {recursive}");
             }
             assert!(companion.exists() && root.join(&inside).exists());

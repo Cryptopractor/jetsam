@@ -893,7 +893,10 @@ mod tests {
         let payload: Vec<u8> = b"MY PRECIOUS RESOURCE FORK ".repeat(16);
         let moved = moved_finder(&payload);
         assert_eq!(moved.len(), 642);
-        assert_eq!(&moved[26..50], &hex("000000090000023c00000046000000020000028200000000"));
+        assert_eq!(
+            &moved[26..50],
+            &hex("000000090000023c00000046000000020000028200000000")
+        );
         assert_eq!(whole(&moved), Fork::Kept);
         // Its benign list where the table puts entry 9 would read as none.
         assert_eq!(&moved[572 + 34..572 + 38], b"ATTR");
@@ -990,7 +993,11 @@ mod tests {
         // A fork followed by another entry that carries bytes.
         let mut followed = FINDER.to_vec();
         followed.extend_from_slice(b"name");
-        let not_last = file(0x0002_0000, &[(9, 62, 32), (2, 94, 0), (3, 94, 4)], &followed);
+        let not_last = file(
+            0x0002_0000,
+            &[(9, 62, 32), (2, 94, 0), (3, 94, 4)],
+            &followed,
+        );
         assert_eq!(whole(&not_last), Fork::Kept);
         // Entries in any order of the table, contiguous, the fork last.
         let mut ordered = b"name".to_vec();
@@ -1372,7 +1379,11 @@ mod tests {
                 *owner += 1;
             }
         }
-        let claimed = table_end + owners[table_end..].iter().take_while(|&&owners| owners == 1).count();
+        let claimed = table_end
+            + owners[table_end..]
+                .iter()
+                .take_while(|&&owners| owners == 1)
+                .count();
         let fork_last = entries.iter().filter(|entry| entry.0 == 2).all(|fork| {
             entries
                 .iter()
