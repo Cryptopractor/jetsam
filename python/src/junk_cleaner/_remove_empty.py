@@ -380,7 +380,7 @@ from ._is_junk import (
     _unsafe_directory_rule,
 )
 from ._pending import _NO_PENDING, UNKNOWN, AgeBy, Identity, _Pending, _prepare
-from ._system_folders import DATA_VOLUME, Protected, examine, folder_words
+from ._system_folders import DATA_VOLUME, Protected, examine, folder_words, installation_words
 from .exceptions import (
     ContainsNonJunkError,
     IncompleteRemovalError,
@@ -1194,6 +1194,60 @@ def _default_backend() -> Backend[Any]:
 
 
 # --- Resolution of the target ----------------------------------------------------
+
+
+def _holds_windows(backend: Backend[D], directory: D, entries: Sequence[str]) -> bool:
+    """Whether the folder ``directory``, whose entries are listed, is the root of an installation.
+
+    Of Windows (see :mod:`junk_cleaner._system_folders`): one of its entries
+    named ``Windows``, in any ASCII case, is a folder that holds a folder
+    named ``System32``, in any ASCII case. Nothing is asked of the system but
+    where an entry is named ``Windows``: then that folder is opened and
+    listed, and a ``System32`` in it looked at. A ``Windows`` that cannot be
+    opened or listed for another reason than not being a folder counts (it
+    fails closed). As the Rust crate's ``holds_windows``.
+    """
+    for name in entries:
+        if os.fsencode(name).lower() != b"windows":
+            continue
+        try:
+            windows = backend.open_dir_at(directory, name)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as caught:
+            _reraise_foreign(caught)
+            return True
+        try:
+            if _holds_system32(backend, windows):
+                return True
+        finally:
+            backend.close(windows)
+    return False
+
+
+def _holds_system32(backend: Backend[D], windows: D) -> bool:
+    """Whether the folder ``windows`` holds a folder named ``System32``, in any ASCII case.
+
+    One that cannot be listed, or a ``System32`` that cannot be looked at
+    for another reason than its absence, counts (it fails closed).
+    """
+    try:
+        names = backend.list(windows)
+    except OSError as caught:
+        _reraise_foreign(caught)
+        return True
+    for name in names:
+        if os.fsencode(name).lower() != b"system32":
+            continue
+        try:
+            if backend.stat_at(windows, name).kind is FileKind.DIRECTORY:
+                return True
+        except FileNotFoundError:
+            continue
+        except OSError as caught:
+            _reraise_foreign(caught)
+            return True
+    return False
 
 
 def _io_error(path: str, error: OSError | ValueError) -> JunkCleanerIOError:
@@ -2546,12 +2600,20 @@ class _Walk(Generic[D]):
             if self.backend.named_streams(frame.directory):
                 raise ContainsNonJunkError(shown, NonJunkReason.NAMED_STREAMS)
             frame.entries = self._list_ordered(frame.directory, phase, junk=frame.junk)
+            # Nor is the root of an installation of Windows, told by its
+            # entries (see junk_cleaner._system_folders).
+            installation = self.protected.installations and _holds_windows(
+                self.backend, frame.directory, frame.entries
+            )
             # A directory with entries to remove must let this process remove
             # them; an empty one needs only its parent to be writable.
-            if phase is _Phase.CHECK and frame.entries:
+            if not installation and phase is _Phase.CHECK and frame.entries:
                 self.backend.check_writable(frame.directory)
         except OSError as error:
             raise _io_error(shown, error) from error
+        if installation:
+            at = os.path.join(self.at, frame.relative) if frame.relative else self.at
+            raise JunkCleanerIOError(errno.EINVAL, installation_words(at), shown)
 
     def _give_up(self, frame: _Frame[D]) -> None:
         """Close the frame's own handle, just before its directory's removal.

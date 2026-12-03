@@ -115,6 +115,22 @@ its path alone). Both are :class:`~junk_cleaner.exceptions.JunkCleanerIOError`
   name untold, and a folder of a FUSE file system is read from its path
   alone (a folder named as gvfs names a share's, or ``smb/<server>/<share>``
   below a folder named as kio-fuse names its own).
+- **An installation of Windows elsewhere** (a Windows drive mounted on macOS
+  or Linux through any share, ``/Volumes/[C] Windows 11``, WSL's ``/mnt/c``,
+  a partition of a computer that starts two systems, a disk from another
+  computer, or another drive on Windows itself) holds the same folders under
+  a path that names none of them (the owner's decision of 3rd December
+  2026). Its root is told by its contents: a folder that holds a folder
+  named ``Windows`` that holds a folder named ``System32``, their names
+  compared in ASCII case alone (:func:`installation_root`). That root is
+  refused as a target, as the root of the system is
+  (:func:`installation_words`), and so are its standard folders
+  (:data:`WINDOWS_STANDARD`) and everything inside them, as the folders of
+  the system are; its users' folders (``Users``) stay cleanable, as on
+  Windows itself. The target and every folder above it are looked at (one
+  listing of each, and of a ``Windows`` found in it), and a walk passes by,
+  or stops at, a folder that is one, told from its entries, already listed,
+  and only where one is named ``Windows`` from a listing of that one too.
 - What no comparison of paths or of the identities above the target can see
   is not seen: a directory hard link of HFS+ (which only Time Machine makes,
   on volumes that macOS no longer formats) shows a folder below another
@@ -134,6 +150,7 @@ import enum
 import errno
 import os
 import socket
+import stat
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -445,6 +462,100 @@ def shared_words(share: str) -> str:
         f"({escaped(share)}); clean or remove it by its local path, on the computer that holds "
         "it, instead"
     )
+
+
+def installation_words(root: str) -> str:
+    """The words of the refusal of a target that is the root of an installation of Windows.
+
+    ``root`` (see :func:`installed`), or of a folder that is one met in a
+    walk: the root named as the programs print a path. The same words as
+    the Rust crate's.
+    """
+    return (
+        f"it is the root of an installation of Windows ({escaped(root)}), which holds its "
+        "system; clean or remove a folder of your own inside it instead"
+    )
+
+
+def standard(name: str) -> bool:
+    """Whether ``name`` is one of :data:`WINDOWS_STANDARD`, in any ASCII case."""
+    folded = os.fsencode(name).lower()
+    return any(folded == folder.lower().encode() for folder in WINDOWS_STANDARD)
+
+
+def installed(place: str) -> str | None:
+    """The words of the refusal of a target at ``place`` in an installation of Windows.
+
+    That is the root of one, or lies inside one of its standard folders (see
+    the module docs): the target and every folder above it, each looked at
+    by :func:`installation_root`; a folder of its users (``Users``) is not
+    refused, but an installation above that root still is looked for. None
+    where it is neither. As the Rust crate's.
+    """
+    below: str | None = None
+    folder = place
+    while folder:
+        if installation_root(folder):
+            if below is None:
+                return installation_words(folder)
+            if standard(below):
+                return folder_words(os.path.join(folder, below))
+        above = os.path.dirname(folder)
+        if above == folder:
+            break
+        below, folder = os.path.basename(folder), above
+    return None
+
+
+def installation_root(folder: str) -> bool:
+    """Whether the folder at ``folder`` is the root of an installation of Windows.
+
+    It holds a folder named ``Windows`` that holds a folder named
+    ``System32``, in any ASCII case (see :func:`_named_folders`). A
+    ``Windows`` whose ``System32`` cannot be looked at counts (it fails
+    closed: the root's other folders may be reached); a ``Windows`` that
+    cannot be looked at does not, since only a folder that cannot be
+    searched, below which nothing can be reached, hides it. As the Rust
+    crate's.
+    """
+    return any(
+        _named_folders(windows, "System32", closed=True)
+        for windows in _named_folders(folder, "Windows", closed=False)
+    )
+
+
+def _named_folders(path: str, name: str, *, closed: bool) -> list[str]:
+    """The folders in the folder at ``path`` named ``name`` in any ASCII case.
+
+    From one listing of it; where it cannot be listed (a folder that may be
+    searched but not read), from the usual spellings of ``name`` (as
+    written, in upper case, in lower case), each looked at. An entry that
+    cannot be looked at for another reason than its absence counts as a
+    folder where ``closed`` (it fails closed), and does not otherwise. As
+    the Rust crate's ``named_folders``.
+    """
+    wanted = name.lower().encode()
+    try:
+        candidates = [
+            os.path.join(path, entry)
+            for entry in os.listdir(path)
+            if os.fsencode(entry).lower() == wanted
+        ]
+    except (OSError, ValueError) as caught:
+        _reraise_foreign(caught)
+        candidates = [os.path.join(path, each) for each in (name, name.upper(), name.lower())]
+    found: list[str] = []
+    for candidate in candidates:
+        try:
+            if stat.S_ISDIR(os.stat(candidate).st_mode):
+                found.append(candidate)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except (OSError, ValueError) as caught:
+            _reraise_foreign(caught)
+            if closed:
+                found.append(candidate)
+    return found
 
 
 def mounted_words(share: str, mount: str) -> str:
@@ -933,6 +1044,8 @@ class Protected:
     """On Linux the mounts of this process, as ``/proc/self/mountinfo`` orders them."""
     shares: Shares = field(default_factory=Shares)
     """On Windows, whether a target reached through a share of this computer is refused."""
+    installations: bool = False
+    """Whether the installations of Windows are looked for (see :func:`installed`)."""
 
     @classmethod
     def seen(cls, folders: Sequence[str], excepted: Sequence[str], examine: Examine) -> Protected:
@@ -948,6 +1061,7 @@ class Protected:
             mirror=_data_volume(),
             mounts=tuple(_mounts_here()),
             shares=_shares_here(),
+            installations=True,
         )
 
     def holding(self, device: int | None, inode: int | None) -> Guarded | None:
@@ -1029,18 +1143,21 @@ class Protected:
         mounted = self._mounted(place, identity, examine)
         if mounted is not None:
             raise JunkCleanerIOError(errno.EINVAL, mounted, shown)
-        if not self.folders:
-            return
-        first = mirrored(place, self.mirror, examine) if self.mirror is not None else None
-        places = [first or place]
-        aliases = self.aliases(place)
-        if isinstance(aliases, Guarded):
-            raise JunkCleanerIOError(errno.EINVAL, unplaced_words(aliases.shown), shown)
-        # Each is a path to the same folder, of the same identity.
-        for each in [*places, *aliases]:
-            words = self._refuse_place(each, identity, examine)
-            if words is not None:
-                raise JunkCleanerIOError(errno.EINVAL, words, shown)
+        if self.folders:
+            first = mirrored(place, self.mirror, examine) if self.mirror is not None else None
+            places = [first or place]
+            aliases = self.aliases(place)
+            if isinstance(aliases, Guarded):
+                raise JunkCleanerIOError(errno.EINVAL, unplaced_words(aliases.shown), shown)
+            # Each is a path to the same folder, of the same identity.
+            for each in [*places, *aliases]:
+                words = self._refuse_place(each, identity, examine)
+                if words is not None:
+                    raise JunkCleanerIOError(errno.EINVAL, words, shown)
+        # An installation of Windows, wherever it lies (see the module docs).
+        installation = installed(place) if self.installations else None
+        if installation is not None:
+            raise JunkCleanerIOError(errno.EINVAL, installation, shown)
 
     def _mounted(self, place: str, identity: Identity, examine: Examine) -> str | None:
         """The words of the refusal of the target at ``place`` if it lies on a share, mounted.
@@ -1455,6 +1572,9 @@ __all__ = [
     "folder_words",
     "fuse_share",
     "gvfs_share",
+    "installation_root",
+    "installation_words",
+    "installed",
     "key_of",
     "kind_of",
     "kind_of_magic",
@@ -1465,6 +1585,7 @@ __all__ = [
     "shared",
     "shared_words",
     "source_share",
+    "standard",
     "unplaced_words",
     "windows_folders",
 ]

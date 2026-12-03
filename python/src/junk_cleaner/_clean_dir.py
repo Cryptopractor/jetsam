@@ -177,6 +177,7 @@ from ._remove_empty import (
     _differ,
     _encodable,
     _Frame,
+    _holds_windows,
     _io_error,
     _open_target,
     _opening_error,
@@ -860,7 +861,10 @@ class _Cleaning(Generic[D]):
         except OSError as error:
             self._fail(_io_error(shown, error))
             return None
-        return _Frame(child, opened, name, relative, entries, junk=junk)
+        # The root of an installation of Windows, told by its entries, is
+        # passed by, as a folder of the system is (see junk_cleaner._system_folders).
+        installation = protected.installations and _holds_windows(self.walk.backend, child, entries)
+        return None if installation else _Frame(child, opened, name, relative, entries, junk=junk)
 
 
 # --- Roots ------------------------------------------------------------------------

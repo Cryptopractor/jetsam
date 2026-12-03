@@ -37,12 +37,14 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path, PurePath
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from junk_cleaner import (
     CleanOutcome,
+    FileKind,
     JunkCleanerIOError,
     Platform,
     RemoveOutcome,
@@ -54,7 +56,7 @@ from junk_cleaner._clean_dir import _clean, _clean_root, _SystemRoot
 from junk_cleaner._is_junk import _Judge
 from junk_cleaner._pending import _NO_PENDING
 from junk_cleaner._remove_empty import _canonical as _walk_canonical
-from junk_cleaner._remove_empty import _run
+from junk_cleaner._remove_empty import _holds_windows, _run
 from junk_cleaner._system_folders import (
     ADMINISTRATIVE_SHARES,
     DATA_VOLUME,
@@ -90,6 +92,9 @@ from junk_cleaner._system_folders import (
     folder_words,
     fuse_share,
     gvfs_share,
+    installation_root,
+    installation_words,
+    installed,
     key_of,
     kind_of,
     kind_of_magic,
@@ -100,6 +105,7 @@ from junk_cleaner._system_folders import (
     shared,
     shared_words,
     source_share,
+    standard,
     unplaced_words,
     windows_folders,
 )
@@ -1286,6 +1292,236 @@ def test_the_real_file_systems_are_read(tmp_path: Path) -> None:
     )
     assert _shares_here("darwin", {}, lambda: "") == Shares(statfs=Statfs.SYSTEM)
     assert _shares_here("freebsd14", {}, lambda: "") == Shares()
+
+
+def test_installations_of_windows_are_told_by_their_contents(tmp_path: Path) -> None:
+    """The root of an installation of Windows is told by its contents.
+
+    A folder holding a folder named ``Windows`` (in any ASCII case) that
+    holds a folder named ``System32`` (in any ASCII case); a folder that
+    holds a ``Windows`` without one, or a ``System32`` that is a file, or a
+    ``Windows`` that is a file, is not one.
+    """
+    root = tree(
+        tmp_path,
+        [
+            "mixed/wINDOWS/sYsTeM32/",
+            "only/Windows/",
+            "file/Windows/",
+            "file/Windows/System32",
+            "flat/",
+            "flat/Windows",
+            "plain/",
+        ],
+    )
+    assert installation_root(str(root / "mixed"))
+    for folder in ("only", "file", "flat", "plain", "missing"):
+        assert not installation_root(str(root / folder)), folder
+    assert standard("program files (ARM)")
+    assert not standard("Users")
+
+
+def test_installations_of_windows_are_refused_as_the_system_is(tmp_path: Path) -> None:
+    """The root of an installation, and its standard folders, are refused; its users' are not.
+
+    Naming the root or that folder, in any ASCII case; an installation
+    inside the users' folders is refused, as is one nested anywhere.
+    """
+    root = tree(
+        tmp_path,
+        [
+            "drive/Windows/System32/",
+            "drive/Program Files (x86)/app/",
+            "drive/programdata/x/",
+            "drive/Users/Public/",
+            "drive/Users/me/VMs/inner/WINDOWS/system32/",
+            "drive/Users/me/VMs/inner/Users/",
+        ],
+    )
+    drive = str(root / "drive")
+    inner = os.path.join(drive, "Users", "me", "VMs", "inner")
+    assert installed(drive) == installation_words(drive)
+    for place, folder in (
+        (os.path.join(drive, "Windows", "Fonts"), os.path.join(drive, "Windows")),
+        (os.path.join(drive, "Windows"), os.path.join(drive, "Windows")),
+        (
+            os.path.join(drive, "Program Files (x86)", "app"),
+            os.path.join(drive, "Program Files (x86)"),
+        ),
+        (os.path.join(drive, "programdata", "x"), os.path.join(drive, "programdata")),
+        (os.path.join(inner, "WINDOWS", "x"), os.path.join(inner, "WINDOWS")),
+    ):
+        assert installed(place) == folder_words(folder), place
+    assert installed(inner) == installation_words(inner)
+    for place in (
+        os.path.join(drive, "Users", "Public"),
+        os.path.join(drive, "Users"),
+        os.path.join(inner, "Users"),
+        str(root),
+        "relative",
+    ):
+        assert installed(place) is None, place
+    # Through the refusal, only where installations are looked for.
+    identity = examine(drive)
+    with pytest.raises(JunkCleanerIOError) as caught:
+        Protected(installations=True).refuse(drive, drive, identity, examine)
+    assert (caught.value.errno, caught.value.strerror, caught.value.filename) == (
+        errno.EINVAL,
+        installation_words(drive),
+        drive,
+    )
+    Protected().refuse(drive, drive, identity, examine)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_installations_of_windows_are_told_in_folders_that_cannot_be_read(  # pragma: not windows
+    tmp_path: Path,
+) -> None:
+    """A folder that may be searched but not read is looked at by the usual spellings.
+
+    A ``Windows`` whose ``System32`` cannot be looked at counts (it fails
+    closed); a folder that cannot be searched, below which nothing can be
+    reached, is none.
+    """
+    if sys.platform != "win32" and os.geteuid() == 0:
+        return
+    root = tree(
+        tmp_path,
+        [
+            "searched/Windows/System32/",
+            "odd/wInDoWs/System32/",
+            "closed/Windows/System32/",
+            "unsearched/Windows/System32/",
+        ],
+    )
+    (root / "searched").chmod(0o311)
+    (root / "odd").chmod(0o311)
+    (root / "closed" / "Windows").chmod(0o000)
+    (root / "unsearched").chmod(0o000)
+    try:
+        found = [
+            installation_root(str(root / folder))
+            for folder in ("searched", "odd", "closed", "unsearched")
+        ]
+    finally:
+        for folder in ("searched", "odd", "unsearched"):
+            (root / folder).chmod(0o755)
+        (root / "closed" / "Windows").chmod(0o755)
+    # The usual spellings alone, where the folder cannot be read: on a volume
+    # that folds case, any spelling is found.
+    folds = (root / "ODD").exists()
+    assert found == [True, folds, True, False]
+
+
+@pytest.mark.parametrize("backend", BACKENDS, ids=lambda backend: type(backend).__name__)
+def test_walks_never_enter_installations_of_windows(backend: Any, tmp_path: Path) -> None:
+    """A walk passes by, or stops at, the root of an installation of Windows that it meets.
+
+    Told by its entries, naming it: a cleaning passes it by, a removal stops
+    before anything is removed; a folder that holds a ``Windows`` without a
+    ``System32`` is walked as any.
+    """
+    root = read_back(
+        backend,
+        tree(
+            tmp_path,
+            [
+                "drive/wInDoWs/System32/",
+                "drive/wInDoWs/a.temp",
+                "drive/Users/Public/",
+                "drive/Users/Public/b.temp",
+                "lookalike/Windows/",
+                "lookalike/Windows/c.temp",
+                "d.temp",
+            ],
+        ),
+    )
+    looked = Protected(installations=True)
+    cleaned = cleaning(backend, root, looked, remove=False)
+    assert cleaned.removed == (str(root / "d.temp"), str(root / "lookalike" / "Windows" / "c.temp"))
+    with pytest.raises(JunkCleanerIOError) as caught:
+        removal(backend, root, looked, remove=True)
+    assert caught.value.strerror == installation_words(str(root / "drive"))
+    assert (root / "d.temp").exists()
+    public = root / "drive" / "Users" / "Public"
+    assert cleaning(backend, public, looked, remove=True).removed == (str(public / "b.temp"),)
+
+
+class _Answering:
+    """Just enough of a backend for a walk's telling of an installation: each answer given."""
+
+    def __init__(
+        self,
+        opening: BaseException | None = None,
+        listing: BaseException | list[str] | None = None,
+        examining: BaseException | FileKind = FileKind.DIRECTORY,
+    ) -> None:
+        """Answer the opening of ``Windows``, its listing and the look at ``System32`` so."""
+        self.opening, self.listing, self.examining = opening, listing, examining
+        self.closed: list[str] = []
+
+    def open_dir_at(self, directory: str, name: str) -> str:
+        """The folder ``name``, unless the opening fails."""
+        if self.opening is not None:
+            raise self.opening
+        return name
+
+    def list(self, directory: str) -> list[str]:
+        """The names of ``Windows``, unless its listing fails."""
+        if isinstance(self.listing, BaseException):
+            raise self.listing
+        return ["System32"] if self.listing is None else self.listing
+
+    def stat_at(self, directory: str, name: str) -> Any:
+        """The status of ``System32``, unless the look fails."""
+        if isinstance(self.examining, BaseException):
+            raise self.examining
+        return SimpleNamespace(kind=self.examining)
+
+    def close(self, directory: str) -> None:
+        """Note the closing of ``directory``."""
+        self.closed.append(directory)
+
+
+def test_walks_tell_installations_failing_closed() -> None:
+    """A walk tells an installation from its listed entries, failing closed.
+
+    Where a ``Windows`` cannot be opened or listed, or a ``System32`` in it
+    cannot be looked at for another reason than its absence; a ``Windows``
+    or a ``System32`` that is no folder is none; what a signal handler raises
+    propagates; every ``Windows`` opened is closed.
+    """
+
+    def told(backend: _Answering, entries: tuple[str, ...] = ("readme", "WINDOWS")) -> bool:
+        """The answer of the walk for a folder of ``entries``, through ``backend``."""
+        held: Any = backend
+        return _holds_windows(held, "drive", list(entries))
+
+    assert told(_Answering())
+    assert not told(_Answering(), ("readme", "Windows.old"))
+    assert told(_Answering(opening=PermissionError(errno.EACCES, "denied")))
+    assert not told(_Answering(opening=NotADirectoryError(errno.ENOTDIR, "not a folder")))
+    assert told(_Answering(listing=PermissionError(errno.EACCES, "denied")))
+    assert not told(_Answering(listing=["notes"]))
+    assert not told(_Answering(examining=FileNotFoundError(errno.ENOENT, "gone")))
+    assert told(_Answering(examining=PermissionError(errno.EACCES, "denied")))
+    assert not told(_Answering(examining=FileKind.REGULAR_FILE))
+    closing = _Answering(listing=["SYSTEM32"])
+    assert told(closing)
+    assert closing.closed == ["WINDOWS"]
+    for failing in ("opening", "listing", "examining"):
+        with pytest.raises(TimeoutError):
+            told(_Answering(**{failing: TimeoutError()}))
+
+
+def test_the_real_installation_of_windows_is_told() -> None:
+    """The real system: no root of a POSIX system holds one; Windows' system drive does."""
+    assert Protected.here().installations
+    if sys.platform == "win32":  # pragma: windows only
+        drive = os.path.dirname(os.path.normpath(os.environ["SYSTEMROOT"]))
+        assert installation_root(drive), drive
+    else:  # pragma: not windows
+        assert not installation_root("/")
 
 
 def test_paths_are_compared_by_their_keys() -> None:
