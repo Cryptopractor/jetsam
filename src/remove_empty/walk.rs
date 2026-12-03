@@ -2224,13 +2224,10 @@ pub(crate) fn run_guarded<B: Backend>(
     // as a folder in the tree is not (review 2, item 5). Where its identity
     // does not settle it, its final path is compared: the name given may be
     // an 8.3 short name, or another spelling, of the name the list holds
-    // (see crate::pending); the path as reached, where no final path can be
-    // had.
-    let reached = location.join(&target.name);
+    // (see crate::pending). Where no final path can be had, it cannot be
+    // told, and `Pending::holds` fails closed.
     if pending.holds(root_meta.identity(), || {
-        fs::canonicalize(&reached)
-            .ok()
-            .or_else(|| Some(reached.clone()))
+        fs::canonicalize(location.join(&target.name)).ok()
     }) {
         return Err(JetsamError::ContainsNonJunk {
             path: path.to_path_buf(),

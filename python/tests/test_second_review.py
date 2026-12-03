@@ -336,16 +336,16 @@ def test_listed_files_arriving_in_junk_folders_stop_the_removal(
 
 
 def test_targets_are_compared_with_the_list_by_their_final_paths(base: Path) -> None:
-    """A removal's target is compared with the list by its final path, or as reached.
+    """A removal's target is compared with the list by its final path, where it can be had.
 
-    Its final path (links and 8.3 short names resolved) where it can be had,
-    the path as reached where it cannot. As the Rust crate's
-    ``fs::canonicalize`` of the target in ``run_guarded``.
+    Its final path (links and 8.3 short names resolved), or None where it
+    cannot be had, which the list's ``holds`` takes as a path that cannot be
+    told (it fails closed). As the Rust crate's ``fs::canonicalize`` of the
+    target in ``run_guarded``.
     """
     folder = tree(base, [])
-    assert _remove_empty._final_or(str(folder)) == os.path.realpath(folder, strict=True)
-    missing = str(folder / "missing")
-    assert _remove_empty._final_or(missing) == missing
+    assert _remove_empty._final_path(str(folder)) == os.path.realpath(folder, strict=True)
+    assert _remove_empty._final_path(str(folder / "missing")) is None
 
 
 @pytest.mark.parametrize("backend", BACKENDS, ids=lambda backend: type(backend).__name__)

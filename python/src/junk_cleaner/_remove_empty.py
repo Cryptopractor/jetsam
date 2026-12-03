@@ -2931,17 +2931,18 @@ class _Running(enum.Enum):
     """Judge for the platform that :func:`~junk_cleaner._is_junk._host` reads."""
 
 
-def _final_or(path: str) -> str:
-    """The final path of ``path`` (its links and 8.3 short names resolved), or ``path`` itself.
+def _final_path(path: str) -> str | None:
+    """The final path of ``path`` (its links and 8.3 short names resolved), or None.
 
-    ``path`` itself where its final path cannot be had. As the Rust crate's
-    ``fs::canonicalize`` of the target in ``run_guarded``, its fallback the
-    path as reached.
+    None where it cannot be had: whether the list names it cannot then be
+    told, and :meth:`~junk_cleaner._pending._Pending.holds` fails closed.
+    As the Rust crate's ``fs::canonicalize`` of the target in
+    ``run_guarded``.
     """
     try:
         return os.path.realpath(path, strict=True)
     except (OSError, ValueError):
-        return path
+        return None
 
 
 def _run(  # noqa: PLR0913 - a tree, a phase, and how it is judged
@@ -3009,9 +3010,9 @@ def _run(  # noqa: PLR0913 - a tree, a phase, and how it is judged
         # the Rust crate's run_guarded. Where its identity does not settle
         # it, its final path is compared: the name given may be an 8.3 short
         # name, or another spelling, of the name the list holds (see
-        # junk_cleaner._pending); the path as reached, where no final path
-        # can be had.
-        if pending.holds((root_meta.device, root_meta.inode), lambda: _final_or(target_place)):
+        # junk_cleaner._pending); where no final path can be had, it cannot
+        # be told, and holds fails closed.
+        if pending.holds((root_meta.device, root_meta.inode), lambda: _final_path(target_place)):
             raise ContainsNonJunkError(shown, NonJunkReason.PENDING_REBOOT)
         place = _Place(location, parent_meta.device, parent_meta.inode, parent_path)
         walk = _Walk(
