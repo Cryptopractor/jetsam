@@ -138,7 +138,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import PurePath
-from typing import Final, TypeAlias
+from typing import Final, Literal, TypeAlias
 
 from .exceptions import JunkCleanerIOError, _reraise_foreign
 
@@ -1363,15 +1363,31 @@ else:  # pragma: not macos
         raise OSError(errno.ENOTSUP, "the system is not asked for a folder's file system", path)
 
 
+def _magic_in(status: bytes, machine: str, width: int, byteorder: Literal["little", "big"]) -> int:
+    """The magic number in ``status``, the bytes of Linux's ``struct statfs``: its ``f_type``.
+
+    Its first word: a ``long`` (``width`` bytes, in ``byteorder``) on every
+    architecture of Linux but s390x (``machine``), whose ``f_type`` is an
+    ``unsigned int`` of 4 bytes, big-endian, followed by ``f_bsize``, so that
+    a ``long`` read there would give the size of a block; its low 32 bits,
+    whatever its width and sign. Pure, so that every layout is tested on
+    every platform. The Rust crate reads it through rustix, which declares
+    the structure of each architecture.
+    """
+    size = 4 if machine == "s390x" else width
+    return int.from_bytes(status[:size], byteorder) & 0xFFFF_FFFF
+
+
 if sys.platform.startswith("linux"):  # pragma: linux only
     import ctypes
+    import platform
 
     def magic_of(path: str) -> int:
         """The magic number by which Linux's ``statfs`` names the kind of the folder's file system.
 
-        ``f_type``, the first word of ``struct statfs``, whatever the width of
-        the rest; its low 32 bits, whatever its width and sign. As the Rust
-        crate's.
+        ``f_type``, the first word of ``struct statfs``, in the layout of this
+        architecture (see :func:`_magic_in`); its low 32 bits, whatever its
+        width and sign. As the Rust crate's.
 
         Raises:
             OSError: The error of ``statfs``.
@@ -1385,7 +1401,7 @@ if sys.platform.startswith("linux"):  # pragma: linux only
         if function(os.fsencode(path), found) != 0:
             code = ctypes.get_errno()
             raise OSError(code, os.strerror(code), path)
-        return ctypes.c_long.from_buffer(found).value & 0xFFFF_FFFF
+        return _magic_in(found.raw, platform.machine(), ctypes.sizeof(ctypes.c_long), sys.byteorder)
 
     def kind_of(path: str) -> Mount:
         """The kind of the file system of the folder at ``path``, as Linux's ``statfs`` names it.

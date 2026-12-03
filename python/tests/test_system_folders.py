@@ -81,6 +81,7 @@ from junk_cleaner._system_folders import (
     _data_volume,
     _device_number,
     _listed,
+    _magic_in,
     _mounts_here,
     _shares_here,
     escaped,
@@ -1106,6 +1107,28 @@ def test_what_a_signal_handler_raises_in_statfs_propagates(
     monkeypatch.setattr(_system_folders, "filesystem_of", interrupted)
     with pytest.raises(TimeoutError):
         Protected(shares=Shares(statfs=Statfs.SYSTEM)).refuse(place, place, examine(place), examine)
+
+
+def test_magic_numbers_are_read_in_the_layout_of_each_architecture() -> None:
+    """``f_type`` is read in the width and order of each architecture's ``struct statfs``.
+
+    A ``long`` of 8 bytes, little-endian (x86-64, ARM64) or big-endian
+    (ppc64), possibly sign-extended; a ``long`` of 4 bytes (32-bit Linux);
+    and s390x's ``unsigned int`` of 4 bytes, big-endian, followed by
+    ``f_bsize``, where a ``long`` read would give the size of a block.
+    """
+    cifs = 0xFF53_4D42
+    block = (4096).to_bytes(4, "big")
+    for status, machine, width, order in (
+        (cifs.to_bytes(8, "little"), "x86_64", 8, "little"),
+        ((cifs | 0xFFFF_FFFF_0000_0000).to_bytes(8, "little"), "aarch64", 8, "little"),
+        (cifs.to_bytes(8, "big"), "ppc64", 8, "big"),
+        (cifs.to_bytes(4, "little"), "i686", 4, "little"),
+        (cifs.to_bytes(4, "big") + block, "s390x", 8, "big"),
+    ):
+        assert _magic_in(status + bytes(16), machine, width, order) == cifs, machine  # type: ignore[arg-type]
+    # Read as a long, s390x's first eight bytes would name the block size.
+    assert int.from_bytes(cifs.to_bytes(4, "big") + block, "big") & 0xFFFF_FFFF == 4096
 
 
 def test_shares_are_read_from_paths_and_magic_numbers() -> None:
