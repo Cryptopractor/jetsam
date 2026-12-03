@@ -1375,7 +1375,25 @@ it lies:
   instead`. A walk never enters another file system, and so never a share
   mounted inside the tree; inside the folder of gvfs or kio-fuse, where
   every share is a folder of one file system, it passes by (a cleaning) or
-  stops at (a removal) the folder of such a share;
+  stops at (a removal) the folder of such a share. The check fails closed:
+  where `statfs` cannot describe the file system that holds the target (as
+  it may not on a share whose server has gone; a folder that is not there,
+  which has no file system, is judged by its path alone, as the folders of
+  the system judge it), the target is refused (`the
+  file system that holds it cannot be examined, so it cannot be shown to
+  lie outside a share of this computer, or an administrative share,
+  mounted`), and so it is where the system describes an SMB share whose
+  name cannot be read (`it lies on a mounted share of an SMB server that
+  cannot be named, so it cannot be shown to be other than a share of this
+  computer, or an administrative share`). On Linux, where the table cannot
+  be read (no `/proc`), or holds no mount for the device, the kind of the
+  file system is asked of `statfs` by its magic number (`f_type`:
+  `CIFS_SUPER_MAGIC`, `SMB2_SUPER_MAGIC`, the old `SMB_SUPER_MAGIC`, or
+  `FUSE_SUPER_MAGIC`): an SMB share is then refused, since which share
+  cannot be told; another kind of file system is not; and on a FUSE file
+  system a folder named as gvfs names a share's, or `smb/<server>/<share>`
+  below a folder named as kio-fuse names its own (`kio-fuse-…`), is read
+  from the path alone;
 - **the data volume of macOS.** `/System/Volumes/Data` holds the folders
   that the system's firmlinks show at the root (`/Users`,
   `/Applications`, `/Library`, `/private/var` and others). A target below
@@ -2291,7 +2309,9 @@ folders of the system and the programs' output:
   Linux and by `statfs` on macOS, the refusal naming the share and the
   mount but never a user or a password (the owner's decision of 3rd
   December 2026), and a walk passes by, or stops at, the folder of such a
-  share that gvfs or kio-fuse shows. The
+  share that gvfs or kio-fuse shows; the check fails closed where the
+  system cannot describe the file system, or names an SMB share without its
+  name (on Linux without the table, by `statfs`'s magic number). The
   folders above the target were compared by their paths alone, so a link to
   a folder inside one was accepted; now each is compared by its identity as
   well, and on Linux a target that a bind mount shows is judged where its
@@ -2715,7 +2735,9 @@ at its own acceptance criteria. Each departure, and why:
   one of its own network addresses other than the loopback's
   (`//192.168.1.5/photos`) or through a name that no label of its host name
   begins, are shares like any other; an administrative share is recognised
-  by its name whatever the server.
+  by its name whatever the server. On Linux without the table, a share that
+  gvfs or kio-fuse shows is told by the names of its folders alone, which
+  another FUSE file system could imitate.
 - **Files judged by what they hold, or by their age.** A `.tmp` judged
   old, or a `._NAME` read off macOS and found without a resource fork, is
   deleted only if it has not changed since: on Unix its identity and times

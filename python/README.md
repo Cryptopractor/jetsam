@@ -287,7 +287,11 @@ saves are never junk, backups are junk only with `unsafe=True`, and a
   `statfs` on macOS (`smbfs`), and by the path below the folders of gvfs and
   kio-fuse, is refused too, naming the share and the mount but never a
   user or a password that the mount records, and a walk passes by, or stops
-  at, such a share in the folder of gvfs or kio-fuse; on macOS a
+  at, such a share in the folder of gvfs or kio-fuse; it fails closed where
+  `statfs` cannot describe the file system that holds the target, or
+  describes an SMB share whose name cannot be read (on Linux, where the
+  table cannot be read or holds no mount for the device, `statfs` is asked
+  for the magic number of the kind of file system); on macOS a
   target below the data volume (`/System/Volumes/Data`) through a
   firmlinked folder is
   judged by the path it mirrors (`/System/Volumes/Data/Users/me` as
