@@ -84,6 +84,7 @@ from junk_cleaner import (
     RemoveOutcome,
     _is_junk,
     _pending,
+    _remove_empty,
     _windows,
     check_clean,
     check_removable,
@@ -6764,13 +6765,15 @@ def test_dos_devices_name_the_devices_of_the_system() -> None:
 
 
 @windows_only
+@pytest.mark.system_reboot_list
 def test_the_registry_and_the_dos_devices_of_the_real_system() -> None:
     """The real calls: a value that is not there, one that is, and the drive of Windows.
 
     ``RegGetValueW`` of an absent value fails with ``ERROR_FILE_NOT_FOUND``;
     ``BootExecute``, a multi-string that every system has, asked for at two
     bytes, reports the size it needs, and read at that size holds
-    ``autocheck``; both lists of reboot operations are read without error.
+    ``autocheck``; both lists of reboot operations are read, as a list of
+    strings or as unreadable (None), whichever the machine's state gives.
     ``QueryDosDeviceW`` names the device of the system's drive, which the
     map of devices gives back, and through which a ``\\Device\\`` path is
     read as the drive's (nothing is written anywhere).
@@ -6785,7 +6788,7 @@ def test_the_registry_and_the_dos_devices_of_the_real_system() -> None:
         read = _windows._registry_value("BootExecute", needs.size)
         assert isinstance(read, _windows._ValueRead)
         assert "autocheck" in read.data.decode("utf-16-le", "surrogatepass").lower()
-        assert _windows._reboot_list(_windows._registry_value) is not None
+        assert a_list_or_none(_windows._reboot_list(_windows._registry_value))
         drive = os.environ["SYSTEMDRIVE"]
         with pytest.raises(_windows._SystemError) as small:
             _windows._query_dos_device(None, 2)
@@ -6820,14 +6823,16 @@ def test_the_roots_of_the_system_on_windows(model: Model) -> None:
 
 
 @windows_only
+@pytest.mark.system_reboot_list
 def test_the_roots_of_the_system_on_the_real_system() -> None:
     """The real system names the drive of Windows, as SystemDrive does; its reboot list is read."""
     roots = _windows._windows_roots(real_system().windows_directory, os.environ)
     assert os.environ["SYSTEMDRIVE"] + "\\" in roots
-    # Read through the registry: absent, or a list of strings; never refused
-    # to the account that runs the tests (defined on Windows alone).
+    # Read through the registry: a list of strings (empty where both values
+    # are absent), or None where either cannot be read, as on any machine
+    # (defined on Windows alone).
     if sys.platform == "win32":
-        assert _windows._reboot_list(_windows._registry_value) is not None
+        assert a_list_or_none(_windows._reboot_list(_windows._registry_value))
 
 
 @windows_only
@@ -6917,23 +6922,44 @@ def test_the_folder_of_windows_is_asked_for_until_it_fits(monkeypatch: pytest.Mo
         system.windows_directory()
 
 
+def a_list_or_none(values: object) -> bool:
+    """Whether ``values`` is what a reading of the live list may give on any machine.
+
+    A list of strings (empty where both values are absent), or None where
+    either value cannot be read. What the list holds is the machine's, and
+    no test of the live registry asserts it (see ``conftest.py``).
+    """
+    return values is None or (
+        isinstance(values, list) and all(isinstance(value, str) for value in values)
+    )
+
+
 @windows_only
+@pytest.mark.system_reboot_list
 def test_the_public_judgements_read_the_list_of_the_system(tmp_path: Path) -> None:
-    """``classify`` and ``is_junk_file`` read the system's own list, which names no new file.
+    """``classify`` and ``is_junk_file`` read the system's own list, whatever it holds.
 
     A reading alone: nothing is written to the registry (the value is absent
     on most systems, and only an administrator may write it; the tests that
-    need a list inject one). The list is read without error, as a list or
-    as one that cannot be read, and a junk file made now is not on it, so it
-    is junk, and its verdict is junk.
+    need a list inject one). Marked to read the live list (every other test
+    sees it empty), it asserts only what holds on any machine: the reading
+    (:func:`~junk_cleaner._remove_empty._system_reboot_list`, through
+    ``_reboot_list`` and ``_registry_value``) gives a list of strings or
+    None; the list prepared from a reading reckons ages from the modification
+    time, or, where it cannot be read or an entry cannot be resolved, from
+    the newest of a file's times, naming nothing then; and the public
+    judgements of a file answer against whatever it is now. Whether a file
+    is listed is tested with the lists that the tests inject.
     """
+    assert a_list_or_none(_remove_empty._system_reboot_list())
     pending, age_by = _pending_here()
     assert age_by in {"modified", "newest"}
+    if age_by == "newest":
+        assert not pending, "an unreadable list names nothing"
     file = tmp_path / "a.temp"
     file.write_bytes(b"")
-    assert not _is_junk._held_for_restart(pending, file)
-    assert _is_junk.classify(file).verdict is _is_junk.Verdict.JUNK
-    assert _is_junk.is_junk_file(file)
+    assert isinstance(_is_junk.classify(file).verdict, _is_junk.Verdict)
+    assert isinstance(_is_junk.is_junk_file(file), bool)
 
 
 #: ``FILE_WRITE_DATA``: a program that holds a file open for writing.

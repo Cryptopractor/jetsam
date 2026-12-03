@@ -97,6 +97,11 @@ addopts = [
 # plugins, so that coverage_platforms (below) is found however pytest is run.
 pythonpath = ["tests"]
 xfail_strict = true
+# Every test sees the machine's list of reboot operations empty (see
+# tests/conftest.py); a test marked so reads the machine's own instead.
+markers = [
+    "system_reboot_list: reads the machine's own list of reboot operations (the registry of Windows), which every other test sees empty; asserts only what holds on any machine",
+]
 
 [tool.coverage.run]
 branch = true

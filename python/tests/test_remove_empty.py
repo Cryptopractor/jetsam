@@ -4181,11 +4181,42 @@ def test_roots_are_resolved_as_roots(tmp_path: Path) -> None:
     assert refused.value.strerror == "the root of a file system cannot be removed"
 
 
+def test_every_test_sees_the_machines_list_empty() -> None:
+    """A test not marked ``system_reboot_list`` sees the machine's list empty, on every platform.
+
+    The fixture of ``conftest.py`` pins it so for every test, so that no
+    outcome depends on what the machine's list holds (on Windows its own
+    services change it while the tests run): nothing is listed, ages are
+    reckoned from the modification time, and the unsafe option is in force.
+    """
+    assert _remove_empty._system_reboot_list() == []
+    assert _remove_empty._system_reboot_list.__module__ != _remove_empty.__name__
+    assert _remove_empty._reboot_values(_remove_empty._Running.PLATFORM) == []
+    pending, age_by = _remove_empty._pending_here()
+    assert (bool(pending), age_by) == (False, "modified")
+
+
+@pytest.mark.system_reboot_list
+def test_a_marked_test_reads_the_machines_own_list() -> None:
+    """A test marked ``system_reboot_list`` reads the machine's list through the package itself.
+
+    Not the pin of ``conftest.py``: the function is the module's, and its
+    reading is a list of strings, or None where it cannot be read (Windows
+    alone), whatever the machine's list holds.
+    """
+    assert _remove_empty._system_reboot_list.__module__ == _remove_empty.__name__
+    values = _remove_empty._system_reboot_list()
+    assert values is None or all(isinstance(value, str) for value in values)
+
+
+@pytest.mark.system_reboot_list
 def test_the_reboot_list_is_read_once_per_call(tmp_path: Path) -> None:
     """The strings of a call's list: the system's, read now, or those given; None, unreadable.
 
     Off Windows there is no list: the public functions reckon ages from the
-    modification time, and find no file on it.
+    modification time, and find no file on it. The system's own is read
+    (the test is marked so; every other test sees it empty, see
+    ``conftest.py``): off Windows it is empty on any machine.
     """
     assert _remove_empty._reboot_values(None) is None
     assert _remove_empty._reboot_values(("a", "b")) == ["a", "b"]
