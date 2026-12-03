@@ -1959,7 +1959,7 @@ Python package with its tools: `python3 -m pip install -e 'python[dev]'`.
 |----------------------------|--------------|
 | `make check`               | every gate below, in this order: `toolchain`, `check-data`, `fmt-check`, `lint`, `test`, `coverage`, `doc`, `msrv`, `publish-check`; what a release must pass |
 | `make toolchain`           | fails unless cargo is Rust 1.100 (current stable) or later |
-| `make test`                | both test suites, as counted for the release (macOS on the Mac; Linux and Windows by the pipeline): every Rust test of each platform, where on Windows one more is ignored because another test runs it as a separate program that holds a file open, and every Python test, each platform skipping the tests written for another |
+| `make test`                | both test suites, as counted on 3rd December 2026 (macOS on the Mac; Linux and Windows by the pipeline). Rust: 454 tests on macOS, 449 on Linux and 478 on Windows, where 1 more is ignored because another test runs it as a separate program that holds a file open. Python: 2,572 pass on macOS, 2,550 on Linux and 2,589 on Windows; each platform skips the tests written for another (117, 139 and 68) |
 | `make coverage`            | coverage of both, each with a floor: Rust fails if any line is run by no test; Python fails below 100% of statements and branches |
 | `make lint`                | Clippy (pedantic, warnings as errors, with and without the `cli` feature), ruff, mypy (strict) |
 | `make fmt` / `fmt-check`   | rustfmt and ruff format |
@@ -2243,8 +2243,10 @@ code held (two of its comments were narrowed: below).
 
 #### The second review of 0.4.0
 
-A second hostile review, of the fixes of the first, on 3rd December 2026.
-Of the target, the folders of the system and the programs' output:
+A second hostile review, of the fixes of the first, on 3rd December 2026;
+every finding is fixed in both libraries, and so are two defects more that
+the pipeline's runs of the fixes on Windows showed. Of the target, the
+folders of the system and the programs' output:
 
 - **The folders of the system (S2).** A root given as the target (a drive,
   a volume or a share: `\\localhost\ADMIN$\` is the folder of Windows)
@@ -2302,6 +2304,58 @@ Of the target, the folders of the system and the programs' output:
   standard library's own errors for a path, and stays a failure). A `str` path that cannot be encoded is refused
   by every function of the tree in one wording, naming the path given. The
   README says that a `pathlib` path cannot carry a trailing separator.
+
+Of the list of reboot operations, the companions and the reading of a
+`._NAME`:
+
+- **The list of reboot operations.** The two libraries mapped devices to
+  drives differently and folded case by different tables; now both use one
+  map (drives in the order of their letters, then volume names, and every
+  name that stands for a device, so that a file reached through any of them
+  is held; a device that no name, or a malformed volume name, stands for
+  cannot be resolved, and the list is then unreadable) and NTFS's own table
+  of upper cases (`$UpCase` of Windows 7 and later, as ntfs-3g reconstructs
+  it), so that names are compared as NTFS compares them. A value is never
+  asked for beyond 64 MiB. A listed path that cannot be examined, other
+  than one that is not there, is taken for a folder, which holds what it
+  contains; a removal refuses a listed folder, the target included; and
+  `is-junk-file` reads the list once per run. Three handlers of the Python
+  package's list that the fix of interrupts had not reached now let what a
+  signal handler raises go further too.
+- **The reading of a `._NAME`.** The list of attributes was read where its
+  entry said, while `copyfile`, the kernel and Samba read it at the fixed
+  offset 84, so that a crafted `._NAME` could show this reader one list and
+  macOS another; now it is read only at offset 50, as the first of exactly
+  two entries, and any other layout keeps the file. Bytes that no entry
+  claimed could hide a resource fork; now every byte after the table must
+  belong to exactly one entry, and the resource fork must be the last.
+- **Companions.** Inside a junk folder the companion of a listed file was
+  removed; now the companion of a listed file or folder is kept there too,
+  and a removal looks again for a listed entry before the companion's
+  unlink. Companions were ordered by their verdict, so that `._x.tmp` could
+  go before `x.tmp`; now every `._*` name comes after the other files of
+  its folder, whatever its verdict. An orphan companion, or one whose file
+  is junk, is judged by its name, and its deletion is no longer bound to
+  its content. The Python package rounded a birth time read as a float to
+  the nearest microsecond, which could make a file older than it was; now
+  it allows for the float's own error and rounds up.
+- **Found by the pipeline on Windows.** A list entry written with an 8.3
+  short name (`C:\PROGRA~1\…`, as an installer may write it), or a target
+  given by one, did not match the other spelling, so that a listed file
+  and its companion were removed (it failed open); now every listed entry
+  and every target is compared by its final path, a file whose identity is
+  known included (a file put in its place later has a new identity), and
+  one whose final path cannot be had is held. From Python 3.12, `os.fstat`
+  on Windows gives the change time in `st_ctime`, where `os.stat` gives
+  the creation time, so that a companion examined by one call and read
+  through the other could look changed, and was kept at random; now the
+  newest time on Windows is made of the modification and creation times
+  alone, as the crate's is.
+- **The tests.** Every test of both libraries sees the machine's own list
+  of reboot operations empty unless it is marked to read it, and the tests
+  that run the real programs assert the outcome of whichever state their
+  own run reports, so that no machine's list can change a result; the
+  margins of the timing tests hold on a loaded virtual machine.
 
 #### The rest of 0.4.0
 
