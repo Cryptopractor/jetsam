@@ -487,10 +487,13 @@ def _meta_of(
         sticky=not windows and bool(status.st_mode & stat.S_ISVTX),
         immutable=immutable,
         # The times of the status: the newest of the modification, change
-        # and birth times, which a deletion bound to the file compares, and
-        # the modification time, from which its age is reckoned (see
-        # junk_cleaner._is_junk), as the Rust backends read them.
-        newest=_newest_of_status(status),
+        # and birth times (on Windows of the modification and creation times
+        # alone, the same whether os.stat, os.lstat or os.fstat read the
+        # status), which a deletion bound to the file and a reading of a
+        # companion compare, and the modification time, from which its age
+        # is reckoned (see junk_cleaner._is_junk), as the Rust backends read
+        # them.
+        newest=_newest_of_status(status, windows=windows),
         modified=_modified_of_status(status),
     )
 

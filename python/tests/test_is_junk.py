@@ -1479,9 +1479,36 @@ def test_the_newest_time_decides() -> None:
     status = SimpleNamespace(
         st_mtime_ns=10, st_ctime_ns=30, st_atime_ns=99, st_birthtime_ns=20, st_birthtime=0.0
     )
-    assert _is_junk._newest_of_status(status) == 30  # type: ignore[arg-type]
+    assert _is_junk._newest_of_status(status, windows=False) == 30  # type: ignore[arg-type]
     status = SimpleNamespace(st_mtime_ns=40, st_ctime_ns=30, st_atime_ns=99)
-    assert _is_junk._newest_of_status(status) == 40  # type: ignore[arg-type]
+    assert _is_junk._newest_of_status(status, windows=False) == 40  # type: ignore[arg-type]
+
+
+def test_the_newest_time_on_windows_is_the_same_from_every_status() -> None:
+    """On Windows the modification and creation times decide, whichever call read the status.
+
+    ``os.fstat`` gives the change time in ``st_ctime`` from Python 3.12,
+    ``os.stat`` and ``os.lstat`` the creation time: a companion read
+    through a descriptor seemed changed since it was examined by its name
+    whenever the change time was the newest, and was kept, at random (the
+    continuous integration of 900306f). The creation time is the birth time
+    where the status has one, ``st_ctime`` before Python 3.12 (where every
+    status holds the creation time in it); the default is the platform's.
+    As the Rust crate's ``age::of_metadata``, whose standard library gives
+    no change time there.
+    """
+    by_name = SimpleNamespace(st_mtime_ns=10, st_ctime_ns=20, st_atime_ns=99, st_birthtime_ns=20)
+    read = SimpleNamespace(st_mtime_ns=10, st_ctime_ns=30, st_atime_ns=99, st_birthtime_ns=20)
+    for status in (by_name, read):
+        assert _is_junk._newest_of_status(status, windows=True) == 20  # type: ignore[arg-type]
+    written_later = SimpleNamespace(st_mtime_ns=40, st_ctime_ns=50, st_birthtime_ns=20)
+    assert _is_junk._newest_of_status(written_later, windows=True) == 40  # type: ignore[arg-type]
+    # Python 3.11: no birth time, and the creation time in st_ctime.
+    eleven = SimpleNamespace(st_mtime_ns=10, st_ctime_ns=20, st_atime_ns=99)
+    assert _is_junk._newest_of_status(eleven, windows=True) == 20  # type: ignore[arg-type]
+    assert _is_junk._newest_of_status(read) == (  # type: ignore[arg-type]
+        20 if sys.platform == "win32" else 30
+    )
 
 
 def test_ages_fail_closed() -> None:

@@ -596,16 +596,33 @@ def _known(time: int | None) -> int | None:
     return time
 
 
-def _newest_of_status(status: os.stat_result) -> int | None:
+def _newest_of_status(status: os.stat_result, *, windows: bool = _FILETIMES) -> int | None:
     """The time from which the age of the object of ``status`` is reckoned.
 
     The newest of its modification time, its status-change time and its
     birth time where the status has one (see :func:`_birth_ns`), in
     nanoseconds since the Unix epoch, those known (see :func:`_known`);
-    never its access time. On Windows ``st_ctime`` is the creation time up
-    to Python 3.14, as the Rust crate's standard library gives it there. As
-    the Rust crate's ``age::of_metadata``.
+    never its access time. As the Rust crate's ``age::of_metadata``.
+
+    On Windows (``windows``, by default where the times are ``FILETIME``
+    values) the newest of its modification and creation times alone, as the
+    Rust crate's standard library gives them there: ``st_ctime`` is no
+    status-change time that every status carries. ``os.stat`` and
+    ``os.lstat`` give the creation time in it, but ``os.fstat`` gives the
+    change time of ``FileBasicInfo`` from Python 3.12, so that a file read
+    through a descriptor would seem to have changed since it was examined
+    by its name whenever that time is the newest (an attribute or a time
+    set after the last write), and a companion read so was kept, at random
+    (the continuous integration of 900306f, Python 3.12 on Windows). The
+    creation time is ``st_birthtime_ns`` where Python gives it (from 3.12),
+    and ``st_ctime_ns`` before (3.11, where every status holds the creation
+    time in it). The judgements of a file on disk take the Windows engine's
+    times there, the change time included (see :func:`_times_of`).
     """
+    if windows:
+        birth = _birth_ns(status)
+        created = status.st_ctime_ns if birth is None else birth
+        return _newest([_known(status.st_mtime_ns), _known(created)])
     return _newest(
         [_known(status.st_mtime_ns), _known(status.st_ctime_ns), _known(_birth_ns(status))]
     )

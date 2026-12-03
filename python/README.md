@@ -174,7 +174,12 @@ else:
   file's creation time as a float of seconds, that time is rounded up past
   the float's own error to the next whole microsecond, so that the package
   can judge a file only younger than the Rust crate, which reads it
-  exactly, never older (by some two microseconds at most). A deletion
+  exactly, never older (by some two microseconds at most). On Windows,
+  where `os.fstat` gives the change time in `st_ctime` from Python 3.12
+  and `os.stat` the creation time, a status read by either gives the
+  modification and creation times alone, as the Rust crate's standard
+  library does, so that a file read through a descriptor is never taken
+  to have changed since it was examined by its name. A deletion
   judged by age or contents opens the file sharing reading alone, so that
   a file that any program holds open for writing is kept.
 - **The platform rule**: `.DS_Store` and `._NAME` keep their protection on

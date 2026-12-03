@@ -74,7 +74,7 @@ from junk_cleaner._clean_dir import (
     _SystemRoot,
 )
 from junk_cleaner._pending import _NO_PENDING, _Pending, _prepare
-from junk_cleaner._remove_empty import FdBackend, PathBackend, _default_backend, _run
+from junk_cleaner._remove_empty import FdBackend, PathBackend, _default_backend, _meta_of, _run
 from test_is_junk import appledouble_file, elsewhere, mac, settled
 from test_remove_empty import BACKENDS, Faulty, deletes_bound, tree, unidentified
 
@@ -95,6 +95,45 @@ def made(directory: Path, name: str, content: bytes = b"", hours: int = 0) -> Pa
     modified = time.time_ns() - hours * HOUR
     os.utime(path, ns=(modified, modified))
     return path
+
+
+if sys.platform == "win32":
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    #: 1st January 1601, the epoch of a ``FILETIME``, in its ticks of 100
+    #: nanoseconds before the Unix epoch.
+    FILETIME_EPOCH_TICKS = 116_444_736_000_000_000
+
+    def born_long_ago(path: Path) -> None:
+        """Set the creation time of ``path`` a day back, through ``SetFileTime``.
+
+        Setting a time sets the change time to now, after every other time
+        of a file modified before: the change time is then its newest.
+        """
+        ticks = (time.time_ns() - 24 * HOUR) // 100 + FILETIME_EPOCH_TICKS
+        stamp = wintypes.FILETIME(ticks & 0xFFFF_FFFF, ticks >> 32)
+        set_file_time = ctypes.WinDLL("kernel32", use_last_error=True).SetFileTime
+        set_file_time.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+        ]
+        set_file_time.restype = wintypes.BOOL
+        descriptor = os.open(path, os.O_RDWR | os.O_BINARY)
+        try:
+            if not set_file_time(msvcrt.get_osfhandle(descriptor), ctypes.byref(stamp), None, None):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            os.close(descriptor)
+
+else:
+
+    def born_long_ago(path: Path) -> None:
+        """Nothing: a birth time cannot be set here, and every status gives one change time."""
+        del path
 
 
 def reboot_list(*paths: Path) -> list[str]:
@@ -551,6 +590,56 @@ def test_companions_are_read_after_the_chain(backend: Any, tmp_path: Path) -> No
         )
         assert read < again < unlinked
     assert read < unlinked
+
+
+@pytest.mark.parametrize("backend", BACKENDS, ids=lambda backend: type(backend).__name__)
+def test_companions_are_read_whatever_their_change_time(backend: Any, tmp_path: Path) -> None:
+    """A companion whose change time is its newest is read as the file examined, and goes.
+
+    On Windows ``os.fstat`` gives the change time in ``st_ctime`` from
+    Python 3.12, and ``os.lstat`` the creation time: a companion read
+    through a descriptor seemed changed since it was examined by its name
+    whenever its change time was the newest of its times, and was kept, at
+    random (``test_companions_are_read_after_the_chain`` in the continuous
+    integration of 900306f, Python 3.12 on Windows, where the change time
+    that ``os.utime`` sets fell on a later tick of the system's clock than
+    the time it set). Here the change time is made the newest for certain:
+    the companion modified two hours ago and, on Windows, made a day ago,
+    its times set after. The list of reboot operations is the one meant
+    (empty), not the machine's. A backend that cannot bind the deletion
+    keeps it, refused as unidentified (see
+    :func:`test_remove_empty.deletes_bound`), and only so.
+    """
+    root = tree(tmp_path, ["photo.jpg"])
+    companion = made(root, "._photo.jpg", appledouble_file(None), hours=2)
+    born_long_ago(companion)
+    descriptor = os.open(companion, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        read = os.fstat(descriptor)
+    finally:
+        os.close(descriptor)
+    assert _meta_of(read).newest == _meta_of(os.lstat(companion)).newest
+
+    def cleaning() -> CleanOutcome:
+        """The cleaning, the quiet period of the companion passed."""
+        return _clean(
+            backend,
+            root,
+            recursive=False,
+            unsafe=False,
+            remove=True,
+            host=None,
+            now=later(),
+            reboot=[],
+        )
+
+    if deletes_bound(backend):
+        assert cleaning().removed == (str(companion),)
+    else:
+        with pytest.raises(IncompleteCleanError) as unbound:
+            cleaning()
+        assert unidentified(unbound.value), unbound.value
+    assert (root / "photo.jpg").exists()
 
 
 @pytest.mark.parametrize("backend", BACKENDS, ids=lambda backend: type(backend).__name__)
