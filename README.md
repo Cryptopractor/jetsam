@@ -2056,7 +2056,7 @@ one, the minimum supported Rust included.
 
 ## Changes
 
-### 0.4.0 (not yet released)
+### 0.4.0 (3rd December 2026)
 
 #### What is deleted by default changes
 
