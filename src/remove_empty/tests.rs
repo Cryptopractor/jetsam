@@ -5168,6 +5168,49 @@ mod windows {
         assert!(trash.join("501").join("t").join("x.temp").exists());
     }
 
+    /// [`run`] through the loopback share, which a removal refuses of itself
+    /// (a share of this computer: the second review of 0.4.0), with every
+    /// other folder of the system as it is: so that the network engine is
+    /// staged on this computer.
+    fn run_shared<B: Backend>(
+        backend: &B,
+        path: &Path,
+        recursive: bool,
+        remove: bool,
+    ) -> crate::error::Result<RemoveOutcome> {
+        walk::run_through_shares(
+            backend,
+            path,
+            mac(Options::new().recursive(recursive)),
+            remove,
+        )
+    }
+
+    /// A target reached through the loopback share is refused, to be removed
+    /// or cleaned by its local path, by the checks of both, if that share
+    /// can be reached (the second review of 0.4.0: `\\localhost\ADMIN$\` is
+    /// the folder of Windows); its local path is not.
+    #[test]
+    fn targets_through_the_loopback_share_are_refused() {
+        let (_guard, root) = tree(&["a.temp"]);
+        let Some(shared) = through_loopback(&root) else {
+            return;
+        };
+        let options = mac(Options::new().recursive(true));
+        let removal = walk::run(&WindowsBackend, &shared, options, false);
+        let cleaning = crate::remove_empty::clean(&shared, options, false);
+        for refused in [removal.map(|_| ()), cleaning.map(|_| ())] {
+            assert!(
+                matches!(&refused, Err(JetsamError::Io { path, source })
+                    if path == &shared && source.to_string().starts_with(
+                        "it is reached through a share of this computer")),
+                "{refused:?}"
+            );
+        }
+        assert!(walk::run(&WindowsBackend, &root, options, false).is_ok());
+        assert!(root.join("a.temp").exists());
+    }
+
     /// The path of `local` through the administrative share of its drive on
     /// this computer (`\\localhost\C$\...`), if that share can be reached;
     /// where it cannot (no server service), fails the test, unless
@@ -5198,7 +5241,7 @@ mod windows {
             return;
         };
         assert_eq!(
-            counts(run(&WindowsBackend, &shared, true, true).expect("removed over SMB")),
+            counts(run_shared(&WindowsBackend, &shared, true, true).expect("removed over SMB")),
             (2, 2)
         );
         assert!(!root.exists());
@@ -5208,7 +5251,7 @@ mod windows {
             let shared = through_loopback(&root).expect("reached before");
             let (hook, swap) = swap_at(op, name, nth, &root, &victim);
             let attacked = Faulty::new(WindowsBackend).on(hook);
-            let result = run(&attacked, &shared, false, true);
+            let result = run_shared(&attacked, &shared, false, true);
             assert!(
                 victim_intact(&victim),
                 "{op:?} {name:?} #{nth}: files outside the tree were deleted over SMB ({result:?})"
@@ -5819,7 +5862,7 @@ mod windows {
             .share_mode(0x0000_0007)
             .open(root.join("sub").join("x.temp"))
             .expect("read the file");
-        let (result, calls) = journal::kept(|| run(&WindowsBackend, &shared, true, true));
+        let (result, calls) = journal::kept(|| run_shared(&WindowsBackend, &shared, true, true));
         assert!(
             matches!(&result, Err(JetsamError::Io { path, source })
                 if path == &shared.join("sub").join("x.temp")
@@ -5833,7 +5876,7 @@ mod windows {
         assert!(changed_nothing(&calls), "{calls:?}");
         drop(reader);
         assert_eq!(
-            counts(run(&WindowsBackend, &shared, true, true).expect("removed over SMB")),
+            counts(run_shared(&WindowsBackend, &shared, true, true).expect("removed over SMB")),
             (2, 2)
         );
         assert!(!root.exists());
@@ -6007,7 +6050,7 @@ mod windows {
                 }
                 None
             });
-            let outcome = journal::kept(|| run(&faulty, &shared, false, true));
+            let outcome = journal::kept(|| run_shared(&faulty, &shared, false, true));
             let _ = answer.send((outcome, Instant::now()));
         });
         taking
@@ -8856,9 +8899,8 @@ broken line
         let top = root.ancestors().last().expect("a root").to_path_buf();
         // A folder as the root of a mount within its file system: from the
         // top, as `/proc/self/mountinfo` writes it (C:\ on Windows is `/`).
-        let within = |path: &Path| {
-            Path::new("/").join(path.strip_prefix(&top).expect("below the top"))
-        };
+        let within =
+            |path: &Path| Path::new("/").join(path.strip_prefix(&top).expect("below the top"));
         let whole = Mount {
             device,
             root: PathBuf::from("/"),

@@ -1845,8 +1845,7 @@ pub(super) fn located<B: Backend>(
 /// so that it is tested on every platform.
 fn unlocated(path: &Path, cause: &io::Error, apple: bool) -> JetsamError {
     let too_long = apple
-        && (cause.raw_os_error() == Some(ERANGE)
-            || cause.kind() == io::ErrorKind::InvalidFilename);
+        && (cause.raw_os_error() == Some(ERANGE) || cause.kind() == io::ErrorKind::InvalidFilename);
     let source = if too_long {
         io::Error::new(io::ErrorKind::InvalidFilename, TOO_LONG)
     } else {
@@ -2056,6 +2055,34 @@ pub(crate) fn run_listed<B: Backend>(
     )
 }
 
+/// [`run`], but for a target reached through a share of this computer,
+/// which it lets through, with the folders of this system all the same: the
+/// tests that stage the network engine of Windows through the loopback
+/// share (`\\localhost\C$`), which a removal refuses of itself (the second
+/// review of 0.4.0; see `system_folders`).
+#[cfg(all(test, windows))]
+pub(crate) fn run_through_shares<B: Backend>(
+    backend: &B,
+    path: &Path,
+    judge: Judge,
+    remove: bool,
+) -> Result<RemoveOutcome> {
+    let (pending, age_by) = crate::pending::prepare(backend, crate::pending::read_here);
+    let protected = Protected {
+        shares: system_folders::Shares::default(),
+        ..Protected::here()
+    };
+    run_guarded(
+        backend,
+        path,
+        judge.reckoning(age_by),
+        remove,
+        pending,
+        &protected,
+        NEVER,
+    )
+}
+
 /// [`run`], with the list of reboot operations `pending` and the folders of
 /// the system `protected` given (the tests give their own), stopping
 /// between two entries once `stop` says so: a target that is, or lies
@@ -2079,6 +2106,15 @@ pub(crate) fn run_guarded<B: Backend>(
         location,
         root_meta,
     } = open_target(backend, path, &target, false)?;
+    // A folder of the operating system or of installed software, or one
+    // inside it (decision S2), first, as the Python package refuses it: its
+    // refusal says more of what the target is.
+    protected.refuse(
+        path,
+        &location.join(&target.name),
+        root_meta.identity(),
+        system_folders::examine,
+    )?;
     // A target on the list of reboot operations of Windows is never removed,
     // as a folder in the tree is not (review 2, item 5).
     if pending.holds(root_meta.identity(), || Some(location.join(&target.name))) {
@@ -2087,12 +2123,6 @@ pub(crate) fn run_guarded<B: Backend>(
             reason: NonJunkReason::PendingReboot,
         });
     }
-    protected.refuse(
-        path,
-        &location.join(&target.name),
-        root_meta.identity(),
-        system_folders::examine,
-    )?;
     let walk = Walk {
         backend,
         display: path,
@@ -2542,27 +2572,26 @@ mod tests {
     #[test]
     fn parents_too_deep_for_macos_are_said_so() {
         let path = Path::new("t");
-        let words = |error: JetsamError| match error {
-            JetsamError::Io { path, source } => {
-                assert_eq!(path, Path::new("t"));
-                (source.kind(), source.to_string())
-            }
-            other => panic!("{other:?}"),
-        };
         let range = io::Error::from_raw_os_error(ERANGE);
         let long = io::Error::from(io::ErrorKind::InvalidFilename);
         let other = io::Error::from(io::ErrorKind::PermissionDenied);
         for cause in [&range, &long] {
-            assert_eq!(
-                words(unlocated(path, cause, true)),
-                (io::ErrorKind::InvalidFilename, TOO_LONG.to_owned())
-            );
-            assert_eq!(
-                words(unlocated(path, cause, false)).1,
-                UNLOCATED.to_owned()
-            );
+            assert!(matches!(
+                unlocated(path, cause, true),
+                JetsamError::Io { path, source }
+                    if path == Path::new("t")
+                        && source.kind() == io::ErrorKind::InvalidFilename
+                        && source.to_string() == TOO_LONG
+            ));
+            assert!(matches!(
+                unlocated(path, cause, false),
+                JetsamError::Io { source, .. } if source.to_string() == UNLOCATED
+            ));
         }
-        assert_eq!(words(unlocated(path, &other, true)).1, UNLOCATED.to_owned());
+        assert!(matches!(
+            unlocated(path, &other, true),
+            JetsamError::Io { source, .. } if source.to_string() == UNLOCATED
+        ));
     }
 
     /// Both spellings of "not empty" are recognised, and nothing else is.

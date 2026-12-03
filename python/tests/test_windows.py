@@ -85,6 +85,7 @@ from junk_cleaner import (
     _is_junk,
     _pending,
     _windows,
+    check_clean,
     check_removable,
     remove_empty_dir,
 )
@@ -111,6 +112,7 @@ from junk_cleaner._backend import (
 )
 from junk_cleaner._clean_dir import _clean
 from junk_cleaner._remove_empty import MAX_RELISTS, PathBackend, _pending_here, _resolve, _run
+from junk_cleaner._system_folders import Protected, Shares
 from junk_cleaner._windows import (
     Handle,
     WindowsBackend,
@@ -5870,7 +5872,7 @@ def test_dispositions_over_smb_wait_for_a_slow_server(tmp_path: Path) -> None:
             return None
 
         backend = Faulty(WindowsBackend(system), take)
-        outcome = _run(backend, smb_path(root), False, remove=True)
+        outcome = _run(backend, smb_path(root), False, remove=True, protected=shares_let_through())
         ended = time.perf_counter()
     assert counts(outcome) == (1, 2)
     assert let_go, "the deletion broke the lock, and its holder let go"
@@ -5986,7 +5988,7 @@ def test_files_that_would_linger_over_smb_are_refused(tmp_path: Path) -> None:
     reader = kernel.open(str(root / "sub" / "x.temp"), GENERIC_READ)
     try:
         with pytest.raises(JunkCleanerIOError) as refused:
-            remove_empty_dir(shared, recursive=True)
+            _run(real_backend(), shared, True, remove=True, protected=shares_let_through())
         assert (refused.value.errno, refused.value.strerror, refused.value.filename) == (
             errno.EBUSY,
             LINGERING,
@@ -5995,8 +5997,42 @@ def test_files_that_would_linger_over_smb_are_refused(tmp_path: Path) -> None:
         assert (root / "a.temp").exists(), "nothing removed"
     finally:
         kernel.close(reader)
-    assert counts(remove_empty_dir(shared, recursive=True)) == (2, 2)
+    removed = _run(real_backend(), shared, True, remove=True, protected=shares_let_through())
+    assert counts(removed) == (2, 2)
     assert not root.exists()
+
+
+def shares_let_through() -> Protected:
+    """The folders of this system, but with a target through a share of this computer let through.
+
+    A removal and a cleaning refuse a target reached through a share of
+    this computer (the second review of 0.4.0), and the tests that stage the
+    network engine through the loopback share give these instead.
+    """
+    return dataclasses.replace(Protected.here(), shares=Shares())
+
+
+@windows_only
+def test_targets_through_the_loopback_share_are_refused(tmp_path: Path) -> None:
+    """A target reached through the loopback share is refused, to be handled by its local path.
+
+    By the checks of a removal and of a cleaning, if that share can be
+    reached (the second review of 0.4.0: ``\\\\localhost\\ADMIN$\\`` is the
+    folder of Windows); its local path is not refused.
+    """
+    require_smb(tmp_path)
+    root = tree(tmp_path, ["a.temp"])
+    shared = smb_path(root)
+    for check in (check_removable, check_clean):
+        with pytest.raises(JunkCleanerIOError) as refused:
+            check(shared)
+        assert refused.value.errno == errno.EINVAL
+        assert str(refused.value.strerror).startswith(
+            "it is reached through a share of this computer"
+        )
+        assert refused.value.filename == shared
+    check_removable(root)
+    assert (root / "a.temp").exists()
 
 
 def smb_path(path: Path) -> str:
@@ -6045,13 +6081,14 @@ def test_junctions_swapped_in_over_smb_never_redirect_the_removal(
 
     faulty = Faulty(real_backend(), at_moment(op, name, nth, act))
     if held:
-        assert counts(_run(faulty, smb_path(root), False, remove=True)) == (3, 3)
+        removed = _run(faulty, smb_path(root), False, remove=True, protected=shares_let_through())
+        assert counts(removed) == (3, 3)
         assert refused, "the move was tried"
         assert refused[0] in (32, 5), refused
         assert victim_intact(victim)
         return
     with pytest.raises(JunkCleanerError):
-        _run(faulty, smb_path(root), False, remove=True)
+        _run(faulty, smb_path(root), False, remove=True, protected=shares_let_through())
     assert staged, "the attack was staged"
     assert victim_intact(victim)
 
@@ -6069,7 +6106,8 @@ def test_removals_over_smb(tmp_path: Path) -> None:
         assert parent.listed == {"t": os.stat(root).st_ino & LOW_64}
     finally:
         backend.close(parent)
-    assert counts(_run(backend, smb_path(root), True, remove=True)) == (3, 3)
+    removed = _run(backend, smb_path(root), True, remove=True, protected=shares_let_through())
+    assert counts(removed) == (3, 3)
     assert not root.exists()
     root = tree(tmp_path / "2", ["a.temp"])
 
@@ -6079,7 +6117,13 @@ def test_removals_over_smb(tmp_path: Path) -> None:
             raise _SystemError(87, "Injected: the parameter is incorrect.")
 
     with pytest.raises(JunkCleanerIOError) as caught:
-        _run(WindowsBackend(Proxy(real_system(), unidentified)), smb_path(root), False, remove=True)
+        _run(
+            WindowsBackend(Proxy(real_system(), unidentified)),
+            smb_path(root),
+            False,
+            remove=True,
+            protected=shares_let_through(),
+        )
     assert "does not identify its entries" in str(caught.value)
     assert (root / "a.temp").exists()
 

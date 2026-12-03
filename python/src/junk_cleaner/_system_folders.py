@@ -245,7 +245,7 @@ def _units(text: str, platform: str = sys.platform) -> list[tuple[str, int]]:
         ]
     try:
         data = os.fsencode(text)
-    except UnicodeEncodeError:
+    except UnicodeEncodeError:  # pragma: not windows - Windows encodes every str (PEP 529)
         data = text.encode("utf-8", "surrogatepass")
     return [
         ("byte", ord(char) - 0xDC00) if 0xDC80 <= ord(char) <= 0xDCFF else ("text", ord(char))  # noqa: PLR2004

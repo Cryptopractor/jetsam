@@ -367,9 +367,10 @@ def test_companions_are_bound_to_an_identity_that_a_reading_can_match(tmp_path: 
 def test_the_search_only_flag_is_the_systems() -> None:
     """``O_SEARCH`` on macOS, by its value where the os module lacks it; ``O_PATH`` on Linux.
 
-    Python 3.11 names no ``O_SEARCH``, and a parent that may be searched but
-    not read was refused on macOS there alone (the continuous integration on
-    3.11 and macOS).
+    A Python built against a macOS that does not define ``O_SEARCH`` names
+    no such flag (the Python 3.11 of the continuous integration's macOS
+    runners; MacPorts' 3.11 names it), and a parent that may be searched but
+    not read was refused on macOS there alone.
     """
     assert _remove_empty._DARWIN_O_SEARCH == 0x4000_0000 | 0x0010_0000
     if sys.platform == "darwin":
