@@ -281,7 +281,13 @@ saves are never junk, backups are junk only with `unsafe=True`, and a
   itself makes, on any server (a drive's, such as `C$`, or `ADMIN$`,
   `PRINT$` or `IPC$`), is refused, to be cleaned by its local path on the
   computer that holds it (a hidden share that people make on another
-  server, such as `\\nas\home$`, is a share like any other); on macOS a
+  server, such as `\\nas\home$`, is a share like any other); on macOS and
+  Linux a target on such a share mounted (`/Volumes/C$`, `/mnt/x`), told by
+  the mount table on Linux (the kernel's client, `cifs` or `smb3`), by
+  `statfs` on macOS (`smbfs`), and by the path below the folders of gvfs and
+  kio-fuse, is refused too, naming the share and the mount but never a
+  user or a password that the mount records, and a walk passes by, or stops
+  at, such a share in the folder of gvfs or kio-fuse; on macOS a
   target below the data volume (`/System/Volumes/Data`) through a
   firmlinked folder is
   judged by the path it mirrors (`/System/Volumes/Data/Users/me` as
@@ -544,6 +550,10 @@ report.
   system's) is cleaned and removed as any folder of one's own, and on
   platforms other than Windows, macOS and Linux no folder is refused but
   the root of the system.
+- **Mounted shares that are not seen.** Other FUSE clients than gvfs and
+  kio-fuse, a share mounted in another mount namespace, and a share of this
+  computer reached through one of its own network addresses other than the
+  loopback's are shares like any other (see the README of the repository).
 - **Another system's Windows disk.** Only the running system's list of
   reboot operations is known, so cleaning a Windows disk from elsewhere
   (Linux, macOS, WSL, another installation of Windows) can delete an

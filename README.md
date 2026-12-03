@@ -1352,6 +1352,30 @@ it lies:
   reached through a share of this computer, or an administrative share
   (\\localhost\ADMIN$); clean or remove it by its local path, on the
   computer that holds it, instead`;
+- **a mounted share, on macOS and Linux.** A Mac or a Linux computer that
+  mounts such a share sees an ordinary folder (`/Volumes/C$`, `/mnt/x`), at
+  a path that names no share. A target on a share of this computer (its
+  server one of the names above, or this computer's host name, or a name
+  whose first label is the host name's, such as `desk-1.local` or
+  `desk-1._smb._tcp.local` for `desk-1`) or on an administrative share of
+  any server, mounted, is refused, as is a target below a folder that lies
+  on one: on Linux by the mount of `/proc/self/mountinfo` with the device
+  of the target (or of the folder above it), whose kind is the kernel's SMB
+  client (`cifs` or `smb3`) and whose source (`//server/share`, a folder of
+  the share after it) names the share; on macOS by the file system that
+  `statfs` reports for it (`smbfs`, mounted from
+  `//[domain;][user[:password]@]server/share`, percent escapes read back);
+  and below the folders in which GNOME's gvfs (`/run/user/<uid>/gvfs`, a
+  share as `smb-share:server=nas,share=c%24`) and KDE's kio-fuse (a share
+  as `smb/<server>/<share>`) show the shares they have mounted, by the
+  path. The refusal names the share and the mount, never the user or the
+  password that the mount may record: `it lies on a share of this
+  computer, or an administrative share (//nas/C$), mounted at /mnt/x;
+  clean or remove it by its local path, on the computer that holds it,
+  instead`. A walk never enters another file system, and so never a share
+  mounted inside the tree; inside the folder of gvfs or kio-fuse, where
+  every share is a folder of one file system, it passes by (a cleaning) or
+  stops at (a removal) the folder of such a share;
 - **the data volume of macOS.** `/System/Volumes/Data` holds the folders
   that the system's firmlinks show at the root (`/Users`,
   `/Applications`, `/Library`, `/private/var` and others). A target below
@@ -2261,7 +2285,13 @@ folders of the system and the programs' output:
   a target reached through a share of this computer, or through an
   administrative share that Windows makes on any server (a drive's,
   `ADMIN$`, `PRINT$`, `IPC$`; not a hidden share such as `home$`), is
-  refused, to be cleaned by its local path. The
+  refused, to be cleaned by its local path; so, on macOS and Linux, is a
+  target on such a share mounted (`/Volumes/C$`, `/mnt/x`, or a share in
+  the folder of gvfs or kio-fuse), told by the kernel's mount table on
+  Linux and by `statfs` on macOS, the refusal naming the share and the
+  mount but never a user or a password (the owner's decision of 3rd
+  December 2026), and a walk passes by, or stops at, the folder of such a
+  share that gvfs or kio-fuse shows. The
   folders above the target were compared by their paths alone, so a link to
   a folder inside one was accepted; now each is compared by its identity as
   well, and on Linux a target that a bind mount shows is judged where its
@@ -2677,6 +2707,15 @@ at its own acceptance criteria. Each departure, and why:
   the folder itself is then compared; and a bind mount is seen only through
   the mount table of Linux, so a mount made in another mount namespace (a
   container's) is not.
+- **Mounted shares that are not seen.** A share is told by its mount where
+  the system says what it is: the kernel's SMB client on Linux, `smbfs` on
+  macOS, and gvfs and kio-fuse among the FUSE clients. Other FUSE clients
+  (smbnetfs, fusesmb, macFUSE's), a share mounted in another mount
+  namespace (a container's), and a share of this computer reached through
+  one of its own network addresses other than the loopback's
+  (`//192.168.1.5/photos`) or through a name that no label of its host name
+  begins, are shares like any other; an administrative share is recognised
+  by its name whatever the server.
 - **Files judged by what they hold, or by their age.** A `.tmp` judged
   old, or a `._NAME` read off macOS and found without a resource fork, is
   deleted only if it has not changed since: on Unix its identity and times

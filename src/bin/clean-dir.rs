@@ -151,7 +151,8 @@ temporary folders /private/tmp, /private/var/tmp and /private/var/folders),
 /lib64, /libx32, /etc, /boot, /opt, /var, /proc, /sys, /dev and /run (but
 for /run/media, /run/user, /var/home, /var/mnt and /var/tmp). So is a path
 through a share of this computer, or an administrative share
-(\\\\localhost\\C$): clean it by its local path. A folder with the
+(\\\\localhost\\C$), and on macOS and Linux a folder on such a share
+mounted (/Volumes/C$): clean it by its local path. A folder with the
 identity of one of these is never entered.
 
 Each file is examined through its folder, never following a link, and judged

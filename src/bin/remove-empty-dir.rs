@@ -123,7 +123,8 @@ Program Files (x86), Program Files (Arm) and ProgramData; on macOS /System,
 /opt and /pkg; on Linux /usr, /bin, /sbin, /lib, /lib32, /lib64, /libx32,
 /etc, /boot, /opt, /var, /proc, /sys, /dev and /run (but for /run/media,
 /run/user, /var/home, /var/mnt and /var/tmp). So is a path through a share
-of this computer, or an administrative share (\\\\localhost\\C$): remove it
+of this computer, or an administrative share (\\\\localhost\\C$), and on
+macOS and Linux a folder on such a share mounted (/Volumes/C$): remove it
 by its local path. A tree that holds such a folder is not removed either.
 
 The whole tree is checked before anything is removed, and each entry is
