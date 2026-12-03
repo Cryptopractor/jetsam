@@ -1203,6 +1203,22 @@ class Protected:
         """
         return self._share_of(path, identity[0], ask=False)
 
+    def _tabled(self, path: str, device: int | None) -> Mount | None:
+        """The mount of the table that holds the folder at ``path``, on ``device``.
+
+        The longest whose point holds ``path``, of ``device`` where it is
+        known, of any device where it is not (as the folders of the system
+        are then compared by their paths); where the device is known and no
+        mount of it holds the path, any mount of it (a bind mount of it
+        elsewhere). As the Rust crate's choice in ``share_of``.
+        """
+        found = [mount for mount in self.mounts if device is None or mount.device == device]
+        holding = [each for each in found if _holds(each.point, path)]
+        mount = max(holding, key=lambda each: len(PurePath(each.point).parts), default=None)
+        if mount is None and device is not None:
+            mount = next(iter(found), None)
+        return mount
+
     def _share_of(  # noqa: PLR0911 - an answer for each way a mount tells, or fails to
         self, path: str, device: int | None, *, ask: bool
     ) -> str | None:
@@ -1210,17 +1226,17 @@ class Protected:
 
         One that a target may not be reached through (see
         :func:`_refused_share`): by a mount of the table with its device (the
-        one that holds ``path``, where there are several), or, where ``ask``
+        one that holds ``path``, where there are several); where the device is
+        not known (a backend that reads none, as the path backend on Windows),
+        by the mount whose point is the longest that holds ``path``, as the
+        folders of the system are then compared by their paths; or, where ``ask``
         and the system is asked (macOS), by the file system that the system
         reports for it. A share is told by the source of a mount of the
         kernel's SMB client (:func:`source_share`), or by the path below the
         folder of a FUSE client that shows shares (:func:`gvfs_share`,
         :func:`kio_share`). As the Rust crate's ``share_of``.
         """
-        found = [mount for mount in self.mounts if mount.device == device]
-        mount = next((each for each in found if _holds(each.point, path)), None) or next(
-            iter(found), None
-        )
+        mount = self._tabled(path, device)
         if mount is None and ask:
             try:
                 mount = _answer(path, statfs=self.shares.statfs)

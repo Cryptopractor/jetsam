@@ -951,6 +951,28 @@ def test_mounted_shares_are_told_as_shares_by_their_path_are() -> None:
     assert refused("//nas/C$", "desk-1", kind="nfs") is None
 
 
+def test_mounts_are_told_by_their_paths_where_no_device_is_known() -> None:
+    """Where the device of a folder is not known, the mount that holds its path decides.
+
+    The longest (a backend that reads no device, as the path backend on
+    Windows); a mount that does not hold it does not, whatever its device;
+    where the device is known, a mount of another device does not, whatever
+    its point.
+    """
+    protected = Protected(
+        mounts=(
+            Mount(7, "/", "/mnt", "cifs", "//nas/photos"),
+            Mount(8, "/", "/mnt/x", "cifs", "//nas/C$"),
+            Mount(9, "/", "/elsewhere", "cifs", "//nas/ADMIN$"),
+        )
+    )
+    words = mounted_words("//nas/C$", "/mnt/x")
+    assert protected.entered("/mnt/x/y", (None, None)) == words
+    assert protected.entered("/mnt/y", (None, None)) is None
+    assert protected.entered("/other", (None, None)) is None
+    assert protected.entered("/mnt/x/y", (7, 1)) is None
+
+
 def test_targets_on_mounted_shares_are_refused(tmp_path: Path) -> None:
     """A target on a mounted share that may not be reached is refused, naming share and mount.
 
@@ -1411,6 +1433,38 @@ def test_installations_of_windows_are_told_in_folders_that_cannot_be_read(  # pr
     # that folds case, any spelling is found.
     folds = (root / "ODD").exists()
     assert found == [True, folds, True, False]
+
+
+def test_installations_fail_closed_below_a_windows_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``System32`` that cannot be looked at counts; a ``Windows`` that cannot does not.
+
+    Below a ``Windows`` found, the root's other folders may be reached, so an
+    error other than absence counts (it fails closed); a ``Windows`` that
+    cannot be looked at is hidden only by a folder that cannot be searched.
+    Staged by the look failing, on every platform (Windows' own errors
+    included, which no permission of POSIX can stage there).
+    """
+    root = tree(tmp_path, ["drive/Windows/System32/"])
+    drive = str(root / "drive")
+    real = os.stat
+
+    def failing(name: str) -> Callable[..., os.stat_result]:
+        """``os.stat``, but for a path whose last name is ``name``, which cannot be looked at."""
+
+        def look(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            """The status of ``path``, which cannot be looked at if it is named ``name``."""
+            if os.path.basename(os.fspath(path)) == name:
+                raise PermissionError(errno.EACCES, "denied", path)
+            return real(path, *args, **kwargs)
+
+        return look
+
+    monkeypatch.setattr(os, "stat", failing("System32"))
+    assert installation_root(drive)
+    monkeypatch.setattr(os, "stat", failing("Windows"))
+    assert not installation_root(drive)
 
 
 @pytest.mark.parametrize("backend", BACKENDS, ids=lambda backend: type(backend).__name__)
