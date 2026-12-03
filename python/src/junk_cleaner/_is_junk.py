@@ -617,7 +617,7 @@ def _times_of(
     ``os.stat`` gives, so that the classification and a removal reckon one
     age: finding F5 of the review of 0.4.0), both unknown (young) where it
     cannot be had; from ``status`` otherwise. As the Rust crate's
-    ``age::times``.
+    ``age::of_file``.
     """
     if engine is None:
         return _modified_of_status(status), _newest_of_status(status)

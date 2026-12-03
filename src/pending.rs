@@ -498,8 +498,9 @@ pub(crate) fn win32_paths(
 }
 
 /// The key that a path is compared by, as NTFS compares names: its
-/// separators made `\`, the prefix of the NT namespace (`\??\`) or the
-/// verbatim one (`\\?\`) removed, `UNC\` after it made the `\\` of a share,
+/// separators made `\`, a prefix of the NT namespace of DOS devices
+/// (`\??\`, `\DosDevices\`, `\GLOBAL??\`, as the Python package reads them)
+/// or the verbatim one (`\\?\`) removed, `UNC\` after it made the `\\` of a share,
 /// trailing `\` removed, and every UTF-16 unit in upper case by NTFS's own
 /// table (see [`UPCASE`]: one unit for one, so `ß` stays `ß`, and a lone
 /// surrogate stays as it is; finding PY-F4, and review 2, item 2: the two
@@ -516,7 +517,9 @@ pub(crate) fn path_key(path: &[u16]) -> Vec<u16> {
             }
         })
         .collect();
-    let rest = strip_ascii_prefix(&text, r"\??\").or_else(|| strip_ascii_prefix(&text, r"\\?\"));
+    let rest = [r"\??\", r"\DosDevices\", r"\GLOBAL??\", r"\\?\"]
+        .into_iter()
+        .find_map(|prefix| strip_ascii_prefix(&text, prefix));
     let plain = match rest {
         Some(rest) => match strip_ascii_prefix(rest, r"UNC\") {
             Some(share) => [units(r"\\").as_slice(), share].concat(),
@@ -1115,6 +1118,11 @@ mod tests {
         let key = |text: &str| path_key(&units(text));
         assert_eq!(key(r"\??\C:\Temp\nsa1.tmp"), units(r"C:\TEMP\NSA1.TMP"));
         assert_eq!(key(r"\\?\c:\temp\NSA1.tmp"), key(r"\??\C:\Temp\nsa1.tmp"));
+        assert_eq!(
+            key(r"\DosDevices\C:\Temp\nsa1.tmp"),
+            key(r"\??\C:\Temp\nsa1.tmp")
+        );
+        assert_eq!(key(r"\global??\UNC\s\h\x"), units(r"\\S\H\X"));
         assert_eq!(key("C:/Temp/nsa1.tmp"), key(r"C:\Temp\nsa1.tmp"));
         assert_eq!(
             key(r"\??\UNC\Server\Share\x.tmp"),
