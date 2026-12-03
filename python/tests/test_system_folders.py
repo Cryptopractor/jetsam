@@ -36,7 +36,7 @@ import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 
 import pytest
@@ -46,6 +46,7 @@ from junk_cleaner import (
     JunkCleanerIOError,
     Platform,
     RemoveOutcome,
+    _system_folders,
     check_clean,
     check_removable,
 )
@@ -57,6 +58,7 @@ from junk_cleaner._remove_empty import _run
 from junk_cleaner._system_folders import (
     ADMINISTRATIVE_SHARES,
     DATA_VOLUME,
+    FUSE,
     GVFS,
     KIO_FUSE,
     LINUX,
@@ -64,7 +66,9 @@ from junk_cleaner._system_folders import (
     LOCAL_SERVERS,
     MACOS,
     MACOS_EXCEPTED,
+    UNDESCRIBED,
     UNEXAMINED,
+    UNTOLD,
     WINDOWS_STANDARD,
     WINDOWS_VARIABLES,
     Guarded,
@@ -72,6 +76,7 @@ from junk_cleaner._system_folders import (
     Mount,
     Protected,
     Shares,
+    Statfs,
     _canonical,
     _data_volume,
     _device_number,
@@ -82,8 +87,11 @@ from junk_cleaner._system_folders import (
     examine,
     filesystem_of,
     folder_words,
+    fuse_share,
     gvfs_share,
     key_of,
+    kind_of,
+    kind_of_magic,
     kio_share,
     mirrored,
     mounted_words,
@@ -607,7 +615,9 @@ def test_shares_of_this_computer_are_refused() -> None:
     Protected().refuse(given, found, (None, None), examine)
     assert _shares_here("win32", {"COMPUTERNAME": "DESK-1"}) == Shares(True, "DESK-1")
     # Elsewhere not by their path: the host name is the computer's.
-    assert _shares_here("linux", {"COMPUTERNAME": "DESK-1"}, lambda: "") == Shares()
+    assert _shares_here("linux", {"COMPUTERNAME": "DESK-1"}, lambda: "") == Shares(
+        statfs=Statfs.KERNEL
+    )
 
 
 def test_places_with_nothing_above_them_are_compared_alone(tmp_path: Path) -> None:
@@ -926,9 +936,10 @@ def test_mounted_shares_are_told_as_shares_by_their_path_are() -> None:
         ("//nas/photos", "desk-1"),
         ("//desk-2/photos", "desk-1"),
         ("//nas/photos", ""),
-        ("/dev/sda2", "desk-1"),
     ):
         assert refused(source, computer) is None, (source, computer)
+    # A source that names no share fails closed.
+    assert refused("/dev/sda2", "desk-1") == UNTOLD
     # Another kind of file system names no share, whatever its source.
     assert refused("//nas/C$", "desk-1", kind="nfs") is None
 
@@ -999,13 +1010,132 @@ def test_targets_on_mounted_shares_are_refused(tmp_path: Path) -> None:
     assert answered.entered(place, identity) is None
     mine = str(root / "mine")
     answered.refuse(mine, mine, identity, examine)
-    # Of the system (macOS), a folder of the test's own, which no share holds,
-    # is not refused, nor one that is not there; elsewhere the system has no
-    # answer.
-    asked = Protected(shares=Shares(statfs=True))
-    asked.refuse(place, place, identity, examine)
-    missing = str(root / "missing")
-    asked.refuse(missing, missing, (None, None), lambda _path: (None, None))
+
+
+def test_mounted_shares_fail_closed(tmp_path: Path) -> None:
+    """The check of mounted shares fails closed.
+
+    Where the system cannot describe the file system of the target
+    (``statfs`` fails, as on a share whose server has gone), or describes a
+    share whose name cannot be read (on Linux, where the table cannot be
+    read, or holds no mount for the device, ``statfs`` names the kind
+    alone), the target is refused; another kind of file system is not; a
+    folder of a FUSE file system is read from its path alone; what a signal
+    handler raises propagates. Through the seams, on every platform.
+    """
+    root = tree(tmp_path, ["t/"])
+    place = str(root / "t")
+    identity = examine(place)
+
+    def answering(mounts: tuple[Mount, ...], answers: tuple[Mount, ...]) -> Protected:
+        """The mount table ``mounts``, and ``statfs`` answering ``answers``."""
+        return Protected(mounts=mounts, shares=Shares(statfs=answers))
+
+    def words(protected: Protected, place: str) -> str | None:
+        """The words of the refusal of ``place``, or None."""
+        try:
+            protected.refuse(place, place, identity, examine)
+        except JunkCleanerIOError as refused:
+            return str(refused.strerror) if refused.errno == errno.EINVAL else repr(refused)
+        return None
+
+    def at_root(kind: str) -> Mount:
+        """The test's folder as a file system of ``kind``, its source untold."""
+        return Mount(0, "/", str(root), kind)
+
+    # statfs fails: refused; a walk never asks.
+    failing = answering((), ())
+    assert words(failing, place) == UNDESCRIBED
+    assert failing.entered(place, identity) is None
+    # The table cannot be read: an SMB share is refused, untold; another kind
+    # of file system is not.
+    for kind in ("cifs", "smb3", "smbfs"):
+        assert words(answering((), (at_root(kind),)), place) == UNTOLD, kind
+    assert words(answering((), (at_root("ext4"),)), place) is None
+    # The table holds no mount for the device: so too.
+    elsewhere = Mount((identity[0] or 1) + 1, "/", "/elsewhere", "ext4", "/dev/sda2")
+    assert words(answering((elsewhere,), (at_root("smb3"),)), place) == UNTOLD
+    # A source of the table that names no share is untold too.
+    nameless = Protected(mounts=(Mount(identity[0] or 1, "/", str(root), "cifs", "none"),))
+    assert words(nameless, place) == UNTOLD
+    # A FUSE file system without the table: by the path alone.
+    fuse = answering((), (at_root(FUSE),))
+    gvfs = os.path.join(str(root), "smb-share:server=nas,share=c%24")
+    assert words(fuse, os.path.join(gvfs, "Windows")) == mounted_words("//nas/c$", gvfs)
+    kio = os.path.join(str(root), "kio-fuse-AbC123", "smb", "nas", "C$")
+    assert words(fuse, os.path.join(kio, "Windows")) == mounted_words("//nas/C$", kio)
+    assert words(fuse, os.path.join(str(root), "kio-fuse-AbC123", "smb", "nas", "photos")) is None
+    assert words(fuse, place) is None
+    # Of the system: on macOS a folder of the test's own, which no share holds,
+    # is not refused; elsewhere the system has no answer, and the target is
+    # refused (it fails closed). So of the kernel, on Linux.
+    for statfs, answers in (
+        (Statfs.SYSTEM, sys.platform == "darwin"),
+        (Statfs.KERNEL, sys.platform.startswith("linux")),
+    ):
+        refused = words(Protected(shares=Shares(statfs=statfs)), place)
+        assert refused is None if answers else refused == UNDESCRIBED, (statfs, refused)
+
+
+def test_folders_that_are_not_there_have_no_file_system(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A folder that is not there has no file system to describe, and is judged by its path."""
+    root = tree(tmp_path, ["t/"])
+    place = str(root / "t")
+
+    def gone(path: str) -> Mount:
+        """The folder is not there."""
+        raise FileNotFoundError(errno.ENOENT, "No such file or directory", path)
+
+    monkeypatch.setattr(_system_folders, "filesystem_of", gone)
+    Protected(shares=Shares(statfs=Statfs.SYSTEM)).refuse(place, place, examine(place), examine)
+
+
+def test_what_a_signal_handler_raises_in_statfs_propagates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What a signal handler raises while the system is asked propagates, never a refusal."""
+    root = tree(tmp_path, ["t/"])
+    place = str(root / "t")
+
+    def interrupted(path: str) -> Mount:
+        """A signal handler raises as the system is asked."""
+        raise TimeoutError
+
+    monkeypatch.setattr(_system_folders, "filesystem_of", interrupted)
+    with pytest.raises(TimeoutError):
+        Protected(shares=Shares(statfs=Statfs.SYSTEM)).refuse(place, place, examine(place), examine)
+
+
+def test_shares_are_read_from_paths_and_magic_numbers() -> None:
+    """Shares are read from a FUSE path alone, and Linux's magic numbers name the kinds."""
+    for path, expected in (
+        (
+            "/run/user/1000/gvfs/smb-share:server=nas,share=c%24/Windows",
+            ("nas", "c$", "/run/user/1000/gvfs/smb-share:server=nas,share=c%24"),
+        ),
+        (
+            "/run/user/1000/kio-fuse-AbC123/smb/bob@nas/C$/x",
+            ("nas", "C$", "/run/user/1000/kio-fuse-AbC123/smb/bob@nas/C$"),
+        ),
+        ("/home/me/smb/nas/C$", None),
+        ("/x/kio-fuse-1/sftp/nas/y", None),
+        ("/x/kio-fuse-1/smb/nas", None),
+        ("/x/y", None),
+    ):
+        found = fuse_share(path)
+        expected_path = None if expected is None else (*expected[:2], str(PurePath(expected[2])))
+        assert found == expected_path, path
+    assert [
+        kind_of_magic(magic) for magic in (0xFF53_4D42, 0xFE53_4D42, 0x517B, 0x6573_5546, 0xEF53)
+    ] == [
+        "cifs",
+        "smb3",
+        "smbfs",
+        FUSE,
+        "",
+    ]
 
 
 def test_targets_on_shares_that_fuse_clients_show_are_refused(tmp_path: Path) -> None:
@@ -1084,16 +1214,18 @@ def test_mounted_words_escape_what_they_name() -> None:
     assert "(//nas/C$\\n), mounted at /mnt/a\\u{202e}b;" in words
 
 
-def test_the_real_file_systems_are_read() -> None:
+def test_the_real_file_systems_are_read(tmp_path: Path) -> None:
     """The real file systems of this platform, through what holds on any computer.
 
     On macOS ``statfs`` names ``/`` as mounted at ``/``, and ``/dev`` as
     ``devfs`` at ``/dev`` (which checks the layout of the structure read);
-    on Linux the mount table holds ``/`` and ``/proc``; elsewhere the system
-    is not asked. Where shares are refused by their path, and where the
-    system is asked, by platform.
+    on Linux the mount table holds ``/`` and ``/proc``, and the kernel names
+    ``/proc`` by its magic number; elsewhere the system is not asked; and
+    a folder that is not there cannot be described. Where shares are
+    refused by their path, and where the system is asked, by platform.
     """
     here = Protected.here()
+    missing = str(tmp_path / "missing")
     if sys.platform == "darwin":  # pragma: macos only
         top = filesystem_of("/")
         assert top.point == "/"
@@ -1101,19 +1233,36 @@ def test_the_real_file_systems_are_read() -> None:
         assert top.source
         dev = filesystem_of("/dev")
         assert (dev.point, dev.kind) == ("/dev", "devfs")
-        assert here.shares.statfs
+        assert here.shares.statfs is Statfs.SYSTEM
+        with pytest.raises(FileNotFoundError):
+            filesystem_of(missing)
     else:  # pragma: not macos
         with pytest.raises(OSError, match="not asked") as caught:
             filesystem_of("/")
         assert caught.value.errno == errno.ENOTSUP
-        assert not here.shares.statfs
     if sys.platform.startswith("linux"):  # pragma: linux only
+        assert here.shares.statfs is Statfs.KERNEL
         assert any(mount.point == "/" for mount in here.mounts)
         assert any(mount.point == "/proc" and mount.kind == "proc" for mount in here.mounts)
+        # The kernel names /proc by its magic number, PROC_SUPER_MAGIC, which
+        # checks the reading of f_type.
+        assert _system_folders.magic_of("/proc") == 0x9FA0
+        assert kind_of("/proc").kind == ""
+        with pytest.raises(FileNotFoundError):
+            kind_of(missing)
+    else:  # pragma: not linux
+        with pytest.raises(OSError, match="not asked") as unasked:
+            kind_of("/")
+        assert unasked.value.errno == errno.ENOTSUP
+    if sys.platform == "win32":  # pragma: windows only
+        assert here.shares.statfs is Statfs.NOT
     assert here.shares.refused is (sys.platform == "win32")
     assert _shares_here("win32", {"COMPUTERNAME": "DESK-1"}) == Shares(True, "DESK-1")
-    assert _shares_here("linux", {}, lambda: "desk-1") == Shares(computer="desk-1")
-    assert _shares_here("darwin", {}, lambda: "") == Shares(statfs=True)
+    assert _shares_here("linux", {}, lambda: "desk-1") == Shares(
+        computer="desk-1", statfs=Statfs.KERNEL
+    )
+    assert _shares_here("darwin", {}, lambda: "") == Shares(statfs=Statfs.SYSTEM)
+    assert _shares_here("freebsd14", {}, lambda: "") == Shares()
 
 
 def test_paths_are_compared_by_their_keys() -> None:

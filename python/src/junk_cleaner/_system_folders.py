@@ -105,6 +105,16 @@ its path alone). Both are :class:`~junk_cleaner.exceptions.JunkCleanerIOError`
   share as ``smb/<server>/<share>``: :func:`kio_share`). A walk never enters
   a folder on another file system, and passes by, or stops at, a folder of
   such a share that one of these clients shows (:meth:`Protected.entered`).
+  It fails closed: where the system cannot describe the file system that
+  holds the target (``statfs`` fails: :data:`UNDESCRIBED`; but a folder that
+  is not there, which has none, is judged by its path alone), or describes a
+  share whose name cannot be read (:data:`UNTOLD`), the target is refused.
+  On Linux, where the table cannot be read, or holds no mount for the
+  device, the kind of the file system is asked of ``statfs`` (``f_type``,
+  its magic number: :func:`kind_of_magic`): an SMB share is refused, its
+  name untold, and a folder of a FUSE file system is read from its path
+  alone (a folder named as gvfs names a share's, or ``smb/<server>/<share>``
+  below a folder named as kio-fuse names its own).
 - What no comparison of paths or of the identities above the target can see
   is not seen: a directory hard link of HFS+ (which only Time Machine makes,
   on volumes that macOS no longer formats) shows a folder below another
@@ -120,6 +130,7 @@ met in the walk, is the backend's. As the Rust crate's
 
 from __future__ import annotations
 
+import enum
 import errno
 import os
 import socket
@@ -251,6 +262,48 @@ GVFS: Final = "fuse.gvfsd-fuse"
 #: The kind of file system of KDE's kio-fuse, whose folder shows a share of an SMB
 #: server as ``smb/<server>/<share>`` (see :func:`kio_share`).
 KIO_FUSE: Final = "fuse.kio-fuse"
+
+#: The kind of file system that ``statfs`` reports on Linux for a FUSE file system,
+#: of whatever client: without the table, a share that gvfs or kio-fuse shows is
+#: read from the path alone (see :func:`kind_of_magic`).
+FUSE: Final = "fuse"
+
+#: The magic numbers by which Linux's ``statfs`` names (in ``f_type``) the kinds of
+#: file system that may show an SMB share, and the kinds they stand for:
+#: ``CIFS_SUPER_MAGIC`` and ``SMB2_SUPER_MAGIC`` (the kernel's client, ``cifs`` and
+#: ``smb3``), ``SMB_SUPER_MAGIC`` (the ``smbfs`` of Linux before 2.6.37) and
+#: ``FUSE_SUPER_MAGIC`` (any FUSE client), as ``<linux/magic.h>`` defines them.
+#: ksmbd is a server, and mounts nothing. As the Rust crate's.
+MAGIC_KINDS: Final = {0xFF53_4D42: "cifs", 0xFE53_4D42: "smb3", 0x517B: "smbfs", 0x6573_5546: FUSE}
+
+#: The refusal of a target whose file system, or that of a folder above it that
+#: lies on another one, the system cannot describe (``statfs`` fails, as it may on
+#: a share whose server has gone): it fails closed. The same words as the Rust
+#: crate's.
+UNDESCRIBED: Final = (
+    "the file system that holds it cannot be examined, so it cannot be shown to lie outside "
+    "a share of this computer, or an administrative share, mounted"
+)
+
+#: The refusal of a target that lies on a mounted share of an SMB server whose
+#: name cannot be read (a source that names no share, or, on Linux without the
+#: table, the kind of file system alone): it fails closed. The same words as the
+#: Rust crate's.
+UNTOLD: Final = (
+    "it lies on a mounted share of an SMB server that cannot be named, so it cannot be shown "
+    "to be other than a share of this computer, or an administrative share"
+)
+
+
+def kind_of_magic(magic: int) -> str:
+    """The kind of file system that Linux's ``statfs`` names by the magic number ``magic``.
+
+    Among those that may show an SMB share (see :data:`MAGIC_KINDS`); the
+    empty kind for any other. Pure, so that it is tested on every platform.
+    As the Rust crate's.
+    """
+    return MAGIC_KINDS.get(magic, "")
+
 
 #: The root of the data volume of macOS, whose firmlinked folders the root of
 #: the system shows (see :func:`mirrored`).
@@ -537,6 +590,29 @@ def _percent_decoded(text: str) -> str:
     return bytes(out).decode("utf-8", "surrogateescape")
 
 
+def fuse_share(path: str) -> tuple[str, str, str] | None:
+    """The server and the share that a folder of a FUSE file system shows, read from its path.
+
+    Where no table says which client mounts it, and the folder of the
+    share: a folder named as gvfs names a share's
+    (``smb-share:server=…,share=…``, see :func:`gvfs_share`), or
+    ``smb/<server>/<share>`` (see :func:`kio_share`) below a folder named as
+    kio-fuse names its own (``kio-fuse-…``). None for any other path. Pure,
+    so that it is tested on every platform. As the Rust crate's.
+    """
+    parts = PurePath(path).parts
+    for index, part in enumerate(parts):
+        named = gvfs_share(part)
+        if named is not None:
+            return (*named, str(PurePath(*parts[: index + 1])))
+        named = (
+            kio_share(str(PurePath(*parts[index + 1 :]))) if part.startswith("kio-fuse-") else None
+        )
+        if named is not None:
+            return (*named, str(PurePath(*parts[: index + 4])))
+    return None
+
+
 def _server_of(authority: str) -> str:
     """The server of the authority of an SMB address, ``[domain;][user[:password]@]server[:port]``.
 
@@ -753,6 +829,17 @@ def mounts_of(text: str) -> list[Mount]:
     return mounts
 
 
+class Statfs(enum.Enum):
+    """How the file system of a folder is asked for, where the mount table does not say it."""
+
+    NOT = enum.auto()
+    """It is not: nothing says it."""
+    SYSTEM = enum.auto()
+    """Of the system, through ``statfs``, which names the share (macOS: :func:`filesystem_of`)."""
+    KERNEL = enum.auto()
+    """Of the kernel, through ``statfs``, which names the kind alone (Linux: :func:`kind_of`)."""
+
+
 @dataclass(frozen=True, slots=True)
 class Shares:
     """Whether a target reached through a share of this computer is refused, and its name.
@@ -766,14 +853,13 @@ class Shares:
     """Whether such a target is refused by its path: on Windows, whose paths name shares."""
     computer: str | None = None
     """The computer's own name (``COMPUTERNAME`` on Windows, the host name elsewhere)."""
-    statfs: bool | tuple[Mount, ...] = False
+    statfs: Statfs | tuple[Mount, ...] = Statfs.NOT
     """How the file system of a folder is asked for where the mount table does not say it.
 
-    False, it is not (the mount table says it, on Linux, or nothing does);
-    True, of the system, through ``statfs`` (macOS: see :func:`filesystem_of`);
-    or mounts, which answer it, the one whose point is the longest that holds
-    the folder (the answers that a test gives, as macOS's would be). As the
-    Rust crate's ``Statfs``.
+    :class:`Statfs`, or mounts, which answer it: the one whose point is the
+    longest that holds the folder, and where none does, as a system that
+    cannot answer (the answers that a test gives, as the system's would be).
+    As the Rust crate's ``Statfs``.
     """
 
 
@@ -966,7 +1052,7 @@ class Protected:
         :meth:`_refuse_place`). Nothing is examined where no mount can be told
         (no table, and no system to ask). As the Rust crate's ``mounted``.
         """
-        if not self.mounts and not self.shares.statfs:
+        if not self.mounts and self.shares.statfs is Statfs.NOT:
             return None
         words = self._share_of(place, identity[0], ask=True)
         if words is not None:
@@ -1000,7 +1086,9 @@ class Protected:
         """
         return self._share_of(path, identity[0], ask=False)
 
-    def _share_of(self, path: str, device: int | None, *, ask: bool) -> str | None:
+    def _share_of(  # noqa: PLR0911 - an answer for each way a mount tells, or fails to
+        self, path: str, device: int | None, *, ask: bool
+    ) -> str | None:
         """The words of the refusal of the folder at ``path``, on ``device``, on a share, mounted.
 
         One that a target may not be reached through (see
@@ -1017,7 +1105,17 @@ class Protected:
             iter(found), None
         )
         if mount is None and ask:
-            mount = _answer(path, statfs=self.shares.statfs)
+            try:
+                mount = _answer(path, statfs=self.shares.statfs)
+            except OSError as caught:
+                _reraise_foreign(caught)
+                # A folder that is not there has no file system to describe,
+                # and is judged by its path alone, as the folders of the
+                # system judge it (a server that has gone answers otherwise).
+                if isinstance(caught, FileNotFoundError):
+                    return None
+                # It fails closed: the share may be one whose server has gone.
+                return UNDESCRIBED
         if mount is None:
             return None
         below = (
@@ -1028,6 +1126,14 @@ class Protected:
         named: tuple[str, str] | None
         if mount.kind in SMB_KINDS:
             named, at = source_share(mount.source), mount.point
+            if named is None:
+                # A share whose name cannot be read fails closed.
+                return UNTOLD
+        elif mount.kind == FUSE:
+            read = fuse_share(path)
+            if read is None:
+                return None
+            named, at = (read[0], read[1]), read[2]
         elif mount.kind == GVFS and below is not None and below != ".":
             first = PurePath(below).parts[0]
             named, at = gvfs_share(first), os.path.join(mount.point, first)
@@ -1143,16 +1249,24 @@ def _mounts_here(path: str = "/proc/self/mountinfo") -> list[Mount]:
         return []
 
 
-def _answer(path: str, *, statfs: bool | tuple[Mount, ...]) -> Mount | None:
-    """The file system of the folder at ``path``, as ``statfs`` asks (see :class:`Shares`)."""
-    if statfs is True:
-        try:
-            return filesystem_of(path)
-        except OSError as caught:
-            _reraise_foreign(caught)
-            return None
-    holding = [mount for mount in statfs or () if _holds(mount.point, path)]
-    return max(holding, key=lambda mount: len(PurePath(mount.point).parts), default=None)
+def _answer(path: str, *, statfs: Statfs | tuple[Mount, ...]) -> Mount | None:
+    """The file system of the folder at ``path``, as ``statfs`` asks (see :class:`Shares`).
+
+    None where it is not asked.
+
+    Raises:
+        OSError: The system cannot describe it.
+    """
+    if statfs is Statfs.NOT:
+        return None
+    if statfs is Statfs.SYSTEM:
+        return filesystem_of(path)
+    if statfs is Statfs.KERNEL:
+        return kind_of(path)
+    holding = [mount for mount in statfs if _holds(mount.point, path)]
+    if not holding:
+        raise OSError(errno.ETIMEDOUT, "no answer is given for it", path)
+    return max(holding, key=lambda mount: len(PurePath(mount.point).parts))
 
 
 def _shares_here(
@@ -1170,7 +1284,12 @@ def _shares_here(
     if platform == "win32":
         return Shares(refused=True, computer=environ.get("COMPUTERNAME"))
     name = host()
-    return Shares(computer=name or None, statfs=platform == "darwin")
+    statfs = Statfs.NOT
+    if platform == "darwin":
+        statfs = Statfs.SYSTEM
+    elif platform.startswith("linux"):
+        statfs = Statfs.KERNEL
+    return Shares(computer=name or None, statfs=statfs)
 
 
 if sys.platform == "darwin":  # pragma: macos only
@@ -1244,8 +1363,56 @@ else:  # pragma: not macos
         raise OSError(errno.ENOTSUP, "the system is not asked for a folder's file system", path)
 
 
+if sys.platform.startswith("linux"):  # pragma: linux only
+    import ctypes
+
+    def magic_of(path: str) -> int:
+        """The magic number by which Linux's ``statfs`` names the kind of the folder's file system.
+
+        ``f_type``, the first word of ``struct statfs``, whatever the width of
+        the rest; its low 32 bits, whatever its width and sign. As the Rust
+        crate's.
+
+        Raises:
+            OSError: The error of ``statfs``.
+        """
+        library = ctypes.CDLL(None, use_errno=True)
+        function = library["statfs"]
+        function.argtypes = (ctypes.c_char_p, ctypes.c_void_p)
+        function.restype = ctypes.c_int
+        # Larger than any struct statfs of the C libraries of Linux.
+        found = ctypes.create_string_buffer(512)
+        if function(os.fsencode(path), found) != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), path)
+        return ctypes.c_long.from_buffer(found).value & 0xFFFF_FFFF
+
+    def kind_of(path: str) -> Mount:
+        """The kind of the file system of the folder at ``path``, as Linux's ``statfs`` names it.
+
+        By its magic number (see :func:`kind_of_magic`), where the table of
+        mounts is silent: the kind alone, its source untold. As the Rust
+        crate's.
+
+        Raises:
+            OSError: The error of ``statfs``.
+        """
+        return Mount(0, "/", "", kind_of_magic(magic_of(path)))
+
+else:  # pragma: not linux
+
+    def kind_of(path: str) -> Mount:
+        """The kind of the file system of the folder at ``path``: asked of Linux's kernel alone.
+
+        Raises:
+            OSError: Always (``ENOTSUP``).
+        """
+        raise OSError(errno.ENOTSUP, "the kernel is not asked for a folder's file system", path)
+
+
 __all__ = [
     "DATA_VOLUME",
+    "FUSE",
     "GVFS",
     "KIO_FUSE",
     "LINUX",
@@ -1253,8 +1420,11 @@ __all__ = [
     "LOCAL_SERVERS",
     "MACOS",
     "MACOS_EXCEPTED",
+    "MAGIC_KINDS",
     "SMB_KINDS",
+    "UNDESCRIBED",
     "UNEXAMINED",
+    "UNTOLD",
     "WINDOWS_STANDARD",
     "WINDOWS_VARIABLES",
     "Guarded",
@@ -1262,12 +1432,16 @@ __all__ = [
     "Mount",
     "Protected",
     "Shares",
+    "Statfs",
     "escaped",
     "examine",
     "filesystem_of",
     "folder_words",
+    "fuse_share",
     "gvfs_share",
     "key_of",
+    "kind_of",
+    "kind_of_magic",
     "kio_share",
     "mirrored",
     "mounted_words",
