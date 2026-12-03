@@ -8863,8 +8863,8 @@ mod system_folders {
         MACOS, MACOS_EXCEPTED, Mirror, Mount, Protected, Shares, Statfs, UNDESCRIBED, UNEXAMINED,
         UNTOLD, WINDOWS_STANDARD, WINDOWS_VARIABLES, examine, filesystem_of, folder_words,
         fuse_share, gvfs_share, installation_root, installation_words, installed, key_of, kind_of,
-        kind_of_magic, kio_share, mirrored, mounted_words, mounts_of, shared, shared_words,
-        source_share, standard, unplaced_words, windows_folders,
+        kind_of_magic, kio_share, mirrored, mounted_words, mounts_of, named_folders, shared,
+        shared_words, source_share, standard, unplaced_words, windows_folders,
     };
 
     /// The folders `folders`, and the excepted folders `excepted`, as the
@@ -10055,6 +10055,29 @@ broken line
                 .refuse(&drive, &drive, identity, examine)
                 .is_ok()
         );
+    }
+
+    /// A look at a folder named so that fails otherwise than by its absence
+    /// counts where the look fails closed (below a `Windows` found) and does
+    /// not otherwise; staged on every platform by a path that holds a NUL,
+    /// which every system refuses as an invalid argument, before anything is
+    /// asked of the file system.
+    #[test]
+    fn looks_that_fail_count_below_a_windows_alone() {
+        let invalid = Path::new("in\0valid");
+        let spellings = ["System32", "SYSTEM32", "system32"].map(|name| invalid.join(name));
+        for spelling in &spellings {
+            assert_eq!(
+                fs::metadata(spelling).map_err(|cause| cause.kind()).err(),
+                Some(io::ErrorKind::InvalidInput)
+            );
+        }
+        assert_eq!(named_folders(invalid, "System32", true), spellings);
+        assert_eq!(
+            named_folders(invalid, "Windows", false),
+            Vec::<PathBuf>::new()
+        );
+        assert!(!installation_root(invalid));
     }
 
     /// A folder that may be searched but not read is looked at by the usual

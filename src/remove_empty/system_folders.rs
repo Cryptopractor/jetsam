@@ -430,7 +430,7 @@ pub(crate) fn installation_root(folder: &Path) -> bool {
 /// in upper case, in lower case), each looked at. An entry that cannot be
 /// looked at for another reason than its absence counts as a folder where
 /// `closed` (it fails closed), and does not otherwise.
-fn named_folders(path: &Path, name: &str, closed: bool) -> Vec<PathBuf> {
+pub(crate) fn named_folders(path: &Path, name: &str, closed: bool) -> Vec<PathBuf> {
     let found: Vec<PathBuf> = match std::fs::read_dir(path) {
         Ok(entries) => entries
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -818,25 +818,37 @@ pub(crate) struct Shares {
 
 /// How the file system of a folder is asked for, where the mount table does
 /// not say it (see [`Protected::refuse`]).
+///
+/// Each platform makes the way of its own system (see `system_statfs`), and
+/// the tests make every one; but every way is built on every platform, in
+/// the library as in its tests, so that [`Statfs::answer`] is the same code
+/// in both. The measure of coverage merges the two copies of that function;
+/// where their arms differed (the library of Windows kept `Not` alone, and
+/// never asks), the lines of the arms that the tests ran there were counted
+/// as never run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "each platform makes the way of its own system alone, and only the tests give answers"
+    )
+)]
 pub(crate) enum Statfs {
     /// It is not: nothing says it.
     #[default]
     Not,
     /// Of the system, through `statfs`, which names the share (macOS: see
-    /// [`filesystem_of`]).
-    #[cfg(any(target_os = "macos", test))]
+    /// [`filesystem_of`]; elsewhere the system has no answer).
     System,
     /// Of the kernel, through `statfs`, which names the kind of file system
     /// alone, by its magic number (Linux, where the table is silent: see
-    /// [`kind_of`]).
-    #[cfg(any(target_os = "linux", test))]
+    /// [`kind_of`]; elsewhere the kernel has no answer).
     Kernel,
     /// As these mounts answer it: the one whose point is the longest that
     /// holds the folder, and where none does, as a system that cannot
     /// answer, timed out (the answers that a test gives, as the system's
     /// would be).
-    #[cfg(test)]
     Given(Vec<Mount>),
 }
 
@@ -847,25 +859,11 @@ impl Statfs {
     /// # Errors
     ///
     /// The system cannot describe it.
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "linux", test)),
-        expect(
-            unused_variables,
-            reason = "only macOS and Linux ask the system, and only the tests give answers"
-        ),
-        allow(
-            clippy::unnecessary_wraps,
-            reason = "only macOS and Linux ask the system, which may fail to answer"
-        )
-    )]
     fn answer(&self, path: &Path) -> io::Result<Option<Mount>> {
         match self {
             Self::Not => Ok(None),
-            #[cfg(any(target_os = "macos", test))]
             Self::System => filesystem_of(path).map(Some),
-            #[cfg(any(target_os = "linux", test))]
             Self::Kernel => kind_of(path).map(Some),
-            #[cfg(test)]
             Self::Given(mounts) => mounts
                 .iter()
                 .filter(|mount| holds(&mount.point, path))
@@ -1553,13 +1551,14 @@ pub(crate) fn magic_of(path: &Path) -> io::Result<u32> {
 }
 
 /// The kind of the file system of the folder at `path`: not asked of the
-/// kernel but on Linux; here for the tests alone, which ask on every
+/// kernel but on Linux. Built on every platform all the same, so that
+/// [`Statfs::answer`] is the same code everywhere; the tests ask it on every
 /// platform.
 ///
 /// # Errors
 ///
 /// Always [`io::ErrorKind::Unsupported`].
-#[cfg(all(test, not(target_os = "linux")))]
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn kind_of(_path: &Path) -> io::Result<Mount> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
@@ -1599,13 +1598,14 @@ pub(crate) fn filesystem_of(path: &Path) -> io::Result<Mount> {
 }
 
 /// The file system of the folder at `path`: not asked of the system but on
-/// macOS (Linux keeps its table of mounts, which is read instead); here for
-/// the tests alone, which ask on every platform.
+/// macOS (Linux keeps its table of mounts, which is read instead). Built on
+/// every platform all the same, so that [`Statfs::answer`] is the same code
+/// everywhere; the tests ask it on every platform.
 ///
 /// # Errors
 ///
 /// Always [`io::ErrorKind::Unsupported`].
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn filesystem_of(_path: &Path) -> io::Result<Mount> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
