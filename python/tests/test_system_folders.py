@@ -57,6 +57,8 @@ from junk_cleaner._remove_empty import _run
 from junk_cleaner._system_folders import (
     ADMINISTRATIVE_SHARES,
     DATA_VOLUME,
+    GVFS,
+    KIO_FUSE,
     LINUX,
     LINUX_EXCEPTED,
     LOCAL_SERVERS,
@@ -78,12 +80,17 @@ from junk_cleaner._system_folders import (
     _shares_here,
     escaped,
     examine,
+    filesystem_of,
     folder_words,
+    gvfs_share,
     key_of,
+    kio_share,
     mirrored,
+    mounted_words,
     mounts_of,
     shared,
     shared_words,
+    source_share,
     unplaced_words,
     windows_folders,
 )
@@ -599,7 +606,8 @@ def test_shares_of_this_computer_are_refused() -> None:
         shares.refuse("Z:", found, (None, None), examine)
     Protected().refuse(given, found, (None, None), examine)
     assert _shares_here("win32", {"COMPUTERNAME": "DESK-1"}) == Shares(True, "DESK-1")
-    assert _shares_here("linux", {"COMPUTERNAME": "DESK-1"}) == Shares()
+    # Elsewhere not by their path: the host name is the computer's.
+    assert _shares_here("linux", {"COMPUTERNAME": "DESK-1"}, lambda: "") == Shares()
 
 
 def test_places_with_nothing_above_them_are_compared_alone(tmp_path: Path) -> None:
@@ -692,9 +700,15 @@ def test_mount_tables_are_read(tmp_path: Path) -> None:
         "25 22 x:y / /x rw - tmpfs tmpfs rw\n"
     )
     mounts = [
-        Mount(0x0802, "/", "/"),
-        Mount(0x0802, "/usr/share", "/mnt/my share"),
-        Mount((259 << 8) | ((65_536 & 0xFFFF_FF00) << 12), "/@home", "/home"),
+        Mount(0x0802, "/", "/", "ext4", "/dev/sda2"),
+        Mount(0x0802, "/usr/share", "/mnt/my share", "ext4", "/dev/sda2"),
+        Mount(
+            (259 << 8) | ((65_536 & 0xFFFF_FF00) << 12),
+            "/@home",
+            "/home",
+            "btrfs",
+            "/dev/nvme0n1p3",
+        ),
     ]
     assert mounts_of(text) == mounts
     assert mounts_of("1 1 8:1 /a\\134b\\9 /c - x y z")[0].root == "/a\\b\\9"
@@ -703,6 +717,17 @@ def test_mount_tables_are_read(tmp_path: Path) -> None:
     table = tmp_path / "mountinfo"
     table.write_text(text, encoding="utf-8")
     assert _mounts_here(str(table)) == mounts
+    # A share of the kernel's client, its source escaped; a line without the
+    # separator, which names no kind and no source.
+    shares = mounts_of(
+        "40 22 0:52 / /mnt/c\\040drive rw - cifs //nas/C$\\040x rw\n41 22 0:53 / /y rw"
+    )
+    assert (shares[0].kind, shares[0].source, shares[0].point) == (
+        "cifs",
+        "//nas/C$ x",
+        "/mnt/c drive",
+    )
+    assert (shares[1].kind, shares[1].source) == ("", "")
     assert _mounts_here(str(tmp_path / "missing")) == []
 
 
@@ -821,6 +846,274 @@ def test_the_words_escape_the_folders_they_name() -> None:
         assert "\n" not in words
         assert "\u202e" not in words
     assert "C:\\Pro\\ngram\\u{202e}" in folder_words(named)
+
+
+def test_sources_of_mounted_shares_are_read() -> None:
+    """The sources of mounted shares are read for their server and share alone.
+
+    Whatever user, domain, password or port they record, the percent escapes
+    of macOS read back; anything that names no share is none.
+    """
+    for source, expected in (
+        ("//nas/C$", ("nas", "C$")),
+        ("//nas/c$/Windows/System32", ("nas", "c$")),
+        ("\\\\nas\\share", ("nas", "share")),
+        ("//DOMAIN;bob:secret@nas/ADMIN$", ("nas", "ADMIN$")),
+        ("//bob@nas:445/share", ("nas", "share")),
+        ("//guest:@my%20nas/C%24", ("my nas", "C$")),
+        ("//[fe80::1]/c$", ("[fe80::1]", "c$")),
+        ("//[fe80::1]:445/c$", ("[fe80::1]", "c$")),
+        ("//fe80::1/c$", ("fe80::1", "c$")),
+        ("//[::1/x", ("[::1", "x")),
+        ("//nas/100%zz%4", ("nas", "100%zz%4")),
+        ("//nas", None),
+        ("/dev/sda2", None),
+        ("/x", None),
+        ("", None),
+    ):
+        assert source_share(source) == expected, source
+
+
+def test_shares_that_fuse_clients_show_are_read() -> None:
+    """The names of gvfs's folders, and the paths below kio-fuse's, are read for their share."""
+    for name, expected in (
+        ("smb-share:server=nas,share=c%24,user=bob", ("nas", "c$")),
+        ("smb-share:domain=W,server=nas,share=photos", ("nas", "photos")),
+        ("smb-share:server=nas,odd,share=ADMIN$", ("nas", "ADMIN$")),
+        ("smb-share:server=nas", None),
+        ("sftp:host=nas,user=bob", None),
+        ("smb-server:server=nas", None),
+    ):
+        assert gvfs_share(name) == expected, name
+    for below, expected in (
+        ("smb/bob@nas:445/C$/Windows", ("nas", "C$")),
+        ("smb/nas/photos", ("nas", "photos")),
+        ("sftp/nas/x", None),
+        ("smb/nas", None),
+        ("smb", None),
+        ("", None),
+    ):
+        assert kio_share(below) == expected, below
+
+
+def test_mounted_shares_are_told_as_shares_by_their_path_are() -> None:
+    """A mounted share is refused if it is one of this computer, or an administrative one.
+
+    By a name that stands for any computer, or by this computer's own name,
+    its short name or a longer one; a hidden share of another server is not.
+    """
+
+    def refused(source: str, computer: str, kind: str = "cifs") -> str | None:
+        """What a walk meets at ``/mnt/x/y``, on the share of ``source`` mounted at ``/mnt/x``."""
+        protected = Protected(
+            mounts=(Mount(7, "/", "/mnt/x", kind, source),),
+            shares=Shares(computer=computer),
+        )
+        return protected.entered("/mnt/x/y", (7, 1))
+
+    for source, computer in (
+        ("//nas/C$", "desk-1"),
+        ("//nas/print$", "desk-1"),
+        ("//nas/IPC$", "desk-1"),
+        ("//127.0.0.1/photos", "desk-1"),
+        ("//desk-1.local/photos", "DESK-1"),
+        ("//Desk-1._smb._tcp.local/photos", "desk-1.local"),
+        ("//desk-1/photos", "desk-1.example.org"),
+    ):
+        assert refused(source, computer) is not None, (source, computer)
+    for source, computer in (
+        ("//nas/home$", "desk-1"),
+        ("//nas/photos", "desk-1"),
+        ("//desk-2/photos", "desk-1"),
+        ("//nas/photos", ""),
+        ("/dev/sda2", "desk-1"),
+    ):
+        assert refused(source, computer) is None, (source, computer)
+    # Another kind of file system names no share, whatever its source.
+    assert refused("//nas/C$", "desk-1", kind="nfs") is None
+
+
+def test_targets_on_mounted_shares_are_refused(tmp_path: Path) -> None:
+    """A target on a mounted share that may not be reached is refused, naming share and mount.
+
+    Never the user or the password of the mount; the mount is told by the
+    device of the target and of each folder above it that lies on another
+    file system, through the mount table injected over the test's own
+    folders.
+    """
+    root = tree(tmp_path, ["share/", "share/x/"])
+    place = str(root / "share" / "x")
+    identity = examine(place)
+
+    def mounted(source: str) -> Protected:
+        """The test's folder share as the mount of ``source``, by the kernel's client."""
+        return Protected(
+            mounts=(Mount(identity[0] or 1, "/", str(root / "share"), "smb3", source),)
+        )
+
+    with pytest.raises(JunkCleanerIOError) as caught:
+        mounted("//DOMAIN;bob:secret@nas/C$").refuse(place, place, identity, examine)
+    words = mounted_words("//nas/C$", str(root / "share"))
+    assert (caught.value.errno, caught.value.strerror, caught.value.filename) == (
+        errno.EINVAL,
+        words,
+        place,
+    )
+    assert "secret" not in str(caught.value)
+    assert "bob" not in str(caught.value)
+    mounted("//nas/home$").refuse(place, place, identity, examine)
+    # A folder above the target on another file system: the share's, the
+    # target on a file system of its own below it.
+    elsewhere = (2**64 - 1, 1)
+
+    def above(path: str) -> tuple[int | None, int | None]:
+        """The share's folder as examined, any other folder as it is."""
+        return identity if path == str(root / "share") else examine(path)
+
+    with pytest.raises(JunkCleanerIOError):
+        mounted("//nas/C$").refuse(place, place, elsewhere, above)
+    # Of a share that may be reached, every folder above is looked at.
+    mounted("//nas/home$").refuse(place, place, elsewhere, above)
+
+    # A folder above that cannot be examined is left to the folders of the
+    # system, which here are none; nor has a name alone a folder above it.
+    def unexaminable(path: str) -> tuple[int | None, int | None]:
+        """No folder can be examined."""
+        raise PermissionError(errno.EACCES, "denied", path)
+
+    mounted("//nas/C$").refuse(place, place, elsewhere, unexaminable)
+    mounted("//nas/C$").refuse("x", "x", elsewhere, unexaminable)
+    # Where the file system is asked for (macOS), by its answer: the share
+    # mounted where it says, which a walk never asks about.
+    answered = Protected(
+        shares=Shares(
+            statfs=(
+                Mount(0, "/", str(root), "apfs"),
+                Mount(0, "/", str(root / "share"), "smbfs", "//bob:secret@nas/C%24"),
+            )
+        )
+    )
+    with pytest.raises(JunkCleanerIOError) as caught:
+        answered.refuse(place, place, identity, examine)
+    assert caught.value.strerror == words
+    assert answered.entered(place, identity) is None
+    mine = str(root / "mine")
+    answered.refuse(mine, mine, identity, examine)
+    # Of the system (macOS), a folder of the test's own, which no share holds,
+    # is not refused, nor one that is not there; elsewhere the system has no
+    # answer.
+    asked = Protected(shares=Shares(statfs=True))
+    asked.refuse(place, place, identity, examine)
+    missing = str(root / "missing")
+    asked.refuse(missing, missing, (None, None), lambda _path: (None, None))
+
+
+def test_targets_on_shares_that_fuse_clients_show_are_refused(tmp_path: Path) -> None:
+    """The shares that a FUSE client shows as folders are told by the path below its folder.
+
+    gvfs's by the name of the share's folder, kio-fuse's by
+    ``smb/<server>/<share>``; a target in one that may not be reached is
+    refused, naming the share's folder.
+    """
+    root = tree(tmp_path, ["smb/", "smb/nas/", "smb/nas/C$/", "smb/nas/C$/x/", "smb/nas/photos/"])
+    device = examine(str(root))[0] or 1
+
+    def shown_by(kind: str) -> Protected:
+        """The test's folder as the folder of the FUSE client of ``kind``."""
+        return Protected(mounts=(Mount(device, "/", str(root), kind),))
+
+    place = str(root / "smb" / "nas" / "C$" / "x")
+    identity = examine(place)
+    with pytest.raises(JunkCleanerIOError) as caught:
+        shown_by(KIO_FUSE).refuse(place, place, identity, examine)
+    assert caught.value.strerror == mounted_words("//nas/C$", str(root / "smb" / "nas" / "C$"))
+    photos = str(root / "smb" / "nas" / "photos")
+    shown_by(KIO_FUSE).refuse(photos, photos, identity, examine)
+    # gvfs: a folder named for the share (not made: Windows refuses a colon
+    # in a name), and paths that name no share.
+    gvfs = shown_by(GVFS)
+    share = os.path.join(str(root), "smb-share:server=nas,share=c%24")
+    words = mounted_words("//nas/c$", share)
+    assert gvfs.entered(os.path.join(share, "Windows"), identity) == words
+    assert gvfs.entered(os.path.join(str(root), "sftp:host=nas"), identity) is None
+    assert gvfs.entered(str(root), identity) is None
+    # A path outside the folder of the client, on its device.
+    assert gvfs.entered("elsewhere", identity) is None
+
+
+@pytest.mark.parametrize("backend", BACKENDS, ids=lambda backend: type(backend).__name__)
+def test_walks_never_enter_shares_that_may_not_be_reached(backend: Any, tmp_path: Path) -> None:
+    """A walk passes by, or stops at, a folder of a share that may not be reached.
+
+    As a FUSE client shows it: a cleaning passes it by, and a removal stops
+    at it before anything is removed; the folders of other shares are
+    cleaned.
+    """
+    root = read_back(
+        backend,
+        tree(
+            tmp_path,
+            [
+                "smb/",
+                "smb/nas/",
+                "smb/nas/C$/",
+                "smb/nas/C$/a.temp",
+                "smb/nas/photos/",
+                "smb/nas/photos/b.temp",
+            ],
+        ),
+    )
+    device = examine(str(root))[0] or 1
+    protected = Protected(mounts=(Mount(device, "/", str(root), KIO_FUSE),))
+    cleaned = cleaning(backend, root, protected, remove=True)
+    photos = root / "smb" / "nas" / "photos"
+    assert cleaned.removed == (str(photos / "b.temp"),)
+    share = root / "smb" / "nas" / "C$"
+    assert (share / "a.temp").exists()
+    with pytest.raises(JunkCleanerIOError) as caught:
+        removal(backend, root, protected, remove=True)
+    assert caught.value.strerror == mounted_words("//nas/C$", str(share))
+    assert (share / "a.temp").exists()
+
+
+def test_mounted_words_escape_what_they_name() -> None:
+    """The words of a mounted share name it and its mount as the programs print a path."""
+    words = mounted_words("//nas/C$\n", "/mnt/a\u202eb")
+    assert "\n" not in words
+    assert "\u202e" not in words
+    assert "(//nas/C$\\n), mounted at /mnt/a\\u{202e}b;" in words
+
+
+def test_the_real_file_systems_are_read() -> None:
+    """The real file systems of this platform, through what holds on any computer.
+
+    On macOS ``statfs`` names ``/`` as mounted at ``/``, and ``/dev`` as
+    ``devfs`` at ``/dev`` (which checks the layout of the structure read);
+    on Linux the mount table holds ``/`` and ``/proc``; elsewhere the system
+    is not asked. Where shares are refused by their path, and where the
+    system is asked, by platform.
+    """
+    here = Protected.here()
+    if sys.platform == "darwin":  # pragma: macos only
+        top = filesystem_of("/")
+        assert top.point == "/"
+        assert top.kind
+        assert top.source
+        dev = filesystem_of("/dev")
+        assert (dev.point, dev.kind) == ("/dev", "devfs")
+        assert here.shares.statfs
+    else:  # pragma: not macos
+        with pytest.raises(OSError, match="not asked") as caught:
+            filesystem_of("/")
+        assert caught.value.errno == errno.ENOTSUP
+        assert not here.shares.statfs
+    if sys.platform.startswith("linux"):  # pragma: linux only
+        assert any(mount.point == "/" for mount in here.mounts)
+        assert any(mount.point == "/proc" and mount.kind == "proc" for mount in here.mounts)
+    assert here.shares.refused is (sys.platform == "win32")
+    assert _shares_here("win32", {"COMPUTERNAME": "DESK-1"}) == Shares(True, "DESK-1")
+    assert _shares_here("linux", {}, lambda: "desk-1") == Shares(computer="desk-1")
+    assert _shares_here("darwin", {}, lambda: "") == Shares(statfs=True)
 
 
 def test_paths_are_compared_by_their_keys() -> None:

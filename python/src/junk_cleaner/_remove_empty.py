@@ -1905,6 +1905,11 @@ class _Walk(Generic[D]):
     protected: Protected = field(default_factory=Protected)
     """The folders of the operating system and of installed software, none of which the walk
     enters (see :mod:`junk_cleaner._system_folders`); none by default."""
+    at: str = ""
+    """Where the target lies (its parent's path joined with its name, or a root): a folder met
+    in the walk lies at this joined with its path relative to the target, by which a share that
+    a FUSE client shows is told (see :meth:`~junk_cleaner._system_folders.Protected.entered`);
+    nowhere known by default."""
 
     @property
     def _moved(self) -> str:
@@ -2526,6 +2531,14 @@ class _Walk(Generic[D]):
         folder = self.protected.holding(opened.device, opened.inode)
         if folder is not None:
             raise JunkCleanerIOError(errno.EINVAL, folder_words(folder.shown), shown)
+        # Nor is a folder of a share that a target may not be reached through,
+        # as a FUSE client shows it (see junk_cleaner._system_folders).
+        mounted = self.protected.entered(
+            os.path.join(self.at, frame.relative) if frame.relative else self.at,
+            (opened.device, opened.inode),
+        )
+        if mounted is not None:
+            raise JunkCleanerIOError(errno.EINVAL, mounted, shown)
         frame.meta = opened
         try:
             # In either phase: streams added between the phases are met
@@ -3027,6 +3040,7 @@ def _run(  # noqa: PLR0913 - a tree, a phase, and how it is judged
             judge=judge,
             pending=pending,
             protected=protected,
+            at=target_place,
         )
         # Phase 1: the target itself must be removable from its parent, and
         # then the whole tree is checked. The flags come first: a parent marked

@@ -848,8 +848,12 @@ class _Cleaning(Generic[D]):
             self._fail(JunkCleanerIOError(None, _REPLACED, shown))
             return None
         # A folder of the operating system or of installed software, by its
-        # identity, is never entered (decision S2; see junk_cleaner._system_folders).
-        if self.walk.protected.holding(opened.device, opened.inode) is not None:
+        # identity, is never entered (decision S2; see junk_cleaner._system_folders),
+        # nor a folder of a share that a target may not be reached through, as a
+        # FUSE client shows it: both passed by.
+        protected, identity = self.walk.protected, (opened.device, opened.inode)
+        at = os.path.join(self.walk.at, relative) if relative else self.walk.at
+        if protected.holding(*identity) is not None or protected.entered(at, identity) is not None:
             return None
         try:
             entries = self.walk._list_ordered(child, _Phase.REMOVE, junk=junk)
@@ -1056,6 +1060,7 @@ def _clean_root(  # noqa: PLR0913 - a root, how it is judged, and the roots of t
             pending=pending,
             cleaning=True,
             protected=protected,
+            at=root,
         )
         cleaning = _Cleaning(walk, remove)
         try:
@@ -1266,6 +1271,7 @@ def _clean(  # noqa: PLR0913 - a tree, whether it is cleaned, and how it is judg
             pending=pending,
             cleaning=True,
             protected=protected,
+            at=os.path.join(location, name),
         )
         cleaning = _Cleaning(walk, remove)
         if volumes is None:

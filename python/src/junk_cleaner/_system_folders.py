@@ -88,6 +88,23 @@ its path alone). Both are :class:`~junk_cleaner.exceptions.JunkCleanerIOError`
   (:func:`shared`). A hidden share that people make on another server
   (``\\nas\home$``) is a share like any other (the owner's decision of 3rd
   December 2026).
+- **A mounted share** shows the same folders on macOS and Linux, at a path
+  that names no share at all (``/Volumes/C$``, ``/mnt/x``): a target that
+  lies on a share that a target may not be reached through, mounted, is
+  refused as well, naming the share and the mount, never the user or the
+  password that the mount may record (:func:`mounted_words`). The mount is
+  told by the file system of the target, and of every folder above it that
+  lies on another one: on Linux by the mount of ``/proc/self/mountinfo``
+  with its device, whose kind is the kernel's SMB client (``cifs``,
+  ``smb3``) and whose source names the share (:func:`source_share`); on
+  macOS by the file system that ``statfs`` reports (``smbfs``, and the
+  share from which it is mounted). A FUSE client that shows the shares it
+  has mounted as folders of one file system is read from the folder's path:
+  GNOME's gvfs (``/run/user/<uid>/gvfs``, a share as
+  ``smb-share:server=…,share=…``: :func:`gvfs_share`) and KDE's kio-fuse (a
+  share as ``smb/<server>/<share>``: :func:`kio_share`). A walk never enters
+  a folder on another file system, and passes by, or stops at, a folder of
+  such a share that one of these clients shows (:meth:`Protected.entered`).
 - What no comparison of paths or of the identities above the target can see
   is not seen: a directory hard link of HFS+ (which only Time Machine makes,
   on volumes that macOS no longer formats) shows a folder below another
@@ -105,6 +122,7 @@ from __future__ import annotations
 
 import errno
 import os
+import socket
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -219,6 +237,20 @@ def _administrative(share: str) -> bool:
     drive = len(name) == 2 and name[:1].isalpha() and name[1:] == b"$"  # noqa: PLR2004
     return drive or any(name.upper() == known.encode() for known in ADMINISTRATIVE_SHARES)
 
+
+#: The kinds of file system as which a kernel mounts a share of an SMB server:
+#: ``cifs`` and ``smb3`` (Linux's client, under either of its names) and
+#: ``smbfs`` (macOS's, and Linux's before 2.6.37).
+SMB_KINDS: Final = ("cifs", "smb3", "smbfs")
+
+#: The kind of file system of GNOME's gvfs, whose folder (``/run/user/<uid>/gvfs``)
+#: shows each share that it has mounted as a folder of its own (see
+#: :func:`gvfs_share`).
+GVFS: Final = "fuse.gvfsd-fuse"
+
+#: The kind of file system of KDE's kio-fuse, whose folder shows a share of an SMB
+#: server as ``smb/<server>/<share>`` (see :func:`kio_share`).
+KIO_FUSE: Final = "fuse.kio-fuse"
 
 #: The root of the data volume of macOS, whose firmlinked folders the root of
 #: the system shows (see :func:`mirrored`).
@@ -362,6 +394,21 @@ def shared_words(share: str) -> str:
     )
 
 
+def mounted_words(share: str, mount: str) -> str:
+    """The words of the refusal of a target on the share ``share``, mounted at ``mount``.
+
+    ``share`` is ``//server/share``, without the user or the password that a
+    mount may record; a share of this computer, or an administrative share
+    (see :meth:`Protected.refuse`). Both named as the programs print a path.
+    The same words as the Rust crate's.
+    """
+    return (
+        "it lies on a share of this computer, or an administrative share "
+        f"({escaped(share)}), mounted at {escaped(mount)}; clean or remove it by its local "
+        "path, on the computer that holds it, instead"
+    )
+
+
 def _drive_of(path: str) -> str | None:
     r"""The drive (``C:``, its letter as given) of a path of Windows, plainly or verbatim written.
 
@@ -434,11 +481,124 @@ def shared(path: str, computer: str | None) -> str | None:
     if len(parts) < 2:  # noqa: PLR2004
         return None
     server, share = parts[0], parts[1]
+    return f"\\\\{server}\\{share}" if _refused_share(server, share, computer) else None
+
+
+def _refused_share(server: str, share: str, computer: str | None) -> bool:
+    """Whether the share ``share`` of the server ``server`` may not be reached (see :func:`shared`).
+
+    A share of this computer, whose server is one of :data:`LOCAL_SERVERS` or
+    the computer's own name (``computer``), or an administrative share of
+    any server (see :func:`_administrative`). As the Rust crate's.
+    """
+    return _local_server(server, computer) or _administrative(share)
+
+
+def _local_server(server: str, computer: str | None) -> bool:
+    """Whether ``server``, the server of a share, is this computer.
+
+    One of :data:`LOCAL_SERVERS`, or a name whose short name (its first
+    label: ``desk-1`` of ``desk-1.local``) is that of ``computer``, the
+    computer's own name, in any ASCII case (the name of a Mac on its
+    network, ``desk-1._smb._tcp.local``, included). As the Rust crate's.
+    """
+
+    def short(name: str) -> bytes:
+        """The first label of ``name``, its ASCII letters in lower case."""
+        return name.encode("utf-8", "surrogatepass").split(b".")[0].lower()
+
     lower = server.encode("utf-8", "surrogatepass").lower()
-    local = any(lower == name.encode() for name in LOCAL_SERVERS) or (
-        bool(computer) and lower == (computer or "").encode("utf-8", "surrogatepass").lower()
-    )
-    return f"\\\\{server}\\{share}" if local or _administrative(share) else None
+    if any(lower == name.encode() for name in LOCAL_SERVERS):
+        return True
+    return bool(computer) and short(server) == short(computer or "")
+
+
+def _percent_decoded(text: str) -> str:
+    """``text`` with its percent escapes (``%24`` for ``$``) read back.
+
+    A ``%`` that two hexadecimal digits do not follow is kept as it is. As
+    the Rust crate's.
+    """
+    data = text.encode("utf-8", "surrogateescape")
+    out = bytearray()
+    index = 0
+    while index < len(data):
+        digits = data[index + 1 : index + 3]
+        if (
+            data[index] == 0x25  # noqa: PLR2004 - the percent sign
+            and len(digits) == 2  # noqa: PLR2004
+            and all(chr(digit) in "0123456789abcdefABCDEF" for digit in digits)
+        ):
+            out.append(int(digits, 16))
+            index += 3
+        else:
+            out.append(data[index])
+            index += 1
+    return bytes(out).decode("utf-8", "surrogateescape")
+
+
+def _server_of(authority: str) -> str:
+    """The server of the authority of an SMB address, ``[domain;][user[:password]@]server[:port]``.
+
+    What follows its last ``@``, without a port (``:445``), but an IPv6
+    address, bracketed (``[fe80::1]``, whose port follows the bracket) or
+    bare (``fe80::1``, with more than one ``:``), is kept whole. As the Rust
+    crate's.
+    """
+    host = authority.rpartition("@")[2]
+    if host.startswith("["):
+        end = host.find("]")
+        return host if end < 0 else host[: end + 1]
+    return host.partition(":")[0] if host.count(":") == 1 else host
+
+
+def source_share(source: str) -> tuple[str, str] | None:
+    """The server and the share of the source of an SMB mount, ``source``.
+
+    ``//server/share[/folder…]`` as Linux's client writes it (either
+    separator), or ``//[domain;][user[:password]@]server/share`` as macOS's
+    writes it, with its percent escapes (``%24`` for ``$``) read back; the
+    user, the password and a port are left out. None for a source that names
+    no share. Pure, so that it is tested on every platform. As the Rust
+    crate's.
+    """
+    if len(source) < 2 or source[0] not in "/\\" or source[1] not in "/\\":  # noqa: PLR2004
+        return None
+    parts = [part for part in source[2:].replace("\\", "/").split("/") if part]
+    if len(parts) < 2:  # noqa: PLR2004
+        return None
+    return _percent_decoded(_server_of(parts[0])), _percent_decoded(parts[1])
+
+
+def gvfs_share(name: str) -> tuple[str, str] | None:
+    """The server and the share that the name of a folder of gvfs, ``name``, shows.
+
+    ``smb-share:server=NAME,share=NAME[,user=…][,domain=…]``, its keys and
+    values percent-escaped as gvfs writes them (``share=c%24``); None for the
+    name of any other folder. Pure, so that it is tested on every platform.
+    As the Rust crate's.
+    """
+    if not name.startswith("smb-share:"):
+        return None
+    found: dict[str, str] = {}
+    for item in name[len("smb-share:") :].split(","):
+        key, equals, value = item.partition("=")
+        if equals:
+            found[_percent_decoded(key)] = _percent_decoded(value)
+    server, share = found.get("server"), found.get("share")
+    return None if server is None or share is None else (server, share)
+
+
+def kio_share(below: str) -> tuple[str, str] | None:
+    """The server and the share that a path below the folder of kio-fuse, ``below``, shows.
+
+    ``smb/[user@]server[:port]/share/…``, percent-escaped; None for any
+    other. Pure, so that it is tested on every platform. As the Rust crate's.
+    """
+    parts = PurePath(below).parts
+    if len(parts) < 3 or parts[0] != "smb":  # noqa: PLR2004
+        return None
+    return _percent_decoded(_server_of(parts[1])), _percent_decoded(parts[2])
 
 
 #: ASCII letters in upper case, made lower case: the case that Windows folds in
@@ -518,7 +678,11 @@ def mirrored(target: str, mirror: Mirror, examine: Examine) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class Mount:
-    """A mount of Linux, as ``/proc/self/mountinfo`` gives it: what the folders need of it."""
+    """A mount, as ``/proc/self/mountinfo`` gives it on Linux (or ``statfs`` on macOS).
+
+    What the comparison of a target with the folders of the system, and with
+    the shares, needs of it. As the Rust crate's ``Mount``.
+    """
 
     device: int
     """The device of its file system (``major:minor``, as ``st_dev`` encodes them)."""
@@ -526,6 +690,10 @@ class Mount:
     """The folder of its file system that it shows (``/`` for the whole file system)."""
     point: str
     """Where it shows it."""
+    kind: str = ""
+    """The kind of its file system (``ext4``, ``cifs``, ``fuse.gvfsd-fuse``)."""
+    source: str = ""
+    """Where it is mounted from (``//server/share``): never shown, since it may hold a password."""
 
 
 def _device_number(major: int, minor: int) -> int:
@@ -564,9 +732,10 @@ def mounts_of(text: str) -> list[Mount]:
     r"""The mounts of ``/proc/self/mountinfo``, whose text is ``text``, in its order.
 
     Each line's device (field 3, ``major:minor``), root (field 4) and mount
-    point (field 5), their octal escapes (``\040`` for a space) read back; a
-    line that cannot be read is left out. Pure, so that it is tested on
-    every platform. As the Rust crate's.
+    point (field 5), and, after the separator `` - ``, the kind of its file
+    system and its source, their octal escapes (``\040`` for a space) read
+    back; a line that cannot be read is left out. Pure, so that it is tested
+    on every platform. As the Rust crate's.
     """
     mounts: list[Mount] = []
     for line in text.splitlines():
@@ -577,7 +746,10 @@ def mounts_of(text: str) -> list[Mount]:
         if not (major.isdigit() and minor.isdigit()):
             continue
         device = _device_number(int(major), int(minor))
-        mounts.append(Mount(device, _unescaped(fields[3]), _unescaped(fields[4])))
+        described = line.partition(" - ")[2].split(" ")
+        kind = _unescaped(described[0])
+        source = _unescaped(described[1]) if len(described) > 1 else ""
+        mounts.append(Mount(device, _unescaped(fields[3]), _unescaped(fields[4]), kind, source))
     return mounts
 
 
@@ -591,9 +763,18 @@ class Shares:
     """
 
     refused: bool = False
-    """Whether such a target is refused: on Windows, whose paths name shares."""
+    """Whether such a target is refused by its path: on Windows, whose paths name shares."""
     computer: str | None = None
-    """The computer's own name (``COMPUTERNAME``), where it is known."""
+    """The computer's own name (``COMPUTERNAME`` on Windows, the host name elsewhere)."""
+    statfs: bool | tuple[Mount, ...] = False
+    """How the file system of a folder is asked for where the mount table does not say it.
+
+    False, it is not (the mount table says it, on Linux, or nothing does);
+    True, of the system, through ``statfs`` (macOS: see :func:`filesystem_of`);
+    or mounts, which answer it, the one whose point is the longest that holds
+    the folder (the answers that a test gives, as macOS's would be). As the
+    Rust crate's ``Statfs``.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -759,6 +940,9 @@ class Protected:
                 share = shared(given, self.shares.computer)
                 if share is not None:
                     raise JunkCleanerIOError(errno.EINVAL, shared_words(share), shown)
+        mounted = self._mounted(place, identity, examine)
+        if mounted is not None:
+            raise JunkCleanerIOError(errno.EINVAL, mounted, shown)
         if not self.folders:
             return
         first = mirrored(place, self.mirror, examine) if self.mirror is not None else None
@@ -771,6 +955,90 @@ class Protected:
             words = self._refuse_place(each, identity, examine)
             if words is not None:
                 raise JunkCleanerIOError(errno.EINVAL, words, shown)
+
+    def _mounted(self, place: str, identity: Identity, examine: Examine) -> str | None:
+        """The words of the refusal of the target at ``place`` if it lies on a share, mounted.
+
+        One that a target may not be reached through (see the module docs):
+        the target, of ``identity``, and every folder above it that lies on
+        another file system than the one below it, each examined through
+        ``examine`` (one that cannot be examined is left to
+        :meth:`_refuse_place`). Nothing is examined where no mount can be told
+        (no table, and no system to ask). As the Rust crate's ``mounted``.
+        """
+        if not self.mounts and not self.shares.statfs:
+            return None
+        words = self._share_of(place, identity[0], ask=True)
+        if words is not None:
+            return words
+        below = identity[0]
+        folder = os.path.dirname(place)
+        while folder and folder != place:
+            try:
+                found = examine(folder)
+            except (OSError, ValueError) as caught:
+                _reraise_foreign(caught)
+                found = (below, None)
+            if found[0] != below:
+                words = self._share_of(folder, found[0], ask=True)
+                if words is not None:
+                    return words
+                below = found[0]
+            above = os.path.dirname(folder)
+            if above == folder:
+                break
+            place, folder = folder, above
+        return None
+
+    def entered(self, path: str, identity: Identity) -> str | None:
+        """The words with which a walk stops at, or passes by, the folder at ``path``.
+
+        Of the identity ``identity``: one that lies on a share that a target
+        may not be reached through, as the mount table or a FUSE client shows
+        it. The system is never asked: a walk never enters another file
+        system, and the target's was. As the Rust crate's.
+        """
+        return self._share_of(path, identity[0], ask=False)
+
+    def _share_of(self, path: str, device: int | None, *, ask: bool) -> str | None:
+        """The words of the refusal of the folder at ``path``, on ``device``, on a share, mounted.
+
+        One that a target may not be reached through (see
+        :func:`_refused_share`): by a mount of the table with its device (the
+        one that holds ``path``, where there are several), or, where ``ask``
+        and the system is asked (macOS), by the file system that the system
+        reports for it. A share is told by the source of a mount of the
+        kernel's SMB client (:func:`source_share`), or by the path below the
+        folder of a FUSE client that shows shares (:func:`gvfs_share`,
+        :func:`kio_share`). As the Rust crate's ``share_of``.
+        """
+        found = [mount for mount in self.mounts if mount.device == device]
+        mount = next((each for each in found if _holds(each.point, path)), None) or next(
+            iter(found), None
+        )
+        if mount is None and ask:
+            mount = _answer(path, statfs=self.shares.statfs)
+        if mount is None:
+            return None
+        below = (
+            str(PurePath(path).relative_to(PurePath(mount.point)))
+            if _holds(mount.point, path)
+            else None
+        )
+        named: tuple[str, str] | None
+        if mount.kind in SMB_KINDS:
+            named, at = source_share(mount.source), mount.point
+        elif mount.kind == GVFS and below is not None and below != ".":
+            first = PurePath(below).parts[0]
+            named, at = gvfs_share(first), os.path.join(mount.point, first)
+        elif mount.kind == KIO_FUSE and below is not None:
+            named = kio_share(below)
+            at = os.path.join(mount.point, *PurePath(below).parts[:3])
+        else:
+            return None
+        if named is None or not _refused_share(*named, self.shares.computer):
+            return None
+        return mounted_words(f"//{named[0]}/{named[1]}", at)
 
     def _refuse_place(self, place: str, identity: Identity, examine: Examine) -> str | None:
         """The words of the refusal of the target at ``place``, if it is or lies inside a folder.
@@ -875,20 +1143,117 @@ def _mounts_here(path: str = "/proc/self/mountinfo") -> list[Mount]:
         return []
 
 
-def _shares_here(platform: str = sys.platform, environ: Mapping[str, str] = os.environ) -> Shares:
-    """Whether shares of this computer are refused on ``platform`` (Windows alone), and its name."""
-    if platform != "win32":
-        return Shares()
-    return Shares(refused=True, computer=environ.get("COMPUTERNAME"))
+def _answer(path: str, *, statfs: bool | tuple[Mount, ...]) -> Mount | None:
+    """The file system of the folder at ``path``, as ``statfs`` asks (see :class:`Shares`)."""
+    if statfs is True:
+        try:
+            return filesystem_of(path)
+        except OSError as caught:
+            _reraise_foreign(caught)
+            return None
+    holding = [mount for mount in statfs or () if _holds(mount.point, path)]
+    return max(holding, key=lambda mount: len(PurePath(mount.point).parts), default=None)
+
+
+def _shares_here(
+    platform: str = sys.platform,
+    environ: Mapping[str, str] = os.environ,
+    host: Callable[[], str] = socket.gethostname,
+) -> Shares:
+    """Whether shares of this computer are refused by their path on ``platform``, and its name.
+
+    On Windows, by their path, with the computer's name (``COMPUTERNAME``);
+    elsewhere not by their path, with the host name (``host``), and on
+    macOS the system asked for the file system of a folder. As the Rust
+    crate's ``shares_here``.
+    """
+    if platform == "win32":
+        return Shares(refused=True, computer=environ.get("COMPUTERNAME"))
+    name = host()
+    return Shares(computer=name or None, statfs=platform == "darwin")
+
+
+if sys.platform == "darwin":  # pragma: macos only
+    import ctypes
+
+    class _StatFs(ctypes.Structure):
+        """``struct statfs`` of macOS, in the layout of 64-bit inodes (``statfs$INODE64``)."""
+
+        _fields_ = (
+            ("f_bsize", ctypes.c_uint32),
+            ("f_iosize", ctypes.c_int32),
+            ("f_blocks", ctypes.c_uint64),
+            ("f_bfree", ctypes.c_uint64),
+            ("f_bavail", ctypes.c_uint64),
+            ("f_files", ctypes.c_uint64),
+            ("f_ffree", ctypes.c_uint64),
+            ("f_fsid", ctypes.c_int32 * 2),
+            ("f_owner", ctypes.c_uint32),
+            ("f_type", ctypes.c_uint32),
+            ("f_flags", ctypes.c_uint32),
+            ("f_fssubtype", ctypes.c_uint32),
+            ("f_fstypename", ctypes.c_char * 16),
+            ("f_mntonname", ctypes.c_char * 1024),
+            ("f_mntfromname", ctypes.c_char * 1024),
+            ("f_flags_ext", ctypes.c_uint32),
+            ("f_reserved", ctypes.c_uint32 * 7),
+        )
+
+    def _statfs_function() -> Callable[..., int]:
+        """``statfs`` of the C library: its 64-bit-inode name where there is one (Intel)."""
+        library = ctypes.CDLL(None, use_errno=True)
+        try:
+            function = library["statfs$INODE64"]
+        except AttributeError:
+            function = library["statfs"]
+        function.argtypes = (ctypes.c_char_p, ctypes.POINTER(_StatFs))
+        function.restype = ctypes.c_int
+        return function
+
+    def filesystem_of(path: str) -> Mount:
+        """The file system of the folder at ``path``, as macOS's ``statfs`` reports it.
+
+        Its kind (``f_fstypename``), where it is mounted (``f_mntonname``) and
+        from where (``f_mntfromname``, which for a share may name a user and a
+        password, and is never shown). As the Rust crate's.
+
+        Raises:
+            OSError: The error of ``statfs``.
+        """
+        found = _StatFs()
+        if _statfs_function()(os.fsencode(path), ctypes.byref(found)) != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), path)
+        return Mount(
+            0,
+            "/",
+            os.fsdecode(found.f_mntonname),
+            found.f_fstypename.decode("utf-8", "replace"),
+            found.f_mntfromname.decode("utf-8", "surrogateescape"),
+        )
+
+else:  # pragma: not macos
+
+    def filesystem_of(path: str) -> Mount:
+        """The file system of the folder at ``path``: not asked of the system but on macOS.
+
+        Raises:
+            OSError: Always (``ENOTSUP``): Linux keeps its table of mounts, which
+                is read instead.
+        """
+        raise OSError(errno.ENOTSUP, "the system is not asked for a folder's file system", path)
 
 
 __all__ = [
     "DATA_VOLUME",
+    "GVFS",
+    "KIO_FUSE",
     "LINUX",
     "LINUX_EXCEPTED",
     "LOCAL_SERVERS",
     "MACOS",
     "MACOS_EXCEPTED",
+    "SMB_KINDS",
     "UNEXAMINED",
     "WINDOWS_STANDARD",
     "WINDOWS_VARIABLES",
@@ -899,12 +1264,17 @@ __all__ = [
     "Shares",
     "escaped",
     "examine",
+    "filesystem_of",
     "folder_words",
+    "gvfs_share",
     "key_of",
+    "kio_share",
     "mirrored",
+    "mounted_words",
     "mounts_of",
     "shared",
     "shared_words",
+    "source_share",
     "unplaced_words",
     "windows_folders",
 ]
