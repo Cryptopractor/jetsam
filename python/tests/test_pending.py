@@ -366,33 +366,72 @@ def test_listed_folders_hold_what_they_contain() -> None:
     assert not files.holds((1, 1), lambda: None)
 
 
-def test_listed_paths_are_looked_at_once_where_one_look_suffices() -> None:
-    """A listed file of known identity is not made canonical; a folder, or a path in doubt, is.
+def test_listed_paths_are_made_final() -> None:
+    """Every listed path is made final, a file of known identity too.
 
-    Finding 8 of the second review of 0.4.0: each listed path is looked at
-    once, and a second time (its final path) only where that look leaves it
-    in doubt: its identity not wholly known, or it is, or may be, a folder.
-    As the Rust crate's ``listed_paths_are_looked_at_once_where_one_look_suffices``.
+    A file put in its place later, under the listed name, has another
+    identity, and its final path alone shows that the list names it (the
+    continuous integration of the second hostile review of 0.4.0 ran under
+    ``RUNNER~1``, and such a file went). Each is asked once where it
+    resolves. As the Rust crate's ``listed_paths_are_made_final``.
     """
     asked: list[str] = []
 
     def canonical(path: str) -> str | None:
-        """Count the questions."""
+        """Count the questions, and give the long final path of each."""
         asked.append(path)
-        return None
+        return path.replace("PROGRA~1", "Program Files")
 
-    identities = {"\\\\?\\C:\\file.tmp": (1, 2), "\\\\?\\C:\\folder": (1, 3)}
-    pending = _Pending.resolved(
-        ["\\\\?\\C:\\file.tmp", "\\\\?\\C:\\folder", "\\\\?\\C:\\gone.tmp"],
-        identities.get,
-        canonical,
-        lambda path: path.endswith("folder"),
-    )
-    assert asked == ["\\\\?\\C:\\folder", "\\\\?\\C:\\gone.tmp"]
+    identities = {"\\\\?\\C:\\PROGRA~1\\file.tmp": (1, 2), "\\\\?\\C:\\PROGRA~1\\folder": (1, 3)}
+    listed = [
+        "\\\\?\\C:\\PROGRA~1\\file.tmp",
+        "\\\\?\\C:\\PROGRA~1\\folder",
+        "\\\\?\\C:\\PROGRA~1\\gone.tmp",
+    ]
+    pending = _Pending.resolved(listed, identities.get, canonical, lambda path: "folder" in path)
+    assert asked == listed
     assert pending.directories
+    for name in ("file.tmp", "folder\\lib.dll", "gone.tmp"):
+        final: str = "C:\\Program Files\\" + name
+
+        def arrived(final: str = final) -> str:
+            """The final path of a file now under the listed name."""
+            return final
+
+        assert pending.holds((1, 9), arrived), name
+    assert not pending.holds((1, 9), lambda: "C:\\Program Files\\other.tmp")
     asked.clear()
     _Pending.resolved(["\\\\?\\C:\\half.tmp"], lambda _: (1, None), canonical)
-    assert asked == ["\\\\?\\C:\\half.tmp"], "a part of its identity is unknown"
+    assert asked == ["\\\\?\\C:\\half.tmp"]
+
+
+def test_absent_paths_are_made_final_through_their_folders() -> None:
+    """A listed path not there yet is made final through its nearest folder that can be.
+
+    The rest joined to it as written: a short name in a folder above a file
+    not yet there is resolved all the same, and a file arriving there later
+    is held; a path nothing of which resolves keeps its key as written
+    alone. Paths built on the platform's own separators, so that its own
+    folders are walked. As the Rust crate's
+    ``absent_paths_are_made_final_through_their_folders``.
+    """
+    short = os.path.join(os.sep, "SHORTF~1")
+    long = os.path.join(os.sep, "Short folder")
+    listed = os.path.join(short, "sub", "new.dll")
+    asked: list[str] = []
+
+    def canonical(path: str) -> str | None:
+        """Resolve the short folder alone."""
+        asked.append(path)
+        return long if path == short else None
+
+    pending = _Pending.resolved([listed], lambda _: None, canonical)
+    assert asked == [listed, os.path.join(short, "sub"), short]
+    assert pending.holds((1, 9), lambda: os.path.join(long, "sub", "new.dll"))
+    assert not pending.holds((1, 9), lambda: os.path.join(long, "sub", "other.dll"))
+    nowhere = _Pending.resolved([listed], lambda _: None, lambda _: None)
+    assert nowhere.holds((1, 9), lambda: listed)
+    assert not nowhere.holds((1, 9), lambda: os.path.join(long, "sub", "new.dll"))
 
 
 class Examined:

@@ -88,6 +88,22 @@
 //! listed; and one whose final path cannot be had, where the list names a
 //! folder, too ([`Pending::holds`]: it fails closed).
 //!
+//! Paths are compared final on both sides, whatever form either is written
+//! in: `MoveFileEx` writes an entry as its caller spelled it, 8.3 short
+//! names included (installers use them), and a target may be given so. A
+//! file's side is its final path, read back from its folder's handle (or
+//! made canonical); a listed path's side is its final path too, wherever it
+//! can be had: the path itself made canonical, or, where it is not there, its
+//! nearest folder that is, the rest of the path joined to it as written
+//! (`C:\PROGRA~1\App\new.dll`, not yet there, is listed as `C:\Program
+//! Files\App\new.dll` too). Each listed path is resolved so, the file of a
+//! known identity too: a file put in its place later, under the same name,
+//! is another identity, which its final path alone shows to be listed (the
+//! continuous integration of the second hostile review of 0.4.0 ran under a
+//! folder spelled `RUNNER~1`, and a listed file that its identity did not
+//! settle went). What cannot be resolved is a final component that is an
+//! 8.3 short name of a file not yet there: no file has that short name yet.
+//!
 //! # When the list cannot be read
 //!
 //! The list is read once on each public call (it changes over time), only
@@ -183,20 +199,25 @@ impl Pending {
 
     /// The list of the paths `paths` (Win32 paths, or NT paths in the form
     /// `\??\…`), each examined through `examine` (its identity, and whether
-    /// it is a folder) and, where that look alone cannot settle it, resolved
-    /// through `canonical` to its final path (`None` if it cannot be), whose
-    /// key is kept beside the key of the path as listed: a list that names a
-    /// file by an 8.3 short name, or through a link, then names its final
-    /// path too, which a backend that knows no identities (the path-based
-    /// backend on Windows) compares a file's final path with.
+    /// it is a folder) and resolved through `canonical` to its final path
+    /// (see [`final_of`]: the path itself, or, where it is not there, its
+    /// nearest folder that is, the rest joined to it), whose key is kept
+    /// beside the key of the path as listed: a list that names a file by an
+    /// 8.3 short name, or through a link, then names its final path too,
+    /// which every judgement compares a file's final path with where the
+    /// file's identity does not settle it (see the module docs).
     ///
     /// A path that is not there (`NotFound`, `NotADirectory`) holds nothing
     /// now; one that cannot be examined otherwise (a denial, say) may be a
     /// folder, which would hold every file inside it, and is taken for one
     /// (review 2, item 4: it fails closed). A file whose identity is wholly
-    /// known is held by that identity, whatever name reaches it, so its
-    /// final path is not asked for: one look at each listed file, two at a
-    /// folder or a path that could not be told (review 2, item 8).
+    /// known is held by that identity, whatever name reaches it, but its
+    /// final path is asked for too, as every listed path's is: a file put in
+    /// its place later, under the listed name, has another identity, and only
+    /// its final path shows that the list names it (the continuous
+    /// integration of the second hostile review of 0.4.0; this gives up the
+    /// saving of review 2, item 8, one look at each listed file, for one
+    /// look more, at a list that holds a handful of entries).
     pub(crate) fn examined(
         paths: &[Vec<u16>],
         mut examine: impl FnMut(&Path) -> io::Result<(Identity, bool)>,
@@ -205,26 +226,19 @@ impl Pending {
         let mut pending = Self::none();
         for path in paths {
             let openable = openable(path);
-            let settled = match examine(&openable) {
+            match examine(&openable) {
                 Ok((found, folder)) => {
                     pending.identities.push(found);
                     pending.folders |= folder;
-                    !folder && found.device.is_some() && found.inode.is_some()
                 }
                 Err(error)
                     if matches!(
                         error.kind(),
                         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    false
-                }
-                Err(_) => {
-                    pending.folders = true;
-                    false
-                }
-            };
-            if !settled && let Some(resolved) = canonical(&openable) {
+                    ) => {}
+                Err(_) => pending.folders = true,
+            }
+            if let Some(resolved) = final_of(&openable, &mut canonical) {
                 pending.keys.push(path_key(&units_of(&resolved)));
             }
             pending.keys.push(path_key(path));
@@ -852,6 +866,29 @@ fn openable(path: &[u16]) -> PathBuf {
     }
 }
 
+/// The final path of the listed path `path`, through `canonical`: the path
+/// itself made canonical, or, where it cannot be (it is not there yet, or
+/// cannot be opened), its nearest folder that can be, the rest of the path
+/// joined to it as written; `None` where nothing of it can be. So a short
+/// name, or a link, in the folders above a file not yet there is resolved
+/// all the same (see the module docs); the final component of such a file
+/// stays as written.
+fn final_of(path: &Path, canonical: &mut impl FnMut(&Path) -> Option<PathBuf>) -> Option<PathBuf> {
+    path.ancestors()
+        .filter(|ancestor| !ancestor.as_os_str().is_empty())
+        .find_map(|ancestor| {
+            let resolved = canonical(ancestor)?;
+            // An ancestor begins the path, so the rest is what follows it
+            // (empty for the path itself).
+            let rest = path.strip_prefix(ancestor).unwrap_or(Path::new(""));
+            Some(if rest.as_os_str().is_empty() {
+                resolved
+            } else {
+                resolved.join(rest)
+            })
+        })
+}
+
 /// The list of reboot operations of this system, read through `read` (the
 /// registry's values, merged: `Ok(None)` if both are absent; see
 /// `remove_empty::windows::pending_value`), each file examined through
@@ -1275,12 +1312,15 @@ mod tests {
         }
     }
 
-    /// A listed file whose identity is wholly known is looked at once: its
-    /// final path is not asked for; a folder, a file whose identity is not
-    /// wholly known, one that is not there and one that cannot be examined
-    /// are made canonical too (review 2, item 8).
+    /// Every listed path is made final, however its examination went: a
+    /// file of known identity too, so that another file put in its place
+    /// under the listed name, another identity, is held by its final path
+    /// (the continuous integration of the second hostile review of 0.4.0
+    /// ran under `RUNNER~1`, and such a file went); a folder, a file whose
+    /// identity is not wholly known, one that is not there and one that
+    /// cannot be examined alike. Each is asked once where it resolves.
     #[test]
-    fn listed_files_are_looked_at_once() {
+    fn listed_paths_are_made_final() {
         let known = Identity {
             device: Some(1),
             inode: Some(2),
@@ -1289,29 +1329,93 @@ mod tests {
             device: Some(1),
             inode: None,
         };
-        for (examined, canonical) in [
-            (Ok((known, false)), 0),
-            (Ok((known, true)), 1),
-            (Ok((unknown, false)), 1),
-            (Err(io::ErrorKind::NotFound), 1),
-            (Err(io::ErrorKind::PermissionDenied), 1),
+        let replaced = Identity {
+            device: Some(1),
+            inode: Some(3),
+        };
+        for examined in [
+            Ok((known, false)),
+            Ok((known, true)),
+            Ok((unknown, false)),
+            Err(io::ErrorKind::NotFound),
+            Err(io::ErrorKind::PermissionDenied),
         ] {
             let asked = Cell::new(0);
             let pending = Pending::examined(
-                &[units(r"\\?\C:\a.tmp")],
+                &[units(r"\\?\C:\PROGRA~1\a.tmp")],
                 |_| examined.map_err(io::Error::from),
                 |_| {
                     asked.set(asked.get() + 1);
-                    Some(PathBuf::from(r"C:\Final\a.tmp"))
+                    Some(PathBuf::from(r"C:\Program Files\a.tmp"))
                 },
             );
-            assert_eq!(asked.get(), canonical, "{examined:?}");
-            assert_eq!(
-                pending.holds(UNKNOWN, || Some(PathBuf::from(r"C:\Final\a.tmp"))),
-                canonical == 1,
+            assert_eq!(asked.get(), 1, "{examined:?}");
+            let final_path = || Some(PathBuf::from(r"C:\Program Files\a.tmp"));
+            assert!(pending.holds(UNKNOWN, final_path), "{examined:?}");
+            assert!(pending.holds(replaced, final_path), "{examined:?}");
+            assert!(
+                !pending.holds(replaced, || Some(PathBuf::from(r"C:\Program Files\b.tmp"))),
                 "{examined:?}"
             );
         }
+    }
+
+    /// A listed path that cannot be made canonical (not there yet) is made
+    /// final through its nearest folder that can be, the rest joined to it
+    /// as written: a short name in a folder above a file not yet there is
+    /// resolved all the same, and a file arriving there later is held; a
+    /// path nothing of which resolves keeps its key as written alone. Paths
+    /// built on each platform's own separators, so that each platform's
+    /// ancestors are walked.
+    #[test]
+    fn absent_paths_are_made_final_through_their_folders() {
+        let short = Path::new("/").join("SHORTF~1");
+        let long = Path::new("/").join("Short folder");
+        let listed = short.join("sub").join("new.dll");
+        let asked = std::cell::RefCell::new(Vec::new());
+        let pending = Pending::examined(
+            &[units_of(&listed)],
+            |_| Err(absent()),
+            |path| {
+                asked.borrow_mut().push(path.to_path_buf());
+                (path == short).then(|| long.clone())
+            },
+        );
+        assert_eq!(
+            *asked.borrow(),
+            [listed.clone(), short.join("sub"), short.clone()]
+        );
+        let arrived = || Some(long.join("sub").join("new.dll"));
+        assert!(pending.holds(
+            Identity {
+                device: Some(1),
+                inode: Some(9)
+            },
+            arrived
+        ));
+        assert!(!pending.holds(
+            Identity {
+                device: Some(1),
+                inode: Some(9)
+            },
+            || Some(long.join("sub").join("other.dll"))
+        ));
+        // Nothing resolves: the key as written alone, every ancestor asked.
+        let nowhere = Pending::examined(&[units_of(&listed)], |_| Err(absent()), |_| None);
+        assert!(nowhere.holds(
+            Identity {
+                device: Some(1),
+                inode: Some(9)
+            },
+            || Some(listed.clone())
+        ));
+        assert!(!nowhere.holds(
+            Identity {
+                device: Some(1),
+                inode: Some(9)
+            },
+            arrived
+        ));
     }
 
     /// The table of upper cases is NTFS's of Windows 7 and later: its 65,536

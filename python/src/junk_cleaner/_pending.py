@@ -52,7 +52,14 @@ A file is on the list by its identity, where the listed path can be
 examined (which catches a path named through an 8.3 short name, or through
 a link), or by its final path, compared as NTFS compares names: by their
 UTF-16 units, through its table of upper cases (``$UpCase``) of Windows 7
-and later, one unit for one (see :func:`_path_key` and :func:`_fold`). An
+and later, one unit for one (see :func:`_path_key` and :func:`_fold`).
+Paths are compared final on both sides, whatever form either is written in
+(``MoveFileEx`` writes an entry as its caller spelled it, 8.3 short names
+included): every listed path is made final, a file of known identity too
+(another file put in its place later has another identity), and one not
+there yet through its nearest folder that is (see :func:`_final_of`); the
+final component of a file not yet there, written as an 8.3 short name,
+cannot be resolved, since no file has that short name yet. An
 absent value is an empty list; one that cannot be read makes every age of
 the call be reckoned from the newest of a file's times, and suspends the
 unsafe option's overridable rules (it fails closed). The list is read once
@@ -525,6 +532,31 @@ def _path_key(path: str) -> str:
     return _fold(text.rstrip("\\"))
 
 
+def _final_of(path: str, canonical: Callable[[str], str | None]) -> str | None:
+    """The final path of the listed path ``path``, through ``canonical``.
+
+    The path itself made canonical, or, where it cannot be (it is not there
+    yet, or cannot be opened), its nearest folder that can be, the rest of
+    the path joined to it as written; None where nothing of it can be. So a
+    short name, or a link, in the folders above a file not yet there is
+    resolved all the same; the final component of such a file stays as
+    written. The folders are those of the platform's own paths
+    (``os.path.dirname``), as the Rust crate's ``Path::ancestors``. As the
+    Rust crate's ``final_of``.
+    """
+    ancestor, rest = path, ""
+    while True:
+        resolved = canonical(ancestor)
+        if resolved is not None:
+            return os.path.join(resolved, rest) if rest else resolved
+        parent = os.path.dirname(ancestor)
+        if not parent or parent == ancestor:
+            return None
+        name = os.path.basename(ancestor)
+        rest = os.path.join(name, rest) if rest else name
+        ancestor = parent
+
+
 @dataclass(frozen=True, slots=True)
 class _Pending:
     """The list, as a judgement consults it: the keys of its paths, and the identities found.
@@ -563,15 +595,19 @@ class _Pending:
         listed paths. ``directory`` says whether a path is a directory, or
         may be one (it could not be examined, other than by being absent:
         finding 4 of the second review of 0.4.0, fail closed). The final path
-        of a path (``canonical``; None where it cannot be resolved) is asked
-        for only where its identity is not wholly known, or where it is, or
-        may be, a directory (finding 8 of the second review: one look at a
-        listed file suffices); its key is kept beside the key of the path as
-        listed: a list that names a file by an 8.3 short name, or through a
-        link, then names its final path too, which a backend that knows no
-        identities (the path-based backend on Windows) compares a file's
-        final path with, and a folder so named holds what is inside it by
-        that path. As the Rust crate's ``Pending::examined``.
+        of every path (``canonical``; None where it cannot be resolved; see
+        :func:`_final_of`: the path itself, or, where it is not there, its
+        nearest folder that is, the rest joined to it) is kept beside the key
+        of the path as listed: a list that names a file by an 8.3 short name,
+        or through a link, then names its final path too, which every
+        judgement compares a file's final path with where the file's identity
+        does not settle it, and a folder so named holds what is inside it by
+        that path. A file of known identity is made final too: a file put in
+        its place later, under the listed name, has another identity, and
+        only its final path shows that the list names it (the continuous
+        integration of the second hostile review of 0.4.0; this gives up the
+        saving of finding 8 of that review, one look at each listed file).
+        As the Rust crate's ``Pending::examined``.
         """
         keys: list[str] = []
         identities: list[Identity] = []
@@ -580,10 +616,8 @@ class _Pending:
             found = identity(path)
             if found is not None:
                 identities.append(found)
-            folder = directory(path)
-            directories = directories or folder
-            known = found is not None and found[0] is not None and found[1] is not None
-            final = canonical(path) if folder or not known else None
+            directories = directory(path) or directories
+            final = _final_of(path, canonical)
             if final is not None:
                 keys.append(_path_key(final))
             keys.append(_path_key(path))

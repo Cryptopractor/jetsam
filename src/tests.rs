@@ -360,13 +360,19 @@ fn build(root: &Path, entries: &[String], contents: &BTreeMap<String, String>, a
 /// The list of reboot operations that names the entries `listed` of the
 /// tree at `root`, as the system would (on Windows by their NT paths, `\??\`
 /// before each; elsewhere, where no system has the list, by their paths),
-/// each examined and resolved as `crate::pending::prepare` does.
+/// each examined and resolved as `crate::pending::prepare` does. An entry
+/// of the conformance file separates its components with `/`, which in an
+/// NT path is no separator: the path is joined from its components, as
+/// `MoveFileEx` writes every separator as `\` (a folder's final `/` goes).
 fn listing(root: &Path, listed: &[String]) -> Pending {
     let prefix = if cfg!(windows) { r"\??\" } else { "" };
     let paths: Vec<Vec<u16>> = listed
         .iter()
         .map(|entry| {
-            let path = root.join(Path::new(entry));
+            let path = entry
+                .split('/')
+                .filter(|component| !component.is_empty())
+                .fold(root.to_path_buf(), |path, component| path.join(component));
             prefix
                 .encode_utf16()
                 .chain(path.to_string_lossy().encode_utf16())

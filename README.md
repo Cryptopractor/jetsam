@@ -785,8 +785,18 @@ takes its contents with it). How the list is read:
 
 A file is listed when its identity is that of a listed file (which catches
 8.3 short names and links), or when its final path, read through its
-handle, is a listed path or lies inside one, compared as NTFS compares
-names: by their UTF-16 units, each in upper case by NTFS's own table of
+handle, is a listed path or lies inside one. Paths are compared final on
+both sides, whatever form either is written in (`MoveFileEx` writes an
+entry as its caller spelled it, 8.3 short names included, and a target may
+be given so): each listed path is made final too, a file of known identity
+included (another file put in its place later is another identity, which
+only its path shows to be listed), and one that is not there yet through
+its nearest folder that is, the rest joined to it as written
+(`C:\PROGRA~1\App\new.dll` names `C:\Program Files\App\new.dll`); a
+final component that is the 8.3 short name of a file not yet there cannot
+be resolved, since no file has that short name yet. Paths are compared as
+NTFS compares names: by their UTF-16 units, each in upper case by NTFS's
+own table of
 Windows 7 and later (`$UpCase`, as ntfs-3g reconstructs it; one table, the
 same in both libraries, whatever version of Unicode either knows; a volume
 formatted by an earlier Windows keeps an earlier table, which differs in a

@@ -626,19 +626,17 @@ both_backends!(
 /// ordinary junk, taken with the ordinary entries); a describer folder is
 /// protected everywhere; whatever is not junk refuses the tree on both. On
 /// macOS the describer waits for a fresh look at its folder (one listing
-/// more than elsewhere), and elsewhere it does not. Off macOS the deletion
-/// of a companion is bound to it, so a backend that cannot bind one keeps
-/// it (see [`deletes_bound`]).
+/// more than elsewhere), and elsewhere it does not. The companions here go
+/// by their names (`a.temp` goes before `._a.temp`, and `._gone` has no
+/// file), so their deletion is not bound to their times, and a backend that
+/// reads no identity (the path-based one on Windows) removes the tree too
+/// (the second hostile review of 0.4.0: off macOS every companion was
+/// bound, and such a backend refused the orphans).
 fn platforms<B: Backend + Copy>(backend: B) {
     for judge in [mac(Options::new()), elsewhere(Options::new())] {
         let (_guard, root) = tree(&[".DS_Store", "._a.temp", "a.temp", "._gone"]);
         let removed = walk::run(&backend, &root, judge, true);
-        if judge.host.is_none() && !deletes_bound(&backend) {
-            assert!(removed.as_ref().is_err_and(unidentified), "{removed:?}");
-            assert!(root.join("._gone").exists() || root.join("._a.temp").exists());
-        } else {
-            assert_eq!(counts(removed.expect("removed")), (1, 4), "{judge:?}");
-        }
+        assert_eq!(counts(removed.expect("removed")), (1, 4), "{judge:?}");
         let (_guard, root) = tree(&[".DS_Store", "keep.txt"]);
         assert!(matches!(
             walk::run(&backend, &root, judge, true),
@@ -1007,15 +1005,44 @@ both_backends!(
     listed_folders_are_never_removed => listed_folders_never_go
 );
 
-/// The list of reboot operations naming `file` as the system would: on
-/// Windows by its NT path (`\??\` before it), elsewhere (where no system
-/// has the list, and the tests stage one) by its path as written; each entry
-/// examined through `backend` and resolved to its final path, as
-/// `crate::pending::prepare` does.
-fn listing<B: Backend>(backend: &B, file: &Path) -> Pending {
+/// The entry of the list of reboot operations that names `path` as the
+/// system writes it: on Windows its NT path, `\??\` before the full Win32
+/// path with every separator a backslash (`MoveFileEx` writes it so, through
+/// `RtlDosPathNameToNtPathName_U`, which turns each `/` into `\`; in an NT
+/// path a `/` is no separator, and the session manager would act on no file
+/// so named), short names such as `RUNNER~1` left as they are; elsewhere,
+/// where no system has the list and the tests stage one, its path. A path
+/// that a test joins with `/` (`root.join("__pycache__/setup.dll")`) is
+/// written so too, its components joined anew.
+fn entry_naming(path: &Path) -> Vec<u16> {
     let prefix = if cfg!(windows) { r"\??\" } else { "" };
-    let mut units: Vec<u16> = prefix.encode_utf16().collect();
-    units.extend(file.to_string_lossy().encode_utf16());
+    let written: PathBuf = path.components().collect();
+    prefix
+        .encode_utf16()
+        .chain(written.to_string_lossy().encode_utf16())
+        .collect()
+}
+
+/// The tests' entries of the list are written as the system writes them: on
+/// Windows no `/` is left in them, which in an NT path is no separator (the
+/// tests of the second hostile review of 0.4.0 listed
+/// `__pycache__/setup.dll` so, and on Windows named no file).
+#[test]
+fn entries_are_written_as_the_system_writes_them() {
+    let joined = Path::new("t").join("__pycache__/setup.dll");
+    let written = String::from_utf16(&entry_naming(&joined)).expect("text");
+    if cfg!(windows) {
+        assert_eq!(written, r"\??\t\__pycache__\setup.dll");
+    } else {
+        assert_eq!(written, "t/__pycache__/setup.dll");
+    }
+}
+
+/// The list of reboot operations naming `file` as the system would (see
+/// [`entry_naming`]), each entry examined through `backend` and resolved
+/// to its final path, as `crate::pending::prepare` does.
+fn listing<B: Backend>(backend: &B, file: &Path) -> Pending {
+    let units = entry_naming(file);
     Pending::resolved(
         &[units],
         |path| backend.stat_path(path).ok().map(|meta| meta.identity()),
@@ -8474,13 +8501,12 @@ mod second_review {
         companions_of_listed_files_stay_inside_junk_folders => listed_in_junk_folders
     );
 
-    /// The list naming the folder `folder` as the system's list is read:
-    /// examined through `backend` as a folder, and resolved to its final
-    /// path (as `crate::pending::prepare` does).
+    /// The list naming the folder `folder` as the system writes it (see
+    /// [`entry_naming`]) and its list is read: examined through `backend`
+    /// as a folder, and resolved to its final path (as
+    /// `crate::pending::prepare` does).
     fn listing_folder<B: Backend>(backend: &B, folder: &Path) -> Pending {
-        let prefix = if cfg!(windows) { r"\??\" } else { "" };
-        let mut units: Vec<u16> = prefix.encode_utf16().collect();
-        units.extend(folder.to_string_lossy().encode_utf16());
+        let units = entry_naming(folder);
         Pending::examined(
             &[units],
             |path| {
@@ -8600,6 +8626,222 @@ mod second_review {
     both_backends!(
         /// Orphaned companions are judged by their names alone.
         orphaned_companions_are_judged_by_their_names => orphans_are_judged_by_name
+    );
+
+    /// The 8.3 short form of the existing path `path`, as `cmd` gives it
+    /// (`%~sI`, through `GetShortPathNameW`); `None` where it has none other
+    /// than itself (8.3 names disabled on the volume) or `cmd` cannot say.
+    #[cfg(windows)]
+    fn short_form(path: &Path) -> Option<PathBuf> {
+        use std::os::windows::process::CommandExt as _;
+        let output = std::process::Command::new("cmd")
+            .raw_arg(format!(
+                "/d /c for %I in (\"{}\") do @echo %~sI",
+                path.display()
+            ))
+            .output()
+            .ok()?;
+        let short = PathBuf::from(String::from_utf8(output.stdout).ok()?.trim());
+        (output.status.success() && short != path && short.is_dir()).then_some(short)
+    }
+
+    /// Another spelling of the existing folder `long`, which is not its
+    /// final path: on Windows its 8.3 short form (see [`short_form`]),
+    /// `None` where the volume makes none; on Unix a symbolic link to it,
+    /// made beside it, the same kind of other spelling (`/var` for
+    /// `/private/var` on macOS is one), so that every platform tests that
+    /// listed entries hold through it.
+    #[cfg_attr(
+        unix,
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "the signature is that of Windows, where a volume may make no short names"
+        )
+    )]
+    fn other_spelling(long: &Path) -> Option<PathBuf> {
+        #[cfg(windows)]
+        {
+            short_form(long)
+        }
+        #[cfg(unix)]
+        {
+            let alias = long.with_file_name("alias");
+            std::os::unix::fs::symlink(long, &alias).expect("a link");
+            Some(alias)
+        }
+    }
+
+    /// The list of reboot operations naming `paths` as the system writes and
+    /// reads them: each written as `MoveFileEx` writes it (see
+    /// [`entry_naming`]), examined through `backend` (its identity, and
+    /// whether it is a folder) and made final, as `crate::pending::prepare`
+    /// does.
+    fn listing_as_read<B: Backend>(backend: &B, paths: &[PathBuf]) -> Pending {
+        let entries: Vec<Vec<u16>> = paths.iter().map(|path| entry_naming(path)).collect();
+        Pending::examined(
+            &entries,
+            |path| {
+                backend
+                    .stat_path(path)
+                    .map(|meta| (meta.identity(), meta.kind == FileKind::Directory))
+            },
+            |path| fs::canonicalize(path).ok(),
+        )
+    }
+
+    /// Listed entries hold whatever form either side is written in: a
+    /// folder reached by another spelling than its final path (on Windows
+    /// its 8.3 short form, on Unix a symbolic link: see [`other_spelling`]),
+    /// the list naming its entries through the other spelling and the tree
+    /// walked through the final one, and the reverse (installers write short
+    /// names, and a target may be given so; the continuous integration of
+    /// the second hostile review of 0.4.0 ran under `RUNNER~1`). Each judged
+    /// with the backend's identities, and without them (every status's inode
+    /// taken away), so that the final paths alone decide: a listed file in a
+    /// junk folder and its companion, which holds a fork; a file listed
+    /// while absent, arriving after the list was read (its folders resolved
+    /// through their final path); a file listed while present and replaced
+    /// after, another identity; a listed folder, its contents and its
+    /// companion. The cleaning keeps them all, and removes the junk beside
+    /// them; the removal refuses the tree. Skipped, and said so, where the
+    /// volume of Windows makes no 8.3 names.
+    fn other_spellings<B: Backend + Copy>(backend: B) {
+        let (_guard, base) = tree(&["Long folder name for short names/"]);
+        let long = base.join("Long folder name for short names");
+        let Some(short) = other_spelling(&long) else {
+            eprintln!(
+                "skipped: the volume of {} makes no 8.3 short names",
+                long.display()
+            );
+            return;
+        };
+        let fork = appledouble_file(Some(b"a real resource fork"));
+        let empty = appledouble_file(None);
+        let blind = Faulty::new(backend).meta(|_, _, mut meta| {
+            meta.inode = None;
+            meta
+        });
+        let cases = [(&short, &long), (&long, &short)];
+        for (index, (listed_side, cleaned_side)) in cases.into_iter().enumerate() {
+            for identities in [true, false] {
+                let case = format!("c{index}{}", u8::from(identities));
+                let made = long.join(&case);
+                for folder in ["__pycache__", "Staged"] {
+                    fs::create_dir_all(made.join(folder)).expect("a folder");
+                }
+                for (name, content) in [
+                    ("__pycache__/setup.dll", &b""[..]),
+                    ("__pycache__/._setup.dll", &fork),
+                    ("__pycache__/x.pyc", b""),
+                    ("__pycache__/swap.dll", b"before"),
+                    ("Staged/lib.dll", b""),
+                    ("._Staged", &empty),
+                ] {
+                    fs::write(made.join(name), content).expect("a file");
+                }
+                let listed_root = listed_side.join(&case);
+                let pending = listing_as_read(
+                    &backend,
+                    &[
+                        listed_root.join("__pycache__").join("setup.dll"),
+                        listed_root.join("__pycache__").join("new.dll"),
+                        listed_root.join("__pycache__").join("swap.dll"),
+                        listed_root.join("Staged"),
+                    ],
+                );
+                // After the list is read: new.dll arrives, with its
+                // companion, and swap.dll is replaced by another file.
+                fs::write(made.join("__pycache__/new.dll"), b"").expect("arrives");
+                fs::write(made.join("__pycache__/._new.dll"), &fork).expect("arrives");
+                fs::remove_file(made.join("__pycache__/swap.dll")).expect("replaced");
+                fs::write(made.join("__pycache__/swap.dll"), b"after").expect("replaced");
+                let root = cleaned_side.join(&case);
+                let judge = settled(Options::new().recursive(true));
+                let removed = if identities {
+                    walk::run_listed(&backend, &root, judge, true, pending.clone())
+                } else {
+                    walk::run_listed(&blind, &root, judge, true, pending.clone())
+                };
+                assert!(
+                    matches!(
+                        &removed,
+                        Err(JetsamError::ContainsNonJunk {
+                            reason: NonJunkReason::PendingReboot,
+                            ..
+                        })
+                    ),
+                    "{case}: {removed:?}"
+                );
+                let cleaned = if identities {
+                    cleaning(&backend, &root, judge, true, pending)
+                } else {
+                    cleaning(&blind, &root, judge, true, pending)
+                };
+                assert_eq!(
+                    cleaned.expect("cleaned").removed,
+                    [root.join("__pycache__").join("x.pyc")],
+                    "{case}"
+                );
+                for kept in [
+                    "__pycache__/setup.dll",
+                    "__pycache__/._setup.dll",
+                    "__pycache__/new.dll",
+                    "__pycache__/._new.dll",
+                    "__pycache__/swap.dll",
+                    "Staged/lib.dll",
+                    "._Staged",
+                ] {
+                    assert!(made.join(kept).exists(), "{case}: {kept}");
+                }
+            }
+        }
+    }
+    both_backends!(
+        /// Listed entries hold through other spellings (8.3 short names on
+        /// Windows, links on Unix), either way.
+        listed_entries_hold_through_other_spellings => other_spellings
+    );
+
+    /// A listed folder given as the target of a removal under its 8.3 short
+    /// form, or listed so and given by its long name: refused, by its
+    /// identity, and by its final path where no identity settles it (every
+    /// status's inode taken away). On Windows alone: on Unix the other
+    /// spelling is a link, which a removal refuses as its target whatever
+    /// the list says. Skipped, and said so, where the volume makes no 8.3
+    /// names.
+    #[cfg(windows)]
+    fn targets_under_short_names<B: Backend + Copy>(backend: B) {
+        let (_guard, base) = tree(&["Long folder name for short names/"]);
+        let long = base.join("Long folder name for short names");
+        let Some(short) = short_form(&long) else {
+            eprintln!(
+                "skipped: the volume of {} makes no 8.3 short names",
+                long.display()
+            );
+            return;
+        };
+        let blind = Faulty::new(backend).meta(|_, _, mut meta| {
+            meta.inode = None;
+            meta
+        });
+        for (listed, target) in [(&long, &short), (&short, &long)] {
+            let pending = listing_as_read(&backend, std::slice::from_ref(listed));
+            let judge = settled(Options::new().recursive(true));
+            let identified = walk::run_listed(&backend, target, judge, false, pending.clone());
+            let by_path = walk::run_listed(&blind, target, judge, false, pending);
+            for refused in [identified, by_path] {
+                assert!(
+                    matches!(&refused, Err(JetsamError::ContainsNonJunk { path, reason: NonJunkReason::PendingReboot }) if path == target),
+                    "{}: {refused:?}",
+                    target.display()
+                );
+            }
+        }
+    }
+    #[cfg(windows)]
+    both_backends!(
+        /// Listed targets are refused under their short names, either way.
+        listed_targets_are_refused_under_short_names => targets_under_short_names
     );
 }
 

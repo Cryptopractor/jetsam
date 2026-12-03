@@ -3879,19 +3879,16 @@ def test_the_platform_rule_holds_in_a_removal(backend: Any, tmp_path: Path) -> N
     and elsewhere (off macOS the two are ordinary junk, taken with the
     ordinary entries); whatever is not junk refuses the tree on both; on
     macOS the describer waits for a fresh look at its folder, one listing
-    more than elsewhere. Off macOS the deletion of a companion is bound to
-    it, so a backend that cannot bind one keeps it (see
-    :func:`deletes_bound`).
+    more than elsewhere. The companions here go by their names (``a.temp``
+    goes before ``._a.temp``, and ``._gone`` has no file), so their deletion
+    is not bound to their times, and a backend that reads no identity (the
+    path backend on Windows) removes the tree too (the second hostile review
+    of 0.4.0: off macOS every companion was bound, and such a backend
+    refused the orphans).
     """
     for index, host in enumerate([Platform.MACOS, None]):
         root = tree(tmp_path / f"a{index}", [".DS_Store", "._a.temp", "a.temp", "._gone"])
-        if host is None and not deletes_bound(backend):
-            with pytest.raises(JunkCleanerError) as kept:
-                _run(backend, root, False, remove=True, host=host)
-            assert unidentified(kept.value), kept.value
-            assert (root / "._gone").exists() or (root / "._a.temp").exists()
-        else:
-            assert counts(_run(backend, root, False, remove=True, host=host)) == (1, 4)
+        assert counts(_run(backend, root, False, remove=True, host=host)) == (1, 4)
         root = tree(tmp_path / f"b{index}", [".DS_Store", "keep.txt"])
         with pytest.raises(ContainsNonJunkError) as refused:
             _run(backend, root, False, remove=True, host=host)

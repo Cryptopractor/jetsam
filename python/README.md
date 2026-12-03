@@ -159,7 +159,10 @@ else:
   `Verdict.PENDING_REBOOT`, a removal refuses the file with
   `NonJunkReason.PENDING_REBOOT` whatever its name, and a cleaning keeps
   it, its companion and the describer of its folder; where it cannot be
-  told whether a file is listed, it is taken to be. Where the list cannot
+  told whether a file is listed, it is taken to be. Paths are compared
+  final on both sides, whatever form either is written in (8.3 short names
+  included, which installers write): each listed path is made final, and
+  one not there yet through its nearest folder that is. Where the list cannot
   be read (an entry that cannot be resolved included), ages are reckoned
   from the newest of the modification, change and creation times instead,
   and the unsafe option is suspended: a removal refuses what it alone
