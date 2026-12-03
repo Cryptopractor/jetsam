@@ -2690,9 +2690,13 @@ def test_remote_volumes_wait_longer_before_they_cancel() -> None:
     Finding R2 of the focused review of 1st December 2026: a server's
     round trip, which load can stretch to seconds, was cancelled at a tenth
     of a second, and taken for an oplock. Here the disposition answers after
-    80 milliseconds: on a local volume, under limits that cancel at 20, it
-    is cancelled; on a remote one, under remote limits that wait for 500, it
-    answers uncancelled, and the file goes. The Rust crate's real-system
+    400 milliseconds: on a local volume, under limits that cancel at 20, it
+    is cancelled; on a remote one, under remote limits that wait for 2
+    seconds and give up after 5, it answers uncancelled, and the file goes.
+    The margins (380 milliseconds for a cancellation to be made, 1.6 seconds
+    for the answer to come) are those that a loaded virtual machine keeps:
+    with an answer after 80 milliseconds, the cancellation was once made too
+    late on the Windows guest under the full suite. The Rust crate's real-system
     test of the same (``dispositions_over_smb_wait_for_a_slow_server``) and
     the Windows test below stage it through ``\\\\localhost\\C$``.
     """
@@ -2701,15 +2705,15 @@ def test_remote_volumes_wait_longer_before_they_cancel() -> None:
         backend = WindowsBackend(
             model,
             limits=QUICK,
-            remote_limits=_windows._Limits(wait=0.500, pause=0.001, give_up=2.0),
+            remote_limits=_windows._Limits(wait=2.0, pause=0.001, give_up=5.0),
         )
         model.file(model.root, "a.temp")
         cancels: list[int] = []
 
         def slow(method: str, arguments: tuple[Any, ...], cancels: list[int] = cancels) -> None:
-            """Answer the disposition after 80 milliseconds; record the cancellations."""
+            """Answer the disposition after 400 milliseconds; record the cancellations."""
             if method == "set_information":
-                time.sleep(0.080)
+                time.sleep(0.400)
             elif method == "cancel":
                 cancels.append(arguments[0])
 
@@ -3170,9 +3174,11 @@ def test_waiters_never_count_the_time_inside_a_cancellation() -> None:
     call answers 200 milliseconds after it has returned (it waits to be told
     so): at least one pause has then gone by without an answer, at which a
     give-up counted from the first cancellation abandoned the call; it is
-    taken with its answer. As the Rust crate's test of the same name.
+    taken with its answer, 800 milliseconds of pauses before its give-up,
+    a margin that a loaded virtual machine keeps. As the Rust crate's test
+    of the same name.
     """
-    limits = _windows._Limits(wait=0.010, pause=0.005, give_up=0.500)
+    limits = _windows._Limits(wait=0.010, pause=0.005, give_up=1.0)
     waiter = _windows._Waiter()
     returned = threading.Event()
 
@@ -3185,17 +3191,17 @@ def test_waiters_never_count_the_time_inside_a_cancellation() -> None:
     cancels: list[float] = []
 
     def late(_thread: int) -> None:
-        """The first cancellation returns after a second, as a slow server's."""
+        """The first cancellation returns after two seconds, as a slow server's."""
         cancels.append(time.perf_counter())
         if len(cancels) == 1:
-            time.sleep(1.0)
+            time.sleep(2.0)
             returned.set()
 
     call = _windows._Call(answers_late, _windows._Held(1, lambda _handle: None))
     started = time.perf_counter()
     assert waiter.run(call, limits, late)
     assert call.answer is not None
-    assert time.perf_counter() - started >= 1.0 - RESOLUTION
+    assert time.perf_counter() - started >= 2.0 - RESOLUTION
     assert len(cancels) >= 2, "a pause went by after the cancellation"
     assert not waiter.retired
 
