@@ -3589,13 +3589,16 @@ mod tests {
     /// is to answer at once is given limits that a loaded computer never
     /// reaches (on the Windows guest, with every test running at once, a
     /// thread took more than 30 milliseconds to make a call that returns
-    /// at once), so that the test proves the answer, not the scheduler.
+    /// at once), so that the test proves the answer, not the scheduler. The
+    /// give-up of the call that is abandoned is 400 milliseconds, so that a
+    /// pause stretched by a loaded virtual machine still leaves room for a
+    /// second cancellation.
     #[test]
     fn waiters_answer_cancel_and_abandon() {
         let limits = Limits {
             wait: Duration::from_millis(30),
             pause: Duration::from_millis(5),
-            give_up: Duration::from_millis(80),
+            give_up: Duration::from_millis(400),
         };
         let patient = Limits {
             wait: Duration::from_secs(30),
@@ -3651,8 +3654,8 @@ mod tests {
         assert_eq!(abandoned, Waited::Abandoned);
         assert!(started.elapsed() >= limits.wait + limits.give_up);
         // One cancellation before each pause, until the pauses add up to
-        // the give-up: sixteen at most, fewer where they ran long.
-        assert!((2..=16).contains(&cancels), "{cancels}");
+        // the give-up: eighty at most, fewer where they ran long.
+        assert!((2..=80).contains(&cancels), "{cancels}");
         drop(waiter);
         drop(release);
         // A thread that has died answers nothing: its call is abandoned at
@@ -3698,15 +3701,16 @@ mod tests {
     /// that cancellation has returned (it waits to be told so): at least
     /// one pause has then gone by without an answer, at which a give-up
     /// counted from the first cancellation, as it was before, abandoned the
-    /// call.
+    /// call. The give-up of a second leaves 800 milliseconds of pauses
+    /// before it, a margin that a loaded virtual machine keeps.
     #[test]
     fn waiters_never_count_the_time_inside_a_cancellation() {
         let limits = Limits {
             wait: Duration::from_millis(10),
             pause: Duration::from_millis(5),
-            give_up: Duration::from_millis(500),
+            give_up: Duration::from_secs(1),
         };
-        let blocked = Duration::from_millis(1000);
+        let blocked = Duration::from_secs(2);
         let waiter = Waiter::<u32>::start().expect("a thread");
         let (returned, cancelled) = mpsc::channel::<()>();
         let started = Instant::now();
@@ -3748,7 +3752,7 @@ mod tests {
         let limits = Limits {
             wait: Duration::from_millis(20),
             pause: Duration::from_millis(5),
-            give_up: Duration::from_millis(40),
+            give_up: Duration::from_millis(200),
         };
         let patient = Limits {
             wait: Duration::from_secs(30),

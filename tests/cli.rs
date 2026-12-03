@@ -35,7 +35,7 @@
 #![cfg(feature = "cli")]
 
 use std::fs;
-use std::io::PipeWriter;
+use std::io::{PipeWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{self, Output};
 
@@ -72,10 +72,26 @@ fn plain(name: &str) -> process::Command {
 /// The writing end of a pipe whose reading end is already closed: writing
 /// to it fails with a broken pipe (`EPIPE`), as writing to a pipeline does
 /// once its reader (`head`, a logger) has exited.
+///
+/// A program that another test spawns at the very instant the pipe is made
+/// may inherit its reading end (on macOS a pipe is made, and only then
+/// marked to be closed on exec, in two steps) and hold it open while it
+/// runs, and a program given that pipe could then write to it without
+/// failing (it did once, under the full suite). One byte written tells:
+/// a pipe that takes it is let go and another is made, and once one fails
+/// with a broken pipe no reader can appear again, its last one closed.
 fn broken_pipe() -> PipeWriter {
-    let (reader, writer) = std::io::pipe().expect("a pipe");
-    drop(reader);
-    writer
+    for _ in 0..100 {
+        let (reader, mut writer) = std::io::pipe().expect("a pipe");
+        drop(reader);
+        if writer
+            .write_all(b"x")
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe)
+        {
+            return writer;
+        }
+    }
+    panic!("no pipe could be made whose reading end was closed everywhere");
 }
 
 /// Standard error of a finished program, as text.

@@ -355,15 +355,27 @@ class IncompleteCleanError(JunkCleanerError):
 def _foreign(error: BaseException) -> bool:
     """Whether ``error``, met where a failure of the file system is caught, is none.
 
-    An :class:`OSError` with neither an error number nor words, as a signal
-    handler raises it (``TimeoutError()``, as the example of Python's
-    documentation of :mod:`signal` does): every failure of a system call,
-    and every refusal of the package, has one or the other. Such an error is
-    no failure to record or to report in words of the package's own, and
-    propagates as whatever a signal handler raises does (the second review
-    of 0.4.0: it was recorded as a failure, or answered False).
+    What a signal handler raises (the second review of 0.4.0: it was recorded
+    as a failure, or answered False): a :class:`TimeoutError` without an
+    error number, with words or without (``TimeoutError()``,
+    ``TimeoutError("timed out")``), which neither the system nor the standard
+    library raises for a path (a system's time-out carries ``ETIMEDOUT``);
+    or an :class:`OSError` with no error number and no arguments at all
+    (``OSError()``). Such an error is no failure to record or to report in
+    words of the package's own, and propagates as raised.
+
+    Never an error that carries words alone: the standard library raises
+    such errors for a path (Windows' ``realpath`` raises
+    ``OSError("_getfinalpathname: embedded null character in path")``), and
+    one that a signal handler raises with words (``OSError("Couldn't open
+    device!")``, as the documentation of :mod:`signal` shows) cannot be told
+    from them, so it is taken for the failure it looks like. Never a
+    :class:`ValueError`, nor an error with an error number: every failure of
+    a system call, and every refusal of the package, has one or words.
     """
-    return isinstance(error, OSError) and error.errno is None and error.strerror is None
+    if not isinstance(error, OSError) or error.errno is not None:
+        return False
+    return isinstance(error, TimeoutError) or not error.args
 
 
 def _reraise_foreign(error: BaseException) -> None:

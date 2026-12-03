@@ -9557,7 +9557,12 @@ broken line
     /// mount shows it, a target on the device of a folder of the system is
     /// refused (it fails closed). Staged with an injected mount table over
     /// the test's own folders, on every platform, the roots of the mounts
-    /// within their file system written as the table writes them (from `/`).
+    /// within their file system written as the table writes them (from `/`),
+    /// and the folders as the walk reads them back through `backend`: the
+    /// table names paths, and on Windows the engine reads a folder back as
+    /// `C:\…` where its canonical path is `\\?\C:\…`, so a table written
+    /// with the one form would name no path of the other (the second review
+    /// of 0.4.0: the test, written with the canonical form, failed there).
     fn bind_mounts<B: Backend + Copy>(backend: B) {
         let (_guard, root) = tree(&[
             "sys/",
@@ -9567,7 +9572,7 @@ broken line
             "alias/x/",
             "own/",
         ]);
-        let root = fs::canonicalize(&root).expect("canonical");
+        let root = read_back(&backend, &root);
         let sys = root.join("sys");
         let device = examine(&root).expect("examined").device.unwrap_or(1);
         let top = root.ancestors().last().expect("a root").to_path_buf();
@@ -9640,6 +9645,15 @@ broken line
         assert!(cleaning(&backend, &target, &protected, false).is_ok());
         // Without a mount table, nothing is shown elsewhere.
         assert_eq!(shown(Vec::new()).aliases(&target), Ok(Vec::new()));
+    }
+    /// The folder at `path` as the walk reads it back through `backend`: the
+    /// path of its handle, where the backend reads one, else its canonical
+    /// path (see `walk::located`).
+    fn read_back<B: Backend>(backend: &B, path: &Path) -> PathBuf {
+        let folder = backend.open_dir(path).expect("open the folder");
+        backend
+            .dir_path(&folder)
+            .unwrap_or_else(|| fs::canonicalize(path).expect("canonical"))
     }
     both_backends!(
         /// Bind mounts are judged at the paths of the folders they show.

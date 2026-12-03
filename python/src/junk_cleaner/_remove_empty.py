@@ -1277,15 +1277,18 @@ def _path_error(
 ) -> JunkCleanerError:
     """The error of the path ``path`` that could not be examined (``error``).
 
-    ``target`` is its parent and last name, where it has them: a link to
-    something other than a directory, given with a trailing separator
-    (``link/``, which the system refuses as ``ENOTDIR``), is not a
-    directory, of the kind of what it leads to, as the link is without the
-    separator (the second review of 0.4.0: it was reported as not found);
-    anything else as :func:`_not_found_or_io` reports it. As the Rust
-    crate's ``path_error``.
+    ``target`` is its parent and last name, where it has them (only a link
+    given with a trailing separator, ``link/`` or ``link/.``, is examined
+    so): a link to something other than a directory is not a directory, of
+    the kind of what it leads to, as the link is without the separator (the
+    second review of 0.4.0: it was reported as not found), whether the
+    system answered for the path with the separator that it is not a
+    directory (``ENOTDIR``) or, as some releases of macOS may, that it is not
+    there (``ENOENT``); anything else as :func:`_not_found_or_io` reports
+    it. As the Rust crate's ``path_error``.
     """
-    if isinstance(error, NotADirectoryError) and target is not None:
+    through_a_file = isinstance(error, (NotADirectoryError, FileNotFoundError))
+    if through_a_file and target is not None:
         try:
             led_to = os.stat(_os_path(os.path.join(*target)))
         except (OSError, ValueError) as caught:

@@ -2294,10 +2294,12 @@ Of the target, the folders of the system and the programs' output:
   `ENAMETOOLONG`, not as a parent that cannot be located.
 - **Python.** `find_extension`, `find_filename` and `find_directory` raised
   `UnicodeEncodeError` for a name holding a lone surrogate; now they take
-  it as `classify_name` does. An `OSError` that a signal handler raises
-  (`TimeoutError`) was taken at some twenty places for a failure of the
-  file system, recorded, or answered with `False`; now it propagates from
-  every function as raised. A `str` path that cannot be encoded is refused
+  it as `classify_name` does. A `TimeoutError` that a signal handler
+  raises was taken at some thirty places for a failure of the file system,
+  recorded, or answered with `False`; now a `TimeoutError` without an error
+  number, and an `OSError()` without arguments, propagate from every
+  function as raised (an `OSError` with words cannot be told from the
+  standard library's own errors for a path, and stays a failure). A `str` path that cannot be encoded is refused
   by every function of the tree in one wording, naming the path given. The
   README says that a `pathlib` path cannot carry a trailing separator.
 
