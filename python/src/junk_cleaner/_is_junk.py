@@ -191,6 +191,7 @@ from __future__ import annotations
 
 import enum
 import errno
+import math
 import ntpath
 import os
 import stat
@@ -198,6 +199,7 @@ import sys
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
+from fractions import Fraction
 from typing import TYPE_CHECKING, AnyStr, Final, TypeAlias
 
 from ._appledouble import BLANK_FORK, HEAD_LIMIT, ForkKind, examine, is_blank
@@ -532,19 +534,48 @@ _NANOSECONDS_PER_HOUR: Final = 3_600 * 1_000_000_000
 def _birth_ns(status: object) -> int | None:
     """The birth (creation) time of a status, in nanoseconds since the Unix epoch, where it has one.
 
-    ``st_birthtime_ns`` where Python gives it (3.12 and later, on macOS, the
-    BSDs and Windows), else ``st_birthtime`` (a float of seconds, which
-    Python 3.11 gives on macOS and the BSDs) converted, else None (Linux,
-    whose ``stat`` keeps no birth time; there the change time, which is
-    never older, decides).
+    ``st_birthtime_ns`` where Python gives it (Windows, from Python 3.12),
+    else ``st_birthtime`` (a float of seconds, which every version of Python
+    gives on macOS and the BSDs, where none gives ``st_birthtime_ns``),
+    converted so that the file can only seem younger than it is (see
+    :func:`_later_microsecond`), else None (Linux, whose ``stat`` keeps no
+    birth time; there the change time, which is never older, decides).
     """
     exact = getattr(status, "st_birthtime_ns", None)
     if isinstance(exact, int):
         return exact
     seconds = getattr(status, "st_birthtime", None)
     if isinstance(seconds, (int, float)):
-        return round(seconds * 1_000_000_000)
+        return _later_microsecond(seconds)
     return None
+
+
+#: The nanoseconds of a microsecond, the unit to which a birth time read as a
+#: float is rounded up (see :func:`_later_microsecond`).
+_NANOSECONDS_PER_MICROSECOND: Final = 1_000
+
+
+def _later_microsecond(seconds: float) -> int:
+    """A birth time read as a float of ``seconds``, in nanoseconds, never earlier than the true one.
+
+    The float that Python computes from the system's seconds and
+    nanoseconds holds the time to within a unit in its last place (some 238
+    nanoseconds for a time of 2026), so its nanoseconds, rounded to the
+    nearest, could lie on either side of the exact time that the Rust crate
+    reads, and the two languages could judge a file at the boundary of its
+    quiet period differently (the second hostile review of 0.4.0 found them
+    up to some 200 nanoseconds apart, either way). So the float's own error
+    is added, exactly, and the sum is rounded up to the next whole
+    microsecond: the time given is never earlier than the true one, and at
+    most two units in the float's last place and a microsecond later (some
+    1.5 microseconds for a time of 2026), so that the package can judge a file
+    only younger than the crate does, never older (it fails closed). The
+    newest of a file's times decides its quiet period and, while Windows'
+    list of reboot operations cannot be read, its age; the modification time
+    (an exact ``st_mtime_ns``) decides every other age.
+    """
+    upper = Fraction(seconds) + Fraction(math.ulp(seconds))
+    return math.ceil(upper * 1_000_000) * _NANOSECONDS_PER_MICROSECOND
 
 
 def _newest(times: Iterable[int | None]) -> int | None:
