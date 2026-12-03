@@ -31,8 +31,10 @@ from __future__ import annotations
 
 import dataclasses
 import errno
+import math
 import ntpath
 import os
+import random
 import socket
 import stat
 import sys
@@ -1433,12 +1435,41 @@ def hours(count: int) -> int:
 
 
 def test_birth_times_are_read_where_a_status_has_one() -> None:
-    """st_birthtime_ns first, then st_birthtime (a float), then none at all."""
+    """st_birthtime_ns first, then st_birthtime (a float, rounded up), then none at all."""
     exact = SimpleNamespace(st_birthtime_ns=7, st_birthtime=99.0)
     assert _is_junk._birth_ns(exact) == 7
-    assert _is_junk._birth_ns(SimpleNamespace(st_birthtime=1.5)) == 1_500_000_000
+    # A float is rounded up past its own error to the next whole microsecond.
+    assert _is_junk._birth_ns(SimpleNamespace(st_birthtime=1.5)) == 1_500_001_000
+    assert _is_junk._birth_ns(SimpleNamespace(st_birthtime=2)) == 2_000_001_000
     assert _is_junk._birth_ns(SimpleNamespace()) is None
     assert _is_junk._birth_ns(SimpleNamespace(st_birthtime_ns=None, st_birthtime=None)) is None
+
+
+def test_birth_times_read_as_floats_never_seem_older() -> None:
+    """A birth time read as a float is never earlier than the exact one (the second review).
+
+    The float that Python computes from a time's seconds and nanoseconds
+    (``seconds + nanoseconds * 1e-9``, as CPython's ``fill_time`` does) is
+    turned back into nanoseconds no earlier than the exact time, and at most
+    two units in the float's last place and a microsecond later (1.5
+    microseconds in 2026), for every nanosecond of a range of times around
+    2026 and at random over the years that a file system records; so the
+    package judges a file at most younger than the Rust crate, which reads
+    the exact time, never older.
+    """
+    generator = random.Random(0x2026_1203)  # noqa: S311 - not for secrets
+    seconds = [1_796_256_660, *(generator.randrange(0, 2**33) for _ in range(100))]
+    for second in seconds:
+        nanoseconds = [*range(1_000), *(generator.randrange(10**9) for _ in range(300))]
+        for nanosecond in nanoseconds:
+            exact = second * 1_000_000_000 + nanosecond
+            read_as = second + nanosecond * 1e-9
+            read = _is_junk._birth_ns(SimpleNamespace(st_birthtime=read_as))
+            assert read is not None
+            bound = 2 * math.ceil(math.ulp(read_as) * 1_000_000_000) + 1_000
+            assert exact <= read <= exact + bound, (second, nanosecond, read - exact)
+            assert read % 1_000 == 0
+    assert 2 * math.ulp(1_796_256_660.0) * 1_000_000_000 + 1_000 < 1_500
 
 
 def test_the_newest_time_decides() -> None:

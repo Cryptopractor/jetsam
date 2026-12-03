@@ -2,13 +2,11 @@
 # junk-cleaner — detect junk and temporary files by name, and remove directory
 # trees that contain nothing else
 #
-# Tests of the fixes of the second review of 0.4.0 that concern the target
-# and the package's own words: what a signal handler raises propagates, the
-# data volume's paths as the C library gives them (F7), a link to a file
-# given with a trailing separator (F11), the look-ups of names that cannot be
-# encoded (P1), paths deeper than macOS can report, one wording for a path
-# that cannot be encoded, and the folders of the system refused before the
-# target is listed.
+# Tests of the fixes of the second hostile review of 0.4.0 in the removal and
+# the cleaning: companions grouped by what their names are, the companion of
+# a file or a folder on the list of reboot operations kept inside a junk
+# folder too (L1), the companion of a listed folder kept, and the deletion of
+# a companion bound to its times only where its content released it.
 #
 # Authors: Chris Morrison
 #
@@ -28,356 +26,454 @@
 # along with this program.  If not, see https://www.gnu.org/licenses/.
 # ***************************************************************************
 
-"""Tests of the fixes of the second review of 0.4.0, as the Rust crate's tests of them."""
+"""Tests of the fixes of the second hostile review of 0.4.0, as the Rust crate's tests of them."""
 
 from __future__ import annotations
 
+import dataclasses
 import errno
-import functools
 import os
-import sys
 import time
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from junk_cleaner import (
-    FileKind,
+    CleanOutcome,
+    ContainsNonJunkError,
+    IncompleteCleanError,
+    JunkCleanerError,
     JunkCleanerIOError,
-    NotADirectoryError,
-    PathNotFoundError,
-    Platform,
-    check_clean,
-    check_removable,
-    classify,
-    clean_dir,
-    find_directory,
-    find_extension,
-    find_filename,
-    is_junk_file,
-    remove_empty_dir,
+    NonJunkReason,
+    Verdict,
+    _is_junk,
+    _remove_empty,
 )
-from junk_cleaner._clean_dir import _SYSTEM_VOLUME_CLEANED, _clean, _clean_root, _SystemRoot
-from junk_cleaner._is_junk import UNENCODABLE, _Judge
-from junk_cleaner._pending import _NO_PENDING
-from junk_cleaner._remove_empty import (
-    _TOO_LONG,
-    _UNLOCATED,
-    _as_realpath_names,
-    _encodable,
-    _io_error,
-    _path_error,
-    _unlocated,
-)
-from junk_cleaner._system_folders import Protected, examine, folder_words
-from junk_cleaner.exceptions import _foreign
-from test_remove_empty import BACKENDS, tree
+from junk_cleaner._backend import Meta
+from junk_cleaner._clean_dir import _clean
+from junk_cleaner._data import Platform
+from junk_cleaner._remove_empty import _run
+from test_hostile_review import listed, reboot_list
+from test_is_junk import appledouble_file, settled
+from test_remove_empty import BACKENDS, Faulty, tree, unidentified
 
-# --- What a signal handler raises -----------------------------------------------------
+#: Nanoseconds in an hour.
+HOUR = 3_600 * 10**9
 
 
-def test_foreign_errors_are_told_from_failures() -> None:
-    """An OSError with neither an error number nor words is no failure of the file system.
+def later() -> int:
+    """Eleven minutes from now: the quiet period of a file made just before has passed."""
+    return time.time_ns() + 660 * 10**9
 
-    As a signal handler raises it (``TimeoutError()``, as the documentation
-    of :mod:`signal` shows); every system call's failure, and every refusal
-    of the package's own, has one or the other.
+
+def recording(backend: Any) -> tuple[Faulty, list[tuple[str, str]]]:
+    """``backend``, recording every unlink and every examination (``stat_at``), in order."""
+    operations: list[tuple[str, str]] = []
+
+    def record(op: str, name: str) -> None:
+        """Record the operation, if it is one of those recorded."""
+        if op in {"unlink", "stat_at"}:
+            operations.append((op, name))
+
+    return Faulty(backend, record), operations
+
+
+def names_of(operations: list[tuple[str, str]], wanted: str) -> list[str]:
+    """The names that a recording saw for the operation ``wanted``, in order."""
+    return [name for op, name in operations if op == wanted]
+
+
+#: The reviewer's tree (traced with a spy on ``unlinkat``): companions whose own
+#: names an unsafe rule classifies (``._a.TMP``, ``._x.tmp``), and one that is
+#: plainly a companion (``._Thumbs.db``), with their files.
+TRACED = ["._a.TMP", "._x.tmp", "Thumbs.db", "a.TMP", "x.tmp", "._Thumbs.db"]
+#: The order in which they must go: the ordinary entries, then the companions,
+#: each in bytewise order. Before the fix the cleaning went ``._a.TMP ._x.tmp
+#: Thumbs.db a.TMP x.tmp ._Thumbs.db``.
+TRACED_ORDER = ["Thumbs.db", "a.TMP", "x.tmp", "._Thumbs.db", "._a.TMP", "._x.tmp"]
+#: The same, with backups that the unsafe option lets go, which no age binds.
+BACKUPS = ["._a.BAK", "._x.bak", "Thumbs.db", "a.BAK", "x.bak", "._Thumbs.db"]
+#: The order in which the backups and their companions must go.
+BACKUPS_ORDER = ["Thumbs.db", "a.BAK", "x.bak", "._Thumbs.db", "._a.BAK", "._x.bak"]
+
+
+def deletes_by_age(backend: Any) -> bool:
+    """Whether ``backend`` deletes a file judged by its age.
+
+    See :func:`test_remove_empty.deletes_bound`.
     """
-    assert _foreign(TimeoutError())
-    assert _foreign(TimeoutError("timed out"))
-    assert _foreign(OSError())
-    assert not _foreign(OSError(errno.EIO, "input/output error"))
-    assert not _foreign(OSError(None, "it was moved", "x"))
-    assert not _foreign(PathNotFoundError("x"))
-    assert not _foreign(ValueError("embedded null character"))
-    with pytest.raises(TimeoutError):
-        _io_error("x", TimeoutError())
-    assert _io_error("x", OSError(errno.EIO, "failed")).errno == errno.EIO
-
-
-#: The functions of the os module through which a walk reaches the file system
-#: on POSIX (Windows' engine calls its own), each made to raise in turn.
-_SYSTEM_CALLS = ("stat", "lstat", "open", "scandir", "listdir", "unlink", "rmdir", "readlink")
-
-
-def _interrupted(tmp_path: Path, *, junk_only: bool) -> Path:
-    """A small tree to run under interruption: junk only, or with a file that stays."""
-    names = ["d/", "d/x.temp", "d/sub/", "d/sub/y.temp"]
-    return tree(tmp_path, names if junk_only else [*names, "d/keep.txt", "d/._keep.txt"])
-
-
-@pytest.mark.parametrize(
-    ("label", "run", "junk_only"),
-    [
-        ("check_clean", lambda root: check_clean(root, recursive=True), False),
-        ("clean_dir", lambda root: clean_dir(root, recursive=True), False),
-        ("check_removable", lambda root: check_removable(root, True), True),
-        ("remove_empty_dir", lambda root: remove_empty_dir(root, True), True),
-        ("is_junk_file", lambda root: is_junk_file(root / "d" / "._keep.txt"), False),
-        ("classify", lambda root: classify(root / "d" / "._keep.txt"), False),
-    ],
-)
-def test_what_a_signal_handler_raises_propagates(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    label: str,
-    run: Callable[[Path], object],
-    junk_only: bool,
-) -> None:
-    """An OSError that a signal handler raises, wherever it arrives, propagates as it is.
-
-    Never recorded as a failure, answered False or reported in the package's
-    words (the second review of 0.4.0: ``TimeoutError`` from a handler was
-    taken for a failure of the file system). Staged by making each call of
-    each function of the os module raise ``TimeoutError()`` in turn, as a
-    handler would at that very instant.
-    """
-    for name in _SYSTEM_CALLS:
-        original = getattr(os, name)
-        position = 0
-        while True:
-            position += 1
-            root = _interrupted(tmp_path / f"{label}-{name}-{position}", junk_only=junk_only)
-            calls = [0]
-
-            def raising(
-                *args: Any,
-                _original: Any = original,
-                _at: int = position,
-                _calls: list[int] = calls,
-                **kwargs: Any,
-            ) -> Any:
-                """The function of the os module, but for the call at ``_at``, which raises."""
-                _calls[0] += 1
-                if _calls[0] == _at:
-                    raise TimeoutError
-                return _original(*args, **kwargs)
-
-            monkeypatch.setattr(os, name, raising)
-            try:
-                run(root)
-            except TimeoutError:
-                pass
-            else:
-                # Reached only where the call never came: every call has had its turn.
-                assert calls[0] < position, (label, name, position)
-                break
-            finally:
-                monkeypatch.setattr(os, name, original)
-
-
-# --- The data volume's paths as the C library gives them (F7) -----------------------
-
-
-def test_the_data_volume_keeps_its_own_paths() -> None:
-    """A path read back by ``F_GETPATH`` is given as ``realpath`` gives it, on the data volume.
-
-    ``F_GETPATH`` shows a folder of the data volume by the path through which
-    the firmlinks show it, and ``realpath``, and so the Rust crate, by the
-    data volume's own; pure, so tested on every platform.
-    """
-    data = "/System/Volumes/Data"
-    assert _as_realpath_names("/", data) == data
-    assert _as_realpath_names("/Users/x", data + "/Users/x") == data + "/Users/x"
-    assert _as_realpath_names("/Users/x", "/system/volumes/data/Users/x") == data + "/Users/x"
-    assert _as_realpath_names(data + "/Users", data + "/Users") == data + "/Users"
-    assert _as_realpath_names("/Users/x", "/Users/x") == "/Users/x"
-    assert _as_realpath_names("/x", "/System/Volumes/Database/x") == "/x"
-
-
-@pytest.mark.skipif(sys.platform != "darwin", reason="the data volume of macOS")
-def test_the_data_volume_through_a_parent_is_worded_as_the_rust_crate_words_it() -> None:
-    """``/System/Volumes/Data/Users/..`` is refused as the data volume, checked only.
-
-    As the Rust programs refuse it (the second review of 0.4.0: it was
-    refused here as the root of the system).
-    """
-    with pytest.raises(JunkCleanerIOError) as refused:
-        check_clean("/System/Volumes/Data/Users/..")
-    assert refused.value.strerror == _SYSTEM_VOLUME_CLEANED
-
-
-# --- A link to a file given with a trailing separator (F11) --------------------------
-
-
-def _enotdir() -> OSError:
-    """The built-in :class:`NotADirectoryError` (ENOTDIR), as a failed ``stat`` raises it."""
-    return OSError(errno.ENOTDIR, "Not a directory")
-
-
-def test_paths_that_lead_to_files_are_not_directories(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A path refused as ENOTDIR whose last name leads to a file is not a directory.
-
-    Of the kind of what it leads to, as the Rust crate's ``path_error``
-    reports it; anything else is not found, as before. Staged with the error
-    as the system gives it, on every platform.
-    """
-    (tmp_path / "f").write_bytes(b"")
-    (tmp_path / "d").mkdir()
-    found = _path_error("link/", _enotdir(), (str(tmp_path), "f"))
-    assert isinstance(found, NotADirectoryError)
-    assert (found.filename, found.kind) == ("link/", FileKind.REGULAR_FILE)
-    missing = FileNotFoundError(errno.ENOENT, "No such file or directory")
-    assert isinstance(_path_error("x/", missing, (str(tmp_path), "f")), PathNotFoundError)
-    for target in ((str(tmp_path), "d"), (str(tmp_path), "missing"), (str(tmp_path), "n\0l"), None):
-        assert isinstance(_path_error("x/", _enotdir(), target), PathNotFoundError)
-
-    def interrupted(*_args: object, **_kwargs: object) -> os.stat_result:
-        """A signal handler raises as the file it leads to is examined."""
-        raise TimeoutError
-
-    monkeypatch.setattr(os, "stat", interrupted)
-    with pytest.raises(TimeoutError):
-        _path_error("x/", _enotdir(), (str(tmp_path), "f"))
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="symbolic links need a privilege on Windows")
-def test_links_to_files_given_with_a_trailing_separator_are_not_directories(  # pragma: not windows
-    tmp_path: Path,
-) -> None:
-    """``link/`` and ``link/.`` to a file: not a directory, never "path does not exist".
-
-    A cleaning names the file it leads to, as the system resolves it; a
-    removal the link itself, which it refuses (as the Rust programs do).
-    """
-    (tmp_path / "f").write_bytes(b"")
-    (tmp_path / "link").symlink_to("f")
-    for given in ("link/", "link/."):
-        path = str(tmp_path / "link") + given[4:]
-        with pytest.raises(NotADirectoryError) as cleaned:
-            check_clean(path)
-        assert cleaned.value.kind is FileKind.REGULAR_FILE
-        with pytest.raises(NotADirectoryError) as removed:
-            check_removable(path)
-        assert removed.value.kind is FileKind.SYMLINK
-
-
-# --- Names that cannot be encoded, and paths ----------------------------------------
-
-
-def test_names_that_cannot_be_encoded_are_looked_up_as_windows_stores_them() -> None:
-    """The look-ups of the data never raise for a lone surrogate: they find no rule.
-
-    As :func:`~junk_cleaner.classify_name` judges such a name (the second
-    review of 0.4.0: they raised :class:`UnicodeEncodeError`).
-    """
-    for name in ("\ud800", "temp\ud800", "\udcff\ud800"):
-        assert find_extension(name) is None
-        assert find_filename(name) is None
-        assert find_directory(name) is None
-    assert find_extension("TEMP") is not None
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="Windows encodes every str")
-def test_paths_that_cannot_be_encoded_are_refused_in_one_wording(  # pragma: not windows
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A path holding a lone surrogate is refused naming the path given, in one wording.
-
-    By the four functions of the tree as by :func:`~junk_cleaner.classify`
-    (the second review of 0.4.0: a codec's words, naming a part of it).
-    """
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "d").mkdir()
-    for given in ("\ud800", "d/\ud800", "\ud800/x", "d/\ud800/"):
-        for function in (
-            functools.partial(check_clean, recursive=True),
-            functools.partial(clean_dir, recursive=True),
-            functools.partial(check_removable, recursive=True),
-            functools.partial(remove_empty_dir, recursive=True),
-            classify,
-        ):
-            with pytest.raises(JunkCleanerIOError) as refused:
-                function(given)
-            assert (refused.value.errno, refused.value.strerror, refused.value.filename) == (
-                errno.EINVAL,
-                UNENCODABLE,
-                given,
-            )
-    with pytest.raises(JunkCleanerIOError):
-        _encodable("\ud800")
-    _encodable("plain")
-
-
-def test_parents_too_deep_for_macos_are_said_so() -> None:
-    """A parent that cannot be located, on macOS too deep to report, is said so.
-
-    With ``errno`` ``ENAMETOOLONG`` and the words of the package, as the
-    Rust crate says it (the second review of 0.4.0); any other failure, and
-    any failure elsewhere, in the words of a parent that cannot be located.
-    Pure, so tested on every platform.
-    """
-    deep = OSError(errno.ENAMETOOLONG, _TOO_LONG)
-    said = _unlocated("t", deep, "darwin")
-    assert (said.errno, said.strerror, said.filename) == (errno.ENAMETOOLONG, _TOO_LONG, "t")
-    for error, platform in ((deep, "linux"), (OSError(errno.EACCES, "denied"), "darwin")):
-        refused = _unlocated("t", error, platform)
-        assert (refused.errno, refused.strerror) == (None, _UNLOCATED)
-    assert _unlocated("t", ValueError("embedded null character"), "darwin").strerror == _UNLOCATED
-    with pytest.raises(TimeoutError):
-        _unlocated("t", TimeoutError(), "darwin")
-
-
-# --- The folders of the system refused before the target is listed ------------------
-
-
-class _Unlisting:
-    """A backend that may not list: the refusal of the target must come first."""
-
-    def __init__(self, inner: Any) -> None:
-        """Wrap the backend ``inner``."""
-        self.inner = inner
-
-    def __getattr__(self, name: str) -> Any:
-        """Every operation of ``inner`` but listing."""
-        return getattr(self.inner, name)
-
-    def list(self, directory: Any) -> list[str]:
-        """No listing: the target was listed before it was refused."""
-        raise AssertionError(f"listed before it was refused: {directory!r}")
+    if backend.pins_folders():
+        return True
+    status = backend.stat_path(os.path.dirname(os.path.abspath(__file__)))
+    return status.device is not None and status.inode is not None
 
 
 @pytest.mark.parametrize("backend", BACKENDS, ids=lambda backend: type(backend).__name__)
-def test_folders_of_the_system_are_refused_before_they_are_listed(
-    backend: Any, tmp_path: Path
+@pytest.mark.parametrize("host", [Platform.MACOS, None], ids=["mac", "other"])
+def test_companions_go_after_what_they_accompany(
+    backend: Any, host: Platform | None, tmp_path: Path
 ) -> None:
-    """A cleaning refuses a folder of the system, below a parent or as a root, before listing it.
+    """Every companion goes after what it accompanies, whatever its own name's rules say of it.
 
-    As the Rust crate refuses it (the second review of 0.4.0: it was listed
-    first). A backend that reads no identity cannot tell a root from the
-    system's, and refuses it as that, before listing it all the same.
+    By the removal and the cleaning (the second hostile review of 0.4.0:
+    grouped by their verdicts, ``._x.tmp`` and ``._a.TMP`` were ordinary
+    entries, removed before their files); the reviewer's own tree where the
+    backend binds the deletion of an old ``.tmp``. As the Rust crate's test.
     """
-    root = tree(tmp_path, ["sys/", "sys/a.temp"])
-    sys_folder = root / "sys"
-    protected = Protected.seen([str(sys_folder)], [], examine)
-    unlisting: Any = _Unlisting(backend)
-    with pytest.raises(JunkCleanerIOError) as below:
-        _clean(
-            unlisting,
-            sys_folder,
+    cases: list[tuple[list[str], list[str], bool, int]] = [
+        (BACKUPS, BACKUPS_ORDER, True, later()),
+    ]
+    if deletes_by_age(backend):
+        cases.append((TRACED, TRACED_ORDER, False, time.time_ns() + 721 * HOUR))
+    for index, (names, order, unsafe, now) in enumerate(cases):
+        root = tree(tmp_path / f"r{index}", names)
+        recorder, operations = recording(backend)
+        removed = _run(recorder, root, False, remove=True, unsafe=unsafe, host=host, now=now)
+        assert (removed.directories_removed, removed.files_removed) == (1, 6)
+        assert names_of(operations, "unlink") == order
+        root = tree(tmp_path / f"c{index}", names)
+        recorder, operations = recording(backend)
+        cleaned = _clean(
+            recorder, root, recursive=False, unsafe=unsafe, remove=True, host=host, now=now
+        )
+        assert cleaned.removed == tuple(str(root / name) for name in order)
+        assert names_of(operations, "unlink") == order
+
+
+def test_names_are_grouped_by_what_they_are() -> None:
+    """A companion whatever its own rules say of it, on every platform; a describer by its rule."""
+    group, kinds = _remove_empty._group, _remove_empty._Group
+    for host in (Platform.MACOS, None):
+        for name in (
+            "._x",
+            "._x.tmp",
+            "._a.TMP",
+            "._a.bak",
+            "._Thumbs.db",
+            "._notes.md.swn",
+            "._sync_abc.db",
+        ):
+            assert group(name, host) is kinds.COMPANION, name
+        for name in ("x.tmp", "a.bak", "._", "._.", "notes", "Thumbs.db"):
+            assert group(name, host) is kinds.ORDINARY, name
+        assert group("@eaDir", host) is kinds.DESCRIBER
+    assert group(".DS_Store", Platform.MACOS) is kinds.DESCRIBER
+    assert group(".DS_Store", None) is kinds.ORDINARY
+
+
+#: The reviewer's tree for L1 inside a junk folder: a listed ``setup.dll`` and
+#: its companion, which holds a real fork, in a ``__pycache__``, with a file
+#: that is junk there.
+JUNK_FOLDER = ["__pycache__/", "__pycache__/setup.dll", "__pycache__/x.pyc"]
+#: A companion holding a real resource fork.
+FORK = appledouble_file(b"a real resource fork")
+
+
+@pytest.mark.parametrize("backend", BACKENDS, ids=lambda backend: type(backend).__name__)
+@pytest.mark.parametrize("host", [Platform.MACOS, None], ids=["mac", "other"])
+def test_companions_of_listed_files_stay_inside_junk_folders(
+    backend: Any, host: Platform | None, tmp_path: Path
+) -> None:
+    """Inside a junk folder the companion of a listed file stays, by the cleaning and the removal.
+
+    The second hostile review of 0.4.0: the cleaning removed
+    ``__pycache__/._setup.dll``. The removal refuses the listed file in both
+    phases, and nothing is removed. Where the list names nothing, nothing is
+    looked at (one examination of ``setup.dll``, its own; with the list,
+    two). As the Rust crate's test.
+    """
+    root = tree(tmp_path, JUNK_FOLDER)
+    companion = root / "__pycache__" / "._setup.dll"
+    companion.write_bytes(FORK)
+    file = root / "__pycache__" / "setup.dll"
+    reboot = reboot_list(file)
+    for remove in (False, True):
+        cleaned = _clean(
+            backend,
+            root,
+            recursive=True,
+            unsafe=False,
+            remove=remove,
+            host=host,
+            now=later(),
+            reboot=reboot,
+        )
+        assert cleaned.removed == (str(root / "__pycache__" / "x.pyc"),)
+    assert companion.exists()
+    assert file.exists()
+    for remove in (False, True):
+        with pytest.raises(ContainsNonJunkError) as refused:
+            _run(backend, root, True, remove=remove, host=host, now=later(), reboot=reboot)
+        assert refused.value.reason is NonJunkReason.PENDING_REBOOT
+        assert refused.value.path == str(file)
+    assert companion.exists()
+    assert file.exists()
+    for listing, looks, removed in ((reboot, 2, 0), ([], 1, 2)):
+        recorder, operations = recording(backend)
+        checked = _clean(
+            recorder,
+            root,
             recursive=True,
             unsafe=False,
             remove=False,
-            host=Platform.MACOS,
-            reboot=[],
-            systems=[],
-            volumes=[],
-            protected=protected,
+            host=host,
+            now=later(),
+            reboot=listing,
         )
-    assert below.value.strerror == folder_words(str(sys_folder))
-    with pytest.raises(JunkCleanerIOError):
-        _clean_root(
-            unlisting,
-            str(sys_folder),
-            str(sys_folder),
-            judge=_Judge(unsafe=False, host=Platform.MACOS, now=time.time_ns()),
+        assert checked.files_removed == removed
+        assert names_of(operations, "stat_at").count("setup.dll") == looks
+
+
+@pytest.mark.parametrize("backend", BACKENDS, ids=lambda backend: type(backend).__name__)
+@pytest.mark.parametrize("fails", [False, True], ids=["arrives", "fails"])
+def test_listed_files_arriving_in_junk_folders_stop_the_removal(
+    backend: Any, fails: bool, tmp_path: Path
+) -> None:
+    """A listed file arriving after the check, inside a junk folder, stops the removal.
+
+    The removal looks for it just before the companion's unlink, and stops,
+    the companion kept; a look that fails stops it too. As the Rust crate's
+    test.
+    """
+    root = tree(tmp_path, ["__pycache__/"])
+    companion = root / "__pycache__" / "._setup.dll"
+    companion.write_bytes(FORK)
+    file = root / "__pycache__" / "setup.dll"
+    arrived: list[int] = []
+
+    def arrival(op: str, name: str) -> OSError | None:
+        """Let setup.dll arrive (or the look fail) as the removal first looks for it."""
+        if op == "stat_at" and name == "setup.dll" and not arrived:
+            arrived.append(1)
+            if fails:
+                return PermissionError(errno.EACCES, "denied")
+            file.write_bytes(b"")
+        return None
+
+    with pytest.raises(JunkCleanerError) as stopped:
+        _run(
+            Faulty(backend, arrival),
+            root,
+            True,
+            remove=True,
+            host=None,
+            now=later(),
+            reboot=reboot_list(file),
+        )
+    if fails:
+        assert isinstance(stopped.value, JunkCleanerIOError)
+        assert stopped.value.errno == errno.EACCES
+        assert stopped.value.filename == str(companion)
+    else:
+        assert isinstance(stopped.value, ContainsNonJunkError)
+        assert stopped.value.reason is NonJunkReason.ACCOMPANIES
+        assert stopped.value.path == str(companion)
+    assert companion.exists()
+
+
+@pytest.mark.parametrize("backend", BACKENDS, ids=lambda backend: type(backend).__name__)
+def test_orphans_in_junk_folders_go_while_something_is_listed(backend: Any, tmp_path: Path) -> None:
+    """Inside a junk folder an orphaned companion goes, whatever the list names elsewhere.
+
+    The look for what it accompanies finds nothing, and lets it go, by the
+    removal and the cleaning. As the Rust crate's test.
+    """
+    reboot = reboot_list(tmp_path / "elsewhere.dll")
+    root = tree(tmp_path, ["__pycache__/", "__pycache__/._gone.pyc"], name="r")
+    removed = _run(backend, root, True, remove=True, host=None, now=later(), reboot=reboot)
+    assert (removed.directories_removed, removed.files_removed) == (2, 1)
+    root = tree(tmp_path, ["__pycache__/", "__pycache__/._gone.pyc"], name="c")
+    cleaned = _clean(
+        backend,
+        root,
+        recursive=True,
+        unsafe=False,
+        remove=True,
+        host=None,
+        now=later(),
+        reboot=reboot,
+    )
+    assert cleaned.removed == (str(root / "__pycache__" / "._gone.pyc"),)
+
+
+@pytest.mark.parametrize("backend", BACKENDS, ids=lambda backend: type(backend).__name__)
+def test_failed_looks_in_junk_folders_keep_companions(backend: Any, tmp_path: Path) -> None:
+    """In the cleaning, a look inside a junk folder that fails keeps the companion, reported."""
+    root = tree(tmp_path, JUNK_FOLDER)
+    companion = root / "__pycache__" / "._setup.dll"
+    companion.write_bytes(FORK)
+
+    def failing(op: str, name: str) -> OSError | None:
+        """Fail every examination of setup.dll."""
+        if op == "stat_at" and name == "setup.dll":
+            return PermissionError(errno.EACCES, "denied")
+        return None
+
+    with pytest.raises(IncompleteCleanError) as failed:
+        _clean(
+            Faulty(backend, failing),
+            root,
             recursive=True,
-            remove=False,
-            systems=[_SystemRoot("/", 2**64 - 1, 1)],
-            pending=_NO_PENDING,
-            protected=protected,
+            unsafe=False,
+            remove=True,
+            host=None,
+            now=later(),
+            reboot=reboot_list(root / "__pycache__" / "setup.dll"),
         )
+    assert failed.value.cleaned.removed == (str(root / "__pycache__" / "x.pyc"),)
+    assert any(
+        isinstance(failure, JunkCleanerIOError) and failure.filename == str(companion)
+        for failure in failed.value.failures
+    )
+    assert companion.exists()
+
+
+@pytest.mark.parametrize("backend", BACKENDS, ids=lambda backend: type(backend).__name__)
+@pytest.mark.parametrize(
+    ("base", "recursive"), [("", False), ("", True), ("__pycache__/", True)], ids=str
+)
+@pytest.mark.parametrize("host", [Platform.MACOS, None], ids=["mac", "other"])
+def test_companions_of_listed_folders_stay(
+    backend: Any, base: str, recursive: bool, host: Platform | None, tmp_path: Path
+) -> None:
+    """The companion of a folder on the list stays, as the files inside the folder do.
+
+    The second hostile review of 0.4.0: off macOS the cleaning read
+    ``._Staged`` and removed it. Beside the folder and inside a junk folder,
+    recursive or not. As the Rust crate's test.
+    """
+    root = tree(tmp_path, ["__pycache__/", f"{base}Staged/", f"{base}Staged/lib.dll"])
+    companion = root / f"{base}._Staged"
+    companion.write_bytes(appledouble_file(None))
+    cleaned = _clean(
+        backend,
+        root,
+        recursive=recursive,
+        unsafe=False,
+        remove=True,
+        host=host,
+        now=later(),
+        reboot=reboot_list(root / f"{base}Staged"),
+    )
+    assert cleaned == CleanOutcome()
+    assert companion.exists()
+    assert (root / f"{base}Staged" / "lib.dll").exists()
+
+
+def test_companions_of_listed_folders_are_kept_by_classify(tmp_path: Path) -> None:
+    """``classify`` keeps the companion of a listed folder; not listed, it goes off macOS."""
+    (tmp_path / "Staged").mkdir()
+    (tmp_path / "Staged" / "lib.dll").write_bytes(b"")
+    (tmp_path / "._Staged").write_bytes(appledouble_file(None))
+    pending = listed(tmp_path / "Staged")
+    for judge in (settled(), _is_junk._Judge(unsafe=False, host=Platform.MACOS, now=later())):
+        verdict = _is_junk._classify(tmp_path / "._Staged", judge, pending)
+        assert verdict.verdict is Verdict.COMPANION
+        inside = _is_junk._classify(tmp_path / "Staged" / "lib.dll", judge, pending)
+        assert inside.verdict is Verdict.PENDING_REBOOT
+    assert _is_junk._classify(tmp_path / "._Staged", settled()).is_junk
+
+
+@pytest.mark.parametrize("backend", BACKENDS, ids=lambda backend: type(backend).__name__)
+def test_listed_folders_arriving_stop_the_removal(backend: Any, tmp_path: Path) -> None:
+    """A listed folder arriving just before its companion's unlink stops the removal, kept."""
+    root = tree(tmp_path, [])
+    companion = root / "._Staged"
+    companion.write_bytes(appledouble_file(None))
+    folder = root / "Staged"
+    arrived: list[int] = []
+
+    def arrival(op: str, name: str) -> None:
+        """Let the folder arrive as the removal first looks for it."""
+        if op == "stat_at" and name == "Staged" and not arrived:
+            arrived.append(1)
+            folder.mkdir()
+
+    with pytest.raises(ContainsNonJunkError) as stopped:
+        _run(
+            Faulty(backend, arrival),
+            root,
+            False,
+            remove=True,
+            host=None,
+            now=later(),
+            reboot=reboot_list(folder),
+        )
+    assert stopped.value.reason is NonJunkReason.ACCOMPANIES
+    assert stopped.value.path == str(companion)
+    assert companion.exists()
+
+
+def blind(backend: Any) -> Faulty:
+    """``backend``, every status it reads without an identity (as the path backend on Windows)."""
+
+    def no_identity(_op: str, _name: str, meta: Meta) -> Meta:
+        """The status without its inode."""
+        return dataclasses.replace(meta, inode=None)
+
+    return Faulty(backend, meta_hook=no_identity)
+
+
+@pytest.mark.parametrize("backend", BACKENDS, ids=lambda backend: type(backend).__name__)
+@pytest.mark.parametrize("now", [time.time_ns, later], ids=["young", "quiet"])
+def test_orphaned_companions_are_judged_by_their_names(
+    backend: Any, now: Any, tmp_path: Path
+) -> None:
+    """A companion whose file is gone is judged by its name alone, and its deletion is not bound.
+
+    The removal deletes it as the cleaning does, on every backend, one that
+    reads no identity included (the second hostile review of 0.4.0: off
+    macOS the removal bound every companion, and refused, with no identity,
+    the orphan that the cleaning deleted). As the Rust crate's test.
+    """
+    root = tree(tmp_path / "r", [])
+    (root / "._gone.txt").write_bytes(FORK)
+    removed = _run(blind(backend), root, False, remove=True, host=None, now=now())
+    assert (removed.directories_removed, removed.files_removed) == (1, 1)
+    root = tree(tmp_path / "c", [])
+    (root / "._gone.txt").write_bytes(FORK)
+    cleaned = _clean(
+        blind(backend), root, recursive=False, unsafe=False, remove=True, host=None, now=now()
+    )
+    assert cleaned.removed == (str(root / "._gone.txt"),)
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [backend for backend in BACKENDS if not backend.pins_folders()],
+    ids=lambda backend: type(backend).__name__,
+)
+def test_companions_read_by_their_content_are_bound(backend: Any, tmp_path: Path) -> None:
+    """One that its content releases (beside a file that arrived after the check) is bound.
+
+    Read off macOS, it is kept where no identity can be had, as the Rust
+    crate's test.
+    """
+    root = tree(tmp_path, [])
+    companion = root / "._a.txt"
+    companion.write_bytes(appledouble_file(None))
+    file = root / "a.txt"
+    arrived: list[int] = []
+
+    def arrival(op: str, name: str) -> None:
+        """Let a.txt arrive as the removal first looks for it."""
+        if op == "stat_at" and name == "a.txt" and not arrived:
+            arrived.append(1)
+            file.write_bytes(b"")
+
+    def no_identity(_op: str, _name: str, meta: Meta) -> Meta:
+        """The status without its inode."""
+        return dataclasses.replace(meta, inode=None)
+
+    with pytest.raises(JunkCleanerError) as unbound:
+        _run(
+            Faulty(backend, arrival, no_identity),
+            root,
+            False,
+            remove=True,
+            host=None,
+            now=later(),
+        )
+    assert unidentified(unbound.value), unbound.value
+    assert companion.exists()

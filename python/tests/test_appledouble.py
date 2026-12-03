@@ -27,6 +27,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import random
 from collections.abc import Callable
 
@@ -174,6 +175,208 @@ def test_files_shaped_as_macos_writes_them() -> None:
     assert whole(MACOS_PLAIN) == EMPTY
 
 
+def sparse(size: int, runs: list[tuple[int, str]]) -> bytes:
+    """A file of ``size`` bytes, zeros but for ``runs``, each its offset and its bytes.
+
+    Each run's bytes are given in hexadecimal. The files that real Macs
+    wrote, which are mostly zeros, written so. As the Rust crate's test
+    helper.
+    """
+    data = bytearray(size)
+    for offset, text in runs:
+        run = bytes.fromhex(text)
+        data[offset : offset + len(run)] = run
+    return bytes(data)
+
+
+#: The runs of the placeholder fork at 3,810, the end of the 4,096-byte
+#: ``._NAME`` files that macOS writes on FAT and exFAT (see :func:`sparse`).
+PLACEHOLDER_AT_3810 = [
+    (3_812, "0100000001"),
+    (
+        3_825,
+        "1e54686973207265736f7572636520666f726b20696e74656e74696f6e616c6c79206c65667420626c616e6b202020",
+    ),
+    (4_068, "0100000001"),
+    (4_081, "1e"),
+    (4_091, "1c001effff"),
+]
+#: The header and table of the 4,096-byte files of :func:`test_files_that_real_macs_wrote`.
+REAL_HEADER = (
+    "051607000200004d6163204f53205820202020202020200002000000090000003200000eb00000000200000ee2"
+)
+
+
+def test_files_that_real_macs_wrote() -> None:
+    """The very bytes of ``._NAME`` files that macOS 27 wrote on FAT and exFAT, judged as before.
+
+    Written by ``cp`` and by setting attributes directly, on volumes that
+    the reviewers of 0.4.0 made (kept here as runs of bytes): every one two
+    entries, entry 9 at 50 and the fork after it to the end of the file. As
+    the Rust crate's test.
+    """
+    tagged = sparse(
+        4_096,
+        [
+            (1, REAL_HEADER + "0000011e"),
+            (84, "415454520000000000000ee2000000a800000039"),
+            (
+                119,
+                "01000000a800000039000024636f6d2e6170706c652e6d657461646174613a5f6b4d444974656d55"
+                "73657254616773000062706c6973743030a20102555265640a3654576f726b080b11000000000000"
+                "01010000000000000003",
+            ),
+            (224, "16"),
+            *PLACEHOLDER_AT_3810,
+        ],
+    )
+    quarantined = sparse(
+        4_096,
+        [
+            (1, REAL_HEADER + "0000011e"),
+            (84, "415454520000000000000ee20000009800000015"),
+            (
+                119,
+                "010000009800000015000015636f6d2e6170706c652e71756172616e74696e650030303833"
+                "3b36373439633061303b5361666172693b",
+            ),
+            *PLACEHOLDER_AT_3810,
+        ],
+    )
+    finder = sparse(
+        4_096,
+        [
+            (1, REAL_HEADER + "0000011e5445585474747874"),
+            (84, "415454520000000000000ee200000078"),
+            *PLACEHOLDER_AT_3810,
+        ],
+    )
+    for real in (tagged, quarantined, finder):
+        assert whole(real) == Fork(ForkKind.PLACEHOLDER, 3_810)
+        assert is_blank(real[3_810:])
+        assert whole(real + b"\0") == KEPT
+    forked = (
+        sparse(3_810, [(1, REAL_HEADER + "000003e8"), (84, "415454520000000000000ee200000078")])
+        + (b"REAL RESOURCE FORK DATA " * 42)[:1_000]
+    )
+    assert len(forked) == 4_810
+    assert whole(forked) == KEPT
+
+
+def moved_finder(payload: bytes) -> bytes:
+    """The reviewer's file of the second hostile review of 0.4.0 (``craft_moved_finder.py``).
+
+    Two entries, entry 9 (70 bytes) at 572 and an empty fork at 642, the end
+    of the file; at offset 84, where ``copyfile.c`` reads the list of
+    attributes whatever the table says, a list naming
+    ``com.apple.ResourceFork`` with ``payload``, the bytes of a hidden fork,
+    which ``dot_clean`` restored; and in entry 9 itself, where the package
+    read it, a list naming nothing. As the Rust crate's test helper.
+    """
+    name = b"com.apple.ResourceFork\0"
+    data_at = 120 + ((11 + len(name) + 3) & ~3)
+    finder_at = (data_at + len(payload) + 3) & ~3
+    size = finder_at + 70
+    data = bytearray(
+        appledouble(0x0002_0000, [(9, finder_at, 70), (2, size, 0)], b"").ljust(size, b"\0")
+    )
+
+    def word(value: int) -> bytes:
+        """``value`` as 32 bits, big-endian."""
+        return value.to_bytes(4, "big")
+
+    listed = b"ATTR" + bytes(4) + word(size) + word(data_at) + word(len(payload)) + bytes(14)
+    listed += (1).to_bytes(2, "big") + word(data_at) + word(len(payload)) + bytes(2)
+    listed += bytes([len(name)]) + name
+    data[84 : 84 + len(listed)] = listed
+    data[data_at : data_at + len(payload)] = payload
+    benign = b"ATTR" + bytes(4) + word(size) + word(size) + bytes(20)
+    data[finder_at + 34 : finder_at + 70] = benign
+    return bytes(data)
+
+
+#: The SHA-512 of the reviewer's 642-byte file (``._doc.txt``, of ``run1.hex``).
+MOVED_FINDER_SHA512 = (
+    "80002743474c6fb0c44ef737045f6bf57c996256ff37c5b92d2e525280ca0be9"
+    "333ce54d24db16e64fb563a3a53a9df4abd13593c2e76e94e7ead47f5ab3298a"
+)
+
+
+def test_attributes_are_read_only_where_every_reader_finds_them() -> None:
+    """An entry 9 that holds attributes is read only at 50, as the first of exactly two entries.
+
+    Every reader finds the list at 84 there (finding A3 of the second
+    hostile review of 0.4.0: ``dot_clean`` read it at 84 whatever the table
+    said, and restored a fork from a file that the package judged empty).
+    Anything else is kept; an entry 9 of 32 bytes may lie anywhere. As the
+    Rust crate's test.
+    """
+    moved = moved_finder(b"MY PRECIOUS RESOURCE FORK " * 16)
+    assert len(moved) == 642
+    assert hashlib.sha512(moved).hexdigest() == MOVED_FINDER_SHA512
+    assert whole(moved) == KEPT
+    entry = finder_entry([(b"user.tag", b"hello")])
+    length = len(entry)
+    for version in VERSIONS:
+        at_50 = appledouble(version, [(9, 50, length), (2, 50 + length, 0)], entry)
+        assert whole(at_50) == EMPTY
+    assert whole(appledouble(0x0002_0000, [(3, 50, 0), (9, 50, length)], entry)) == KEPT
+    assert whole(appledouble(0x0002_0000, [(9, 38, length)], entry)) == KEPT
+    three = [(9, 62, length), (3, 62 + length, 0), (2, 62 + length, 0)]
+    assert whole(appledouble(0x0002_0000, three, entry)) == KEPT
+    gapped = appledouble(0x0002_0000, [(9, 52, length), (2, 52 + length, 0)], b"\0\0" + entry)
+    assert whole(gapped) == KEPT
+    late = appledouble(0x0002_0000, [(9, 54, length), (2, 50, 4)], b"fork" + entry)
+    assert whole(late) == KEPT
+    plain = appledouble(0x0002_0000, [(3, 50, 4), (9, 54, 32)], b"name" + FINDER)
+    assert whole(plain) == EMPTY
+
+
+def hidden_after_an_empty_fork(fork: bytes) -> bytes:
+    """The reviewer's file of the second hostile review of 0.4.0 for finding A1 (``make_e2e.py``).
+
+    Entry 9 at 62, an empty fork at 94, the bytes of a fork from 94 that no
+    entry claims, and an empty entry 3 at their end, the end of the file.
+    As the Rust crate's test helper.
+    """
+    end = 94 + len(fork)
+    # The reviewer's Finder information: 32 zeros.
+    return appledouble(0x0002_0000, [(9, 62, 32), (2, 94, 0), (3, end, 0)], bytes(32) + fork)
+
+
+#: The SHA-512 of the reviewer's 406-byte file (``._gap.txt``).
+HIDDEN_SHA512 = (
+    "c45be914a1f147547265c139e48d30c8b1f778b75b6211ce1f1321167f288cc3"
+    "6925e40639b633818fb3c8cb45645bac5c2e9bc4dd7cfc1ba4eeea631af3318d"
+)
+
+
+def test_every_byte_is_claimed() -> None:
+    """Every byte after the table belongs to one entry that carries bytes; the fork comes last.
+
+    The second hostile review of 0.4.0: an empty entry claims no byte. The
+    reviewer's file is kept, and so is any gap, and a fork followed by
+    another entry; an empty entry before the fork changes nothing. As the
+    Rust crate's test.
+    """
+    hidden = hidden_after_an_empty_fork(b"MY PRECIOUS RESOURCE FORK " * 12)
+    assert len(hidden) == 406
+    assert hashlib.sha512(hidden).hexdigest() == HIDDEN_SHA512
+    assert whole(hidden) == KEPT
+    assert whole(hidden_after_an_empty_fork(BLANK_FORK)) == KEPT
+    leftover = appledouble(0x0002_0000, [(9, 50, 32), (2, 82, 0)], FINDER) + BLANK_FORK
+    assert whole(leftover) == Fork(ForkKind.PLACEHOLDER, 82)
+    assert whole(appledouble(0x0002_0000, [(9, 54, 32), (2, 86, 0)], bytes(4) + FINDER)) == KEPT
+    between = appledouble(0x0002_0000, [(9, 50, 32), (2, 86, 4)], FINDER + bytes(4) + b"fork")
+    assert whole(between) == KEPT
+    not_last = appledouble(0x0002_0000, [(9, 62, 32), (2, 94, 0), (3, 94, 4)], FINDER + b"name")
+    assert whole(not_last) == KEPT
+    shuffled = appledouble(0x0002_0000, [(2, 98, 0), (9, 66, 32), (3, 62, 4)], b"name" + FINDER)
+    assert whole(shuffled) == EMPTY
+    empty_before = appledouble(0x0002_0000, [(9, 62, 32), (3, 70, 0), (2, 94, 0)], FINDER)
+    assert whole(empty_before) == EMPTY
+
+
 def test_files_end_where_their_entries_end() -> None:
     """A file is read with certainty only if it ends where its last entry ends (finding A1).
 
@@ -251,13 +454,32 @@ def test_unreadable_attributes_are_kept(offset: int, value: bytes) -> None:
     assert whole(bytes(data)) == KEPT
 
 
+def records_up_to_the_limit(count: int) -> Fork:
+    """The verdict on a long file whose list holds ``count`` records of ``user.x`` from 120.
+
+    Entry 9 at 50, 70,000 bytes long, its area of data at 70,050 (the end
+    of the file, where an empty fork lies); each record 20 bytes, written as
+    far as the bytes read go: 3,270 lie within them, the next runs past
+    them. As the Rust crate's test.
+    """
+    far = bytearray(
+        appledouble(0x0002_0000, [(9, 50, 70_000), (2, 70_050, 0)], b"").ljust(HEAD_LIMIT, b"\0")
+    )
+    end = (70_050).to_bytes(4, "big")
+    far[84:120] = b"ATTR" + bytes(4) + end + end + bytes(18) + count.to_bytes(2, "big")
+    record = (end + bytes(6) + b"\x07" + b"user.x\0").ljust(20, b"\0")
+    for at in range(120, HEAD_LIMIT, 20):
+        stop = min(at + 20, HEAD_LIMIT)
+        far[at:stop] = record[: stop - at]
+    return examine(bytes(far), 70_050)
+
+
 def test_entries_that_hold_no_list_are_kept() -> None:
     """An entry 9 too short for a header, holding something else, or beyond the bytes read."""
-    assert whole(appledouble(0x0002_0000, [(9, 38, 60)], bytes(60))) == KEPT
-    assert whole(appledouble(0x0002_0000, [(9, 38, 100)], bytes(100))) == KEPT
-    far = appledouble(0x0002_0000, [(9, 65_500, 200)], b"").ljust(65_500, b"\0")
-    far = (far + finder_entry([(b"user.tag", b"hello")])[:36]).ljust(HEAD_LIMIT, b"\0")
-    assert examine(far, 65_700) == KEPT
+    assert whole(appledouble(0x0002_0000, [(9, 50, 60), (2, 110, 0)], bytes(60))) == KEPT
+    assert whole(appledouble(0x0002_0000, [(9, 50, 100), (2, 150, 0)], bytes(100))) == KEPT
+    assert records_up_to_the_limit(3_270) == EMPTY
+    assert records_up_to_the_limit(3_271) == KEPT
     # A count of records that runs past the bytes read.
     many = bytearray(TAGGED)
     many[118:120] = b"\xff\xff"
@@ -317,8 +539,13 @@ def test_malformed_tables_are_kept() -> None:
     overflowing = appledouble(0x0002_0000, [(3, 0xFFFF_FFF0, 0x20)], b"")
     assert whole(overflowing) == KEPT
     assert examine(overflowing.ljust(HEAD_LIMIT, b"\x00"), huge) == KEPT
-    fitting = appledouble(0x0002_0000, [(3, 0xFFFF_FFD0, 0x20)], b"")
+    # An entry that ends just below the limit of 32 bits, from the end of the
+    # table, is read; bytes that no entry claims before such an entry keep
+    # the file.
+    fitting = appledouble(0x0002_0000, [(3, 38, 0xFFFF_FFF0 - 38)], b"")
     assert examine(fitting.ljust(HEAD_LIMIT, b"\x00"), 0xFFFF_FFF0) == EMPTY
+    gapped = appledouble(0x0002_0000, [(3, 0xFFFF_FFD0, 0x20)], b"")
+    assert examine(gapped.ljust(HEAD_LIMIT, b"\x00"), 0xFFFF_FFF0) == KEPT
     assert whole(appledouble(0x0002_0000, [(2, 50, 0), (2, 50, 0)], bytes(24))) == KEPT
     assert whole(appledouble(0x0002_0000, [(9, 50, 0), (9, 50, 0)], b"")) == KEPT
     # An empty entry before the end of the table, or after the end of the file.
@@ -336,12 +563,18 @@ def test_heads_that_disagree_with_the_size_are_kept() -> None:
     assert examine(GOOD, size + 1) == KEPT
     assert examine(GOOD[:-1], size) == KEPT
     assert examine(GOOD, -1) == KEPT
+    # A long file: its entries may lie beyond the bytes read, within the file,
+    # which ends where they end (an entry 3 claims the bytes between).
     size = HEAD_LIMIT + 10
-    long = appledouble(0x0002_0000, [(9, 50, 32), (2, size - 286, 286)], FINDER)
-    long = long.ljust(HEAD_LIMIT, b"\x00")
-    assert examine(long, size) == Fork(ForkKind.PLACEHOLDER, size - 286)
+    offset = size - 286
+    long = appledouble(
+        0x0002_0000, [(9, 62, 32), (3, 94, offset - 94), (2, offset, 286)], FINDER
+    ).ljust(HEAD_LIMIT, b"\x00")
+    assert examine(long, size) == Fork(ForkKind.PLACEHOLDER, offset)
     assert examine(long[:-1], size) == KEPT
-    far = appledouble(0x0002_0000, [(2, 70_000, 286)], b"").ljust(HEAD_LIMIT, b"\x00")
+    far = appledouble(0x0002_0000, [(3, 50, 69_950), (2, 70_000, 286)], b"").ljust(
+        HEAD_LIMIT, b"\x00"
+    )
     assert examine(far, 70_286) == Fork(ForkKind.PLACEHOLDER, 70_000)
     assert examine(far, 70_285) == KEPT
 
@@ -386,20 +619,89 @@ def fork_of(data: bytes) -> tuple[int, int] | str | None:
     return found
 
 
+def claimed_end(data: bytes) -> int | None:
+    """An independent, simple reading of the layout of a file that :func:`examine` did not keep.
+
+    Where the bytes that its entries claim end, if every byte from the end
+    of its table to there belongs to exactly one entry that carries bytes
+    (checked byte by byte), no entry but the resource fork ends after the
+    fork's offset, and an entry 9 longer than 32 bytes is the first of two
+    at offset 50; None otherwise. As the Rust crate's test helper.
+    """
+    count = int.from_bytes(data[24:26], "big")
+    table_end = 26 + 12 * count
+    entries = [
+        tuple(int.from_bytes(data[at + k : at + k + 4], "big") for k in (0, 4, 8))
+        for at in range(26, table_end, 12)
+    ]
+    end = max([table_end] + [offset + length for _, offset, length in entries])
+    owners = [0] * end
+    for _, offset, length in entries:
+        for at in range(offset, offset + length):
+            owners[at] += 1
+    claimed = table_end
+    while claimed < end and owners[claimed] == 1:
+        claimed += 1
+    forks = [offset for entry_id, offset, _ in entries if entry_id == 2]
+    fork_last = all(
+        offset + length <= fork
+        for fork in forks
+        for entry_id, offset, length in entries
+        if entry_id != 2
+    )
+    finder_placed = all(
+        entry_id != 9 or length <= 32 or (count == 2 and index == 0 and offset == 50)
+        for index, (entry_id, offset, length) in enumerate(entries)
+    )
+    unclaimed = not any(owners[claimed:])
+    return claimed if unclaimed and fork_last and finder_placed else None
+
+
 def agrees(data: bytes) -> None:
-    """Check the verdict on a whole file of ``data`` against the independent reading."""
+    """Check the verdict on a whole file of ``data`` against the independent readings.
+
+    Either verdict but kept only for a file whose every byte its entries
+    claim, but for the 286 bytes of Samba's leftover (see :func:`claimed_end`).
+    """
     verdict = whole(data)
     if verdict.kind is ForkKind.EMPTY:
         fork = fork_of(data)
         assert fork is None or (isinstance(fork, tuple) and fork[1] == 0), fork
+        assert claimed_end(data) == len(data)
     elif verdict.kind is ForkKind.PLACEHOLDER:
         # A fork of 286 bytes, or Samba's leftover: an empty fork, and the
         # 286 bytes after it at the end of the file.
         fork = fork_of(data)
-        assert fork == (verdict.offset, 286) or (
-            fork == (verdict.offset, 0) and verdict.offset + 286 == len(data)
-        ), fork
+        leftover = fork == (verdict.offset, 0) and verdict.offset + 286 == len(data)
+        assert fork == (verdict.offset, 286) or leftover, fork
         assert verdict.offset + 286 <= len(data)
+        assert claimed_end(data) == len(data) - (286 if leftover else 0)
+
+
+def contiguous_file(generator: random.Random) -> bytes:
+    """A file whose table claims every byte, in a random order, perhaps disturbed a little.
+
+    Random IDs (2, 3 and 9 among them) and lengths (none, 32 and the
+    placeholder's among them); some with one offset moved by a few bytes, or
+    a few bytes more at the end. As the Rust crate's random test.
+    """
+    count = 1 + generator.randrange(4)
+    at = 26 + 12 * count
+    entries = []
+    for _ in range(count):
+        length = generator.choice((0, 1, 4, 32, 286, 300))
+        entries.append([generator.choice((2, 3, 9, 11)), at, length])
+        at += length
+    size = at
+    disturbance = generator.randrange(4)
+    if disturbance == 0:
+        moved = generator.choice(entries)
+        moved[1] = max(moved[1] + generator.randrange(5) - 2, 0)
+    elif disturbance == 1:
+        size += generator.randrange(3)
+    generator.shuffle(entries)
+    table = [(entry_id, offset, length) for entry_id, offset, length in entries]
+    return appledouble(0x0002_0000, table, b"").ljust(size, b"\x42")
 
 
 def test_random_input_is_read_safely() -> None:
@@ -416,6 +718,12 @@ def test_random_input_is_read_safely() -> None:
         ]
         body = generator.randbytes(generator.randrange(500))
         agrees(appledouble(generator.choice(VERSIONS), entries, body))
+    read = 0
+    for _ in range(20_000):
+        data = contiguous_file(generator)
+        read += whole(data) != KEPT
+        agrees(data)
+    assert read > 2_000, read
     valid = [
         appledouble(0x0002_0000, [(9, 50, 32), (2, 82, 286)], FINDER + BLANK_FORK),
         GOOD,

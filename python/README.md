@@ -91,9 +91,12 @@ else:
 - A **companion** such as `._holiday.jpg`, which macOS writes beside
   `holiday.jpg` on volumes without extended attributes, is junk only once
   the file it accompanies is gone, or is junk itself (off macOS, also once
-  it is read: see the platform rule below). The companion of a file on
-  Windows' list of files to rename or delete at the next restart is kept,
-  and never read. A name that `._*` matches is a companion first: one that
+  it is read: see the platform rule below). The companion of a file or a
+  folder on Windows' list of files to rename or delete at the next restart
+  is kept, inside a junk folder too, and never read. A removal and a
+  cleaning take every name that `._*` matches after the other files of its
+  folder, whatever its own rules say of it (`._x.tmp` after `x.tmp`). A
+  name that `._*` matches is a companion first: one that
   its own unsafe rules let go (an old `._report.tmp`; with `unsafe=True` a
   `._Makefile~`) goes only if it is released as a companion as well, and
   its verdict then names that rule of its own.
@@ -161,9 +164,16 @@ else:
   from the newest of the modification, change and creation times instead,
   and the unsafe option is suspended: a removal refuses what it alone
   would let go with `NonJunkReason.UNSAFE_SUSPENDED`, and a cleaning keeps
-  it and says so in `CleanOutcome.unsafe_suspended`. A deletion judged by
-  age or contents opens the file sharing reading alone, so that a file
-  that any program holds open for writing is kept.
+  it and says so in `CleanOutcome.unsafe_suspended`; a `._NAME` is judged
+  then as at any other time (the list names nothing that can be
+  recognised, so the companion of a file it might name is not known to be
+  one). On macOS and the BSDs, where every version of Python reads a
+  file's creation time as a float of seconds, that time is rounded up past
+  the float's own error to the next whole microsecond, so that the package
+  can judge a file only younger than the Rust crate, which reads it
+  exactly, never older (by some two microseconds at most). A deletion
+  judged by age or contents opens the file sharing reading alone, so that
+  a file that any program holds open for writing is kept.
 - **The platform rule**: `.DS_Store` and `._NAME` keep their protection on
   macOS (`sys.platform == "darwin"`). On every other platform, where only a
   Mac would read them, a `.DS_Store` is plain junk, and a `._NAME` beside a
@@ -174,10 +184,13 @@ else:
   Macs, keeps each file's resource fork in a `._NAME` file
   ([its manual](https://www.samba.org/samba/docs/current/man-html/vfs_fruit.8.html)),
   so one that holds a fork, or cannot be read with certainty, is kept. Read
-  with certainty means a consistent table of entries, a file that ends
-  exactly where its last entry ends (save the leftover of Samba's wiping of
-  a blank fork), and a list of extended attributes that names no
-  `com.apple.ResourceFork`; at most its first 64 KiB, and the 286 bytes of
+  with certainty means a consistent table of entries, every byte of the
+  file claimed by an entry that carries bytes and the fork the last entry
+  (save the leftover of Samba's wiping of a blank fork), and a list of
+  extended attributes, read only in an entry 9 at offset 50 that is the
+  first of exactly two entries (where `dot_clean`, the kernel and Samba all
+  read it), that names no `com.apple.ResourceFork`; at most its first
+  64 KiB, and the 286 bytes of
   a placeholder fork, are read. Such a `._NAME` deleted takes with it the
   tags, Finder information and other attributes of its file, among them the
   quarantine attribute of a download, which Gatekeeper reads when the file
@@ -401,12 +414,13 @@ before upgrading.
     anything else was in its folder;
   - **a `._NAME` that holds no resource fork with content, beside the file
     `NAME` that it accompanies**, once nothing has touched it for ten
-    minutes. It must be read with certainty: an AppleDouble file that ends
-    exactly where its last entry ends and whose list of extended attributes
-    names no resource fork. One with a resource fork, one touched in the
-    last ten minutes, one that cannot be read with certainty, and the
-    companion of a file on Windows' list of reboot operations are still
-    kept.
+    minutes. It must be read with certainty: an AppleDouble file every
+    byte of which its entries claim, its fork the last entry, and whose
+    list of extended attributes, read only at offset 50 in the first of
+    exactly two entries, names no resource fork. One with a resource fork,
+    one touched in the last ten minutes, one that cannot be read with
+    certainty, and the companion of a file or a folder on Windows' list of
+    reboot operations are still kept.
 
   `is_junk_file` and `classify` answer that they are junk, a removal takes
   them with their folder, and a cleaning removes them. On macOS nothing

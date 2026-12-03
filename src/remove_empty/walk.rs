@@ -157,16 +157,29 @@
 //!
 //! A tree can change, though, so phase 2 takes the entries of each
 //! directory in three groups: ordinary entries first, then companions, then
-//! describers, and makes sure of each group as it goes:
+//! describers, and makes sure of each group as it goes. A companion is
+//! grouped by what its name is (the companion pattern `._*` matches it),
+//! whatever its verdict, so that `._x.tmp`, whose own unsafe rule (`.tmp`)
+//! classifies it, is judged after the `x.tmp` it accompanies too (the second
+//! hostile review of 0.4.0 found it grouped by its verdict, as an ordinary
+//! entry, and removed first):
 //!
 //! - just before a companion is unlinked, its `NAME` is looked for again;
-//!   if it is there and is not junk (it arrived after the check), or is on
-//!   the list of reboot operations of Windows, the companion stays and the
-//!   removal stops ([`NonJunkReason::Accompanies`]), unless, off macOS, its
-//!   quiet period has passed and reading it shows, with certainty, that it
-//!   holds no resource fork with content (never for a listed file: finding
-//!   L1 of the hostile review of 0.4.0). The folder's names are listed once
-//!   for all its companions (finding Q1). The file found is judged by the name
+//!   if it is there and is not junk (it arrived after the check), or is a
+//!   file or a folder on the list of reboot operations of Windows, the
+//!   companion stays and the removal stops
+//!   ([`NonJunkReason::Accompanies`]), unless, off macOS, its quiet period
+//!   has passed and reading it shows, with certainty, that it holds no
+//!   resource fork with content (never for a listed file or folder: finding
+//!   L1 of the hostile review of 0.4.0). Inside a junk folder, where every
+//!   file is junk and nothing is grouped, a companion (by its name) is
+//!   looked at so too, for a file or a folder on the list alone (the second
+//!   hostile review of 0.4.0 found the companion of a listed file deleted
+//!   there). A companion that goes by its name alone, what it accompanies
+//!   gone or junk, is judged as any name is, and its deletion is not bound
+//!   to its times; one that goes by its content is (below). The folder's
+//!   names are listed once for all its companions (finding Q1). The file
+//!   found is judged by the name
 //!   the folder stores, never by the spelling that the companion implies: a
 //!   case-insensitive volume finds `THUMBS.DB` for `._Thumbs.db`, which the
 //!   rules do not call junk, so a file found under another spelling keeps
@@ -261,8 +274,8 @@ use crate::data::{self, Rule};
 use crate::error::{JetsamError, NonJunkReason, Result};
 use crate::is_junk::{
     FileKind, Judge, NameVerdict, accompanied_name, classify_aged, classify_bytes,
-    classify_directory_bytes, disposable_by_name, fork_checked, fork_is_empty, junk_by_age,
-    lstat_error, quiet, unsafe_directory_rule,
+    classify_directory_bytes, companion_rule, disposable_by_name, fork_checked, fork_is_empty,
+    junk_by_age, lstat_error, quiet, unsafe_directory_rule,
 };
 use crate::pending::Pending;
 
@@ -280,11 +293,15 @@ pub(super) enum Group {
     Describer,
 }
 
-/// The group of the entry `name`, by its name alone (as a file or as a
+/// The group of the entry `name`, by what its name is (as a file or as a
 /// directory, whichever it turns out to be), judged for `host`, the
 /// platform the removal is made for: off macOS a `.DS_Store` is plain junk,
-/// and so an ordinary entry; a `._NAME` is a companion on every platform
-/// (off macOS it is read before it goes: decision 14).
+/// and so an ordinary entry; a name that the companion pattern `._*`
+/// matches is a companion on every platform (off macOS it is read before it
+/// goes: decision 14), **whatever its verdict** ([`companion_rule`]): the
+/// second hostile review of 0.4.0 found `._x.tmp`, which its own unsafe rule
+/// (`.tmp`) classifies, grouped as an ordinary entry by its verdict, and so
+/// judged and removed before the `x.tmp` it accompanies.
 pub(super) fn group(name: &[u8], host: Option<Platform>) -> Group {
     if matches!(
         classify_directory_bytes(name, host),
@@ -292,11 +309,32 @@ pub(super) fn group(name: &[u8], host: Option<Platform>) -> Group {
     ) {
         return Group::Describer;
     }
+    // A describer or a companion by its classification (`.DS_Store` on
+    // macOS; `._x`), and then a companion by its name alone, whatever its
+    // own rules say of it (`._x.tmp`).
     match classify_bytes(name, host) {
-        NameVerdict::Companion(_) => Group::Companion,
         NameVerdict::Describer(_) => Group::Describer,
+        NameVerdict::Companion(_) => Group::Companion,
+        _ if companion_rule(name).is_some() => Group::Companion,
         _ => Group::Ordinary,
     }
+}
+
+/// How the look at what a companion accompanies, just before the
+/// companion's unlink in the removal, settles it (see `Walk::accompanied`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settled {
+    /// It goes by its name alone: what it accompanies is gone, or junk. Its
+    /// deletion, judged by its name as any name's, is not bound to its
+    /// times.
+    ByName,
+    /// It goes by its content: off macOS, read with certainty as holding
+    /// no resource fork with content, its quiet period passed. Its deletion
+    /// is bound to it as it was read.
+    ByContent,
+    /// It stays, and the removal stops: what it accompanies arrived after
+    /// the check and is not junk, or is on the list of reboot operations.
+    Kept,
 }
 
 /// The unsafe directory rule whose exact name, looked up in `parent`, finds
@@ -778,7 +816,8 @@ impl<B: Backend> Walk<'_, B> {
     /// from its folder's handle, or, by a backend that reads no path back
     /// (the path-based one), the canonical path of the path at which the
     /// walk found it; where neither identity nor path can be had, it is
-    /// taken to be listed, and kept (it fails closed).
+    /// taken to be listed, and kept (it fails closed). A folder on the list
+    /// is never removed, and keeps the companion beside it.
     pub(super) fn held_for_restart(
         &self,
         frame: &Frame<B::Dir>,
@@ -992,28 +1031,57 @@ impl<B: Backend> Walk<'_, B> {
         // decides (an overridable one too, with the unsafe option; one old
         // enough, where a rule judges by age), and companions and
         // describers count as junk (see the module docs).
-        if !frame.junk {
-            let reason = match classify_aged(name.as_encoded_bytes(), self.judge, age) {
+        let mut read = false;
+        let reason = if frame.junk {
+            // But for the companion of a file or a folder on the list of
+            // reboot operations, which stays with it (finding L1, inside a
+            // junk folder too: the second hostile review of 0.4.0), looked
+            // for in the removal just before the companion's unlink, as
+            // every companion outside junk is; the check, as there, counts
+            // it as junk, and refuses the listed file itself.
+            match phase {
+                Phase::Remove => self
+                    .accompanies_listed(frame, name)
+                    .map_err(|source| JetsamError::Io {
+                        path: self.shown(relative),
+                        source,
+                    })?
+                    .map(NonJunkReason::Accompanies),
+                Phase::Check => None,
+            }
+        } else {
+            match classify_aged(name.as_encoded_bytes(), self.judge, age) {
                 // In the removal, a companion is looked at once more, just
                 // before it is unlinked.
                 NameVerdict::Companion(rule) if phase == Phase::Remove => {
-                    self.accompanied(frame, name, rule, meta, relative)?
+                    match self.accompanied(frame, name, rule, meta, relative)? {
+                        Settled::ByName => None,
+                        Settled::ByContent => {
+                            read = true;
+                            None
+                        }
+                        Settled::Kept => Some(NonJunkReason::Accompanies(rule)),
+                    }
                 }
                 verdict => verdict.refusal_for(name.as_encoded_bytes(), self.judge, age),
-            };
-            if let Some(reason) = reason {
-                return Err(JetsamError::ContainsNonJunk {
-                    path: self.shown(relative),
-                    reason,
-                });
             }
+        };
+        if let Some(reason) = reason {
+            return Err(JetsamError::ContainsNonJunk {
+                path: self.shown(relative),
+                reason,
+            });
         }
         // The deletion is bound to the file as it was judged where the
         // verdict rested on its age or on its content (a companion read off
-        // macOS); see below.
-        let bound = !frame.junk
-            && (junk_by_age(name.as_encoded_bytes(), self.judge, age)
-                || self.read_companion(name.as_encoded_bytes(), age));
+        // macOS just now); see below. A companion released by its name
+        // alone (what it accompanies gone, or junk) is judged as any name is,
+        // and its deletion, as theirs, is not bound to its times: the second
+        // hostile review of 0.4.0 found every companion off macOS bound, so
+        // that where no identity could be had the removal refused an orphan
+        // that the cleaning deleted. The check reads no companion, and so
+        // predicts none bound.
+        let bound = !frame.junk && (junk_by_age(name.as_encoded_bytes(), self.judge, age) || read);
         if phase == Phase::Check {
             // Predict the refusals that flags, sticky directories and access
             // control lists cause, and those of a bound deletion.
@@ -1084,7 +1152,9 @@ impl<B: Backend> Walk<'_, B> {
     /// case-insensitive volume the look may find another spelling
     /// (`THUMBS.DB` for `._Thumbs.db`), which the rules judge on its own, so
     /// a file found that the folder does not store under exactly that name
-    /// keeps the companion (finding WALK-6), as `is_junk` keeps it.
+    /// keeps the companion (finding WALK-6), as `is_junk` keeps it. How it
+    /// settles the companion says whether its deletion is bound to it (see
+    /// [`Settled`]).
     fn accompanied(
         &self,
         frame: &Frame<B::Dir>,
@@ -1092,7 +1162,7 @@ impl<B: Backend> Walk<'_, B> {
         rule: &'static Rule,
         own: &Meta,
         relative: &Path,
-    ) -> Result<Option<NonJunkReason>> {
+    ) -> Result<Settled> {
         let io_error = |source: io::Error| JetsamError::Io {
             path: self.shown(relative),
             source,
@@ -1104,15 +1174,16 @@ impl<B: Backend> Walk<'_, B> {
         let meta = match self.backend.stat_at(&frame.dir, &target) {
             Ok(meta) => meta,
             // Gone: the companion accompanies nothing.
-            Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(Settled::ByName),
             Err(cause) => return Err(io_error(cause)),
         };
-        let kept = Some(NonJunkReason::Accompanies(rule));
         // A file on the list of reboot operations of Windows stays, and so
         // does its companion, whatever it holds: it is never read (finding
-        // L1 of the hostile review of 0.4.0).
-        if meta.kind == FileKind::RegularFile && self.held_for_restart(frame, &target, &meta) {
-            return Ok(kept);
+        // L1 of the hostile review of 0.4.0); and so does a folder on the
+        // list, which takes its contents with it at the restart (the second
+        // hostile review of 0.4.0).
+        if self.held_for_restart(frame, &target, &meta) {
+            return Ok(Settled::Kept);
         }
         // The names of the folder, listed once for all its companions.
         let stored = self.stored(frame, &target).map_err(io_error)?;
@@ -1129,16 +1200,24 @@ impl<B: Backend> Walk<'_, B> {
                         classify_aged(bytes, self.judge, age),
                         NameVerdict::Companion(_)
                     )));
+        if disposable {
+            return Ok(Settled::ByName);
+        }
         // Off macOS a ._NAME beside a file that stays goes only if it holds
         // no resource fork with content (decision 14), once its quiet period
         // has passed, read now, through a descriptor or handle opened
         // relative to its folder; the file read must be the one examined,
         // unchanged, or it is kept.
-        let released = disposable
-            || (fork_checked(rule, self.judge.host)
+        Ok(
+            if fork_checked(rule, self.judge.host)
                 && quiet(self.judge, own.newest)
-                && self.fork_is_empty(frame, name, own));
-        Ok(if released { None } else { kept })
+                && self.fork_is_empty(frame, name, own)
+            {
+                Settled::ByContent
+            } else {
+                Settled::Kept
+            },
+        )
     }
 
     /// Whether the companion `name`, of the directory of `frame`, examined
@@ -1179,16 +1258,36 @@ impl<B: Backend> Walk<'_, B> {
         }
     }
 
-    /// Whether the regular file `name`, of age `age`, is a companion that
-    /// the judgement reads (see [`fork_checked`]), as its own rules and its
-    /// age judge it (an old `._x.tmp` is one: see [`classify_aged`]), so
-    /// that its deletion is bound to the file as it was read
-    /// (`Backend::unlink_aged`, and the look before the unlink).
-    pub(super) fn read_companion(&self, name: &[u8], age: Option<std::time::Duration>) -> bool {
-        matches!(
-            classify_aged(name, self.judge, age),
-            NameVerdict::Companion(rule) if fork_checked(rule, self.judge.host)
-        )
+    /// The companion rule of the entry `name` of the folder of `frame`, if
+    /// its name makes it a companion ([`companion_rule`], whatever its
+    /// verdict) of a file or a folder that is there and is on the list of
+    /// reboot operations of Windows, which keeps it, whatever it holds
+    /// (finding L1): asked inside a junk folder, where every other file is
+    /// junk (the second hostile review of 0.4.0 found the companion of a
+    /// listed file deleted there, by the removal and by the cleaning).
+    /// Where the list names nothing (off Windows, or while it cannot be
+    /// read), nothing is looked at. A failure to look is returned, and the
+    /// caller keeps the companion.
+    pub(super) fn accompanies_listed(
+        &self,
+        frame: &Frame<B::Dir>,
+        name: &OsStr,
+    ) -> io::Result<Option<&'static Rule>> {
+        if self.pending.is_empty() {
+            return Ok(None);
+        }
+        let Some(rule) = companion_rule(name.as_encoded_bytes()) else {
+            return Ok(None);
+        };
+        // companion_rule only gives a rule to a name with a target, which
+        // accompanied_name finds the same way, so the empty default never
+        // decides anything.
+        let target = accompanied_name(rule, name).unwrap_or_default();
+        match self.backend.stat_at(&frame.dir, &target) {
+            Ok(meta) => Ok(self.held_for_restart(frame, &target, &meta).then_some(rule)),
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(cause) => Err(cause),
+        }
     }
 
     /// The words with which this walk reports a folder that has left its

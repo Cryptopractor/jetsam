@@ -636,9 +636,10 @@ touched it for more than ten minutes and it is read and holds no resource
 fork with content (see [The platform rule](#the-platform-rule)). The file
 is judged by the name the volume stores, never by the spelling the
 companion implies: on a case-insensitive volume `._desktop.ini` may find
-`Desktop.ini`. The companion of a file on Windows' list of files to rename
-or delete at the next restart is kept, whatever it holds, and is never read
-(see [Files judged by their age](#files-judged-by-their-age)).
+`Desktop.ini`. The companion of a file or a folder on Windows' list of
+files to rename or delete at the next restart is kept, whatever it holds,
+inside a junk folder too, and is never read (see
+[Files judged by their age](#files-judged-by-their-age)).
 
 A name that the companion pattern `._*` matches is a **companion first**,
 whatever its own name's rules allow. Its own rules are judged first, and a
@@ -801,8 +802,9 @@ the name is judged: `classify` answers `PendingReboot` (Python
 `Verdict.PENDING_REBOOT`), `is_junk_file` answers `false`, a removal
 refuses such a file for that reason (`NonJunkReason::PendingReboot`)
 whatever its name, and a cleaning keeps it. **The companion of a listed
-file is kept** by all of them, whatever it holds, and is never read (off
-macOS a companion beside a file that stays is otherwise read: see
+file or folder is kept** by all of them, whatever it holds, inside a junk
+folder too (where every other file is junk), and is never read (off macOS
+a companion beside a file that stays is otherwise read: see
 [The platform rule](#the-platform-rule)); the describer of its folder is
 kept too.
 
@@ -822,6 +824,13 @@ next restart could not be read"); a cleaning sets
 "the unsafe option is suspended: the system's list of files to rename or
 delete at the next restart could not be read, so only safe junk goes"; and
 `is-junk-file --unsafe --explain` adds the same words to its explanation.
+A `._NAME` is judged then as at any other time: a list that cannot be read
+names nothing that can be recognised, so the companion of a file that it
+might name is not known to be one, and off macOS it is read, and goes if
+nothing has touched it for ten minutes and it holds no resource fork with
+content (the quiet period is always reckoned from the newest of its times,
+as every age then is; and the reading is no rule of the unsafe option,
+which is what that state suspends).
 
 Every function that looks at a file on disk judges its age, and on Windows
 `classify` and `is_junk_file` take a file's times from the same place as a
@@ -893,22 +902,40 @@ beside a file that stays is junk only if all of this holds:
   empty one included, lies after the header and the table and within the
   file, no two entries that carry bytes overlap, and the resource fork
   (entry 2) and the Finder information (entry 9) each appear once at most;
-- the file **ends exactly where its last entry ends**: Samba writes the
-  bytes of a fork before the length that the header gives them, so a fork
-  being written looks, for an instant, like an empty fork followed by bytes
-  that no entry claims. There is one exception, a leftover of Samba's own:
-  an empty entry 2 at the end of the entries, followed by exactly the 286
-  bytes of the placeholder below and nothing more, which Samba leaves when
-  its wiping of a blank fork stops between writing the header and
-  truncating the file (`ad_convert_blank_rfork`, under
+- **every byte of the file is claimed**: every byte after the table
+  belongs to exactly one entry that carries bytes (in the order of their
+  offsets they begin at the end of the table, each where the one before
+  ends, and the file ends where the last of them ends), and the resource
+  fork, where there is one, is the last entry (no other entry, an empty one
+  included, ends after its offset). Samba writes the bytes of a fork before
+  the length that the header gives them, so a fork being written looks, for
+  an instant, like an empty fork followed by bytes that no entry claims;
+  and an empty entry claims no byte, so a fork's bytes placed after an
+  empty fork and before an empty entry at the end of the file are bytes
+  that no entry claims too (the second hostile review of 0.4.0). There is
+  one exception, a leftover of Samba's own: an empty entry 2, the last
+  entry, where the claimed bytes end, followed by exactly the 286 bytes of
+  the placeholder below and nothing more, which Samba leaves when its
+  wiping of a blank fork stops between writing the header and truncating
+  the file (`ad_convert_blank_rfork`, under
   `fruit:wipe_intentionally_left_blank_rfork`); those bytes are compared
-  with the placeholder as a fork of that length is;
+  with the placeholder as a fork of that length is. Every file that macOS,
+  Samba and Netatalk write is so: two entries, the Finder information from
+  offset 50, and the resource fork after it to the end of the file;
 - where entry 9 is longer than the 32 bytes of the Finder information, the
   list of extended attributes that macOS keeps after them (the layout of
   Apple's `copyfile.c`, which Samba writes too) is read with certainty and
   names no `com.apple.ResourceFork`, in any ASCII case: macOS's `dot_clean`
   would restore such an attribute as the file's resource fork. A list that
-  cannot be read with certainty keeps the file;
+  cannot be read with certainty keeps the file. Such an entry 9 is read
+  only **at offset 50, as the first of exactly two entries**, the layout
+  that every writer uses: there `copyfile.c` (behind `dot_clean` and
+  `ditto`), the kernel and Samba all find the list at offset 84, whereas
+  for an entry 9 placed elsewhere `copyfile.c` still reads the list at
+  offset 84 and Samba reads it after the entry, so that one could see a
+  list naming no fork where `dot_clean` restores one (in the second hostile
+  review of 0.4.0, `dot_clean` restored a 416-byte fork from such a file
+  that had been judged empty). Anything else keeps the file;
 - and it holds no resource fork with content: no entry 2, an entry 2 of
   length 0, or exactly the 286-byte placeholder "This resource fork
   intentionally left blank" that macOS writes (and Samba recognises; its
@@ -916,9 +943,11 @@ beside a file that stays is junk only if all of this holds:
   and compared one by one).
 
 Anything else keeps it: a fork with content, an unknown magic number or
-version, an inconsistent table, bytes after the last entry, an attribute
-named as a resource fork, a short file, an empty file, a file touched in
-the last ten minutes, or a failure to read it.
+version, an inconsistent table, bytes that no entry claims, a fork that is
+not the last entry, attributes in an entry 9 placed elsewhere than at
+offset 50 as the first of two entries, an attribute named as a resource
+fork, a short file, an empty file, a file touched in the last ten minutes,
+or a failure to read it.
 
 **What is read** of a `._NAME`: its first 64 KiB at most (the whole of a
 smaller file), which hold the header, the table and, in entry 9, the
@@ -943,9 +972,11 @@ the removal reads one only just before it would unlink it, if that file
 has come back meanwhile.
 
 An orphaned `._NAME`, whose file is gone or is junk, is junk on every
-platform without being read; on macOS a `._NAME` is never read; the
-companion of a file on Windows' list of files to rename or delete at the
-next restart is kept, and never read. `is_junk_name` and `classify_name`,
+platform without being read, judged by its name as any name is, and its
+deletion is not bound to its times; on macOS a `._NAME` is never read; the
+companion of a file or a folder on Windows' list of files to rename or
+delete at the next restart is kept, and never read. `is_junk_name` and
+`classify_name`,
 which see no contents, answer that a `._NAME` is a companion on every
 platform.
 
@@ -1150,18 +1181,24 @@ that has died gave; overridable), `._sync_*.db*`
    time and newest time. Anything else keeps the file, and stops the
    removal ("it was moved or replaced while it was being removed", or "it
    was changed while it was being removed, and is young again"). Within
-   each folder, ordinary entries go first, then companions — each looked
-   for once more just before it is unlinked, and judged by the name its
-   folder stores (on a case-insensitive volume, `._Thumbs.db` finds a
-   `THUMBS.DB`; the folder is listed once for all its companions): if the
-   file it accompanies has arrived meanwhile, and is not junk, or is on
+   each folder, ordinary entries go first, then companions (every name that
+   the companion pattern `._*` matches, whatever its own rules say of it:
+   `._x.tmp` goes after `x.tmp`) — each looked for once more just before it
+   is unlinked, and judged by the name its folder stores (on a
+   case-insensitive volume, `._Thumbs.db` finds a `THUMBS.DB`; the folder
+   is listed once for all its companions): if the file it accompanies has
+   arrived meanwhile, and is not junk, or is a file or a folder on
    Windows' list of files to rename or delete at the next restart, the
    companion stays and the removal stops, unless, off macOS, nothing has
    touched it for ten minutes and it is read and holds no resource fork
-   with content (never for a listed file; what is read must be the file
-   examined, unchanged since, and its deletion is bound to it in the same
-   way) — then describers, each after the folder has been listed again, so
-   that a describer goes only when nothing it could describe is left.
+   with content (never for a listed file or folder; what is read must be
+   the file examined, unchanged since, and its deletion is bound to it in
+   the same way; a companion whose file is gone or junk is judged by its
+   name alone, and its deletion is not bound) — then describers, each after
+   the folder has been listed again, so that a describer goes only when
+   nothing it could describe is left. Inside a junk folder, which goes
+   whole, a companion is looked at so too, for a listed file or folder
+   alone.
    Directories are removed with `rmdir`, which refuses a directory that is
    not empty. Junk that appears meanwhile (Finder writing a `.DS_Store`
    while the removal runs) is removed after a bounded relisting; anything
@@ -1465,7 +1502,9 @@ junk files are removed; **no folder is entered**, junk folders included.
 What is removed:
 
 - in a **junk folder** (`__pycache__`, `.mypy_cache`, `.tox`) met below the
-  target, every regular file, at any depth, whatever its name, and a
+  target, every regular file, at any depth, whatever its name, but the
+  companion (by its name) of a file or a folder on Windows' list of files
+  to rename or delete at the next restart, which stays with it; and a
   folder named like an unsafe one inside it is entered and emptied like any
   other, as a removal takes it whole; **every folder stays**;
 - elsewhere, a regular file that the judgement calls junk, by its name, its
@@ -1478,8 +1517,8 @@ What is removed:
   let go (an old `._report.tmp`) goes only so too. The companion of a
   **folder** stays, whatever the folder, since every folder stays in a
   cleaning (`._@eaDir` beside an `@eaDir`, `.___pycache__` beside a
-  `__pycache__`), and so does the companion of a file on Windows' list of
-  files to rename or delete at the next restart;
+  `__pycache__`), and so does the companion of a file or a folder on
+  Windows' list of files to rename or delete at the next restart;
 - a **describer** judged **whole** (the owner's decision 6): a `.DS_Store`
   on macOS only once every other entry of its folder is gone or junk (a
   junk file whose deletion failed counts as junk) **and the folder holds no
@@ -1488,9 +1527,11 @@ What is removed:
   files and kept, as a junk folder is, and one that does not is not
   entered.
 
-Within each folder ordinary entries go first, then companions, then
-describers, each describer judged on a fresh listing of its folder, and the
-folder's names listed once for all its companions; the files removed are
+Within each folder ordinary entries go first, then companions (every name
+that the companion pattern `._*` matches, whatever its own rules say of it:
+`._x.tmp` goes after `x.tmp`), then describers, each describer judged on a
+fresh listing of its folder, and the folder's names listed once for all its
+companions; the files removed are
 reported in that order, depth first, in bytewise order of their names, and
 `clean-dir` prints each as it goes, so that a cleaning interrupted
 part-way has shown what it removed, and the count at the end. The cleaning
@@ -2033,12 +2074,13 @@ this before upgrading.
     anything else was in its folder;
   - **a `._NAME` that holds no resource fork with content, beside the file
     `NAME` that it accompanies**, once nothing has touched it for ten
-    minutes. It must be read with certainty: an AppleDouble file that ends
-    exactly where its last entry ends and whose list of extended attributes
-    names no resource fork. One with a resource fork, one touched in the
-    last ten minutes, one that cannot be read with certainty, and the
-    companion of a file on Windows' list of reboot operations are still
-    kept.
+    minutes. It must be read with certainty: an AppleDouble file every
+    byte of which its entries claim, its fork the last entry, and whose
+    list of extended attributes, read only at offset 50 in the first of
+    exactly two entries, names no resource fork. One with a resource fork,
+    one touched in the last ten minutes, one that cannot be read with
+    certainty, and the companion of a file or a folder on Windows' list of
+    reboot operations are still kept.
 
   `is_junk_file` and `classify` answer that they are junk, a removal takes
   them with their folder, and a cleaning removes them. On macOS nothing
@@ -2128,9 +2170,11 @@ code held (two of its comments were narrowed: below).
   though Samba writes the bytes of a fork before their length, so a fork
   being written was taken for none; an attribute `com.apple.ResourceFork`,
   which `dot_clean` restores as the fork, was ignored; and Samba writes the
-  header of a new `._NAME` before its fork. Now the file must end where its
-  entries end (save Samba's own leftover), its attributes must name no
-  fork, and the owner set a quiet period of ten minutes.
+  header of a new `._NAME` before its fork. Now every byte of the file must
+  belong to an entry that carries bytes, its fork the last entry (save
+  Samba's own leftover), its attributes, read only at offset 50 in the
+  first of exactly two entries, must name no fork, and the owner set a
+  quiet period of ten minutes.
 - **The list of reboot operations of Windows.** The markers that current
   Windows writes before its entries (`*1`, which `MoveFileEx` itself
   writes on Windows 10 22H2 and Windows 11) and the forms `\DosDevices\`
@@ -2312,9 +2356,11 @@ as the section above says.
   `._NAME` beside a file that stays goes if nothing has touched it for ten
   minutes and it holds no resource fork with content, read with certainty
   (Samba's `vfs_fruit` keeps resource forks in `._NAME` files on Linux
-  servers): an AppleDouble file that ends where its last entry ends, save
-  Samba's leftover of a wiped blank fork, and whose list of attributes
-  names no `com.apple.ResourceFork`; on macOS both keep their protection;
+  servers): an AppleDouble file every byte of which its entries claim, its
+  fork the last entry, save Samba's leftover of a wiped blank fork, and
+  whose list of attributes, read only at offset 50 in the first of exactly
+  two entries, names no `com.apple.ResourceFork`; on macOS both keep their
+  protection;
   `.AppleDouble` and `@eaDir` keep it everywhere. Schema 5's `protected-on`
   and `fork-check`; `Rule::protected_on`, `Rule::fork_check`, `Platform`
   and `ForkCheck` (Python alike). Off macOS, `is_junk_file` and `classify`
