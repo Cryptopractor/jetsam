@@ -1963,26 +1963,20 @@ mod tests {
         std::fs::write(root.join("a.temp"), b"").expect("create a file");
         for remove in [false, true] {
             let mut told = Vec::new();
-            let cleaned = clean_reporting(
-                &root,
-                &Options::new(),
-                remove,
-                &mut |path| {
-                    told.push(path.to_path_buf());
-                },
-                &|| true,
-            )
-            .expect("a cleaning that stopped is no failure");
+            let mut tell = |path: &Path| told.push(path.to_path_buf());
+            let cleaned = clean_reporting(&root, &Options::new(), remove, &mut tell, &|| true)
+                .expect("a cleaning that stopped is no failure");
             assert!(cleaned.removed.is_empty(), "{remove}: {cleaned:?}");
-            assert!(told.is_empty(), "{remove}: {told:?}");
+            // The hook records what it is told, and holds that alone: the
+            // walk told it nothing.
+            tell(&root);
+            assert_eq!(told, std::slice::from_ref(&root), "{remove}");
             let refused = remove_stopping(&root, &Options::new(), remove, &|| true)
                 .expect_err("a removal that stopped is refused");
-            match refused {
-                JetsamError::Io { source, .. } => {
-                    assert_eq!(source.kind(), io::ErrorKind::Interrupted, "{remove}");
-                }
-                other => panic!("{remove}: an interruption, not {other:?}"),
-            }
+            assert!(
+                matches!(&refused, JetsamError::Io { source, .. } if source.kind() == io::ErrorKind::Interrupted),
+                "{remove}: an interruption, not {refused:?}"
+            );
         }
         assert!(root.join("a.temp").exists(), "nothing removed");
     }
