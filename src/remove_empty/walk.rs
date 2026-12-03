@@ -544,18 +544,24 @@ pub(crate) fn resolve_target(
 
 /// The error of the path `path` that could not be examined or made
 /// canonical (`cause`), `led_to` being what its last name leads to,
-/// followed, where it has one: a link to something other than a directory,
-/// given with a trailing separator (`link/`, which the system refuses as
-/// `ENOTDIR`), is not a directory, of the kind of what it leads to, as the
+/// followed, where it has one (only a link given with a trailing separator,
+/// `link/` or `link/.`, is examined so): a link to something other than a
+/// directory is not a directory, of the kind of what it leads to, as the
 /// link is without the separator (the second review of 0.4.0: it was
-/// reported as not found); anything else as [`lstat_error`] maps it, after
-/// [`canonical_error`].
+/// reported as not found), whether the system answered for the path with
+/// the separator that it is not a directory (`ENOTDIR`) or, as some
+/// releases of macOS may, that it is not there (`ENOENT`); anything else as
+/// [`lstat_error`] maps it, after [`canonical_error`].
 fn path_error(
     path: &Path,
     cause: io::Error,
     led_to: Option<io::Result<fs::Metadata>>,
 ) -> JetsamError {
-    let kind = (cause.kind() == io::ErrorKind::NotADirectory)
+    let through_a_file = matches!(
+        cause.kind(),
+        io::ErrorKind::NotADirectory | io::ErrorKind::NotFound
+    );
+    let kind = through_a_file
         .then_some(led_to)
         .flatten()
         .and_then(io::Result::ok)
@@ -2614,6 +2620,18 @@ mod tests {
                 ..
             }
         ));
+        // Some releases of macOS answer ENOENT for the path with the separator.
+        assert!(matches!(
+            path_error(
+                &given,
+                io::Error::from(io::ErrorKind::NotFound),
+                Some(fs::metadata(&file))
+            ),
+            JetsamError::NotADirectory {
+                kind: FileKind::RegularFile,
+                ..
+            }
+        ));
         for led_to in [
             Some(fs::metadata(dir.path())),
             Some(fs::metadata(dir.path().join("missing"))),
@@ -2636,7 +2654,11 @@ mod tests {
 
     /// A link to a file given to a cleaning with a trailing separator, or
     /// with `/.`, is not a directory, as the link itself is (`not a
-    /// directory: 'link/' is a regular file`), never "not found".
+    /// directory: 'link/' is a regular file`), never "not found". Releases
+    /// of macOS differ in what they answer for the path with the separator
+    /// (`ENOTDIR`, `ENOENT`, or the file itself, the separator let go): the
+    /// target is then refused, as not a directory, where it is resolved, or
+    /// once it is examined, but never as not found.
     #[cfg(unix)]
     #[test]
     fn links_to_files_given_with_a_trailing_separator_are_not_directories() {
@@ -2647,9 +2669,20 @@ mod tests {
         std::os::unix::fs::symlink(&file, &link).expect("create a link");
         for given in ["link/", "link/."] {
             let path = dir.path().join(given);
+            let resolved = resolve_target(&path, Trailing::Directory);
             assert!(
                 matches!(
-                    resolve_target(&path, Trailing::Directory),
+                    &resolved,
+                    Err(JetsamError::NotADirectory {
+                        kind: FileKind::RegularFile,
+                        ..
+                    }) | Ok(Ok(_))
+                ),
+                "{given}: {resolved:?}"
+            );
+            assert!(
+                matches!(
+                    crate::check_clean(&path, &crate::Options::new()),
                     Err(JetsamError::NotADirectory {
                         kind: FileKind::RegularFile,
                         ..
@@ -2657,10 +2690,6 @@ mod tests {
                 ),
                 "{given}"
             );
-            assert!(matches!(
-                crate::check_clean(&path, &crate::Options::new()),
-                Err(JetsamError::NotADirectory { .. })
-            ));
         }
     }
 

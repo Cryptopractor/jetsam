@@ -80,20 +80,33 @@ from test_remove_empty import BACKENDS, tree
 # --- What a signal handler raises -----------------------------------------------------
 
 
-def test_foreign_errors_are_told_from_failures() -> None:
-    """An OSError with neither an error number nor words is no failure of the file system.
+def test_foreign_errors_are_told_from_failures(tmp_path: Path) -> None:
+    """What a signal handler raises is told from what the system and the standard library raise.
 
-    As a signal handler raises it (``TimeoutError()``, as the documentation
-    of :mod:`signal` shows); every system call's failure, and every refusal
-    of the package's own, has one or the other.
+    A ``TimeoutError`` without an error number, with words or without, and
+    an ``OSError()`` without arguments propagate; an error that carries
+    words alone (as Windows' ``realpath`` raises for a NUL in a path), an
+    error number, or a ``ValueError`` never does (the second review of
+    0.4.0: Windows' error for a NUL was taken for an interrupt).
     """
     assert _foreign(TimeoutError())
     assert _foreign(TimeoutError("timed out"))
     assert _foreign(OSError())
     assert not _foreign(OSError(errno.EIO, "input/output error"))
+    assert not _foreign(OSError(errno.ETIMEDOUT, "Operation timed out"))
     assert not _foreign(OSError(None, "it was moved", "x"))
+    assert not _foreign(OSError("Couldn't open device!"))
+    assert not _foreign(OSError("_getfinalpathname: embedded null character in path"))
     assert not _foreign(PathNotFoundError("x"))
     assert not _foreign(ValueError("embedded null character"))
+    # What this platform's standard library raises for a NUL in a path:
+    # strict realpath (an OSError with words on Windows, a ValueError
+    # elsewhere) and os.stat (a ValueError).
+    nul = os.path.join(str(tmp_path), "n\0l")
+    for examine_it in (functools.partial(os.path.realpath, strict=True), os.stat):
+        with pytest.raises((OSError, ValueError)) as raised:
+            examine_it(nul)
+        assert not _foreign(raised.value)
     with pytest.raises(TimeoutError):
         _io_error("x", TimeoutError())
     assert _io_error("x", OSError(errno.EIO, "failed")).errno == errno.EIO
@@ -251,8 +264,12 @@ def test_paths_that_lead_to_files_are_not_directories(
     found = _path_error("link/", _enotdir(), (str(tmp_path), "f"))
     assert isinstance(found, NotADirectoryError)
     assert (found.filename, found.kind) == ("link/", FileKind.REGULAR_FILE)
+    # Some releases of macOS answer ENOENT for the path with the separator.
     missing = FileNotFoundError(errno.ENOENT, "No such file or directory")
-    assert isinstance(_path_error("x/", missing, (str(tmp_path), "f")), PathNotFoundError)
+    assert isinstance(_path_error("x/", missing, (str(tmp_path), "f")), NotADirectoryError)
+    assert isinstance(_path_error("x/", missing, (str(tmp_path), "d")), PathNotFoundError)
+    denied = PermissionError(errno.EACCES, "Permission denied")
+    assert isinstance(_path_error("x/", denied, (str(tmp_path), "f")), JunkCleanerIOError)
     for target in ((str(tmp_path), "d"), (str(tmp_path), "missing"), (str(tmp_path), "n\0l"), None):
         assert isinstance(_path_error("x/", _enotdir(), target), PathNotFoundError)
 

@@ -490,13 +490,16 @@ report.
 ## Limits
 
 - **Interrupts.** Whatever a signal handler raises propagates from every
-  function as it was raised, an `OSError` included (`TimeoutError`, as the
-  documentation of `signal` shows): an `OSError` with neither an error
-  number nor words, which no failure of the system and no refusal of the
-  package has, is never taken for a failure of the file system, recorded,
-  or answered with `False` (it was, before the second review of 0.4.0).
-  An `OSError` that a handler raises with an error number and words is
-  indistinguishable from the system's, and is reported as one. Every
+  function as it was raised, a `TimeoutError` without an error number
+  included (`TimeoutError()` or `TimeoutError("timed out")`), as does an
+  `OSError()` without arguments: neither is ever taken for a failure of the
+  file system, recorded, or answered with `False` (they were, before the
+  second review of 0.4.0). Any other `OSError` that a handler raises, with
+  words (`OSError("Couldn't open device!")`, as the documentation of
+  `signal` shows) or an error number, cannot be told from the errors that
+  the system and the standard library raise for a path (Windows'
+  `realpath` raises `OSError("_getfinalpathname: embedded null character
+  in path")`), and is reported as the failure it looks like. Every
   directory that a removal or a cleaning opens is
   closed exactly once, whatever single interrupt (`KeyboardInterrupt`, or
   whatever a signal handler raises) arrives, wherever it arrives: in at
