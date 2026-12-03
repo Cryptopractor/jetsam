@@ -86,17 +86,21 @@
 //! # What is removed
 //!
 //! - In a **junk folder** (`__pycache__`, `.mypy_cache`; met inside the
-//!   target), every regular file, at any depth, whatever its name, and an
-//!   unsafe-named folder inside it is entered like any other; every folder
-//!   is kept (the owner's decision 2).
+//!   target), every regular file, at any depth, whatever its name, but the
+//!   companion (by its name) of a file or a folder on the list of reboot
+//!   operations of Windows, which stays with it (finding L1, inside a junk
+//!   folder too: the second hostile review of 0.4.0); and an unsafe-named
+//!   folder inside it is entered like any other; every folder is kept (the
+//!   owner's decision 2).
 //! - Elsewhere, a regular file that the judgement calls junk: by its name
 //!   (and its age, where a rule judges age; with the unsafe option, an
 //!   overridable one); a **companion** (`._NAME`, whatever its own name's
 //!   unsafe rules allow: finding C1 of the hostile review of 0.4.0) once the
 //!   file it accompanies is gone or is junk itself, as in 0.3.1, never once
 //!   it is a folder, since every folder stays in a cleaning (a `._@eaDir`
-//!   beside an `@eaDir` that stays is kept), nor beside a file on the list
-//!   of reboot operations of Windows, whatever it holds (finding L1); off
+//!   beside an `@eaDir` that stays is kept), nor beside a file or a folder
+//!   on the list of reboot operations of Windows, whatever it holds
+//!   (finding L1); off
 //!   macOS, by decision 14, a `._NAME` whose quiet period of ten minutes has
 //!   passed and that is read with certainty as holding no resource fork
 //!   with content; a **describer** judged whole (decision 6): only
@@ -108,8 +112,12 @@
 //! Within each folder, ordinary entries go first, then companions, then
 //! describers, as in a removal, so that a companion is judged after what
 //! it accompanies and a describer after everything else; each describer is
-//! judged on a fresh listing of its folder. The names of a folder are listed
-//! once for all its companions (finding Q1 of the hostile review of 0.4.0).
+//! judged on a fresh listing of its folder. A companion is grouped by what
+//! its name is (the companion pattern `._*` matches it), whatever its
+//! verdict: `._x.tmp`, which its own unsafe rule classifies, comes after
+//! `x.tmp` too (the second hostile review of 0.4.0). The names of a folder
+//! are listed once for all its companions (finding Q1 of the hostile review
+//! of 0.4.0).
 //!
 //! # Each deletion
 //!
@@ -350,10 +358,20 @@ impl<B: Backend> Cleaning<'_, '_, '_, B> {
         let judge = self.judge();
         let bytes = name.as_encoded_bytes();
         let age = judge.age_of(meta.modified, meta.newest);
-        // Inside a junk folder every file is junk; elsewhere the judgement
+        // Inside a junk folder every file is junk, but for the companion
+        // (by its name) of a file or a folder on the list of reboot
+        // operations, which stays with it (finding L1, inside a junk folder
+        // too: the second hostile review of 0.4.0); elsewhere the judgement
         // decides, companions and describers by what lies beside them.
         let decision = if frame.junk {
-            Decision::Goes
+            match self.walk.accompanies_listed(frame, name) {
+                Ok(None) => Decision::Goes,
+                Ok(Some(_)) => Decision::Stays,
+                Err(cause) => {
+                    self.kept_failing(relative, cause);
+                    Decision::Stays
+                }
+            }
         } else {
             match classify_aged(bytes, judge, age) {
                 NameVerdict::Junk(_) => Decision::Goes,
@@ -612,10 +630,13 @@ impl<B: Backend> Cleaning<'_, '_, '_, B> {
     /// What the file that the companion `name` of the rule `rule`
     /// accompanies says of it (see [`Accompanied`]): released if it is gone,
     /// or a regular file that is junk, stored under exactly the name the
-    /// companion implies; listed if it is on the list of reboot operations;
-    /// staying otherwise, a folder included, since a cleaning removes no
-    /// folder (a `._@eaDir` beside an `@eaDir` that stays: a minor finding of
-    /// the hostile review of 0.4.0).
+    /// companion implies; listed if it is a file or a folder on the list of
+    /// reboot operations (a folder there takes its contents with it at the
+    /// restart: the second hostile review of 0.4.0 found the companion of a
+    /// listed folder read and deleted off macOS); staying otherwise, a
+    /// folder included, since a cleaning removes no folder (a `._@eaDir`
+    /// beside an `@eaDir` that stays: a minor finding of the hostile review
+    /// of 0.4.0).
     fn accompanied_released(
         &mut self,
         frame: &Frame<B::Dir>,
@@ -632,11 +653,11 @@ impl<B: Backend> Cleaning<'_, '_, '_, B> {
             }
             Err(cause) => return Err(cause),
         };
-        if meta.kind != FileKind::RegularFile {
-            return Ok(Accompanied::Stays);
-        }
         if self.walk.held_for_restart(frame, &target, &meta) {
             return Ok(Accompanied::Listed);
+        }
+        if meta.kind != FileKind::RegularFile {
+            return Ok(Accompanied::Stays);
         }
         // The file found must be stored under exactly that name: on a
         // case-insensitive volume another spelling is another name. The

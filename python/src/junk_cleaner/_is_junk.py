@@ -1523,14 +1523,22 @@ def _resolve_companion(  # noqa: PLR0913, PLR0917 - the companion, its judge, wh
     a junk regular file (its own companion or describer settled in turn,
     with the names of the folder ``stored``, listed once; an overridable
     one with the unsafe option), a junk directory or a describer directory,
-    stored under exactly the name the companion implies. A file on the list
-    of reboot operations ``pending`` keeps it, whatever it holds: it is
-    never read (finding L1). Anything else that is there keeps the
-    companion, which would otherwise lose that thing's metadata, unless the
-    judgement reads the companion (off macOS, the owner's decision 14) and
-    finds, once its quiet period has passed, with certainty, no resource
+    stored under exactly the name the companion implies. A file or a folder
+    on the list of reboot operations ``pending`` keeps it, whatever it
+    holds: it is never read (finding L1). Anything else that is there keeps
+    the companion, which would otherwise lose that thing's metadata, unless
+    the judgement reads the companion (off macOS, the owner's decision 14)
+    and finds, once its quiet period has passed, with certainty, no resource
     fork with content in it (see :func:`_content_releases`). As the Rust
     crate's ``resolve_companion_with``.
+
+    While the list cannot be read (see :mod:`junk_cleaner._pending`), it
+    names nothing that can be recognised, and a companion is judged as any
+    other: off macOS it is read, and goes if its quiet period has passed and
+    it holds no resource fork with content. The rules of that state are kept
+    so: the quiet period is always reckoned from the newest of the
+    companion's times, as every age then is, and the reading is no rule of
+    the unsafe option, which is what that state suspends.
     """
     kept = NameVerdict(Verdict.COMPANION, rule)
     head, name = os.path.split(path)
@@ -1547,11 +1555,15 @@ def _resolve_companion(  # noqa: PLR0913, PLR0917 - the companion, its judge, wh
     except OSError:
         return kept  # Present but unreadable: nothing can be known; keep it.
     kind = _kind_of(status)
+    # A file on the list of reboot operations stays, and so does its
+    # companion, whatever it holds: it is never read (finding L1). So does a
+    # folder on the list, which takes its contents with it at the restart
+    # (the second hostile review of 0.4.0 found the companion of a listed
+    # folder read and deleted off macOS while the files inside it were kept
+    # as pending).
+    if _held_for_restart(pending, accompanied):
+        return kept
     if kind is FileKind.REGULAR_FILE:
-        # A file on the list of reboot operations stays, and so does its
-        # companion, whatever it holds: it is never read (finding L1).
-        if _held_for_restart(pending, accompanied):
-            return kept
         # Judged as a file on disk, its own age and the list included.
         disposable = _is_junk(accompanied, judge, pending, stored)
     else:

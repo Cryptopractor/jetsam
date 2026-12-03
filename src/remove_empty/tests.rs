@@ -7611,9 +7611,11 @@ mod hostile_review {
     /// on every platform, whatever it holds (finding L1): by the removal,
     /// which looks for the file again just before the companion goes (here
     /// it arrives then, listed by its path), and by the cleaning; not
-    /// listed, the same companion goes off macOS once its quiet period has
-    /// passed (where the backend can bind its deletion: see
-    /// [`deletes_bound`]).
+    /// listed, the same companion goes, released by its file, which is junk
+    /// (`a.temp`): by its name alone, so that its deletion is not bound to
+    /// its times, and it goes on every backend, one that reads no identity
+    /// included (the second hostile review of 0.4.0: the removal bound it,
+    /// and such a backend refused it).
     fn companions_of_listed_files<B: Backend + Copy>(backend: B) {
         for listed in [true, false] {
             let (_guard, root) = tree(&["a.temp"]);
@@ -7646,14 +7648,11 @@ mod hostile_review {
                     "{result:?}"
                 );
                 assert!(root.join("._a.temp").exists());
-            } else if deletes_bound(&backend) {
+            } else {
                 assert!(
                     matches!(&result, Ok(removed) if removed.files_removed == 2),
                     "{result:?}"
                 );
-            } else {
-                assert!(result.as_ref().is_err_and(unidentified), "{result:?}");
-                assert!(root.join("._a.temp").exists());
             }
         }
         // The cleaning.
@@ -8078,6 +8077,388 @@ mod hostile_review {
     both_backends!(
         /// The check names a plain lack of permission as such.
         checks_name_plain_permissions => plain_permissions
+    );
+}
+
+mod second_review {
+    //! Tests of the fixes of the second hostile review of 0.4.0 in the
+    //! removal and the cleaning, against every backend: companions grouped
+    //! by what their names are, so that each is judged after what it
+    //! accompanies; the companion of a file or a folder on the list of
+    //! reboot operations kept inside a junk folder too (L1); the companion
+    //! of a listed folder kept; and the deletion of a companion bound to its
+    //! times only where its content released it.
+
+    use std::rc::Rc;
+
+    use super::reading::appledouble_file;
+    use super::*;
+    use crate::clean::CleanOutcome;
+    use crate::remove_empty::clean::run_listed as clean_listed;
+
+    /// The cleaning of `root` through `backend` as `judge` judges, with the
+    /// list `pending`, removing or checking, telling no one.
+    fn cleaning<B: Backend>(
+        backend: &B,
+        root: &Path,
+        judge: Judge,
+        remove: bool,
+        pending: Pending,
+    ) -> crate::error::Result<CleanOutcome> {
+        clean_listed(backend, root, judge, remove, pending, &mut |_| {})
+    }
+
+    /// `backend`, recording the name of every file it unlinks, in order,
+    /// and of every entry it examines (`stat_at`), in order.
+    fn recording<B: Backend>(backend: B) -> (Faulty<B>, Rc<RefCell<Vec<(Op, OsString)>>>) {
+        let operations = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&operations);
+        let recorder = Faulty::new(backend).on(move |op, name| {
+            if matches!(op, Op::Unlink | Op::StatAt) {
+                seen.borrow_mut().push((op, name.to_owned()));
+            }
+            None
+        });
+        (recorder, operations)
+    }
+
+    /// The names that a recording saw for `wanted`, in order.
+    fn names_of(operations: &[(Op, OsString)], wanted: Op) -> Vec<OsString> {
+        operations
+            .iter()
+            .filter(|(op, _)| *op == wanted)
+            .map(|(_, name)| name.clone())
+            .collect()
+    }
+
+    /// The reviewer's tree (traced with a spy on `unlinkat`): companions
+    /// whose own names an unsafe rule classifies (`._a.TMP`, `._x.tmp`),
+    /// and one that is plainly a companion (`._Thumbs.db`), with their
+    /// files.
+    const TRACED: [&str; 6] = [
+        "._a.TMP",
+        "._x.tmp",
+        "Thumbs.db",
+        "a.TMP",
+        "x.tmp",
+        "._Thumbs.db",
+    ];
+
+    /// The order in which they must go: the ordinary entries first, in
+    /// bytewise order, then the companions, in bytewise order. Before the
+    /// fix the cleaning went `._a.TMP ._x.tmp Thumbs.db a.TMP x.tmp
+    /// ._Thumbs.db`.
+    const TRACED_ORDER: [&str; 6] = [
+        "Thumbs.db",
+        "a.TMP",
+        "x.tmp",
+        "._Thumbs.db",
+        "._a.TMP",
+        "._x.tmp",
+    ];
+
+    /// The same, with backups that the unsafe option lets go, which no age
+    /// binds (so that a backend that reads no identity deletes them too).
+    const BACKUPS: [&str; 6] = [
+        "._a.BAK",
+        "._x.bak",
+        "Thumbs.db",
+        "a.BAK",
+        "x.bak",
+        "._Thumbs.db",
+    ];
+
+    /// The order in which the backups and their companions must go.
+    const BACKUPS_ORDER: [&str; 6] = [
+        "Thumbs.db",
+        "a.BAK",
+        "x.bak",
+        "._Thumbs.db",
+        "._a.BAK",
+        "._x.bak",
+    ];
+
+    /// Every companion is removed after what it accompanies, by the removal
+    /// and by the cleaning, whatever its own name's rules say of it (the
+    /// second hostile review of 0.4.0: grouped by their verdicts, `._x.tmp`
+    /// and `._a.TMP` were ordinary entries, removed before their files);
+    /// on macOS and elsewhere; the reviewer's own tree where the backend
+    /// binds the deletion of an old `.tmp` (see [`deletes_bound`]).
+    fn companions_after_their_files<B: Backend + Copy>(backend: B) {
+        let allowing = Options::new().allow_unsafe(true);
+        let mut cases = vec![
+            (BACKUPS, BACKUPS_ORDER, mac(allowing)),
+            (BACKUPS, BACKUPS_ORDER, settled(allowing)),
+        ];
+        if deletes_bound(&backend) {
+            let old = later(Options::new(), 721);
+            cases.push((TRACED, TRACED_ORDER, old));
+            cases.push((TRACED, TRACED_ORDER, Judge { host: None, ..old }));
+        }
+        for (names, order, judge) in cases {
+            let wanted: Vec<OsString> = order.iter().map(OsString::from).collect();
+            let (_guard, root) = tree(&names);
+            let (recorder, operations) = recording(backend);
+            let removed = walk::run(&recorder, &root, judge, true).expect("removed");
+            assert_eq!(counts(removed), (1, 6));
+            assert_eq!(names_of(&operations.borrow(), Op::Unlink), wanted);
+            let (_guard, root) = tree(&names);
+            let (recorder, operations) = recording(backend);
+            let cleaned = cleaning(&recorder, &root, judge, true, Pending::none()).expect("cleaned");
+            let shown: Vec<PathBuf> = order.iter().map(|name| root.join(name)).collect();
+            assert_eq!(cleaned.removed, shown);
+            assert_eq!(names_of(&operations.borrow(), Op::Unlink), wanted);
+        }
+    }
+    both_backends!(
+        /// Companions go after what they accompany, whatever their verdicts.
+        companions_go_after_what_they_accompany => companions_after_their_files
+    );
+
+    /// A name is grouped by what it is: a companion whatever its own rules
+    /// say of it, on every platform; a describer by its rule; anything else
+    /// ordinary.
+    #[test]
+    fn names_are_grouped_by_what_they_are() {
+        use walk::{Group, group};
+        for host in [Some(Platform::MacOs), None] {
+            for name in [
+                "._x",
+                "._x.tmp",
+                "._a.TMP",
+                "._a.bak",
+                "._Thumbs.db",
+                "._notes.md.swn",
+                "._sync_abc.db",
+            ] {
+                assert_eq!(group(name.as_bytes(), host), Group::Companion, "{name}");
+            }
+            for name in ["x.tmp", "a.bak", "._", "._.", "notes", "Thumbs.db"] {
+                assert_eq!(group(name.as_bytes(), host), Group::Ordinary, "{name}");
+            }
+            assert_eq!(group(b"@eaDir", host), Group::Describer);
+        }
+        assert_eq!(group(b".DS_Store", Some(Platform::MacOs)), Group::Describer);
+        assert_eq!(group(b".DS_Store", None), Group::Ordinary);
+    }
+
+    /// The reviewer's tree for L1 inside a junk folder: a listed
+    /// `setup.dll` and its companion, which holds a real fork, in a
+    /// `__pycache__`, with a file that is junk there.
+    const JUNK_FOLDER: [&str; 3] = ["__pycache__/", "__pycache__/setup.dll", "__pycache__/x.pyc"];
+
+    /// Inside a junk folder the companion of a listed file stays, by the
+    /// cleaning and the removal, on macOS and elsewhere (the second hostile
+    /// review of 0.4.0: the cleaning removed `__pycache__/._setup.dll`); the
+    /// removal refuses the listed file in both phases, so that the junk
+    /// folder is not removed whole, and nothing is removed; where the file
+    /// arrives after the check (listed by its path), the removal looks for
+    /// it just before the companion's unlink, and stops, the companion
+    /// kept; a failure to look keeps the companion and is reported. Where
+    /// the list names nothing, nothing is looked at (one examination of
+    /// `setup.dll`, its own; with the list, two).
+    fn listed_in_junk_folders<B: Backend + Copy>(backend: B) {
+        let fork = appledouble_file(Some(b"a real resource fork"));
+        for judge in [
+            mac(Options::new().recursive(true)),
+            settled(Options::new().recursive(true)),
+        ] {
+            let (_guard, root) = tree(&JUNK_FOLDER);
+            let companion = root.join("__pycache__/._setup.dll");
+            fs::write(&companion, &fork).expect("write the companion");
+            let file = root.join("__pycache__/setup.dll");
+            let pending = listing(&backend, &file);
+            for remove in [false, true] {
+                let cleaned =
+                    cleaning(&backend, &root, judge, remove, pending.clone()).expect("cleaned");
+                assert_eq!(cleaned.removed, [root.join("__pycache__/x.pyc")]);
+            }
+            assert!(companion.exists() && file.exists());
+            for remove in [false, true] {
+                let refused = walk::run_listed(&backend, &root, judge, remove, pending.clone());
+                assert!(
+                    matches!(&refused, Err(JetsamError::ContainsNonJunk { path, reason: NonJunkReason::PendingReboot }) if path == &file),
+                    "{refused:?}"
+                );
+            }
+            assert!(companion.exists() && file.exists());
+            // Nothing looked at where the list names nothing; the file and
+            // its companion then go (the check counts them; x.pyc is gone).
+            for (pending, looks, removed) in [(pending, 2, 0), (Pending::none(), 1, 2)] {
+                let (recorder, operations) = recording(backend);
+                let cleaned = cleaning(&recorder, &root, judge, false, pending).expect("checked");
+                assert_eq!(cleaned.removed.len(), removed);
+                let examined = names_of(&operations.borrow(), Op::StatAt);
+                let of_file = examined.iter().filter(|name| *name == "setup.dll").count();
+                assert_eq!(of_file, looks);
+            }
+        }
+        // The listed file arriving after the check, and a look that fails.
+        for fails in [false, true] {
+            let (_guard, root) = tree(&["__pycache__/", "__pycache__/setup.dll"]);
+            let companion = root.join("__pycache__/._setup.dll");
+            fs::write(&companion, &fork).expect("write the companion");
+            let file = root.join("__pycache__/setup.dll");
+            let pending = listing_by_path(&file);
+            fs::remove_file(&file).expect("remove the file until it arrives");
+            let mut arrived = false;
+            let arriving = Faulty::new(backend).on(move |op, name| {
+                if op == Op::StatAt && name == OsStr::new("setup.dll") && !arrived {
+                    arrived = true;
+                    if fails {
+                        return Some(error(io::ErrorKind::PermissionDenied));
+                    }
+                    fs::write(&file, b"").expect("the file arrives");
+                }
+                None
+            });
+            let judge = settled(Options::new().recursive(true));
+            let result = walk::run_listed(&arriving, &root, judge, true, pending);
+            if fails {
+                assert!(
+                    matches!(&result, Err(JetsamError::Io { path, source }) if path == &companion && source.kind() == io::ErrorKind::PermissionDenied),
+                    "{result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&result, Err(JetsamError::ContainsNonJunk { path, reason: NonJunkReason::Accompanies(_) }) if path == &companion),
+                    "{result:?}"
+                );
+            }
+            assert!(companion.exists());
+        }
+        // In the cleaning, a look that fails keeps the companion, and is
+        // reported with it.
+        let (_guard, root) = tree(&JUNK_FOLDER);
+        let companion = root.join("__pycache__/._setup.dll");
+        fs::write(&companion, &fork).expect("write the companion");
+        let pending = listing(&backend, &root.join("__pycache__/setup.dll"));
+        let failing = Faulty::new(backend).on(|op, name| {
+            (op == Op::StatAt && name == OsStr::new("setup.dll"))
+                .then(|| error(io::ErrorKind::PermissionDenied))
+        });
+        let judge = settled(Options::new().recursive(true));
+        let failed = cleaning(&failing, &root, judge, true, pending);
+        assert!(
+            matches!(&failed, Err(JetsamError::IncompleteClean { cleaned, failures })
+                if cleaned.removed == [root.join("__pycache__/x.pyc")]
+                    && failures.iter().any(|failure| matches!(failure, JetsamError::Io { path, .. } if path == &companion))),
+            "{failed:?}"
+        );
+        assert!(companion.exists());
+    }
+    both_backends!(
+        /// Inside a junk folder the companion of a listed file stays.
+        companions_of_listed_files_stay_inside_junk_folders => listed_in_junk_folders
+    );
+
+    /// The companion of a folder on the list of reboot operations stays, as
+    /// the files inside the folder do (the second hostile review of 0.4.0:
+    /// off macOS the cleaning read `._Staged` and removed it), beside the
+    /// folder and inside a junk folder, recursive or not; and in the
+    /// removal, where the folder arrives after the check (listed by its
+    /// path), the companion is kept and the removal stops.
+    fn listed_folders_keep_their_companions<B: Backend + Copy>(backend: B) {
+        let empty = appledouble_file(None);
+        for (base, recursive) in [("", false), ("", true), ("__pycache__/", true)] {
+            let folder = format!("{base}Staged/");
+            let inside = format!("{base}Staged/lib.dll");
+            let (_guard, root) = tree(&["__pycache__/", &folder, &inside]);
+            let companion = root.join(format!("{base}._Staged"));
+            fs::write(&companion, &empty).expect("write the companion");
+            let pending = listing(&backend, &root.join(format!("{base}Staged")));
+            for judge in [mac(Options::new()), settled(Options::new())] {
+                let judge = Judge {
+                    options: judge.options.recursive(recursive),
+                    ..judge
+                };
+                let cleaned = cleaning(&backend, &root, judge, true, pending.clone()).expect("cleaned");
+                assert_eq!(cleaned, CleanOutcome::default(), "{base} {recursive}");
+            }
+            assert!(companion.exists() && root.join(&inside).exists());
+        }
+        // The removal: the folder arrives just before the companion's
+        // unlink.
+        let (_guard, root) = tree(&["Staged/"]);
+        let companion = root.join("._Staged");
+        fs::write(&companion, &empty).expect("write the companion");
+        let folder = root.join("Staged");
+        let pending = listing_by_path(&folder);
+        fs::remove_dir(&folder).expect("remove the folder until it arrives");
+        let mut arrived = false;
+        let arriving = Faulty::new(backend).on(move |op, name| {
+            if op == Op::StatAt && name == OsStr::new("Staged") && !arrived {
+                arrived = true;
+                fs::create_dir(&folder).expect("the folder arrives");
+            }
+            None
+        });
+        let result = walk::run_listed(&arriving, &root, settled(Options::new()), true, pending);
+        assert!(
+            matches!(&result, Err(JetsamError::ContainsNonJunk { path, reason: NonJunkReason::Accompanies(_) }) if path == &companion),
+            "{result:?}"
+        );
+        assert!(companion.exists());
+    }
+    both_backends!(
+        /// Listed folders keep their companions.
+        companions_of_listed_folders_stay => listed_folders_keep_their_companions
+    );
+
+    /// A companion whose file is gone is judged by its name alone, and its
+    /// deletion is not bound to its times: the removal deletes it as the
+    /// cleaning does, on every backend, one that reads no identity
+    /// included (the second hostile review of 0.4.0: off macOS the removal
+    /// bound every companion, and refused, with no identity, the orphan
+    /// that the cleaning deleted). One that its content releases (read off
+    /// macOS beside a file that arrived after the check) is bound, and is
+    /// kept where no identity can be had.
+    fn orphans_are_judged_by_name<B: Backend + Copy>(backend: B) {
+        let blind = |backend: B| {
+            Faulty::new(backend).meta(|_, _, mut meta| {
+                meta.inode = None;
+                meta
+            })
+        };
+        let fork = appledouble_file(Some(b"a real resource fork"));
+        for judge in [elsewhere(Options::new()), settled(Options::new())] {
+            let (_guard, root) = tree(&[]);
+            fs::write(root.join("._gone.txt"), &fork).expect("write the companion");
+            let removed = walk::run(&blind(backend), &root, judge, true).expect("removed");
+            assert_eq!(counts(removed), (1, 1));
+            let (_guard, root) = tree(&[]);
+            fs::write(root.join("._gone.txt"), &fork).expect("write the companion");
+            let cleaned =
+                cleaning(&blind(backend), &root, judge, true, Pending::none()).expect("cleaned");
+            assert_eq!(cleaned.removed, [root.join("._gone.txt")]);
+        }
+        if backend.pins_folders() {
+            return;
+        }
+        let (_guard, root) = tree(&[]);
+        let companion = root.join("._a.txt");
+        fs::write(&companion, appledouble_file(None)).expect("write the companion");
+        let file = root.join("a.txt");
+        let mut arrived = false;
+        let arriving = Faulty::new(backend)
+            .on(move |op, name| {
+                if op == Op::StatAt && name == OsStr::new("a.txt") && !arrived {
+                    arrived = true;
+                    fs::write(&file, b"").expect("the file arrives");
+                }
+                None
+            })
+            .meta(|_, _, mut meta| {
+                meta.inode = None;
+                meta
+            });
+        let result = walk::run(&arriving, &root, settled(Options::new()), true);
+        assert!(result.as_ref().is_err_and(unidentified), "{result:?}");
+        assert!(companion.exists());
+    }
+    both_backends!(
+        /// Orphaned companions are judged by their names alone.
+        orphaned_companions_are_judged_by_their_names => orphans_are_judged_by_name
     );
 }
 

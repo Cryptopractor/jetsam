@@ -129,24 +129,33 @@ describe is in the same directory, where it must itself pass the check or
 the whole removal is refused. A tree can change, though, so phase 2 takes
 the entries of each directory in three groups, ordinary entries first, then
 companions, then describers (bytewise within each), and makes sure of each
-group as it goes:
+group as it goes. A companion is grouped by what its name is (the companion
+pattern ``._*`` matches it), whatever its verdict, so that ``._x.tmp``, whose
+own unsafe rule (``.tmp``) classifies it, is judged after the ``x.tmp`` it
+accompanies too (the second hostile review of 0.4.0 found it grouped by its
+verdict, as an ordinary entry, and removed first):
 
 - just before a companion is unlinked, its ``NAME`` is looked for again,
   and judged by the name its folder stores (on a case-insensitive volume,
   ``._Thumbs.db`` finds a ``THUMBS.DB``, which is not junk; finding WALK-6
   of the final review; the folder's names listed once for all its
   companions, finding Q1 of the hostile review of 0.4.0); if it is there
-  and is not junk (it arrived after the check), or is on the list of reboot
-  operations of Windows, the companion stays and the removal stops
-  (:attr:`NonJunkReason.ACCOMPANIES`), unless the removal judges for a
-  platform other than macOS, the companion's quiet period has passed, and
-  reading the ``._NAME`` shows, with certainty, that it holds no resource
-  fork with content (the owner's decision 14 of 2nd December 2026; never
-  for a listed file, finding L1): it is read through a descriptor or
-  handle opened relative to its folder (``Backend.read_at``), what is read
-  must be the file examined, unchanged since, and its deletion is bound to
-  it (``unlink_aged``), so that a companion changed after its reading is
-  not deleted unseen;
+  and is not junk (it arrived after the check), or is a file or a folder on
+  the list of reboot operations of Windows, the companion stays and the
+  removal stops (:attr:`NonJunkReason.ACCOMPANIES`), unless the removal
+  judges for a platform other than macOS, the companion's quiet period has
+  passed, and reading the ``._NAME`` shows, with certainty, that it holds
+  no resource fork with content (the owner's decision 14 of 2nd December
+  2026; never for a listed file or folder, finding L1): it is read through a
+  descriptor or handle opened relative to its folder (``Backend.read_at``),
+  what is read must be the file examined, unchanged since, and its deletion
+  is bound to it (``unlink_aged``), so that a companion changed after its
+  reading is not deleted unseen. A companion that goes by its name alone,
+  what it accompanies gone or junk, is judged as any name is, and its
+  deletion is not bound to its times. Inside a junk folder, where every
+  file is junk and nothing is grouped, a companion (by its name) is looked
+  at so too, for a file or a folder on the list alone (the second hostile
+  review of 0.4.0 found the companion of a listed file deleted there);
 - before each describer is removed, the directory is listed again, and
   anything that arrived meanwhile is dealt with first, so a describer goes
   only when nothing it could describe is left (finding WALK-2 of the final
@@ -352,6 +361,7 @@ from ._is_junk import (
     _classify_aged,
     _classify_bytes,
     _classify_directory_bytes,
+    _companion_rule,
     _companion_target,
     _disposable_by_name,
     _fork_checked,
@@ -1578,23 +1588,45 @@ class _Group(enum.IntEnum):
 
 
 def _group(name: str, host: Platform | None) -> _Group:
-    """The group of the entry ``name``, by its name alone (as a file or as a directory).
+    """The group of the entry ``name``, by what its name is (as a file or as a directory).
 
     Judged for ``host``, the platform the removal is made for: off macOS a
-    ``.DS_Store`` is plain junk, and so an ordinary entry; a ``._NAME`` is a
-    companion by its name everywhere (off macOS it is read before it is
-    kept: the owner's decision 14).
-    As the Rust crate's ``group``.
+    ``.DS_Store`` is plain junk, and so an ordinary entry; a name that the
+    companion pattern ``._*`` matches is a companion everywhere (off macOS it
+    is read before it is kept: the owner's decision 14), whatever its verdict
+    (:func:`~junk_cleaner._is_junk._companion_rule`): the second hostile
+    review of 0.4.0 found ``._x.tmp``, which its own unsafe rule (``.tmp``)
+    classifies, grouped as an ordinary entry by its verdict, and so judged
+    and removed before the ``x.tmp`` it accompanies. As the Rust crate's
+    ``group``.
     """
     encoded = os.fsencode(name)
     if _classify_directory_bytes(encoded, host).verdict is Verdict.DESCRIBER:
         return _Group.DESCRIBER
+    # A describer or a companion by its classification (.DS_Store on macOS;
+    # ._x), and then a companion by its name alone, whatever its own rules
+    # say of it (._x.tmp).
     verdict = _classify_bytes(encoded, host).verdict
-    if verdict is Verdict.COMPANION:
-        return _Group.COMPANION
     if verdict is Verdict.DESCRIBER:
         return _Group.DESCRIBER
+    if verdict is Verdict.COMPANION or _companion_rule(encoded) is not None:
+        return _Group.COMPANION
     return _Group.ORDINARY
+
+
+class _Settled(enum.Enum):
+    """How the look at what a companion accompanies settles it, just before its unlink.
+
+    In the removal (see :meth:`_Walk._accompanied`). As the Rust crate's
+    ``Settled``.
+    """
+
+    BY_NAME = enum.auto()
+    """It goes by its name alone, what it accompanies gone or junk; its deletion is not bound."""
+    BY_CONTENT = enum.auto()
+    """It goes by its content, read off macOS; its deletion is bound to it as it was read."""
+    KEPT = enum.auto()
+    """It stays, and the removal stops: what it accompanies stays, or is on the list."""
 
 
 @dataclass(slots=True)
@@ -1980,33 +2012,18 @@ class _Walk(Generic[D]):
         # deleted, unless the backend pins its folders (see the module docs).
         if phase is _Phase.REMOVE and not self.backend.pins_folders():
             confirm()
-        # Inside a junk directory every file is junk; elsewhere the name
-        # decides (an overridable one too, with the unsafe option; one old
-        # enough, where a rule judges by age), and companions and describers
-        # count as junk (see the module docstring), a companion being looked
-        # at once more just before it is unlinked.
-        if not frame.junk:
-            verdict = _classify_aged(os.fsencode(name), self.judge, age)
-            if (
-                verdict.verdict is Verdict.COMPANION
-                and phase is _Phase.REMOVE
-                and verdict.rule is not None
-            ):
-                self._accompanied(frame, name, verdict.rule, meta, shown)
-            else:
-                # The one mapping of verdicts to reasons: an unsafe name is
-                # refused with its rule, an unlisted one too, and one that a
-                # suspended unsafe option would have let go says so.
-                refusal = _refusal_for(verdict, os.fsencode(name), self.judge, age)
-                if refusal is not None:
-                    raise ContainsNonJunkError(shown, refusal, rule=verdict.rule)
+        read = self._judge_file(frame, name, meta, shown, phase, age)
         # Where the verdict rested on the file's age or on its content (a
-        # companion read off macOS), its deletion is bound to the file as it
-        # was judged (unlink_aged), and predicted so.
+        # companion read off macOS just now), its deletion is bound to the
+        # file as it was judged (unlink_aged), and predicted so. A companion
+        # released by its name alone (what it accompanies gone, or junk) is
+        # judged as any name is, and its deletion, as theirs, is not bound to
+        # its times: the second hostile review of 0.4.0 found every companion
+        # off macOS bound, so that where no identity could be had the removal
+        # refused an orphan that the cleaning deleted. The check reads no
+        # companion, and so predicts none bound.
         encoded = os.fsencode(name)
-        bound = not frame.junk and (
-            _junk_by_age(encoded, self.judge, age) or self._read_companion(encoded, age)
-        )
+        bound = not frame.junk and (_junk_by_age(encoded, self.judge, age) or read)
         if phase is _Phase.CHECK:
             # Predict the refusals that flags, sticky directories, access
             # control lists and programs holding the file open cause.
@@ -2027,6 +2044,59 @@ class _Walk(Generic[D]):
                 counts.files += 1
         except OSError as error:
             raise _io_error(shown, error) from error
+
+    def _judge_file(  # noqa: PLR0913, PLR0917 - the state of one step of the walk
+        self,
+        frame: _Frame[D],
+        name: str,
+        meta: Meta,
+        shown: str,
+        phase: _Phase,
+        age: int | None,
+    ) -> bool:
+        """Refuse the regular file ``name`` of ``frame`` unless it is junk; say if it was read.
+
+        Inside a junk directory every file is junk; elsewhere the name
+        decides (an overridable one too, with the unsafe option; one old
+        enough, where a rule judges by age, ``age``), and companions and
+        describers count as junk (see the module docstring), a companion
+        being looked at once more in the removal just before it is unlinked.
+        True only for a companion that its content released, read just now
+        (whose deletion is then bound to it). As the Rust crate's part of
+        ``visit_file``.
+        """
+        if frame.junk:
+            # But for the companion of a file or a folder on the list of
+            # reboot operations, which stays with it (finding L1, inside a
+            # junk folder too: the second hostile review of 0.4.0), looked for
+            # in the removal just before the companion's unlink, as every
+            # companion outside junk is; the check, as there, counts it as
+            # junk, and refuses the listed file itself.
+            if phase is _Phase.REMOVE:
+                try:
+                    rule = self._accompanies_listed(frame, name)
+                except OSError as error:
+                    raise _io_error(shown, error) from error
+                if rule is not None:
+                    raise ContainsNonJunkError(shown, NonJunkReason.ACCOMPANIES, rule=rule)
+            return False
+        verdict = _classify_aged(os.fsencode(name), self.judge, age)
+        if (
+            verdict.verdict is Verdict.COMPANION
+            and phase is _Phase.REMOVE
+            and verdict.rule is not None
+        ):
+            settled = self._accompanied(frame, name, verdict.rule, meta, shown)
+            if settled is _Settled.KEPT:
+                raise ContainsNonJunkError(shown, NonJunkReason.ACCOMPANIES, rule=verdict.rule)
+            return settled is _Settled.BY_CONTENT
+        # The one mapping of verdicts to reasons: an unsafe name is refused
+        # with its rule, an unlisted one too, and one that a suspended unsafe
+        # option would have let go says so.
+        refusal = _refusal_for(verdict, os.fsencode(name), self.judge, age)
+        if refusal is not None:
+            raise ContainsNonJunkError(shown, refusal, rule=verdict.rule)
+        return False
 
     def _unlinked(self, frame: _Frame[D], name: str, meta: Meta, *, bound: bool) -> bool:
         """Unlink the regular file ``name`` of ``frame``, judged junk as ``meta``.
@@ -2052,16 +2122,18 @@ class _Walk(Generic[D]):
             return False
         return True
 
-    def _accompanied(self, frame: _Frame[D], name: str, rule: Rule, own: Meta, shown: str) -> None:
-        """Refuse the companion ``name`` if the file it accompanies is there and is not junk.
+    def _accompanied(
+        self, frame: _Frame[D], name: str, rule: Rule, own: Meta, shown: str
+    ) -> _Settled:
+        """Say how what the companion ``name`` accompanies settles it (see :class:`_Settled`).
 
-        Called just before the companion is unlinked: such a file arrived after
-        the check, and the companion, which holds its metadata, must stay.
-        What is found is judged by the name the folder stores: on a
-        case-insensitive volume the look may find another spelling
-        (``THUMBS.DB`` for ``._Thumbs.db``), which the rules judge on its own,
-        so a file found that the folder does not store under exactly that
-        name keeps the companion (finding WALK-6 of the final review), as
+        Called just before the companion is unlinked: a file that is there and
+        is not junk arrived after the check, and the companion, which holds
+        its metadata, must stay. What is found is judged by the name the
+        folder stores: on a case-insensitive volume the look may find another
+        spelling (``THUMBS.DB`` for ``._Thumbs.db``), which the rules judge on
+        its own, so a file found that the folder does not store under exactly
+        that name keeps the companion (finding WALK-6 of the final review), as
         :func:`~junk_cleaner.is_junk_file` keeps it. Off macOS a ``._NAME``
         beside a file that stays goes all the same if it holds no resource
         fork with content (the owner's decision 14), read now through the
@@ -2075,14 +2147,16 @@ class _Walk(Generic[D]):
         try:
             meta = self.backend.stat_at(frame.directory, accompanied)
         except FileNotFoundError:
-            return  # Gone: the companion accompanies nothing.
+            return _Settled.BY_NAME  # Gone: the companion accompanies nothing.
         except OSError as error:
             raise _io_error(shown, error) from error
         # A file on the list of reboot operations of Windows stays, and so
         # does its companion, whatever it holds: it is never read (finding L1
-        # of the hostile review of 0.4.0).
-        if meta.kind is FileKind.REGULAR_FILE and self._held_for_restart(frame, accompanied, meta):
-            raise ContainsNonJunkError(shown, NonJunkReason.ACCOMPANIES, rule=rule)
+        # of the hostile review of 0.4.0); and so does a folder on the list,
+        # which takes its contents with it at the restart (the second hostile
+        # review of 0.4.0).
+        if self._held_for_restart(frame, accompanied, meta):
+            return _Settled.KEPT
         # The names of the folder, listed once for all its companions.
         try:
             stored = self._stored(frame, accompanied)
@@ -2099,18 +2173,20 @@ class _Walk(Generic[D]):
                 and _classify_aged(target, self.judge, age).verdict is Verdict.COMPANION
             )
         )
+        if disposable:
+            return _Settled.BY_NAME
         # Off macOS a ._NAME beside a file that stays goes only if it holds
         # no resource fork with content (decision 14), once its quiet period
         # has passed, read now, through a descriptor or handle opened
         # relative to its folder; the file read must be the one examined,
         # unchanged, or it is kept.
-        released = disposable or (
+        if (
             _fork_checked(rule, self.judge.host)
             and _quiet(self.judge, own.newest)
             and self._fork_is_empty_at(frame, name, own)
-        )
-        if not released:
-            raise ContainsNonJunkError(shown, NonJunkReason.ACCOMPANIES, rule=rule)
+        ):
+            return _Settled.BY_CONTENT
+        return _Settled.KEPT
 
     def _fork_is_empty_at(self, frame: _Frame[D], name: str, own: Meta) -> bool:
         """Whether the companion ``name`` of the directory of ``frame`` holds no resource fork.
@@ -2161,7 +2237,7 @@ class _Walk(Generic[D]):
             raise
 
     def _held_for_restart(self, frame: _Frame[D], name: str, meta: Meta) -> bool:
-        """Whether the regular file ``name`` of ``frame``, examined as ``meta``, is on the list.
+        """Whether the file or folder ``name`` of ``frame``, examined as ``meta``, is on the list.
 
         The list of reboot operations of Windows (see
         :mod:`junk_cleaner._pending`): by its identity, or by its final path,
@@ -2188,21 +2264,34 @@ class _Walk(Generic[D]):
 
         return self.pending.holds((meta.device, meta.inode), final_path)
 
-    def _read_companion(self, name: bytes, age: int | None) -> bool:
-        """Whether the regular file ``name``, of age ``age``, is a companion that is read.
+    def _accompanies_listed(self, frame: _Frame[D], name: str) -> Rule | None:
+        """The companion rule of ``name`` if it accompanies a file or folder on the list.
 
-        As its own rules and its age judge it (an old ``._x.tmp`` is one: see
-        :func:`~junk_cleaner._is_junk._classify_aged` and
-        :func:`~junk_cleaner._is_junk._fork_checked`): its deletion is then
-        bound to the file as it was read (``unlink_aged``, and the look
-        before the unlink). As the Rust crate's ``read_companion``.
+        If its name makes it a companion
+        (:func:`~junk_cleaner._is_junk._companion_rule`, whatever its verdict)
+        of a file or a folder of ``frame`` that is there and is on the list of
+        reboot operations of Windows, which keeps it, whatever it holds
+        (finding L1): asked inside a junk folder, where every other file is
+        junk (the second hostile review of 0.4.0 found the companion of a
+        listed file deleted there, by the removal and by the cleaning). Where
+        the list names nothing (off Windows, or while it cannot be read),
+        nothing is looked at. Raises the :class:`OSError` of a look that
+        fails; the caller keeps the companion. As the Rust crate's
+        ``accompanies_listed``.
         """
-        verdict = _classify_aged(name, self.judge, age)
-        return (
-            verdict.verdict is Verdict.COMPANION
-            and verdict.rule is not None
-            and _fork_checked(verdict.rule, self.judge.host)
-        )
+        if not self.pending:
+            return None
+        rule = _companion_rule(os.fsencode(name))
+        if rule is None:
+            return None
+        # A companion rule is only given to a name with a target, so the empty
+        # default never decides anything.
+        accompanied = os.fsdecode(_companion_target(rule, os.fsencode(name)) or b"")
+        try:
+            meta = self.backend.stat_at(frame.directory, accompanied)
+        except FileNotFoundError:
+            return None
+        return rule if self._held_for_restart(frame, accompanied, meta) else None
 
     def _gate(self, parent: D, stack: list[_Frame[D]]) -> None:
         """List the deepest directory again before its next describer is removed.

@@ -46,7 +46,6 @@ from junk_cleaner import (
     ContainsNonJunkError,
     FileKind,
     IncompleteCleanError,
-    JunkCleanerError,
     JunkCleanerIOError,
     NonJunkReason,
     NotADirectoryError,
@@ -226,9 +225,11 @@ def test_companions_of_listed_files_are_kept_by_walks(backend: Any, tmp_path: Pa
 
     The removal looks for the file again just before the companion goes (here
     it arrives then, listed by its path); the cleaning finds it beside it.
-    Not listed, the same companion goes off macOS once its quiet period has
-    passed (where the backend can bind its deletion: see
-    :func:`test_remove_empty.deletes_bound`).
+    Not listed, the same companion goes, released by its file, which is junk
+    (``a.temp``): by its name alone, so that its deletion is not bound to its
+    times, and it goes on every backend, one that reads no identity included
+    (the second hostile review of 0.4.0: the removal bound it, and such a
+    backend refused it).
     """
     for is_listed in (True, False):
         root = tree(tmp_path / f"r{int(is_listed)}", [])
@@ -249,16 +250,11 @@ def test_companions_of_listed_files_are_kept_by_walks(backend: Any, tmp_path: Pa
                 _run(arriving, root, False, remove=True, host=None, now=later(), reboot=reboot)
             assert kept.value.reason is NonJunkReason.ACCOMPANIES
             assert (root / "._a.temp").exists()
-        elif deletes_bound(backend):
+        else:
             removed = _run(
                 arriving, root, False, remove=True, host=None, now=later(), reboot=reboot
             )
             assert removed.files_removed == 2
-        else:
-            with pytest.raises(JunkCleanerError) as unbound:
-                _run(arriving, root, False, remove=True, host=None, now=later(), reboot=reboot)
-            assert unidentified(unbound.value), unbound.value
-            assert (root / "._a.temp").exists()
     root = tree(tmp_path / "c", ["a.temp"])
     made(root, "._a.temp", appledouble_file(None))
     for remove in (False, True):

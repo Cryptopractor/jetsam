@@ -78,30 +78,36 @@ What is entered:
 What is removed:
 
 - In a **junk folder** (``__pycache__``, ``.mypy_cache``; met inside the
-  target), every regular file, at any depth, whatever its name, and an
-  unsafe-named folder inside it is entered like any other; every folder is
-  kept (the owner's decision 2).
+  target), every regular file, at any depth, whatever its name, but the
+  companion (by its name) of a file or a folder on the list of reboot
+  operations of Windows, which stays with it (finding L1, inside a junk
+  folder too: the second hostile review of 0.4.0); and an unsafe-named
+  folder inside it is entered like any other; every folder is kept (the
+  owner's decision 2).
 - Elsewhere, a regular file that the judgement calls junk: by its name (and
   its age, where a rule judges age; with the unsafe option, an overridable
   one); a **companion** (``._NAME``, whatever its own name's unsafe rules
   allow: finding C1 of the hostile review of 0.4.0) once the file it
   accompanies is gone or is junk itself, as in 0.3.1, never once it is a
   folder, since every folder stays in a cleaning (a ``._@eaDir`` beside an
-  ``@eaDir`` that stays is kept), nor beside a file on the list of reboot
-  operations of Windows, whatever it holds (finding L1); off macOS, by
-  decision 14, a ``._NAME`` whose quiet period of ten minutes has passed and
-  that is read with certainty as holding no resource fork with content; a
-  **describer** judged whole (decision 6): only once every other entry of
-  its folder is gone or junk and the folder holds no other subfolder, since
-  every subfolder stays and may be described. A describer folder that is
-  junk so is emptied of its files and kept, as a junk folder is; one that is
-  not is not entered.
+  ``@eaDir`` that stays is kept), nor beside a file or a folder on the list
+  of reboot operations of Windows, whatever it holds (finding L1); off
+  macOS, by decision 14, a ``._NAME`` whose quiet period of ten minutes has
+  passed and that is read with certainty as holding no resource fork with
+  content; a **describer** judged whole (decision 6): only once every other
+  entry of its folder is gone or junk and the folder holds no other
+  subfolder, since every subfolder stays and may be described. A describer
+  folder that is junk so is emptied of its files and kept, as a junk folder
+  is; one that is not is not entered.
 
 Within each folder, ordinary entries go first, then companions, then
 describers, as in a removal, so that a companion is judged after what it
 accompanies and a describer after everything else; each describer is
-judged on a fresh listing of its folder. The names of a folder are listed
-once for all its companions (finding Q1 of the hostile review of 0.4.0).
+judged on a fresh listing of its folder. A companion is grouped by what its
+name is (the companion pattern ``._*`` matches it), whatever its verdict:
+``._x.tmp``, which its own unsafe rule classifies, comes after ``x.tmp`` too
+(the second hostile review of 0.4.0). The names of a folder are listed once
+for all its companions (finding Q1 of the hostile review of 0.4.0).
 
 Each deletion: before a file is deleted, where the backend does not pin its
 folders, the whole chain of folders is looked at; only then is a ``._NAME``
@@ -460,11 +466,16 @@ class _Cleaning(Generic[D]):
         # names is never junk, whatever its name or age (the owner's decision
         # 15, as amended): kept, which is no failure, before its name is
         # judged (as classify). Inside a junk folder every other file is
-        # junk; elsewhere the judgement decides, companions and describers by
-        # what lies beside them.
+        # junk, but for the companion (by its name) of a file or a folder on
+        # the list, which stays with it (finding L1, inside a junk folder too:
+        # the second hostile review of 0.4.0); elsewhere the judgement
+        # decides, companions and describers by what lies beside them.
         if self.walk._held_for_restart(frame, name, meta):
             return None
-        decision = _Decision.GOES if frame.junk else self._judged(frame, name, meta, relative, age)
+        if frame.junk:
+            decision = self._in_junk(frame, name, relative)
+        else:
+            decision = self._judged(frame, name, meta, relative, age)
         if decision is _Decision.STAYS:
             return None
         shown = self.walk._shown(relative)
@@ -496,6 +507,21 @@ class _Cleaning(Generic[D]):
         except OSError as error:
             self._fail(_io_error(shown, error))
         return None
+
+    def _in_junk(self, frame: _Frame[D], name: str, relative: str) -> _Decision:
+        """What becomes of the regular file ``name`` inside a junk folder: it goes.
+
+        But for the companion (by its name) of a file or a folder on the list
+        of reboot operations of Windows, which stays (see
+        :meth:`~junk_cleaner._remove_empty._Walk._accompanies_listed`); a
+        failure to look for what it accompanies keeps it, and is recorded.
+        """
+        try:
+            listed = self.walk._accompanies_listed(frame, name)
+        except OSError as error:
+            self._fail(_io_error(self.walk._shown(relative), error))
+            return _Decision.STAYS
+        return _Decision.GOES if listed is None else _Decision.STAYS
 
     def _judged(
         self, frame: _Frame[D], name: str, meta: Meta, relative: str, age: int | None
@@ -651,11 +677,14 @@ class _Cleaning(Generic[D]):
 
         Released if it is gone, or a regular file that is junk, stored under
         exactly the name the companion implies (the folder's names listed
-        once for all its companions); listed if it is on the list of reboot
-        operations; staying otherwise, a folder included, since a cleaning
-        removes no folder (a ``._@eaDir`` beside an ``@eaDir`` that stays: a
-        minor finding of the hostile review of 0.4.0). Raises
-        :class:`OSError` where it cannot be looked at.
+        once for all its companions); listed if it is a file or a folder on
+        the list of reboot operations (a folder there takes its contents with
+        it at the restart: the second hostile review of 0.4.0 found the
+        companion of a listed folder read and deleted off macOS); staying
+        otherwise, a folder included, since a cleaning removes no folder (a
+        ``._@eaDir`` beside an ``@eaDir`` that stays: a minor finding of the
+        hostile review of 0.4.0). Raises :class:`OSError` where it cannot be
+        looked at.
         """
         # _classify_aged gives a Companion verdict only to a name with a
         # target, so the empty default never decides anything.
@@ -665,10 +694,10 @@ class _Cleaning(Generic[D]):
             meta = self._backend.stat_at(frame.directory, accompanied)
         except FileNotFoundError:
             return _Accompanied.RELEASED
-        if meta.kind is not FileKind.REGULAR_FILE:
-            return _Accompanied.STAYS
         if self.walk._held_for_restart(frame, accompanied, meta):
             return _Accompanied.LISTED
+        if meta.kind is not FileKind.REGULAR_FILE:
+            return _Accompanied.STAYS
         # The file found must be stored under exactly that name: on a
         # case-insensitive volume another spelling is another name.
         if not self.walk._stored(frame, accompanied) or not self._file_is_junk(

@@ -523,7 +523,16 @@ fn released(name: &[u8], rule: &'static Rule, host: Option<Platform>) -> NameVer
 /// The companion rule that makes the name `name` a companion, if one does:
 /// the first safe companion pattern of the data that matches it and names
 /// another file after its prefix (see [`companion_target`]).
-fn companion_rule(name: &[u8]) -> Option<&'static Rule> {
+///
+/// This says what a name **is**, whatever its verdict: `._x.tmp` is a
+/// companion by its name, though its own unsafe rule (`.tmp`) decides its
+/// classification while it is young. A removal and a cleaning order the
+/// entries of a folder by it, so that every companion is judged after what
+/// it accompanies (the second hostile review of 0.4.0: ordered by their
+/// verdicts, such names were removed before their files), and look by it,
+/// inside a junk folder, for the companion of a file or folder on the list
+/// of reboot operations of Windows, which stays (finding L1).
+pub(crate) fn companion_rule(name: &[u8]) -> Option<&'static Rule> {
     data::patterns().iter().find(|rule| {
         rule.companion
             && rule.safe
@@ -1355,8 +1364,17 @@ pub(crate) fn describer_released(
 /// gone, or is a junk regular file, a junk directory, or a describer, or,
 /// off macOS, if its content releases it (see [`content_releases`]).
 /// Anything else that is there keeps the companion, which would otherwise
-/// lose that thing's metadata, and so does a file on the list of reboot
-/// operations `pending`, whatever the companion holds (finding L1).
+/// lose that thing's metadata, and so does a file or a folder on the list
+/// of reboot operations `pending`, whatever the companion holds (finding
+/// L1).
+///
+/// While the list cannot be read (see `crate::pending`), it names nothing
+/// that can be recognised, and a companion is judged as any other: off
+/// macOS it is read, and goes if its quiet period has passed and it holds
+/// no resource fork with content. The rules of that state are kept so: the
+/// quiet period is always reckoned from the newest of the companion's
+/// times, as every age then is, and the reading is no rule of the unsafe
+/// option, which is what that state suspends.
 fn resolve_companion(
     path: &Path,
     rule: &'static Rule,
@@ -1433,13 +1451,12 @@ fn resolve_companion_with(
         // known about the file it describes.
         Err(_) => return kept,
         // A file on the list of reboot operations stays, and so does its
-        // companion, whatever it holds: it is never read (finding L1).
-        Ok(metadata)
-            if FileKind::of(&metadata) == FileKind::RegularFile
-                && held_for_restart(pending, &own) =>
-        {
-            return kept;
-        }
+        // companion, whatever it holds: it is never read (finding L1). So
+        // does a folder on the list, which takes its contents with it at
+        // the restart (the second hostile review of 0.4.0 found the
+        // companion of a listed folder read and deleted off macOS while the
+        // files inside it were kept as pending).
+        Ok(_) if held_for_restart(pending, &own) => return kept,
         Ok(metadata) => accompanied_disposable(
             &own,
             target,
@@ -1981,6 +1998,27 @@ mod tests {
         let settled_now = settled(Options::new());
         assert!(
             classify_listed(&folder.join("._notes.txt"), settled_now, &none)
+                .is_ok_and(NameVerdict::is_junk)
+        );
+        // The companion of a folder on the list, whose contents are pending
+        // with it, stays too (the second hostile review of 0.4.0 found it
+        // read and judged junk off macOS); not listed, it goes off macOS.
+        fs::create_dir(folder.join("Staged")).expect("a folder");
+        made(folder, "Staged/lib.dll", b"", Duration::ZERO);
+        made(folder, "._Staged", &appledouble_file(None), Duration::ZERO);
+        let staged = listing_of(folder, &["Staged"]);
+        for judge in [settled(Options::new()), mac(Options::new())] {
+            assert!(matches!(
+                classify_listed(&folder.join("._Staged"), judge, &staged),
+                Ok(NameVerdict::Companion(_))
+            ));
+            assert_eq!(
+                classify_listed(&folder.join("Staged/lib.dll"), judge, &staged).ok(),
+                Some(NameVerdict::PendingReboot)
+            );
+        }
+        assert!(
+            classify_listed(&folder.join("._Staged"), settled_now, &none)
                 .is_ok_and(NameVerdict::is_junk)
         );
     }
