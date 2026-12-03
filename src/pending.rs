@@ -1747,6 +1747,30 @@ mod tests {
         assert!(matches!(read_here(), Ok(None)));
     }
 
+    /// Asserts what holds of the list prepared from the reading `read`,
+    /// whatever it holds: one that fails, or that holds an entry that cannot
+    /// be resolved, names nothing and reckons every age from the newest of a
+    /// file's times; one whose every entry resolves (an absent value is an
+    /// empty list) reckons them from the modification time, and names
+    /// something exactly where it holds an entry.
+    #[cfg(windows)]
+    fn prepared_as_read(read: &io::Result<Option<Vec<u16>>>) {
+        use crate::remove_empty::portable::PortableBackend;
+        let (pending, by) = prepare(&PortableBackend, || match read {
+            Ok(value) => Ok(value.clone()),
+            Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+        });
+        let resolved = read
+            .as_ref()
+            .map(|value| win32_paths(value.as_deref().unwrap_or_default(), devices_here));
+        if let Ok(Ok(paths)) = resolved {
+            assert_eq!(by, AgeBy::Modified);
+            assert_eq!(pending.is_empty(), paths.is_empty());
+        } else {
+            assert_eq!((pending, by), (Pending::none(), AgeBy::Newest));
+        }
+    }
+
     /// The system's own list, read from the registry as every judgement of
     /// a file on disk reads it (Windows alone, while a [`SystemList`]
     /// lives; nothing is written: the values are usually absent, and only an
@@ -1758,27 +1782,20 @@ mod tests {
     /// resolves reckons them from the modification time, and names something
     /// exactly where it holds an entry. What a list holds is tested with the
     /// values that the tests give.
+    ///
+    /// The same assertions are then made of the readings that a healthy
+    /// machine never gives (a reading that fails; an entry on a device that
+    /// no machine has), so that every branch of them runs on every Windows
+    /// machine, whatever its own list holds (CI's coverage found the branch
+    /// of an unreadable list run by no test).
     #[cfg(windows)]
     #[test]
     fn the_systems_list_is_read_from_the_registry() {
-        use crate::remove_empty::portable::PortableBackend;
         let _system = SystemList::read();
-        let read = read_here();
-        let (pending, by) = prepare(&PortableBackend, || match &read {
-            Ok(value) => Ok(value.clone()),
-            Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
-        });
-        // Resolved whether or not the values are there (an absent list is an
-        // empty one).
-        let resolved = read
-            .as_ref()
-            .map(|value| win32_paths(value.as_deref().unwrap_or_default(), devices_here));
-        if let Ok(Ok(paths)) = resolved {
-            assert_eq!(by, AgeBy::Modified);
-            assert_eq!(pending.is_empty(), paths.is_empty());
-        } else {
-            assert_eq!((pending, by), (Pending::none(), AgeBy::Newest));
-        }
+        prepared_as_read(&read_here());
+        prepared_as_read(&Err(io::Error::from(io::ErrorKind::PermissionDenied)));
+        prepared_as_read(&Ok(Some(multi("\\Device\\Unknown\\b.tmp\0\0"))));
+        prepared_as_read(&Ok(None));
         // The device of the system's drive maps to that drive.
         let map = devices_here().expect("the map of devices");
         let drive = std::env::var("SystemDrive").expect("Windows sets SystemDrive");
