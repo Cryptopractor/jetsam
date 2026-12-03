@@ -1115,6 +1115,21 @@ pub fn unsafe_suspended(options: &Options) -> bool {
         && crate::remove_empty::pending_here().1 == crate::is_junk::AgeBy::Newest
 }
 
+/// Classifies the file at `path` as [`classify`] does, under `options`, and
+/// says whether the unsafe option is suspended (see [`unsafe_suspended`]),
+/// the list of reboot operations read once for both: what `is-junk-file`
+/// answers and explains (review 2, item 7: it read the list twice).
+///
+/// # Errors
+///
+/// As [`classify`](crate::classify).
+pub fn classify_suspended(path: &Path, options: &Options) -> crate::Result<(NameVerdict, bool)> {
+    let (pending, age_by) = crate::remove_empty::pending_here();
+    let judge = crate::is_junk::Judge::here(*options).reckoning(age_by);
+    let verdict = crate::is_junk::classify_listed(path, judge, &pending)?;
+    Ok((verdict, judge.unsafe_suspended()))
+}
+
 /// Says on standard error, as `program`, that the unsafe option is
 /// suspended, where it is (`suspended`); says nothing otherwise.
 pub fn report_suspension(program: &str, suspended: bool) {
@@ -1990,6 +2005,25 @@ mod tests {
             "{text}"
         );
         assert_eq!(exit_code(&inside), exit::NEGATIVE);
+    }
+
+    /// The classification of a file and the suspension of the unsafe option
+    /// are had from one reading of the list: the verdict that `classify`
+    /// gives, and, off Windows, no suspension, given the option or not.
+    #[test]
+    fn classifications_say_whether_the_option_is_suspended() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let file = dir.path().join("report.bak");
+        std::fs::write(&file, b"").expect("create a file");
+        for options in [Options::new(), Options::new().allow_unsafe(true)] {
+            let (verdict, suspended) = classify_suspended(&file, &options).expect("classified");
+            assert_eq!(verdict, classify(&file, &options).expect("classified"));
+            #[cfg(not(windows))]
+            assert!(!suspended);
+            #[cfg(windows)]
+            assert_eq!(suspended, unsafe_suspended(&options));
+        }
+        assert!(classify_suspended(&dir.path().join("missing"), &Options::new()).is_err());
     }
 
     /// A suspended unsafe option is said, on standard error and in an

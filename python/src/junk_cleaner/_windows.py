@@ -649,6 +649,7 @@ from ._backend import (
     RefusalError,
 )
 from ._is_junk import _NAME_SURROGATE, FileKind, _newest, _os_path
+from ._pending import _fold
 
 #: A Windows handle, as an integer.
 Handle = NewType("Handle", int)
@@ -821,9 +822,8 @@ _VALUE_CAP: Final = 64 * 1024 * 1024
 #: not fit, so the size is doubled up to it.
 _DEVICES_FIRST: Final = 16 * 1024
 _DEVICES_CAP: Final = 4 * 1024 * 1024
-#: A drive's DOS device (``C:``), and a volume's (``Volume{GUID}``).
+#: A drive's DOS device (``C:``).
 _DRIVE: Final = re.compile(r"[A-Za-z]:")
-_VOLUME: Final = re.compile(r"Volume\{[^{}\\]+\}")
 
 #: The codes with which a file system says that it does not know an
 #: information class or a flag: the cue to fall back to an older one.
@@ -1158,12 +1158,15 @@ def _value_text(ask: _ValueAsk, name: str) -> str | None:
     Asked for at :data:`_VALUE_FIRST` bytes, then, while it does not fit, at
     the size that the system says it needs (``pcbData`` with
     ``ERROR_MORE_DATA``), or at twice the size asked if that is no more (a
-    value that grew meanwhile), :data:`_VALUE_ASKS` times at most. Absent
-    (``ERROR_FILE_NOT_FOUND``): None. Raises :class:`OSError` where it
-    cannot be read: another failure, a value larger than :data:`_VALUE_CAP`,
-    or one that keeps growing. The bytes are read as UTF-16 with every unit
-    kept, a lone surrogate included (an odd last byte is no unit). As the
-    Rust crate's ``windows_info::pending_value``.
+    value that grew meanwhile), :data:`_VALUE_ASKS` times at most, never at
+    more than :data:`_VALUE_CAP` (the second review of 0.4.0: the doubling
+    was unbounded). Absent (``ERROR_FILE_NOT_FOUND``): None. Raises
+    :class:`OSError` where it cannot be read: another failure, a value
+    larger than :data:`_VALUE_CAP`, one that keeps growing, or a buffer that
+    cannot be made (``MemoryError``, or ``OverflowError`` where a size would
+    not fit the call's 32 bits). The bytes are read as UTF-16 with every
+    unit kept, a lone surrogate included (an odd last byte is no unit). As
+    the Rust crate's ``windows_info::pending_value``.
     """
     capacity = _VALUE_FIRST
     for _ in range(_VALUE_ASKS):
@@ -1173,12 +1176,14 @@ def _value_text(ask: _ValueAsk, name: str) -> str | None:
             if failure.code == _ERROR_FILE_NOT_FOUND:
                 return None
             raise OSError(None, f"{name} cannot be read: {failure.text}") from failure
+        except (MemoryError, OverflowError) as failure:
+            raise OSError(None, f"{name} cannot be read into {capacity} bytes") from failure
         if isinstance(answer, _ValueRead):
             whole = len(answer.data) - len(answer.data) % 2
             return answer.data[:whole].decode("utf-16-le", "surrogatepass")
         if answer.size > _VALUE_CAP:
             raise OSError(None, f"{name} is larger than {_VALUE_CAP} bytes")
-        capacity = answer.size if answer.size > capacity else capacity * 2
+        capacity = min(answer.size if answer.size > capacity else capacity * 2, _VALUE_CAP)
     raise OSError(None, f"{name} kept growing as it was read")
 
 
@@ -1192,7 +1197,8 @@ def _reboot_list(ask: _ValueAsk) -> list[str] | None:
     makes the whole list unreadable (None), on which every age of the call
     is reckoned from the newest of a file's times and the unsafe option's
     overridable rules are suspended (it fails closed). As the Rust crate's
-    ``windows_info::pending_values``.
+    ``windows_info::merged`` of the two values that
+    ``windows_info::pending_value`` reads.
     """
     strings: list[str] = []
     for name in _PENDING_OPERATIONS:
@@ -1218,7 +1224,7 @@ def _dos_query(ask: _DeviceAsk, name: str | None) -> list[str]:
     answer does not fit (``ERROR_INSUFFICIENT_BUFFER``), up to
     :data:`_DEVICES_CAP`. The empty strings (the terminators) are dropped.
     Raises :class:`OSError` where it cannot be had. As the Rust crate's
-    ``windows_info::dos_query``.
+    ``windows_info::device_answer``.
     """
     capacity = _DEVICES_FIRST
     while True:
@@ -1232,28 +1238,36 @@ def _dos_query(ask: _DeviceAsk, name: str | None) -> list[str]:
         return [string for string in text.split("\0") if string]
 
 
-def _dos_devices(ask: _DeviceAsk) -> dict[str, str]:
-    r"""The DOS device that names each device of the system: ``\DEVICE\HARDDISKVOLUME3`` → ``C:``.
+def _dos_devices(ask: _DeviceAsk) -> list[tuple[str, str]]:
+    r"""Each device of the system and every DOS name that stands for it, a drive or a volume.
 
-    Every name that ``QueryDosDeviceW`` lists, the drives (``C:``) first,
-    then the volumes (``Volume{GUID}``); each asked for its targets, the
-    first of which (in upper case) is the device it names now, and the
-    first name found for a device kept. A name that cannot be asked about
-    any more (removed meanwhile) is passed over: a path through it is then
-    one that cannot be read. Raises :class:`OSError` where the names cannot
-    be listed. As the Rust crate's ``windows_info::dos_devices``.
+    One rule in both languages (the second review of 0.4.0): every name
+    that ``QueryDosDeviceW`` lists that is a drive (``C:``) or begins as a
+    volume's (``Volume{``), the drives sorted by their letter in upper case,
+    then the volumes' names in the order of their text, whatever the order
+    of the listing; each asked for its targets, the first of which, the one
+    in force, is the device it names now, keyed as NTFS compares names and
+    without a trailing backslash (``\Device\HarddiskVolume11\`` is
+    ``\Device\HarddiskVolume11``; see :func:`~junk_cleaner._pending._fold`).
+    Every name is kept, as many to one device as stand for it, a volume's
+    name not well formed among them (an entry through its device is then
+    one that cannot be read: see
+    :func:`~junk_cleaner._pending._device_path`). A name that cannot be
+    asked about any more (removed meanwhile) is passed over. Raises
+    :class:`OSError` where the names cannot be listed. As the Rust crate's
+    ``windows_info::device_map``.
     """
     names = _dos_query(ask, None)
-    drives = [name for name in names if _DRIVE.fullmatch(name)]
-    volumes = [name for name in names if _VOLUME.fullmatch(name)]
-    devices: dict[str, str] = {}
-    for name in sorted(drives, key=str.upper) + volumes:
+    drives = sorted((name for name in names if _DRIVE.fullmatch(name)), key=str.upper)
+    volumes = sorted(name for name in names if name.startswith("Volume{"))
+    devices: list[tuple[str, str]] = []
+    for name in drives + volumes:
         try:
             targets = _dos_query(ask, name)
         except OSError:
             continue
         if targets:
-            devices.setdefault(targets[0].upper(), name)
+            devices.append((_fold(targets[0].rstrip("\\")), name))
     return devices
 
 

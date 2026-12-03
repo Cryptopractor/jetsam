@@ -767,21 +767,34 @@ takes its contents with it). How the list is read:
   file) and `@`;
 - `\??\`, `\DosDevices\` and `\GLOBAL??\` name the same thing (with `UNC\`
   after them, a share); `\Device\Mup\` names a share; any other
-  `\Device\NAME\…` is mapped to the drive or the volume that names that
-  device (`QueryDosDeviceW`, asked only where an entry needs it); a Win32
-  path (`C:\…`, `\\?\…`, `\\.\…`, `\\server\share\…`), which no program that
-  queues an operation writes, names its file all the same;
+  `\Device\NAME\…` names a file through every drive and every volume name
+  that stands for that device (`QueryDosDeviceW`, asked only where an entry
+  needs it), and a file reached through any of them is listed; a Win32 path
+  (`C:\…`, `\\?\…`, `\\.\…`, `\\server\share\…`) is taken as written,
+  verbatim (a `..` in it, and trailing dots and spaces, are kept), and the
+  file of that exact path is kept: no program that queues an operation
+  writes one, and the session manager acts on none, so this only ever
+  keeps more;
 - an entry that still cannot be resolved (a relative path, the relative
   path of a drive such as `C:x`, a share without its server or its name, a
-  prefix with nothing after it) makes the whole list **unreadable** for
-  that call: a file that it might name could not be recognised.
+  prefix with nothing after it, a device that no drive or volume stands
+  for, or that a malformed volume name stands for) makes the whole list
+  **unreadable** for that call: a file that it might name could not be
+  recognised.
 
 A file is listed when its identity is that of a listed file (which catches
 8.3 short names and links), or when its final path, read through its
-handle, is a listed path or lies inside one, compared as Windows compares
-paths (by their UTF-16 units, without regard to case). A file of which
-neither can be had is taken to be listed, and so is one whose final path
-cannot be had where the list names a folder: the judgement fails closed.
+handle, is a listed path or lies inside one, compared as NTFS compares
+names: by their UTF-16 units, each in upper case by NTFS's own table of
+Windows 7 and later (`$UpCase`, as ntfs-3g reconstructs it; one table, the
+same in both libraries, whatever version of Unicode either knows; a volume
+formatted by an earlier Windows keeps an earlier table, which differs in a
+few hundred rarely used characters). A file of which neither can be had is
+taken to be listed, and so is one whose final path cannot be had where the
+list names a folder, or a listed path that could not be examined: the
+judgement fails closed. A listed folder is itself never removed. Each call
+reads the two values, and looks once at each listed file (twice at a
+listed folder, or at a path whose identity cannot be had).
 The list is read once on each call (it changes over time). Every function
 that judges a file on disk consults it for every verdict it gives, before
 the name is judged: `classify` answers `PendingReboot` (Python

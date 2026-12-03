@@ -56,6 +56,7 @@ import itertools
 import os
 import queue
 import random
+import signal
 import stat
 import struct
 import subprocess
@@ -3007,6 +3008,28 @@ def test_calls_that_raise_on_the_waiter_raise_in_the_walk() -> None:
         backend.close(parent)
 
 
+@pytest.fixture
+def sigint_raises() -> Iterator[None]:
+    """SIGINT raises KeyboardInterrupt for the test, whatever the process was started with.
+
+    ``_thread.interrupt_main`` does nothing where SIGINT is ignored (a
+    background job of a shell that is not interactive starts so), and a test
+    that waits for its interrupt would then wait out its limits and fail
+    (the second review of 0.4.0): Python's own handler is installed for the
+    test, and the one before put back after it. Only the main thread can
+    install a handler: elsewhere the test is skipped, saying why.
+    """
+    try:
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    except ValueError:
+        pytest.skip("only the main thread can install the handler of SIGINT that the test needs")
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous if previous is not None else signal.SIG_DFL)
+
+
+@pytest.mark.usefixtures("sigint_raises")
 def test_interrupts_are_delivered_promptly_while_a_call_waits() -> None:
     """Ctrl+C reaches the walk within a hundredth of a second, the call settled first.
 
@@ -3244,6 +3267,7 @@ def test_calls_left_before_they_were_taken_are_never_made() -> None:
     assert closed == [2], "the thread closed the handle it was given, and only that"
 
 
+@pytest.mark.usefixtures("sigint_raises")
 def test_handles_are_never_closed_under_a_call_after_a_second_interrupt() -> None:
     """After a second interrupt ends the settling, the handle goes to the waiter's thread.
 
@@ -4877,6 +4901,7 @@ def interrupted(run: Callable[[], object], delay: float) -> str:
 
 
 @windows_only
+@pytest.mark.usefixtures("sigint_raises")
 def test_no_interrupt_at_a_random_instant_leaks_a_handle(tmp_path: Path) -> None:
     """The reviewer's experiment: Ctrl+C at random instants of removals leaves no handle (PC4).
 
@@ -5654,6 +5679,7 @@ def test_oplocked_folders_never_stall_a_removal(tmp_path: Path) -> None:
 
 
 @windows_only
+@pytest.mark.usefixtures("sigint_raises")
 def test_interrupts_reach_a_removal_that_waits_on_a_real_oplock(tmp_path: Path) -> None:
     """Ctrl+C reaches a removal whose deletion waits on another program's oplock, at once.
 
@@ -6566,6 +6592,40 @@ def test_the_reboot_lists_are_read_from_the_registry() -> None:
     assert len(growing.asked) == 8  # type: ignore[attr-defined]
 
 
+def test_values_are_never_asked_for_beyond_the_cap() -> None:
+    """Every size asked for is clamped to 64 MiB, and a buffer that cannot be made is unreadable.
+
+    The second review of 0.4.0: a value that kept reporting a size no
+    larger than the buffer refused was asked for at twice the buffer, again
+    and again, without bound. Now the doubling stops at the cap, where the
+    attempts run out (unreadable); a size beyond the cap is unreadable at
+    once; and a buffer that cannot be made (``MemoryError``), or a size that
+    would not fit the call's 32 bits (``OverflowError``), makes the value
+    unreadable rather than escaping. As the Rust crate's
+    ``the_list_of_reboot_operations_is_read``.
+    """
+    cap = 64 * 1024 * 1024
+    stuck = registry({FIRST: [1]})
+    assert _windows._reboot_list(stuck) is None
+    sizes = [capacity for _name, capacity in stuck.asked]  # type: ignore[attr-defined]
+    assert sizes == [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288]
+    at_the_cap = registry({FIRST: [cap // 2 + 2, 1, 1, 1, 1, 1, 1, 1]})
+    assert _windows._reboot_list(at_the_cap) is None
+    sizes = [capacity for _name, capacity in at_the_cap.asked]  # type: ignore[attr-defined]
+    assert max(sizes) == cap
+    assert sizes[:3] == [4096, cap // 2 + 2, cap]
+    for raised in (MemoryError(), OverflowError("int too long to convert")):
+
+        def failing(
+            name: str, capacity: int, raised: BaseException = raised
+        ) -> _windows._ValueRead:
+            """No buffer can be made."""
+            del name, capacity
+            raise raised
+
+        assert _windows._reboot_list(failing) is None, raised
+
+
 def devices(answers: dict[str | None, list[str | int]]) -> Callable[[str | None, int], str]:
     """A ``QueryDosDeviceW`` that answers each name by the next of its answers.
 
@@ -6586,28 +6646,57 @@ def devices(answers: dict[str | None, list[str | int]]) -> Callable[[str | None,
 
 
 def test_dos_devices_name_the_devices_of_the_system() -> None:
-    """Each device's DOS name: drives first, then volumes; the first found for a device kept.
+    """Every drive and volume and the device it names, whatever the listing's order.
 
-    Asked at 16 Ki units, twice as many while the answer does not fit, up to
-    4 Mi units; a name that cannot be asked about any more is passed over;
-    names that cannot be listed are an error. As the Rust crate's
-    ``dos_devices_name_the_devices_of_the_system``.
+    One rule in both languages (the second review of 0.4.0): the drives
+    sorted by their letter, then the names that begin as a volume's in the
+    order of their text; every one kept, so that a device named by two
+    drives keeps both (Q: and C:), and a volume's name not well formed is
+    kept too (an entry through its device is then unreadable); the key of a
+    device without its trailing backslash and folded as NTFS folds names,
+    so that W: naming ``\\Device\\HarddiskVolume11\\`` names the device that
+    E: names; names that are neither a drive nor a volume's (GLOBALROOT,
+    UNC, PhysicalDrive0) left out. Asked at 16 Ki units, twice as many while
+    the answer does not fit, up to 4 Mi units; a name that cannot be asked
+    about any more is passed over; names that cannot be listed are an
+    error. As the Rust crate's ``devices_are_mapped_to_drives_and_volumes``.
     """
     volume = "Volume{0b6f5a5e-1b2c-4d3e-8f90-a1b2c3d4e5f6}"
     system = devices(
         {
-            None: [122, 122, f"D:\0C:\0{volume}\0COM1\0Global\0E:\0\0"],
+            None: [
+                122,
+                122,
+                f"Q:\0D:\0{volume}\0Volume{{aaaa}}\0C:\0COM1\0GLOBALROOT\0UNC\0"
+                "PhysicalDrive0\0W:\0E:\0X:\0\0",
+            ],
             "C:": ["\\Device\\HarddiskVolume3\0\0"],
-            "D:": ["\\Device\\HarddiskVolume3\0\0"],
+            "Q:": ["\\Device\\HarddiskVolume3\0\0"],
+            "D:": ["\\Device\\CdRom0\0\0"],
             volume: ["\\Device\\HarddiskVolume3\0\0"],
-            "E:": [21],
+            "Volume{aaaa}": ["\\Device\\HarddiskVolume9\0\0"],
+            "W:": ["\\Device\\HarddiskVolume11\\\0\0"],
+            "E:": ["\\device\\harddiskvolume11\0\0"],
+            "X:": [21],
         }
     )
-    assert _windows._dos_devices(system) == {"\\DEVICE\\HARDDISKVOLUME3": "C:"}
+    assert _windows._dos_devices(system) == [
+        ("\\DEVICE\\HARDDISKVOLUME3", "C:"),
+        ("\\DEVICE\\CDROM0", "D:"),
+        ("\\DEVICE\\HARDDISKVOLUME11", "E:"),
+        ("\\DEVICE\\HARDDISKVOLUME3", "Q:"),
+        ("\\DEVICE\\HARDDISKVOLUME11", "W:"),
+        ("\\DEVICE\\HARDDISKVOLUME3", volume),
+        ("\\DEVICE\\HARDDISKVOLUME9", "Volume{aaaa}"),
+    ]
+    mapped = _windows._dos_devices(system)
+    eleven = _pending._openable("\\Device\\HarddiskVolume11\\x.tmp", lambda: mapped, windows=True)
+    assert eleven == ["\\\\?\\E:\\x.tmp", "\\\\?\\W:\\x.tmp"]
+    assert _pending._openable("\\Device\\HarddiskVolume9\\x", lambda: mapped, windows=True) is None
     alone = devices({None: [f"{volume}\0\0"], volume: ["\\Device\\HarddiskVolume7\0\0"]})
-    assert _windows._dos_devices(alone) == {"\\DEVICE\\HARDDISKVOLUME7": volume}
+    assert _windows._dos_devices(alone) == [("\\DEVICE\\HARDDISKVOLUME7", volume)]
     empty = devices({None: ["Z:\0\0"], "Z:": ["\0\0"]})
-    assert _windows._dos_devices(empty) == {}
+    assert _windows._dos_devices(empty) == []
     with pytest.raises(OSError, match="the DOS devices cannot be read"):
         _windows._dos_devices(devices({None: [5]}))
     asked: list[int] = []
@@ -6654,9 +6743,10 @@ def test_the_registry_and_the_dos_devices_of_the_real_system() -> None:
         device = _windows._dos_query(_windows._query_dos_device, drive)[0]
         assert device.upper().startswith("\\DEVICE\\")
         mapped = _windows._dos_devices(_windows._query_dos_device)
-        assert mapped[device.upper()].upper() == drive.upper()
-        assert (
-            _pending._openable(device + "\\Windows", lambda: mapped) == f"\\\\?\\{drive}\\Windows"
+        names = [name.upper() for key, name in mapped if key == _pending._fold(device)]
+        assert drive.upper() in names
+        assert f"\\\\?\\{drive}\\Windows" in (
+            _pending._openable(device + "\\Windows", lambda: mapped) or []
         )
 
 

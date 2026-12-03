@@ -2275,7 +2275,7 @@ class _Walk(Generic[D]):
             raise
 
     def _held_for_restart(self, frame: _Frame[D], name: str, meta: Meta) -> bool:
-        """Whether the regular file ``name`` of ``frame``, examined as ``meta``, is on the list.
+        """Whether the file or folder ``name`` of ``frame``, examined as ``meta``, is listed.
 
         The list of reboot operations of Windows (see
         :mod:`junk_cleaner._pending`): by its identity, or by its final path,
@@ -2358,6 +2358,11 @@ class _Walk(Generic[D]):
     ) -> _Frame[D] | None:
         """Refuse or open a subdirectory, returning its frame (marked junk if it is)."""
         shown = self._shown(relative)
+        # A folder on the list of reboot operations is never removed, empty or
+        # not, junk or not (finding 5 of the second review of 0.4.0), as the
+        # Rust crate's visit_directory.
+        if self._held_for_restart(frame, name, meta):
+            raise ContainsNonJunkError(shown, NonJunkReason.PENDING_REBOOT)
         # Inside a junk directory every subdirectory is junk too, whatever it
         # is called (the owner's decision of 2nd December 2026: a junk folder
         # goes whole). Elsewhere the one judgement of folder names decides: a
@@ -2894,6 +2899,11 @@ def _run(  # noqa: PLR0913 - a tree, a phase, and how it is judged
         parent_meta, root_meta, location = _open_target(backend, shown, parent_path, parent, name)
         target_place = os.path.join(location, name)
         protected.refuse(shown, target_place, (root_meta.device, root_meta.inode), examine)
+        # A folder on the list of reboot operations is never removed, the
+        # target least of all (finding 5 of the second review of 0.4.0), as
+        # the Rust crate's run_guarded.
+        if pending.holds((root_meta.device, root_meta.inode), lambda: target_place):
+            raise ContainsNonJunkError(shown, NonJunkReason.PENDING_REBOOT)
         place = _Place(location, parent_meta.device, parent_meta.inode, parent_path)
         walk = _Walk(
             backend,

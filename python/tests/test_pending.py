@@ -28,15 +28,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sys
 from pathlib import Path
 
 import pytest
 
+from junk_cleaner._backend import Meta
 from junk_cleaner._pending import (
     _NO_PENDING,
     UNKNOWN,
+    Devices,
+    _fold,
     _openable,
     _path_key,
     _Pending,
@@ -44,20 +48,24 @@ from junk_cleaner._pending import (
     _prepare,
     _strip_markers,
     _system_devices,
-    _upper,
+    _upcase,
+    _well_formed_volume,
 )
 from junk_cleaner._remove_empty import PathBackend
 
 WINDOWS = sys.platform == "win32"
 
-#: The DOS devices of a system, as the Windows engine maps them (upper case).
-DEVICES = {
-    "\\DEVICE\\HARDDISKVOLUME3": "C:",
-    "\\DEVICE\\HARDDISKVOLUME7": "Volume{0b6f5a5e-1b2c-4d3e-8f90-a1b2c3d4e5f6}",
-}
+#: A well-formed volume's DOS name.
+VOLUME = "Volume{0b6f5a5e-1b2c-4d3e-8f90-a1b2c3d4e5f6}"
+
+#: The DOS devices of a system, as the Windows engine maps them (keys folded).
+DEVICES: Devices = [
+    ("\\DEVICE\\HARDDISKVOLUME3", "C:"),
+    ("\\DEVICE\\HARDDISKVOLUME7", VOLUME),
+]
 
 
-def no_devices() -> dict[str, str]:
+def no_devices() -> Devices:
     """A system on which the DOS devices may not be asked for: a test fails if they are."""
     raise AssertionError("the DOS devices were asked for")
 
@@ -118,34 +126,31 @@ def test_the_multi_string_is_parsed() -> None:
 @pytest.mark.parametrize(
     ("listed", "openable"),
     [
-        ("\\??\\C:\\Temp\\a.tmp", "\\\\?\\C:\\Temp\\a.tmp"),
-        ("\\??\\c:\\x", "\\\\?\\c:\\x"),
-        ("\\DosDevices\\C:\\Temp\\a.tmp", "\\\\?\\C:\\Temp\\a.tmp"),
-        ("\\dosdevices\\D:\\a", "\\\\?\\D:\\a"),
-        ("\\GLOBAL??\\C:\\a", "\\\\?\\C:\\a"),
-        ("\\??\\UNC\\server\\share\\a.tmp", "\\\\?\\UNC\\server\\share\\a.tmp"),
-        ("\\??\\unc\\server\\share", "\\\\?\\UNC\\server\\share"),
-        ("\\Device\\Mup\\server\\share\\a.tmp", "\\\\?\\UNC\\server\\share\\a.tmp"),
-        ("\\device\\mup\\server", "\\\\?\\UNC\\server"),
-        ("\\Device\\HarddiskVolume3\\Temp\\a.tmp", "\\\\?\\C:\\Temp\\a.tmp"),
-        ("\\DEVICE\\harddiskvolume3", "\\\\?\\C:\\"),
-        (
-            "\\Device\\HarddiskVolume7\\a.tmp",
-            "\\\\?\\Volume{0b6f5a5e-1b2c-4d3e-8f90-a1b2c3d4e5f6}\\a.tmp",
-        ),
+        ("\\??\\C:\\Temp\\a.tmp", ["\\\\?\\C:\\Temp\\a.tmp"]),
+        ("\\??\\c:\\x", ["\\\\?\\c:\\x"]),
+        ("\\DosDevices\\C:\\Temp\\a.tmp", ["\\\\?\\C:\\Temp\\a.tmp"]),
+        ("\\dosdevices\\D:\\a", ["\\\\?\\D:\\a"]),
+        ("\\GLOBAL??\\C:\\a", ["\\\\?\\C:\\a"]),
+        ("\\??\\UNC\\server\\share\\a.tmp", ["\\\\?\\UNC\\server\\share\\a.tmp"]),
+        ("\\??\\unc\\server\\share", ["\\\\?\\UNC\\server\\share"]),
+        ("\\Device\\Mup\\server\\share\\a.tmp", ["\\\\?\\UNC\\server\\share\\a.tmp"]),
+        ("\\device\\mup\\server", ["\\\\?\\UNC\\server"]),
+        ("\\Device\\HarddiskVolume3\\Temp\\a.tmp", ["\\\\?\\C:\\Temp\\a.tmp"]),
+        ("\\DEVICE\\harddiskvolume3", ["\\\\?\\C:\\"]),
+        ("\\Device\\HarddiskVolume7\\a.tmp", [f"\\\\?\\{VOLUME}\\a.tmp"]),
         ("\\??\\", None),
         ("\\??\\UNC\\", None),
         ("\\Device\\Mup\\", None),
         ("\\Device\\", None),
         ("\\Device\\HarddiskVolume9\\a.tmp", None),
         ("\\Device\\HarddiskVolume33\\a.tmp", None),
-        ("C:\\Temp\\a.tmp", "\\\\?\\C:\\Temp\\a.tmp"),
-        ("z:\\a.tmp", "\\\\?\\z:\\a.tmp"),
-        ("\\\\?\\C:\\a.tmp", "\\\\?\\C:\\a.tmp"),
-        ("\\\\.\\C:\\a.tmp", "\\\\?\\C:\\a.tmp"),
-        ("\\\\?\\UNC\\server\\share", "\\\\?\\UNC\\server\\share"),
-        ("\\\\server\\share\\a.tmp", "\\\\?\\UNC\\server\\share\\a.tmp"),
-        ("\\\\server\\share", "\\\\?\\UNC\\server\\share"),
+        ("C:\\Temp\\a.tmp", ["\\\\?\\C:\\Temp\\a.tmp"]),
+        ("z:\\a.tmp", ["\\\\?\\z:\\a.tmp"]),
+        ("\\\\?\\C:\\a.tmp", ["\\\\?\\C:\\a.tmp"]),
+        ("\\\\.\\C:\\a.tmp", ["\\\\?\\C:\\a.tmp"]),
+        ("\\\\?\\UNC\\server\\share", ["\\\\?\\UNC\\server\\share"]),
+        ("\\\\server\\share\\a.tmp", ["\\\\?\\UNC\\server\\share\\a.tmp"]),
+        ("\\\\server\\share", ["\\\\?\\UNC\\server\\share"]),
         ("Temp\\a.tmp", None),
         ("C:Temp\\a.tmp", None),
         ("1:\\a.tmp", None),
@@ -162,7 +167,7 @@ def test_the_multi_string_is_parsed() -> None:
     ],
 )
 def test_listed_paths_are_read_as_the_session_manager_reads_them(
-    listed: str, openable: str | None
+    listed: str, openable: list[str] | None
 ) -> None:
     """Each NT or Win32 form becomes the Win32 path by which it is examined; anything else not.
 
@@ -185,9 +190,9 @@ def test_devices_are_asked_for_only_where_a_path_needs_them() -> None:
     Off Windows, where only the tests give a list, an absolute POSIX path is
     taken as written; on Windows it cannot be read.
     """
-    assert _openable("\\??\\C:\\a", no_devices, windows=True) == "\\\\?\\C:\\a"
-    assert _openable("\\Device\\Mup\\s\\x", no_devices) == "\\\\?\\UNC\\s\\x"
-    assert _openable("/srv/data/a.tmp", no_devices, windows=False) == "/srv/data/a.tmp"
+    assert _openable("\\??\\C:\\a", no_devices, windows=True) == ["\\\\?\\C:\\a"]
+    assert _openable("\\Device\\Mup\\s\\x", no_devices) == ["\\\\?\\UNC\\s\\x"]
+    assert _openable("/srv/data/a.tmp", no_devices, windows=False) == ["/srv/data/a.tmp"]
     assert _openable("/srv/data/a.tmp", no_devices, windows=True) is None
     assert _openable("\\Device\\HarddiskVolume3\\a") is None, "no devices by default"
 
@@ -196,23 +201,68 @@ def test_the_system_devices_are_the_platforms() -> None:
     """On Windows the DOS devices of the system name its drive; elsewhere there are none."""
     devices = _system_devices()
     if WINDOWS:
-        assert os.environ["SYSTEMDRIVE"].upper() in {name.upper() for name in devices.values()}
+        assert os.environ["SYSTEMDRIVE"].upper() in {name.upper() for _key, name in devices}
     else:
-        assert devices == {}
+        assert devices == []
     # Off Windows no device is mapped, so a device's path cannot be read.
     listed = _prepare(PathBackend(), ["\\Device\\HarddiskVolume3\\a.tmp"], windows=True)
     if not WINDOWS:
         assert listed == (_NO_PENDING, "newest")
 
 
-def test_paths_are_compared_as_windows_compares_them() -> None:
+def test_the_table_of_upper_cases_is_ntfss() -> None:
+    """The table by which names are compared is NTFS's ``$UpCase`` of Windows 7 and later.
+
+    Built from the rows that ntfs-3g reconstructs (generated by
+    ``.agent/scripts/upcase-table.py``): its 65,536 units, little-endian,
+    have the MD5 sum that ntfs-3g's ``unistr.c`` gives of the ``$UpCase``
+    that Windows 8 writes (equal to Windows 7's), and the FNV-1a sum that
+    the Rust crate's test checks of its own table, so that the two
+    languages compare names by one table, whatever their versions of
+    Unicode (the second review of 0.4.0). Some units, checked one by one:
+    ASCII and Latin-1, ``ß`` (no upper case of one unit), ``ÿ`` to ``Ÿ``,
+    the dotless i (U+0131, none in NTFS's table), the iota subscript folds of
+    Greek, the final sigma (Windows 7 keeps it), the truncated row of
+    U+1D79, the surrogates (their own), and a character outside the Basic
+    Multilingual Plane. As the Rust crate's ``the_table_of_upper_cases_is_ntfss``.
+    """
+    table = _upcase()
+    assert len(table) == 65536
+    raw = b"".join(unit.to_bytes(2, "little") for unit in table)
+    assert hashlib.md5(raw).hexdigest() == "7ff498a44e45e77374cc7c962b1b92f2"  # noqa: S324
+    value = 0xCBF29CE484222325
+    for byte in raw:
+        value = ((value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    assert value == 0x48ED4531E9399927
+    for unit, upper in [
+        (0x61, 0x41),
+        (0x7A, 0x5A),
+        (0xE9, 0xC9),
+        (0xDF, 0xDF),
+        (0xFF, 0x178),
+        (0x131, 0x131),
+        (0x1F80, 0x1F88),
+        (0x1FB3, 0x1FBC),
+        (0x3C2, 0x3C2),
+        (0x3C3, 0x3A3),
+        (0x1D79, 0xA77D),
+        (0xD800, 0xD800),
+        (0xDFFF, 0xDFFF),
+        (0xFF41, 0xFF21),
+    ]:
+        assert table[unit] == upper, hex(unit)
+    assert _fold("aß\ud800\U0001d41a\u03c2") == "Aß\ud800\U0001d41a\u03c2"
+
+
+def test_paths_are_compared_as_ntfs_compares_names() -> None:
     """Keys without regard to case, separators or prefix, by UTF-16 units, surrogates kept.
 
-    A character whose upper case is two characters (``ß``) stays as it is,
+    Through NTFS's table of upper cases, one unit for one (see
+    :func:`test_the_table_of_upper_cases_is_ntfss`): ``ß`` stays as it is,
     as NTFS keeps it; a lone surrogate, which no case changes, is kept and
     compared as it is, never through a replacement character (finding PY-F4
     of the review of 0.4.0). As the Rust crate's
-    ``paths_are_compared_as_windows_compares_them``.
+    ``paths_are_compared_as_ntfs_compares_names``.
     """
     key = _path_key
     assert key("\\??\\C:\\Temp\\nsa1.tmp") == "C:\\TEMP\\NSA1.TMP"
@@ -229,7 +279,7 @@ def test_paths_are_compared_as_windows_compares_them() -> None:
     assert key(lone) == "C:\\TEMP\\A\ud800.TMP"
     assert key(lone) != key("C:\\Temp\\a\ud801.tmp")
     assert key(lone) != key("C:\\Temp\\a\ufffd.tmp")
-    assert _upper("ß\ud800aé") == "ß\ud800AÉ"
+    assert _fold("ß\ud800aé") == "ß\ud800AÉ"
 
 
 def test_files_are_held_by_identity_or_path() -> None:
@@ -316,6 +366,77 @@ def test_listed_folders_hold_what_they_contain() -> None:
     assert not files.holds((1, 1), lambda: None)
 
 
+def test_listed_paths_are_looked_at_once_where_one_look_suffices() -> None:
+    """A listed file of known identity is not made canonical; a folder, or a path in doubt, is.
+
+    Finding 8 of the second review of 0.4.0: each listed path is looked at
+    once, and a second time (its final path) only where that look leaves it
+    in doubt: its identity not wholly known, or it is, or may be, a folder.
+    As the Rust crate's ``listed_paths_are_looked_at_once_where_one_look_suffices``.
+    """
+    asked: list[str] = []
+
+    def canonical(path: str) -> str | None:
+        """Count the questions."""
+        asked.append(path)
+        return None
+
+    identities = {"\\\\?\\C:\\file.tmp": (1, 2), "\\\\?\\C:\\folder": (1, 3)}
+    pending = _Pending.resolved(
+        ["\\\\?\\C:\\file.tmp", "\\\\?\\C:\\folder", "\\\\?\\C:\\gone.tmp"],
+        identities.get,
+        canonical,
+        lambda path: path.endswith("folder"),
+    )
+    assert asked == ["\\\\?\\C:\\folder", "\\\\?\\C:\\gone.tmp"]
+    assert pending.directories
+    asked.clear()
+    _Pending.resolved(["\\\\?\\C:\\half.tmp"], lambda _: (1, None), canonical)
+    assert asked == ["\\\\?\\C:\\half.tmp"], "a part of its identity is unknown"
+
+
+class Examined:
+    """A backend that answers ``stat_path`` from a table: a status, or the error to raise."""
+
+    def __init__(self, answers: dict[str, Meta | Exception]) -> None:
+        """Answer each path as ``answers`` says."""
+        self.answers = answers
+
+    def stat_path(self, path: str) -> Meta:
+        """The status of ``path``, or its error."""
+        answer = self.answers[path]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def test_listed_paths_that_cannot_be_examined_may_be_folders() -> None:
+    """A listed path that cannot be examined is taken to be a folder; one that is absent is not.
+
+    Finding 4 of the second review of 0.4.0: a listed path that cannot be
+    examined (other than by being absent) may be a folder, which would hold
+    what is inside it, so the list then holds a file whose final path
+    cannot be had, whatever its identity (it fails closed); one that is
+    absent holds nothing now. As the Rust crate's
+    ``listed_paths_that_cannot_be_examined_may_be_folders``.
+    """
+    denied = Examined({"\\\\?\\C:\\locked": PermissionError(13, "denied")})
+    pending, by = _prepare(denied, ["\\??\\C:\\locked"], no_devices, windows=True)  # type: ignore[arg-type]
+    assert by == "modified"
+    assert pending.directories
+    assert pending.identities == ()
+    assert pending.holds((1, 1), lambda: None)
+    for unknown in (ValueError("nul"), OSError(5, "denied")):
+        odd = Examined({"\\\\?\\C:\\odd": unknown})
+        pending, _by = _prepare(odd, ["\\??\\C:\\odd"], no_devices, windows=True)  # type: ignore[arg-type]
+        assert pending.directories, unknown
+    for absent in (FileNotFoundError(2, "gone"), NotADirectoryError(20, "not")):
+        gone = Examined({"\\\\?\\C:\\gone": absent})
+        pending, _by = _prepare(gone, ["\\??\\C:\\gone"], no_devices, windows=True)  # type: ignore[arg-type]
+        assert not pending.directories, absent
+        assert not pending.holds((1, 1), lambda: None)
+
+
 def test_lists_are_prepared_or_fall_back(tmp_path: Path) -> None:
     """An absent list is empty; an unreadable one makes ages fall back; a list is examined.
 
@@ -368,7 +489,7 @@ def test_lists_that_cannot_be_read_fail_closed() -> None:
     unmapped = "\\Device\\HarddiskVolume9\\x.tmp"
     assert _prepare(backend, [good, unmapped], lambda: DEVICES, windows=True) == unreadable
 
-    def unlisted() -> dict[str, str]:
+    def unlisted() -> Devices:
         """Devices that cannot be listed."""
         raise OSError(5, "denied")
 
@@ -376,7 +497,7 @@ def test_lists_that_cannot_be_read_fail_closed() -> None:
     assert _prepare(backend, [good, mapped], unlisted, windows=True) == unreadable
     asked: list[int] = []
 
-    def devices() -> dict[str, str]:
+    def devices() -> Devices:
         """The devices, counting the questions."""
         asked.append(1)
         return DEVICES
@@ -386,3 +507,48 @@ def test_lists_that_cannot_be_read_fail_closed() -> None:
     assert asked == [1]
     assert pending.holds((None, None), lambda: "C:\\TEMP\\C.TMP")
     assert pending.holds((None, None), lambda: "c:\\temp\\a.tmp")
+
+
+def test_a_device_is_reached_through_every_name_that_stands_for_it() -> None:
+    """A device's path gives one path through each drive and volume that names it.
+
+    One rule in both languages (the second review of 0.4.0): Q: and C: both
+    naming one volume list a file through both, so that it is held reached
+    by either; a well-formed volume's name adds its own path; a volume's
+    name that is not well formed among a device's names makes a path
+    through that device one that cannot be read (it fails closed), as does
+    a device that nothing names. As the Rust crate's
+    ``a_device_is_reached_through_every_name_that_stands_for_it``.
+    """
+    two: Devices = [
+        ("\\DEVICE\\HARDDISKVOLUME3", "C:"),
+        ("\\DEVICE\\HARDDISKVOLUME3", "Q:"),
+        ("\\DEVICE\\HARDDISKVOLUME3", VOLUME),
+    ]
+    listed = "\\Device\\HarddiskVolume3\\Temp\\nsa1.tmp"
+    assert _openable(listed, lambda: two, windows=True) == [
+        "\\\\?\\C:\\Temp\\nsa1.tmp",
+        "\\\\?\\Q:\\Temp\\nsa1.tmp",
+        f"\\\\?\\{VOLUME}\\Temp\\nsa1.tmp",
+    ]
+    pending, by = _prepare(PathBackend(), [listed], lambda: two, windows=True)
+    assert by == "modified"
+    assert pending.holds((1, 1), lambda: "C:\\Temp\\NSA1.TMP")
+    assert pending.holds((1, 1), lambda: "q:\\temp\\nsa1.tmp")
+    assert pending.holds((1, 1), lambda: f"\\\\?\\{VOLUME}\\Temp\\nsa1.tmp")
+    assert not pending.holds((1, 1), lambda: "D:\\Temp\\nsa1.tmp")
+    for malformed in ("Volume{aaaa}", "Volume{}", "Volume{bad\\x}"):
+        bad: Devices = [
+            ("\\DEVICE\\HARDDISKVOLUME3", "C:"),
+            ("\\DEVICE\\HARDDISKVOLUME3", malformed),
+        ]
+        assert _openable(listed, lambda bad=bad: bad, windows=True) is None, malformed  # type: ignore[misc]
+        assert _prepare(PathBackend(), [listed], lambda bad=bad: bad, windows=True) == (  # type: ignore[misc]
+            _NO_PENDING,
+            "newest",
+        )
+    assert _openable("\\Device\\HarddiskVolume4\\a", lambda: two, windows=True) is None
+    assert _well_formed_volume(VOLUME)
+    assert _well_formed_volume(VOLUME.upper().replace("VOLUME", "Volume"))
+    for malformed in ("Volume{aaaa}", "Volume{}", "Volume{bad\\x}", VOLUME + "x", VOLUME[:-1]):
+        assert not _well_formed_volume(malformed), malformed

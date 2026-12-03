@@ -934,7 +934,11 @@ fn listed_folders<B: Backend + Copy>(backend: B) {
     ]);
     let folder = fs::canonicalize(root.join("staged")).expect("its final path");
     let units: Vec<u16> = folder.to_string_lossy().encode_utf16().collect();
-    let pending = Pending::examined(&[units], |_| None, |_| None);
+    let pending = Pending::examined(
+        &[units],
+        |_| Err(io::Error::from(io::ErrorKind::NotFound)),
+        |_| None,
+    );
     for remove in [false, true] {
         let refused = walk::run_listed(
             &backend,
@@ -969,6 +973,38 @@ fn listed_folders<B: Backend + Copy>(backend: B) {
 both_backends!(
     /// Listed folders hold their contents.
     listed_folders_hold_their_contents => listed_folders
+);
+
+/// A folder on the list of reboot operations is never removed (review 2,
+/// item 5): an empty listed folder inside a tree refuses a recursive
+/// removal, in both phases, and so does an empty listed target; nothing is
+/// removed.
+fn listed_folders_never_go<B: Backend + Copy>(backend: B) {
+    let judge = mac(Options::new().recursive(true));
+    let (_guard, root) = tree(&["a.temp", "staged/"]);
+    let pending = listing(&backend, &root.join("staged"));
+    for remove in [false, true] {
+        let refused = walk::run_listed(&backend, &root, judge, remove, pending.clone());
+        assert!(
+            matches!(&refused, Err(JetsamError::ContainsNonJunk { path, reason: NonJunkReason::PendingReboot }) if path == &root.join("staged")),
+            "{refused:?}"
+        );
+    }
+    assert!(root.join("staged").is_dir() && root.join("a.temp").exists());
+    let (_guard, root) = tree(&[]);
+    let pending = listing(&backend, &root);
+    for remove in [false, true] {
+        let refused = walk::run_listed(&backend, &root, judge, remove, pending.clone());
+        assert!(
+            matches!(&refused, Err(JetsamError::ContainsNonJunk { path, reason: NonJunkReason::PendingReboot }) if path == &root),
+            "{refused:?}"
+        );
+    }
+    assert!(root.is_dir());
+}
+both_backends!(
+    /// Listed folders, empty, are never removed.
+    listed_folders_are_never_removed => listed_folders_never_go
 );
 
 /// The list of reboot operations naming `file` as the system would: on
