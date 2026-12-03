@@ -578,6 +578,22 @@ def test_shares_of_this_computer_are_refused() -> None:
     assert _shares_here("linux", {"COMPUTERNAME": "DESK-1"}) == Shares()
 
 
+def test_places_with_nothing_above_them_are_compared_alone(tmp_path: Path) -> None:
+    """A place with no folder above it (a name alone, or a root) is compared by itself.
+
+    And where shares are refused, a place that is no share is refused by
+    nothing but the folders.
+    """
+    root = tree(tmp_path, ["sys/"])
+    protected = replace(guarded([root / "sys"], []), shares=Shares(refused=True, computer="x"))
+    top = os.path.abspath(os.sep)
+    for place in ("x", top):
+        protected.refuse(place, place, (None, None), examine)
+    with pytest.raises(JunkCleanerIOError) as caught:
+        protected.refuse("sys", str(root / "sys"), (None, None), examine)
+    assert caught.value.strerror == folder_words(str(root / "sys"))
+
+
 def test_the_data_volume_is_judged_as_it_is_shown(tmp_path: Path) -> None:
     """On the data volume of macOS a target through a firmlinked folder is judged as it is shown.
 

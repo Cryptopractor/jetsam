@@ -67,6 +67,7 @@ from junk_cleaner._remove_empty import (
     _TOO_LONG,
     _UNLOCATED,
     _as_realpath_names,
+    _canonical,
     _encodable,
     _io_error,
     _path_error,
@@ -198,6 +199,34 @@ def test_the_data_volume_through_a_parent_is_worded_as_the_rust_crate_words_it()
     with pytest.raises(JunkCleanerIOError) as refused:
         check_clean("/System/Volumes/Data/Users/..")
     assert refused.value.strerror == _SYSTEM_VOLUME_CLEANED
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="F_GETPATH is macOS's")
+def test_paths_read_back_stand_where_they_cannot_be_resolved(  # pragma: macos only
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Where ``realpath`` cannot resolve a folder that ``F_GETPATH`` read back, the latter stands.
+
+    As where no current folder is left to resolve a relative path from; what
+    a signal handler raises there propagates.
+    """
+    folder = os.path.realpath(tmp_path)
+
+    def unresolvable(path: str, *, strict: bool = False) -> str:
+        """Fail to resolve ``path``, as the system may."""
+        assert strict
+        raise FileNotFoundError(errno.ENOENT, "No such file or directory", path)
+
+    monkeypatch.setattr(os.path, "realpath", unresolvable)
+    assert _canonical(folder, "darwin") == folder
+
+    def interrupted(path: str, *, strict: bool = False) -> str:
+        """A signal handler raises as the path is resolved."""
+        raise TimeoutError
+
+    monkeypatch.setattr(os.path, "realpath", interrupted)
+    with pytest.raises(TimeoutError):
+        _canonical(folder, "darwin")
 
 
 # --- A link to a file given with a trailing separator (F11) --------------------------

@@ -8195,7 +8195,15 @@ mod second_review {
         remove: bool,
         pending: Pending,
     ) -> crate::error::Result<CleanOutcome> {
-        clean_listed(backend, root, judge, remove, pending, &mut |_| {})
+        clean_listed(
+            backend,
+            root,
+            judge,
+            remove,
+            pending,
+            &mut |_| {},
+            walk::NEVER,
+        )
     }
 
     /// The operations that a recording saw, each with the name it concerned,
