@@ -1371,8 +1371,7 @@ mod tests {
         let end = entries
             .iter()
             .map(|&(_, offset, length)| offset + length)
-            .chain([table_end])
-            .max()?;
+            .fold(table_end, usize::max);
         let mut owners = vec![0_u8; end];
         for &(_, offset, length) in &entries {
             for owner in &mut owners[offset..offset + length] {
