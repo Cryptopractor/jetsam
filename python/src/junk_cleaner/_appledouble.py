@@ -62,20 +62,29 @@ the end of the file; a file shorter than its header or its table; bytes read
 that do not agree with the length of the file. Nothing here raises, whatever
 the bytes.
 
-A file is read with certainty only if it ends where its entries end. Bytes
-after the last entry belong to no entry that the table names, and a reader
-that ignored them could be wrong about what the file holds: Samba's
-``vfs_fruit`` writes the bytes of a resource fork into a ``._NAME`` before it
-writes their length into the header (``fruit_pwrite_rsrc_adouble`` of
-``source3/modules/vfs_fruit.c``: the data at the fork's offset first, then
-``ad_fset``), so a fork being written looks, for an instant, like a file with
-an empty fork followed by bytes that no entry claims (finding A1 of the
-hostile review of 0.4.0). So a file is read with certainty only if it ends
-exactly where its last entry ends: the greatest end (offset plus length) of
-its entries, or the end of its table where it has none. Every entry, an
-empty one included, must lie after the header and the table, and no further
-than the end of the file (Samba's ``ad_unpack`` refuses an offset past the
-end too).
+A file is read with certainty only if every byte of it is claimed. Bytes
+that no entry claims could hold anything, and a reader that ignored them
+could be wrong about what the file holds: Samba's ``vfs_fruit`` writes the
+bytes of a resource fork into a ``._NAME`` before it writes their length into
+the header (``fruit_pwrite_rsrc_adouble`` of ``source3/modules/vfs_fruit.c``:
+the data at the fork's offset first, then ``ad_fset``), so a fork being
+written looks, for an instant, like a file with an empty fork followed by
+bytes that no entry claims (finding A1 of the hostile review of 0.4.0). An
+empty entry claims no byte: the second hostile review of 0.4.0 found a fork's
+bytes hidden after an empty fork and before an empty entry 3 placed at the
+end of the file, which a rule that counted empty entries towards the end let
+pass. So a file is read with certainty only if every entry, an empty one
+included, lies after the header and the table, and no further than the end
+of the file (Samba's ``ad_unpack`` refuses an offset past the end too); every
+byte after the table belongs to exactly one entry that carries bytes (those
+entries, in the order of their offsets, begin at the end of the table, each
+where the one before it ends, and the file ends where the last of them ends:
+no gap, no overlap, nothing after them); and the resource fork (entry 2),
+where there is one, is the last entry (no other entry, an empty one included,
+ends after its offset, so that an empty fork lies exactly at the end of the
+file). Every file that macOS, Samba and Netatalk write is so: two entries,
+the Finder information (with the attributes, on macOS) from offset 50, and
+the resource fork right after it, to the end of the file.
 
 The one exception is the leftover of Samba's own wiping of a blank fork
 (``ad_convert_blank_rfork`` of ``source3/lib/adouble.c``, at the tag
@@ -85,12 +94,12 @@ a fork of exactly that length with the placeholder, sets the fork's length
 to 0 and writes the header (``ad_fset``), and only then truncates the file
 to the fork's offset (``ad_convert_truncate``, to ``ADEDOFF_RFORK_DOT_UND``
 plus the new length, 0). A truncation that fails, or a server stopped
-between the two, leaves an entry 2 of length 0 at the end of the entries,
-followed by exactly the 286 bytes of the placeholder at the fork's offset,
-and nothing after them. That file, and no other with bytes after its last
-entry, is :attr:`ForkKind.PLACEHOLDER` at the fork's offset: the caller
-compares the 286 bytes there with :data:`BLANK_FORK`, every one, as for a
-fork of that length.
+between the two, leaves an entry 2 of length 0 at the end of the bytes that
+the entries claim, the last entry, followed by exactly the 286 bytes of the
+placeholder at the fork's offset, and nothing after them. That file, and no
+other with bytes that no entry claims, is :attr:`ForkKind.PLACEHOLDER` at
+the fork's offset: the caller compares the 286 bytes there with
+:data:`BLANK_FORK`, every one, as for a fork of that length.
 
 The extended attributes in entry 9: macOS keeps a file's extended attributes
 in the entry of its Finder information (entry 9), after the 32 bytes of that
@@ -116,14 +125,30 @@ total size or an area of data outside the entry, a record or a name outside
 the bytes read or not before the area of data, a name shorter than 2 bytes,
 longer than 128 (the longest that macOS allows, its NUL counted) or not
 ended by its NUL, or an attribute's data outside the area of data. An entry
-9, like an entry 2, may appear once. As the Rust crate's ``decode`` and
-``attributes_hold_no_fork``.
+9, like an entry 2, may appear once.
+
+Where the list lies: the readers do not agree on where to look for it, but
+they agree on one layout. ``copyfile.c`` (``copyfile_unpack``) unpacks only a
+file of exactly two entries whose first is entry 9, and when that entry is
+longer than 32 bytes it reads the list at the fixed offset 84
+(``sizeof(apple_double_header_t)``), wherever the table says that entry 9
+lies; Samba (``ad_unpack_xattrs``) reads it 34 bytes after the offset of entry
+9; the kernel's ``vfs_xattr.c`` reads it only where the Finder information is
+the first entry, at offset 50. A file whose entry 9 lay elsewhere could show
+one reader a list that names no fork and another a list that does (the
+second hostile review of 0.4.0 found ``dot_clean`` restoring a 416-byte fork
+from such a file that the package had judged empty). So an entry 9 longer
+than 32 bytes is read only in the layout that every writer uses
+(``copyfile_pack``, Samba's ``ad_init``, Netatalk): at offset 50, as the first
+of exactly two entries, where all three readers find the list at offset 84;
+anything else is :attr:`ForkKind.KEPT`. An entry 9 no longer than the Finder
+information holds no list for any reader, and may lie anywhere the table
+allows. As the Rust crate's ``decode`` and ``attributes_hold_no_fork``.
 """
 
 from __future__ import annotations
 
 import enum
-import itertools
 from dataclasses import dataclass
 from typing import Final
 
@@ -178,10 +203,19 @@ _FINDER_INFO: Final = 9
 #: The length of the Finder information at the start of entry 9; an entry 9
 #: no longer than it holds no list of attributes.
 _FINDER_INFO_LENGTH: Final = 32
-#: Where the header of the list of attributes begins in entry 9: after the 32
-#: bytes of the Finder information and 2 bytes of padding
-#: (``apple_double_header_t`` of ``copyfile.c``).
-_ATTRIBUTES_OFFSET: Final = 34
+#: Where an entry 9 longer than the Finder information must begin to be read:
+#: offset 50, right after a table of two entries
+#: (``offsetof(apple_double_header_t, finfo)`` of ``copyfile.c``), where every
+#: writer puts it (see the module docstring).
+_FINDER_INFO_AT: Final = 50
+#: The one count of entries with which an entry 9 longer than the Finder
+#: information is read: two, entry 9 the first (see the module docstring).
+_ENTRIES_WITH_ATTRIBUTES: Final = 2
+#: Where the header of the list of attributes begins: offset 84, after the 32
+#: bytes of the Finder information at offset 50 and 2 bytes of padding
+#: (``sizeof(apple_double_header_t)`` of ``copyfile.c``, the fixed offset at
+#: which ``dot_clean`` reads it).
+_ATTRIBUTES_AT: Final = _FINDER_INFO_AT + _FINDER_INFO_LENGTH + 2
 #: The length of the header of the list of attributes: the magic, the tag for
 #: debugging, the total size, the start and the length of the area of the data
 #: (32 bits each), 12 reserved bytes, the flags and the count of attributes
@@ -294,12 +328,13 @@ def _decode(head: bytes, size: int) -> Fork | None:  # noqa: PLR0911, PLR0912
     table_end = _HEADER_LENGTH + count * _ENTRY_LENGTH
     if table_end > len(head):
         return None
-    # The ranges of the entries that carry bytes, checked for overlaps once
-    # all are read; where the last entry ends (the end of the table, where
-    # there is none); the resource fork and the Finder information, each of
-    # which may appear once.
+    # The ranges of the entries that carry bytes, which must claim every byte
+    # after the table once all are read; where the entries other than the
+    # resource fork end, the furthest (the end of the table, where there is
+    # none), which the fork must not precede; the resource fork and the
+    # Finder information, each of which may appear once.
     ranges: list[tuple[int, int]] = []
-    end = table_end
+    others_end = table_end
     once: dict[int, tuple[int, int]] = {}
     for index in range(count):
         at = _HEADER_LENGTH + index * _ENTRY_LENGTH
@@ -318,29 +353,49 @@ def _decode(head: bytes, size: int) -> Fork | None:  # noqa: PLR0911, PLR0912
             return None
         if length > 0:
             ranges.append((offset, entry_end))
-        end = max(end, entry_end)
+        # An entry 9 that holds a list of attributes is read only at offset
+        # 50, as the first of exactly two entries, where every reader finds
+        # the list at offset 84 (finding A3 of the second hostile review of
+        # 0.4.0; see the module docstring).
+        if (
+            entry_id == _FINDER_INFO
+            and length > _FINDER_INFO_LENGTH
+            and (count != _ENTRIES_WITH_ATTRIBUTES or index != 0 or offset != _FINDER_INFO_AT)
+        ):
+            return None
         if entry_id in (_RESOURCE_FORK, _FINDER_INFO):
             # A second resource fork, or a second Finder information, is
             # malformed: which one would count?
             if entry_id in once:
                 return None
             once[entry_id] = (offset, length)
-    # No two entries that carry bytes may overlap.
-    ranges.sort()
-    if any(later[0] < earlier[1] for earlier, later in itertools.pairwise(ranges)):
+        if entry_id != _RESOURCE_FORK:
+            others_end = max(others_end, entry_end)
+    # Every byte after the table belongs to exactly one entry that carries
+    # bytes: in the order of their offsets, each begins where the one before
+    # ends, the first at the end of the table (no gap, no overlap; finding
+    # A1, and the second hostile review of 0.4.0: an empty entry claims no
+    # byte). ``reach`` is where the bytes so claimed end.
+    reach = table_end
+    for start, end in sorted(ranges):
+        if start != reach:
+            return None
+        reach = end
+    fork = once.get(_RESOURCE_FORK)
+    # The resource fork is the last entry: no other ends after its offset.
+    if fork is not None and others_end > fork[0]:
         return None
     # The list of attributes in entry 9 must be read with certainty, and must
     # name no resource fork (finding A3).
     finder = once.get(_FINDER_INFO)
-    if finder is not None and not _attributes_hold_no_fork(head, *finder):
+    if finder is not None and not _attributes_hold_no_fork(head, finder[1]):
         return None
-    fork = once.get(_RESOURCE_FORK)
-    # The file must end where its last entry ends (finding A1), but for the
-    # leftover of Samba's wiping of a blank fork: an empty entry 2 at the end
-    # of the entries, followed by exactly the 286 bytes that the caller
+    # The file must end where the bytes that the entries claim end, but for
+    # the leftover of Samba's wiping of a blank fork: an empty entry 2 there,
+    # the last entry, followed by exactly the 286 bytes that the caller
     # compares with the placeholder.
-    if size != end:
-        if fork is not None and fork[1] == 0 and end == fork[0] == size - len(BLANK_FORK):
+    if size != reach:
+        if fork is not None and fork[1] == 0 and reach == fork[0] == size - len(BLANK_FORK):
             return Fork(ForkKind.PLACEHOLDER, fork[0])
         return None
     if fork is None or fork[1] == 0:
@@ -350,23 +405,25 @@ def _decode(head: bytes, size: int) -> Fork | None:  # noqa: PLR0911, PLR0912
     return _KEPT
 
 
-def _attributes_hold_no_fork(head: bytes, offset: int, length: int) -> bool:  # noqa: PLR0911
+def _attributes_hold_no_fork(head: bytes, length: int) -> bool:  # noqa: PLR0911
     """Whether the list of attributes in entry 9 is read with certainty and names no fork.
 
-    Entry 9 lies at ``offset`` and is ``length`` bytes long; the list
-    follows its Finder information (see the module docstring). True if the
-    list is read with certainty and names no resource fork, or if the entry
-    is no longer than the Finder information and holds no list; False, and
-    the file is kept, otherwise. The header and the records must lie within
-    ``head``, the first bytes of the file; the data of the attributes need
-    not, and are never read. Nothing here raises, whatever the bytes. As the
-    Rust crate's ``attributes_hold_no_fork``.
+    Entry 9 is ``length`` bytes long; the list follows its Finder
+    information (see the module docstring). An entry 9 that holds a list
+    lies at offset 50 (the caller, :func:`_decode`, has made sure of it), so
+    the list's header is read at offset 84, where ``copyfile.c`` reads it.
+    True if the list is read with certainty and names no resource fork, or
+    if the entry is no longer than the Finder information and holds no list;
+    False, and the file is kept, otherwise. The header and the records must
+    lie within ``head``, the first bytes of the file; the data of the
+    attributes need not, and are never read. Nothing here raises, whatever
+    the bytes. As the Rust crate's ``attributes_hold_no_fork``.
     """
     if length <= _FINDER_INFO_LENGTH:
         return True
     # The header lies within the entry, and within the bytes read.
-    entry_end = offset + length
-    header = offset + _ATTRIBUTES_OFFSET
+    entry_end = _FINDER_INFO_AT + length
+    header = _ATTRIBUTES_AT
     header_end = header + _ATTRIBUTES_HEADER_LENGTH
     if header_end > entry_end or header_end > len(head):
         return False

@@ -64,21 +64,39 @@
 //! shorter than its header or its table; bytes read that do not agree with
 //! the length of the file. Nothing here can panic, whatever the bytes.
 //!
-//! # A file is read with certainty only if it ends where its entries end
+//! # A file is read with certainty only if every byte of it is claimed
 //!
-//! Bytes after the last entry belong to no entry that the table names, and
-//! a reader that ignored them could be wrong about what the file holds:
-//! Samba's `vfs_fruit` writes the bytes of a resource fork into a `._NAME`
-//! before it writes their length into the header
-//! (`fruit_pwrite_rsrc_adouble` of `source3/modules/vfs_fruit.c`: the data
-//! at the fork's offset first, then `ad_fset`), so a fork being written
-//! looks, for an instant, like a file with an empty fork followed by bytes
-//! that no entry claims (finding A1 of the hostile review of 0.4.0). So a
-//! file is read with certainty only if it ends exactly where its last entry
-//! ends: the greatest end (offset plus length) of its entries, or the end of
-//! its table where it has none. Every entry, an empty one included, must
-//! lie after the header and the table, and no further than the end of the
-//! file (Samba's `ad_unpack` refuses an offset past the end too).
+//! Bytes that no entry claims could hold anything, and a reader that
+//! ignored them could be wrong about what the file holds: Samba's
+//! `vfs_fruit` writes the bytes of a resource fork into a `._NAME` before
+//! it writes their length into the header (`fruit_pwrite_rsrc_adouble` of
+//! `source3/modules/vfs_fruit.c`: the data at the fork's offset first, then
+//! `ad_fset`), so a fork being written looks, for an instant, like a file
+//! with an empty fork followed by bytes that no entry claims (finding A1 of
+//! the hostile review of 0.4.0). An empty entry claims no byte: the second
+//! hostile review of 0.4.0 found a fork's bytes hidden after an empty fork
+//! and before an empty entry 3 placed at the end of the file, which a rule
+//! that counted empty entries towards the end let pass. So a file is read
+//! with certainty only if:
+//!
+//! - every entry, an empty one included, lies after the header and the
+//!   table, and no further than the end of the file (Samba's `ad_unpack`
+//!   refuses an offset past the end too);
+//! - every byte after the table belongs to exactly one entry that carries
+//!   bytes: those entries, in the order of their offsets, begin at the end
+//!   of the table, each where the one before it ends, and the file ends
+//!   where the last of them ends (no gap, no overlap, nothing after them);
+//! - the resource fork (entry 2), where there is one, is the last entry: no
+//!   other entry, an empty one included, ends after its offset, so that an
+//!   empty fork lies exactly at the end of the file.
+//!
+//! Every file that macOS, Samba and Netatalk write is so: two entries, the
+//! Finder information (with the attributes, on macOS) from offset 50, and
+//! the resource fork right after it, to the end of the file. Of the files
+//! that the reviewers of 0.4.0 gathered (those that macOS 27 wrote on FAT
+//! and exFAT with `cp`, `ditto` and by setting attributes, and their crafted
+//! cases), this rule and the next changed the verdict of their two attacks
+//! alone.
 //!
 //! The one exception is the leftover of Samba's own wiping of a blank fork
 //! (`ad_convert_blank_rfork` of `source3/lib/adouble.c`, at the tag
@@ -89,11 +107,12 @@
 //! the file to the fork's offset (`ad_convert_truncate`, to
 //! `ADEDOFF_RFORK_DOT_UND` plus the new length, 0). A truncation that
 //! fails, or a server stopped between the two, leaves an entry 2 of length
-//! 0 at the end of the entries, followed by exactly the 286 bytes of the
-//! placeholder at the fork's offset, and nothing after them. That file, and
-//! no other with bytes after its last entry, is [`Fork::Placeholder`] at
-//! the fork's offset: the caller compares the 286 bytes there with
-//! [`BLANK_FORK`], every one, as for a fork of that length.
+//! 0 at the end of the bytes that the entries claim, the last entry,
+//! followed by exactly the 286 bytes of the placeholder at the fork's
+//! offset, and nothing after them. That file, and no other with bytes that
+//! no entry claims, is [`Fork::Placeholder`] at the fork's offset: the
+//! caller compares the 286 bytes there with [`BLANK_FORK`], every one, as
+//! for a fork of that length.
 //!
 //! # The extended attributes in entry 9
 //!
@@ -122,6 +141,24 @@
 //! shorter than 2 bytes, longer than 128 (the longest that macOS allows,
 //! its NUL counted) or not ended by its NUL, or an attribute's data outside
 //! the area of data. An entry 9, like an entry 2, may appear once.
+//!
+//! **Where the list lies.** The readers do not agree on where to look for
+//! it, but they agree on one layout. `copyfile.c` (`copyfile_unpack`)
+//! unpacks only a file of exactly two entries whose first is entry 9, and
+//! when that entry is longer than 32 bytes it reads the list at the fixed
+//! offset 84 (`sizeof(apple_double_header_t)`), wherever the table says
+//! that entry 9 lies; Samba (`ad_unpack_xattrs`) reads it 34 bytes after
+//! the offset of entry 9; the kernel's `vfs_xattr.c` reads it only where
+//! the Finder information is the first entry, at offset 50. A file whose
+//! entry 9 lay elsewhere could show one reader a list that names no fork
+//! and another a list that does (the second hostile review of 0.4.0 found
+//! `dot_clean` restoring a 416-byte fork from such a file that jetsam had
+//! judged empty). So an entry 9 longer than 32 bytes is read only in the
+//! layout that every writer uses (`copyfile_pack`, Samba's `ad_init`,
+//! Netatalk): **at offset 50, as the first of exactly two entries**, where
+//! all three readers find the list at offset 84; anything else is
+//! [`Fork::Kept`]. An entry 9 no longer than the Finder information holds
+//! no list for any reader, and may lie anywhere the table allows.
 
 /// The most bytes that the judgement of a `._NAME` reads from its start:
 /// 64 KiB, enough for the header and the table of every file that macOS or
@@ -210,10 +247,21 @@ const FINDER_INFO: u32 = 9;
 /// no longer than it holds no list of attributes.
 const FINDER_INFO_LENGTH: u64 = 32;
 
-/// Where the header of the list of attributes begins in entry 9: after the
-/// 32 bytes of the Finder information and 2 bytes of padding
-/// (`apple_double_header_t` of `copyfile.c`).
-const ATTRIBUTES_OFFSET: u64 = 34;
+/// Where an entry 9 longer than the Finder information must begin to be
+/// read: offset 50, right after a table of two entries
+/// (`offsetof(apple_double_header_t, finfo)` of `copyfile.c`), where every
+/// writer puts it (see the module docs).
+const FINDER_INFO_AT: u64 = 50;
+
+/// The one count of entries with which an entry 9 longer than the Finder
+/// information is read: two, entry 9 the first (see the module docs).
+const ENTRIES_WITH_ATTRIBUTES: usize = 2;
+
+/// Where the header of the list of attributes begins: offset 84, after the
+/// 32 bytes of the Finder information at offset 50 and 2 bytes of padding
+/// (`sizeof(apple_double_header_t)` of `copyfile.c`, the fixed offset at
+/// which `dot_clean` reads it).
+const ATTRIBUTES_AT: u64 = FINDER_INFO_AT + FINDER_INFO_LENGTH + 2;
 
 /// The length of the header of the list of attributes: the magic, the tag
 /// for debugging, the total size, the start and the length of the area of
@@ -305,14 +353,15 @@ fn decode(head: &[u8], size: u64) -> Option<Fork> {
     }
     let table_end = u64::try_from(table_end).ok()?;
     // Every entry: (ID, offset, length). The ranges of the entries that
-    // carry bytes, to be checked for overlaps once all are read; where the
-    // last entry ends (the end of the table, where there is none); the
-    // resource fork and the Finder information, each of which may appear
-    // once.
+    // carry bytes, which must claim every byte after the table once all are
+    // read; where the entries other than the resource fork end, the
+    // furthest (the end of the table, where there is none), which the fork
+    // must not precede; the resource fork and the Finder information, each
+    // of which may appear once.
     let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(count);
-    let mut end = table_end;
+    let mut others_end = table_end;
     let mut fork: Option<(u64, u64)> = None;
-    let mut finder: Option<(u64, u64)> = None;
+    let mut finder: Option<u64> = None;
     for index in 0..count {
         let at = HEADER_LENGTH + index * ENTRY_LENGTH;
         let id = u32_at(head, at)?;
@@ -333,36 +382,61 @@ fn decode(head: &[u8], size: u64) -> Option<Fork> {
         if length > 0 {
             ranges.push((offset, entry_end));
         }
-        end = end.max(entry_end);
         // A second resource fork, or a second Finder information, is
         // malformed: which one would count?
-        let once = match id {
-            RESOURCE_FORK => &mut fork,
-            FINDER_INFO => &mut finder,
-            _ => continue,
+        let repeated = match id {
+            RESOURCE_FORK => fork.replace((offset, length)).is_some(),
+            FINDER_INFO => {
+                // An entry 9 that holds a list of attributes is read only
+                // at offset 50, as the first of exactly two entries, where
+                // every reader finds the list at offset 84 (finding A3 of
+                // the second hostile review of 0.4.0; see the module docs).
+                if length > FINDER_INFO_LENGTH
+                    && (count != ENTRIES_WITH_ATTRIBUTES || index != 0 || offset != FINDER_INFO_AT)
+                {
+                    return None;
+                }
+                finder.replace(length).is_some()
+            }
+            _ => false,
         };
-        if once.replace((offset, length)).is_some() {
+        if repeated {
             return None;
         }
+        if id != RESOURCE_FORK {
+            others_end = others_end.max(entry_end);
+        }
     }
-    // No two entries that carry bytes may overlap.
+    // Every byte after the table belongs to exactly one entry that carries
+    // bytes: in the order of their offsets, each begins where the one
+    // before ends, the first at the end of the table (no gap, no overlap;
+    // finding A1, and the second hostile review of 0.4.0: an empty entry
+    // claims no byte). `reach` is where the bytes so claimed end.
     ranges.sort_unstable();
-    if ranges.windows(2).any(|pair| pair[1].0 < pair[0].1) {
+    let mut reach = table_end;
+    for (start, end) in ranges {
+        if start != reach {
+            return None;
+        }
+        reach = end;
+    }
+    // The resource fork is the last entry: no other ends after its offset.
+    if fork.is_some_and(|(offset, _)| others_end > offset) {
         return None;
     }
     // The list of attributes in entry 9 must be read with certainty, and
     // must name no resource fork (finding A3).
-    if let Some((offset, length)) = finder {
-        attributes_hold_no_fork(head, offset, length)?;
+    if let Some(length) = finder {
+        attributes_hold_no_fork(head, length)?;
     }
-    // The file must end where its last entry ends (finding A1), but for
-    // the leftover of Samba's wiping of a blank fork: an empty entry 2 at
-    // the end of the entries, followed by exactly the 286 bytes that the
-    // caller compares with the placeholder.
+    // The file must end where the bytes that the entries claim end, but for
+    // the leftover of Samba's wiping of a blank fork: an empty entry 2 there,
+    // the last entry, followed by exactly the 286 bytes that the caller
+    // compares with the placeholder.
     let blank = BLANK_FORK.len() as u64;
-    if size != end {
+    if size != reach {
         return match fork {
-            Some((offset, 0)) if end == offset && size == offset + blank => {
+            Some((offset, 0)) if reach == offset && size == offset + blank => {
                 Some(Fork::Placeholder { offset })
             }
             _ => None,
@@ -375,27 +449,30 @@ fn decode(head: &[u8], size: u64) -> Option<Fork> {
     })
 }
 
-/// Whether the list of extended attributes that entry 9, at `offset` and
-/// `length` bytes long, holds after its Finder information is read with
-/// certainty and names no resource fork (see the module docs): `Some` if
-/// so, or if the entry is no longer than the Finder information and holds
-/// no list; `None`, and the file is kept, otherwise. The header and the
-/// records must lie within `head`, the first bytes of the file; the data of
-/// the attributes need not, and are never read. Nothing here can panic,
-/// whatever the bytes: every number is checked before it is used as an
-/// index, and every sum of two 32-bit numbers is made in 64 bits.
-fn attributes_hold_no_fork(head: &[u8], offset: u64, length: u64) -> Option<()> {
+/// Whether the list of extended attributes that entry 9, `length` bytes
+/// long, holds after its Finder information is read with certainty and
+/// names no resource fork (see the module docs): `Some` if so, or if the
+/// entry is no longer than the Finder information and holds no list;
+/// `None`, and the file is kept, otherwise. An entry 9 that holds a list
+/// lies at offset 50 (the caller, [`decode`], has made sure of it), so
+/// the list's header is read at offset 84, where `copyfile.c` reads it. The
+/// header and the records must lie within `head`, the first bytes of the
+/// file; the data of the attributes need not, and are never read. Nothing
+/// here can panic, whatever the bytes: every number is checked before it is
+/// used as an index, and every sum of two 32-bit numbers is made in 64
+/// bits.
+fn attributes_hold_no_fork(head: &[u8], length: u64) -> Option<()> {
     if length <= FINDER_INFO_LENGTH {
         return Some(());
     }
     // The header lies within the entry; its numbers are read from the
     // bytes read, which hold it or the reading of them fails.
-    let entry_end = offset + length;
-    let header_end = offset + ATTRIBUTES_OFFSET + ATTRIBUTES_HEADER_LENGTH;
+    let entry_end = FINDER_INFO_AT + length;
+    let header_end = ATTRIBUTES_AT + ATTRIBUTES_HEADER_LENGTH;
     if header_end > entry_end {
         return None;
     }
-    let header = usize::try_from(offset + ATTRIBUTES_OFFSET).ok()?;
+    let header = usize::try_from(ATTRIBUTES_AT).ok()?;
     if u32_at(head, header)? != ATTRIBUTES_MAGIC {
         return None;
     }
@@ -654,6 +731,281 @@ mod tests {
             .collect()
     }
 
+    /// A file of `size` bytes, zeros but for the runs `runs`, each its
+    /// offset and its bytes in hexadecimal: the files that real Macs wrote,
+    /// which are mostly zeros, written so.
+    fn sparse(size: usize, runs: &[(usize, &str)]) -> Vec<u8> {
+        let mut bytes = vec![0; size];
+        for &(offset, text) in runs {
+            let run = hex(text);
+            bytes[offset..offset + run.len()].copy_from_slice(&run);
+        }
+        bytes
+    }
+
+    /// The runs of the placeholder fork at 3,810, the end of the 4,096-byte
+    /// `._NAME` files that macOS writes on FAT and exFAT (see [`sparse`]).
+    const PLACEHOLDER_AT_3810: [(usize, &str); 5] = [
+        (3_812, "0100000001"),
+        (
+            3_825,
+            "1e54686973207265736f7572636520666f726b20696e74656e74696f6e616c6c79206c65667420626c616e6b202020",
+        ),
+        (4_068, "0100000001"),
+        (4_081, "1e"),
+        (4_091, "1c001effff"),
+    ];
+
+    /// The very bytes of `._NAME` files that macOS 27 wrote, by `cp` and by
+    /// setting attributes directly, on FAT and exFAT volumes that the
+    /// reviewers of 0.4.0 made (the volumes are not kept here; their files
+    /// are, as runs of bytes): every one two entries, entry 9 at 50 and the
+    /// fork after it to the end of the file, and judged as before by the
+    /// rules of the second hostile review of 0.4.0 (an entry 9 with
+    /// attributes only at 50, as the first of two; every byte claimed).
+    #[test]
+    fn files_that_real_macs_wrote() {
+        // A Finder tag (`cp` onto exFAT): attributes, and the placeholder.
+        let mut tagged = vec![
+            (
+                1,
+                "051607000200004d6163204f53205820202020202020200002000000090000003200000eb00000000200000ee20000011e",
+            ),
+            (84, "415454520000000000000ee2000000a800000039"),
+            (
+                119,
+                "01000000a800000039000024636f6d2e6170706c652e6d657461646174613a5f6b4d444974656d5573657254616773000062706c6973743030a20102555265640a3654576f726b080b1100000000000001010000000000000003",
+            ),
+            (224, "16"),
+        ];
+        tagged.extend_from_slice(&PLACEHOLDER_AT_3810);
+        let tagged = sparse(4_096, &tagged);
+        assert_eq!(whole(&tagged), Fork::Placeholder { offset: 3_810 });
+        assert!(is_blank(&tagged[3_810..]));
+        // The quarantine attribute of a download (`cp` onto FAT).
+        let mut quarantined = vec![
+            (
+                1,
+                "051607000200004d6163204f53205820202020202020200002000000090000003200000eb00000000200000ee20000011e",
+            ),
+            (84, "415454520000000000000ee20000009800000015"),
+            (
+                119,
+                "010000009800000015000015636f6d2e6170706c652e71756172616e74696e6500303038333b36373439633061303b5361666172693b",
+            ),
+        ];
+        quarantined.extend_from_slice(&PLACEHOLDER_AT_3810);
+        let quarantined = sparse(4_096, &quarantined);
+        assert_eq!(whole(&quarantined), Fork::Placeholder { offset: 3_810 });
+        assert!(is_blank(&quarantined[3_810..]));
+        // Finder information alone (exFAT), no attribute.
+        let mut finder = vec![
+            (
+                1,
+                "051607000200004d6163204f53205820202020202020200002000000090000003200000eb00000000200000ee20000011e5445585474747874",
+            ),
+            (84, "415454520000000000000ee200000078"),
+        ];
+        finder.extend_from_slice(&PLACEHOLDER_AT_3810);
+        let finder = sparse(4_096, &finder);
+        assert_eq!(whole(&finder), Fork::Placeholder { offset: 3_810 });
+        assert!(is_blank(&finder[3_810..]));
+        // A real resource fork of 1,000 bytes (FAT): kept.
+        let mut forked = sparse(
+            3_810,
+            &[
+                (
+                    1,
+                    "051607000200004d6163204f53205820202020202020200002000000090000003200000eb00000000200000ee2000003e8",
+                ),
+                (84, "415454520000000000000ee200000078"),
+            ],
+        );
+        forked.extend(b"REAL RESOURCE FORK DATA ".iter().cycle().take(1_000));
+        assert_eq!(forked.len(), 4_810);
+        assert_eq!(whole(&forked), Fork::Kept);
+        // Each real file with one byte more, which no entry claims, is kept.
+        for real in [&tagged, &quarantined, &finder] {
+            let mut longer = real.clone();
+            longer.push(0);
+            assert_eq!(whole(&longer), Fork::Kept);
+        }
+    }
+
+    /// The reviewer's file of the second hostile review of 0.4.0, made by
+    /// `craft_moved_finder.py`: two entries, entry 9 (70 bytes) at 572 and
+    /// an empty fork at 642, the end of the file; at offset 84, where
+    /// `copyfile.c` reads the list of attributes whatever the table says, a
+    /// list naming `com.apple.ResourceFork` with the 416 bytes of a fork,
+    /// which `dot_clean` restored; and in entry 9 itself, where jetsam read
+    /// it, a list naming nothing. `payload` is the hidden fork.
+    fn moved_finder(payload: &[u8]) -> Vec<u8> {
+        let name = b"com.apple.ResourceFork\0";
+        let record = (11 + name.len() + 3) & !3;
+        let data_at = 120 + record;
+        let finder_at = (data_at + payload.len() + 3) & !3;
+        let size = finder_at + 70;
+        let word = |value: usize| u32::try_from(value).expect("small").to_be_bytes();
+        let mut bytes = file(
+            0x0002_0000,
+            &[
+                (9, u32::try_from(finder_at).expect("small"), 70),
+                (2, u32::try_from(size).expect("small"), 0),
+            ],
+            &[],
+        );
+        bytes.resize(size, 0);
+        // The list that dot_clean reads, at 84: one attribute, the fork.
+        let mut list = b"ATTR".to_vec();
+        list.extend_from_slice(&[0; 4]);
+        list.extend_from_slice(&word(size));
+        list.extend_from_slice(&word(data_at));
+        list.extend_from_slice(&word(payload.len()));
+        list.extend_from_slice(&[0; 14]);
+        list.extend_from_slice(&1_u16.to_be_bytes());
+        list.extend_from_slice(&word(data_at));
+        list.extend_from_slice(&word(payload.len()));
+        list.extend_from_slice(&[0, 0, u8::try_from(name.len()).expect("short")]);
+        list.extend_from_slice(name);
+        bytes[84..84 + list.len()].copy_from_slice(&list);
+        bytes[data_at..data_at + payload.len()].copy_from_slice(payload);
+        // The list that jetsam read, in entry 9 itself: none.
+        let mut benign = b"ATTR".to_vec();
+        benign.extend_from_slice(&[0; 4]);
+        benign.extend_from_slice(&word(size));
+        benign.extend_from_slice(&word(size));
+        benign.extend_from_slice(&[0; 20]);
+        let at = finder_at + 34;
+        bytes[at..at + benign.len()].copy_from_slice(&benign);
+        bytes
+    }
+
+    /// An entry 9 longer than the Finder information, which holds a list
+    /// of attributes, is read only at offset 50, as the first of exactly
+    /// two entries, where every reader finds the list (finding A3 of the
+    /// second hostile review of 0.4.0: `dot_clean` read the list at offset
+    /// 84 whatever the table said, and restored a fork from a file that
+    /// jetsam judged empty). Anything else is kept; an entry 9 of 32 bytes,
+    /// which holds no list for any reader, may lie anywhere.
+    #[test]
+    fn attributes_are_read_only_where_every_reader_finds_them() {
+        // The reviewer's reproduction: 642 bytes, judged empty before.
+        let payload: Vec<u8> = b"MY PRECIOUS RESOURCE FORK ".repeat(16);
+        let moved = moved_finder(&payload);
+        assert_eq!(moved.len(), 642);
+        assert_eq!(&moved[26..50], &hex("000000090000023c00000046000000020000028200000000"));
+        assert_eq!(whole(&moved), Fork::Kept);
+        // Its benign list where the table puts entry 9 would read as none.
+        assert_eq!(&moved[572 + 34..572 + 38], b"ATTR");
+        // The same list of attributes, naming another attribute alone, is
+        // read at 50 as the first of two entries; anywhere else it is kept.
+        let tag: [(&[u8], &[u8]); 1] = [(b"user.tag", b"hello")];
+        let entry = finder_entry(&tag, 0);
+        let length = u32::try_from(entry.len()).expect("small");
+        let at_50 = file(0x0002_0000, &[(9, 50, length), (2, 50 + length, 0)], &entry);
+        assert_eq!(whole(&at_50), Fork::Empty);
+        // Version 1 alike: the layout decides, not the version.
+        let version_1 = file(0x0001_0000, &[(9, 50, length), (2, 50 + length, 0)], &entry);
+        assert_eq!(whole(&version_1), Fork::Empty);
+        // Entry 9 second of two, at 50 by an empty first entry.
+        let second = file(0x0002_0000, &[(3, 50, 0), (9, 50, length)], &entry);
+        assert_eq!(whole(&second), Fork::Kept);
+        // One entry alone, at 38: the table is shorter.
+        let alone = file(0x0002_0000, &[(9, 38, length)], &entry);
+        assert_eq!(whole(&alone), Fork::Kept);
+        // Three entries, the third empty: the table is longer, and the
+        // list no longer at 84.
+        let three = file(
+            0x0002_0000,
+            &[(9, 62, length), (3, 62 + length, 0), (2, 62 + length, 0)],
+            &entry,
+        );
+        assert_eq!(whole(&three), Fork::Kept);
+        // Two entries, entry 9 first but after a gap of two bytes.
+        let mut shifted = vec![0, 0];
+        shifted.extend_from_slice(&entry);
+        let gapped = file(
+            0x0002_0000,
+            &[(9, 52, length), (2, 52 + length, 0)],
+            &shifted,
+        );
+        assert_eq!(whole(&gapped), Fork::Kept);
+        // Two entries, entry 9 first at 54, after a fork of 4 bytes: the
+        // fork is not the last entry, and the list not at 84 either.
+        let mut after = b"fork".to_vec();
+        after.extend_from_slice(&entry);
+        let late = file(0x0002_0000, &[(9, 54, length), (2, 50, 4)], &after);
+        assert_eq!(whole(&late), Fork::Kept);
+        // An entry 9 of 32 bytes holds no list, and is read where it lies:
+        // second of two, after an entry 3 of 4 bytes.
+        let mut finder_second = b"name".to_vec();
+        finder_second.extend_from_slice(&FINDER);
+        let plain = file(0x0002_0000, &[(3, 50, 4), (9, 54, 32)], &finder_second);
+        assert_eq!(whole(&plain), Fork::Empty);
+    }
+
+    /// The reviewer's file of the second hostile review of 0.4.0 for
+    /// finding A1, made by `make_e2e.py`: entry 9 at 62, an empty fork at
+    /// 94, the 312 bytes of a fork from 94 to 406 that no entry claims, and
+    /// an empty entry 3 at 406, the end of the file, which the rule of the
+    /// first review counted as the end of the entries.
+    fn hidden_after_an_empty_fork(fork: &[u8]) -> Vec<u8> {
+        let end = 94 + u32::try_from(fork.len()).expect("small");
+        // The reviewer's Finder information: 32 zeros.
+        let mut body = vec![0; 32];
+        body.extend_from_slice(fork);
+        file(0x0002_0000, &[(9, 62, 32), (2, 94, 0), (3, end, 0)], &body)
+    }
+
+    /// Every byte after the table must belong to exactly one entry that
+    /// carries bytes, and the resource fork must be the last entry (the
+    /// second hostile review of 0.4.0: an empty entry claims no byte). The
+    /// reviewer's file is kept; so is any gap, at the start, between two
+    /// entries or at the end, and a fork followed by another entry. An
+    /// empty entry before the fork changes nothing.
+    #[test]
+    fn every_byte_is_claimed() {
+        let fork: Vec<u8> = b"MY PRECIOUS RESOURCE FORK ".repeat(12);
+        let hidden = hidden_after_an_empty_fork(&fork);
+        assert_eq!(hidden.len(), 406);
+        assert_eq!(whole(&hidden), Fork::Kept);
+        // The same with exactly 286 bytes hidden: no leftover of Samba's,
+        // since the fork is not the last entry.
+        assert_eq!(whole(&hidden_after_an_empty_fork(&BLANK_FORK)), Fork::Kept);
+        // Without the empty entry 3, those 286 bytes are Samba's leftover.
+        let mut leftover = file(0x0002_0000, &[(9, 50, 32), (2, 82, 0)], &FINDER);
+        leftover.extend_from_slice(&BLANK_FORK);
+        assert_eq!(whole(&leftover), Fork::Placeholder { offset: 82 });
+        // A gap between the table and the first entry.
+        let mut late_body = vec![0; 4];
+        late_body.extend_from_slice(&FINDER);
+        let late = file(0x0002_0000, &[(9, 54, 32), (2, 86, 0)], &late_body);
+        assert_eq!(whole(&late), Fork::Kept);
+        // A gap between two entries.
+        let mut gapped = FINDER.to_vec();
+        gapped.extend_from_slice(&[0; 4]);
+        gapped.extend_from_slice(b"fork");
+        let between = file(0x0002_0000, &[(9, 50, 32), (2, 86, 4)], &gapped);
+        assert_eq!(whole(&between), Fork::Kept);
+        // A fork followed by another entry that carries bytes.
+        let mut followed = FINDER.to_vec();
+        followed.extend_from_slice(b"name");
+        let not_last = file(0x0002_0000, &[(9, 62, 32), (2, 94, 0), (3, 94, 4)], &followed);
+        assert_eq!(whole(&not_last), Fork::Kept);
+        // Entries in any order of the table, contiguous, the fork last.
+        let mut ordered = b"name".to_vec();
+        ordered.extend_from_slice(&FINDER);
+        let shuffled = file(
+            0x0002_0000,
+            &[(2, 98, 0), (9, 66, 32), (3, 62, 4)],
+            &ordered,
+        );
+        assert_eq!(whole(&shuffled), Fork::Empty);
+        // An empty entry other than the fork, before the fork's offset.
+        let empty_before = file(0x0002_0000, &[(9, 62, 32), (3, 70, 0), (2, 94, 0)], &FINDER);
+        assert_eq!(whole(&empty_before), Fork::Empty);
+    }
+
     /// Every kind of malformed header, table or entry is kept.
     #[test]
     fn malformed_files_are_kept() {
@@ -703,9 +1055,15 @@ mod tests {
         overflowing.resize(HEAD_LIMIT, 0);
         let huge = u64::from(u32::MAX) + 0x100;
         assert_eq!(examine(&overflowing, huge), Fork::Kept);
-        let mut fitting = file(0x0002_0000, &[(3, 0xFFFF_FFD0, 0x20)], &[]);
+        // An entry that ends just below the limit of 32 bits, from the end
+        // of the table: read, with nothing overflowing.
+        let mut fitting = file(0x0002_0000, &[(3, 38, 0xFFFF_FFF0 - 38)], &[]);
         fitting.resize(HEAD_LIMIT, 0);
         assert_eq!(examine(&fitting, 0xFFFF_FFF0), Fork::Empty);
+        // Bytes that no entry claims before such an entry keep the file.
+        let mut gapped = file(0x0002_0000, &[(3, 0xFFFF_FFD0, 0x20)], &[]);
+        gapped.resize(HEAD_LIMIT, 0);
+        assert_eq!(examine(&gapped, 0xFFFF_FFF0), Fork::Kept);
         // Two Finder informations, whatever their lengths.
         let twice = file(0x0002_0000, &[(9, 50, 0), (9, 50, 0)], &[]);
         assert_eq!(whole(&twice), Fork::Kept);
@@ -735,10 +1093,15 @@ mod tests {
         assert_eq!(examine(&good, size + 1), Fork::Kept);
         assert_eq!(examine(&good[..good.len() - 1], size), Fork::Kept);
         // A long file: the head is the limit, exactly; its entries may lie
-        // beyond it, within the file, which ends where they end.
+        // beyond it, within the file, which ends where they end (an entry 3
+        // claims the bytes between the Finder information and the fork).
         let size = HEAD_LIMIT as u64 + 10;
         let offset = u32::try_from(size - 286).expect("small");
-        let mut long = file(0x0002_0000, &[(9, 50, 32), (2, offset, 286)], &FINDER);
+        let mut long = file(
+            0x0002_0000,
+            &[(9, 62, 32), (3, 94, offset - 94), (2, offset, 286)],
+            &FINDER,
+        );
         long.resize(HEAD_LIMIT, 0);
         assert_eq!(
             examine(&long, size),
@@ -747,7 +1110,7 @@ mod tests {
             }
         );
         assert_eq!(examine(&long[..HEAD_LIMIT - 1], size), Fork::Kept);
-        let far = file(0x0002_0000, &[(2, 70_000, 286)], &[]);
+        let far = file(0x0002_0000, &[(3, 50, 69_950), (2, 70_000, 286)], &[]);
         let mut far_head = far.clone();
         far_head.resize(HEAD_LIMIT, 0);
         assert_eq!(
@@ -757,12 +1120,12 @@ mod tests {
         assert_eq!(examine(&far_head, 70_285), Fork::Kept);
     }
 
-    /// A file is read with certainty only if it ends where its last entry
-    /// ends (finding A1 of the hostile review of 0.4.0): bytes after it,
-    /// whatever they are, keep it, as a fork that Samba writes before its
-    /// length is; but for the leftover of Samba's wiping of a blank fork, an
-    /// empty entry 2 at the end of the entries followed by exactly 286 bytes,
-    /// which the caller compares with the placeholder.
+    /// A file is read with certainty only if it ends where the bytes that
+    /// its entries claim end (finding A1 of the hostile review of 0.4.0):
+    /// bytes after them, whatever they are, keep it, as a fork that Samba
+    /// writes before its length is; but for the leftover of Samba's wiping of
+    /// a blank fork, an empty entry 2 at the end of the entries followed by
+    /// exactly 286 bytes, which the caller compares with the placeholder.
     #[test]
     fn files_end_where_their_entries_end() {
         let empty = file(0x0002_0000, &[(9, 50, 32), (2, 82, 0)], &FINDER);
@@ -868,17 +1231,35 @@ mod tests {
         assert_eq!(with(&|bytes| set(bytes, 124, 6)), Fork::Kept);
         // An entry 9 longer than the Finder information, too short for a
         // header, or holding something else.
-        let short = file(0x0002_0000, &[(9, 38, 60)], &[0; 60]);
+        let short = file(0x0002_0000, &[(9, 50, 60), (2, 110, 0)], &[0; 60]);
         assert_eq!(whole(&short), Fork::Kept);
-        let other = file(0x0002_0000, &[(9, 38, 100)], &[0; 100]);
+        let other = file(0x0002_0000, &[(9, 50, 100), (2, 150, 0)], &[0; 100]);
         assert_eq!(whole(&other), Fork::Kept);
-        // A list whose records lie beyond the bytes read: an entry 9 that
-        // starts near the end of the head.
-        let mut far = file(0x0002_0000, &[(9, 65_500, 200)], &[]);
-        far.resize(65_500, 0);
-        far.extend_from_slice(&finder_entry(&tag, 0)[..36]);
-        far.resize(HEAD_LIMIT, 0);
-        assert_eq!(examine(&far, 65_700), Fork::Kept);
+        // A list whose records run past the bytes read: as many records of
+        // `user.x` (20 bytes each, from 120) as the head holds read, one
+        // more not, its name beyond the head.
+        let records = |count: u16| {
+            let mut far = file(0x0002_0000, &[(9, 50, 70_000), (2, 70_050, 0)], &[]);
+            far.resize(HEAD_LIMIT, 0);
+            let mut header = b"ATTR".to_vec();
+            header.extend_from_slice(&[0; 4]);
+            header.extend_from_slice(&70_050_u32.to_be_bytes());
+            header.extend_from_slice(&70_050_u32.to_be_bytes());
+            header.extend_from_slice(&[0; 18]);
+            header.extend_from_slice(&count.to_be_bytes());
+            far[84..120].copy_from_slice(&header);
+            for at in (120..HEAD_LIMIT).step_by(20) {
+                let mut record = 70_050_u32.to_be_bytes().to_vec();
+                record.extend_from_slice(&[0, 0, 0, 0, 0, 0, 7]);
+                record.extend_from_slice(b"user.x\0");
+                record.resize(20, 0);
+                let end = (at + 20).min(HEAD_LIMIT);
+                far[at..end].copy_from_slice(&record[..end - at]);
+            }
+            examine(&far, 70_050)
+        };
+        assert_eq!(records(3_270), Fork::Empty);
+        assert_eq!(records(3_271), Fork::Kept);
     }
 
     /// A valid file whose entries reach its last byte, cut at every byte
@@ -958,11 +1339,61 @@ mod tests {
         read().unwrap_or(Reading::Unreadable)
     }
 
+    /// An independent, simple reading of the layout of a file of `bytes`,
+    /// for a file that `examine` did not keep: where the bytes that its
+    /// entries claim end, if every byte from the end of its table to there
+    /// belongs to exactly one entry that carries bytes (checked byte by
+    /// byte), no entry but the resource fork ends after the fork's offset,
+    /// and an entry 9 longer than 32 bytes is the first of two at offset
+    /// 50; `None` otherwise.
+    fn claimed_end(bytes: &[u8]) -> Option<usize> {
+        let word = |at: usize| -> usize {
+            usize::try_from(u32::from_be_bytes(
+                bytes[at..at + 4].try_into().expect("four bytes"),
+            ))
+            .expect("small")
+        };
+        let count = usize::from(u16::from_be_bytes([bytes[24], bytes[25]]));
+        let table_end = 26 + 12 * count;
+        let entries: Vec<(usize, usize, usize)> = (0..count)
+            .map(|index| {
+                let at = 26 + 12 * index;
+                (word(at), word(at + 4), word(at + 8))
+            })
+            .collect();
+        let end = entries
+            .iter()
+            .map(|&(_, offset, length)| offset + length)
+            .chain([table_end])
+            .max()?;
+        let mut owners = vec![0_u8; end];
+        for &(_, offset, length) in &entries {
+            for owner in &mut owners[offset..offset + length] {
+                *owner += 1;
+            }
+        }
+        let claimed = table_end + owners[table_end..].iter().take_while(|&&owners| owners == 1).count();
+        let fork_last = entries.iter().filter(|entry| entry.0 == 2).all(|fork| {
+            entries
+                .iter()
+                .filter(|other| other.0 != 2)
+                .all(|other| other.1 + other.2 <= fork.1)
+        });
+        let finder_placed = entries.iter().enumerate().all(|(index, entry)| {
+            entry.0 != 9 || entry.2 <= 32 || (count == 2 && index == 0 && entry.1 == 50)
+        });
+        (owners[claimed..].iter().all(|&owners| owners == 0) && fork_last && finder_placed)
+            .then_some(claimed)
+    }
+
     /// Checks a verdict on a whole file of `bytes` against the independent
-    /// reading: empty only with no entry 2 or one of length 0, a
+    /// readings: empty only with no entry 2 or one of length 0, a
     /// placeholder only with an entry 2 of 286 bytes at its offset, within
-    /// the file.
+    /// the file; and either only for a file whose every byte its entries
+    /// claim, but for the 286 bytes of Samba's leftover (see
+    /// [`claimed_end`]).
     fn agrees(bytes: &[u8]) {
+        let length = bytes.len();
         match whole(bytes) {
             Fork::Kept => {}
             Fork::Empty => {
@@ -971,15 +1402,15 @@ mod tests {
                     matches!(fork, Reading::NoFork | Reading::Fork(_, 0)),
                     "{fork:?}"
                 );
+                assert_eq!(claimed_end(bytes), Some(length));
             }
             Fork::Placeholder { offset } => {
                 let fork = fork_of(bytes);
-                assert!(
-                    fork == Reading::Fork(offset, 286)
-                        || (fork == Reading::Fork(offset, 0) && offset + 286 == bytes.len() as u64),
-                    "{fork:?}"
-                );
-                assert!(offset + 286 <= bytes.len() as u64);
+                let leftover = fork == Reading::Fork(offset, 0) && offset + 286 == length as u64;
+                assert!(fork == Reading::Fork(offset, 286) || leftover, "{fork:?}");
+                assert!(offset + 286 <= length as u64);
+                let claimed = if leftover { length - 286 } else { length };
+                assert_eq!(claimed_end(bytes), Some(claimed));
             }
         }
     }
@@ -1017,6 +1448,47 @@ mod tests {
             let version = VERSIONS[usize::try_from(random.below(2)).expect("small")];
             agrees(&file(version, &entries, &body));
         }
+        // Tables that claim every byte, in a random order of the table, of
+        // random IDs (2, 3 and 9 among them) and lengths (none, 32 and the
+        // placeholder's among them), some with one offset or length moved by
+        // a few bytes, or a few bytes more at the end: many are read, and
+        // every verdict agrees with the independent readings.
+        let mut read = 0;
+        for _ in 0..20_000 {
+            let count = 1 + usize::try_from(random.below(4)).expect("small");
+            let lengths = [0, 1, 4, 32, 286, 300];
+            let mut at = u32::try_from(26 + 12 * count).expect("small");
+            let mut entries: Vec<(u32, u32, u32)> = (0..count)
+                .map(|_| {
+                    let id = [2, 3, 9, 11][usize::try_from(random.below(4)).expect("small")];
+                    let length = lengths[usize::try_from(random.below(6)).expect("small")];
+                    let entry = (id, at, length);
+                    at += length;
+                    entry
+                })
+                .collect();
+            let mut size = usize::try_from(at).expect("small");
+            match random.below(4) {
+                0 => {
+                    let index = usize::try_from(random.below(count as u64)).expect("small");
+                    let moved = u32::try_from(random.below(5)).expect("small");
+                    entries[index].1 = entries[index].1.saturating_add(moved).saturating_sub(2);
+                }
+                1 => size += usize::try_from(random.below(3)).expect("small"),
+                _ => {}
+            }
+            for index in (1..count).rev() {
+                let other = usize::try_from(random.below(index as u64 + 1)).expect("small");
+                entries.swap(index, other);
+            }
+            let mut bytes = file(0x0002_0000, &entries, &[]);
+            bytes.resize(size, 0x42);
+            if whole(&bytes) != Fork::Kept {
+                read += 1;
+            }
+            agrees(&bytes);
+        }
+        assert!(read > 2_000, "{read}");
         // Samba's leftover agrees with the independent reading too: an
         // empty fork, and the 286 bytes after it at the end of the file.
         let mut leftover = file(0x0002_0000, &[(9, 50, 32), (2, 82, 0)], &FINDER);
