@@ -208,12 +208,19 @@ from ._data import (
     _find_extension_bytes,
     _find_filename_bytes,
     _find_unsafe_directory_folded,
+    _name_bytes,
     directory_patterns,
     patterns,
 )
 from ._matching import extension, glob_matches, glob_matches_ignoring_ascii_case
 from ._pending import _NO_PENDING, AgeBy, _Pending
-from .exceptions import JunkCleanerIOError, NonJunkReason, NotAFileError, PathNotFoundError
+from .exceptions import (
+    JunkCleanerIOError,
+    NonJunkReason,
+    NotAFileError,
+    PathNotFoundError,
+    _reraise_foreign,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - read by the type checkers alone
     from ._backend import Excerpt
@@ -428,7 +435,8 @@ def _win32_long_path(path: str) -> str:
         return path
     try:
         absolute = ntpath.abspath(path)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as caught:
+        _reraise_foreign(caught)
         # Nothing can be made of it here; the call that uses it will fail
         # and say why.
         return path
@@ -487,26 +495,6 @@ def _os_path(path: AnyStr, platform: str = sys.platform) -> AnyStr:
 #: The words of the error of a path that the file system's encoding cannot
 #: encode (a lone surrogate on POSIX): no file can have such a path there.
 UNENCODABLE: Final = "the path cannot be encoded as the file system stores names"
-
-
-def _name_bytes(name: str | bytes) -> bytes:
-    """The bytes by which the name ``name`` is judged: those the operating system stores.
-
-    ``os.fsencode`` of it; and, for a ``str`` holding a lone surrogate that
-    the encoding of the file system cannot encode (which no file of POSIX
-    can be named), the bytes that Windows would store for it, UTF-8 with the
-    surrogate passed through (what Rust calls WTF-8), so that such a name
-    has one verdict on every platform and never raises (finding P1 of the
-    hostile review of 0.4.0).
-    """
-    if isinstance(name, bytes):
-        return name
-    try:
-        return os.fsencode(name)
-    # Never on Windows, whose os.fsencode passes a lone surrogate through
-    # itself (UTF-8 with "surrogatepass", PEP 529): it gives these very bytes.
-    except UnicodeEncodeError:  # pragma: not windows
-        return name.encode("utf-8", "surrogatepass")
 
 
 def _companion_target(rule: Rule, name: bytes) -> bytes | None:
@@ -623,7 +611,8 @@ def _times_of(
         return _modified_of_status(status), _newest_of_status(status)
     try:
         return engine(os.fsdecode(path))
-    except (OSError, ValueError):
+    except (OSError, ValueError) as caught:
+        _reraise_foreign(caught)
         return None, None
 
 
@@ -885,7 +874,8 @@ def _content_releases(
 
     try:
         return _fork_is_empty(bound)
-    except OSError:
+    except OSError as caught:
+        _reraise_foreign(caught)
         return False
 
 
@@ -915,7 +905,8 @@ class _Stored:
         if self.names is None:
             try:
                 self.names = set(os.listdir(_os_path(folder)))
-            except OSError:
+            except OSError as caught:
+                _reraise_foreign(caught)
                 return False
         return name in self.names
 
@@ -1437,7 +1428,8 @@ def _listing(folder: bytes, pending: _Pending = _NO_PENDING) -> list[_Neighbour]
     """
     try:
         names = os.listdir(_os_path(folder))
-    except OSError:
+    except OSError as caught:
+        _reraise_foreign(caught)
         return None
     entries: list[_Neighbour] = []
     engine = _time_engine()
@@ -1446,7 +1438,8 @@ def _listing(folder: bytes, pending: _Pending = _NO_PENDING) -> list[_Neighbour]
             status = os.lstat(_os_path(os.path.join(folder, name)))
         except FileNotFoundError:
             continue  # Gone since the folder was read: it no longer counts.
-        except OSError:
+        except OSError as caught:
+            _reraise_foreign(caught)
             return None
         kind = _kind_of(status)
         kept = kind is FileKind.REGULAR_FILE and _held_for_restart(
@@ -1544,7 +1537,8 @@ def _resolve_companion(  # noqa: PLR0913, PLR0917 - the companion, its judge, wh
         status = os.lstat(_os_path(accompanied))
     except (FileNotFoundError, NotADirectoryError):
         return goes  # Gone: it describes nothing any more.
-    except OSError:
+    except OSError as caught:
+        _reraise_foreign(caught)
         return kept  # Present but unreadable: nothing can be known; keep it.
     kind = _kind_of(status)
     if kind is FileKind.REGULAR_FILE:
@@ -1608,7 +1602,8 @@ def _judged_name(path: bytes, platform: str = sys.platform) -> bytes | None:
     if platform == "win32":
         try:
             canonical = os.path.realpath(_os_path(path), strict=True)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as caught:
+            _reraise_foreign(caught)
             return None
         return os.path.basename(canonical)
     return os.path.basename(path)
@@ -1719,6 +1714,9 @@ def _classify_in(path: PathArg, judge: _Judge, pending: _Pending, stored: _Store
     except (FileNotFoundError, NotADirectoryError):
         raise PathNotFoundError(_shown(path)) from None
     except OSError as error:
+        # What a signal handler raised is no failure of the file system, and
+        # propagates as it is (the second review of 0.4.0).
+        _reraise_foreign(error)
         raise JunkCleanerIOError(error.errno, error.strerror, _shown(path)) from error
     except ValueError as error:  # A path holding a NUL character.
         raise JunkCleanerIOError(errno.EINVAL, str(error), _shown(path)) from error
@@ -1778,7 +1776,8 @@ def _held_for_restart(pending: _Pending, path: PathArg) -> bool:
         """The canonical path of the file, if it can be had."""
         try:
             return os.path.realpath(_os_path(os.fsdecode(os.fspath(path))), strict=True)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as caught:
+            _reraise_foreign(caught)
             return None
 
     return pending.holds(_identity_at(path), final_path)

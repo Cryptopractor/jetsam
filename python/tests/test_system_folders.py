@@ -33,7 +33,9 @@ import functools
 import os
 import sys
 import tempfile
+import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -47,22 +49,40 @@ from junk_cleaner import (
     check_clean,
     check_removable,
 )
-from junk_cleaner._clean_dir import _clean
+from junk_cleaner._clean_dir import _clean, _clean_root, _SystemRoot
+from junk_cleaner._is_junk import _Judge
+from junk_cleaner._pending import _NO_PENDING
 from junk_cleaner._remove_empty import _run
 from junk_cleaner._system_folders import (
+    DATA_VOLUME,
     LINUX,
+    LINUX_EXCEPTED,
+    LOCAL_SERVERS,
     MACOS,
     MACOS_EXCEPTED,
     UNEXAMINED,
     WINDOWS_STANDARD,
     WINDOWS_VARIABLES,
     Guarded,
+    Mirror,
+    Mount,
     Protected,
+    Shares,
     _canonical,
+    _data_volume,
+    _device_number,
     _listed,
+    _mounts_here,
+    _shares_here,
+    escaped,
     examine,
     folder_words,
     key_of,
+    mirrored,
+    mounts_of,
+    shared,
+    shared_words,
+    unplaced_words,
     windows_folders,
 )
 from test_remove_empty import BACKENDS, tree
@@ -214,19 +234,20 @@ def test_folders_above_that_cannot_be_examined_refuse_the_target(tmp_path: Path)
         """No folder can be examined."""
         raise PermissionError(errno.EACCES, "denied", path)
 
+    place = os.path.join(str(root), "x")
     with pytest.raises(JunkCleanerIOError) as caught:
-        protected.refuse(str(root), str(root), "x", (None, None), failing)
+        protected.refuse(str(root), place, (None, None), failing)
     assert (caught.value.errno, caught.value.strerror) == (errno.EINVAL, UNEXAMINED)
-    Protected().refuse(str(root), str(root), "x", (None, None), failing)
+    Protected().refuse(str(root), place, (None, None), failing)
 
     def missing(path: str) -> tuple[int | None, int | None]:
         """No folder is there."""
         raise FileNotFoundError(errno.ENOENT, "missing", path)
 
-    protected.refuse(str(root), str(root), "x", (None, None), missing)
+    protected.refuse(str(root), place, (None, None), missing)
     by_path = Protected((Guarded(str(root), key_of(str(root), windows=WINDOWS), None, None),))
     with pytest.raises(JunkCleanerIOError) as found:
-        by_path.refuse(str(root), str(root), "x", (None, None), missing)
+        by_path.refuse(str(root), place, (None, None), missing)
     assert found.value.strerror == folder_words(str(root))
 
 
@@ -261,8 +282,9 @@ def test_paths_without_a_canonical_form_are_kept_as_given(monkeypatch: pytest.Mo
     """
     for failure in (OSError(errno.EIO, "unresolvable"), ValueError("embedded null character")):
 
-        def failing(path: str, *, failure: Exception = failure) -> str:
-            """Fail to resolve ``path``, as the system may."""
+        def failing(path: str, *, strict: bool = False, failure: Exception = failure) -> str:
+            """Fail to resolve ``path``, as the system may (strictly, as it is asked)."""
+            assert strict
             raise failure
 
         monkeypatch.setattr(os.path, "realpath", failing)
@@ -293,6 +315,7 @@ def test_the_folders_of_macos_and_linux() -> None:
         "/private",
         "/Applications",
         "/opt",
+        "/pkg",
     )
     assert MACOS_EXCEPTED == ("/private/tmp", "/private/var/tmp", "/private/var/folders")
     assert LINUX == (
@@ -312,12 +335,25 @@ def test_the_folders_of_macos_and_linux() -> None:
         "/dev",
         "/run",
     )
+    assert LINUX_EXCEPTED == (
+        "/run/media",
+        "/run/user",
+        "/var/home",
+        "/var/mnt",
+        "/var/tmp",  # noqa: S108 - a folder compared with, never written to
+    )
     assert _listed("darwin") == (list(MACOS), list(MACOS_EXCEPTED))
-    assert _listed("linux") == (list(LINUX), [])
+    assert _listed("linux") == (list(LINUX), list(LINUX_EXCEPTED))
     assert _listed("freebsd14") == ([], [])
     windows = _listed("win32", lambda: r"C:\Windows", {})
     assert windows == (
-        [r"C:\Windows", r"C:\Program Files", r"C:\Program Files (x86)", r"C:\ProgramData"],
+        [
+            r"C:\Windows",
+            r"C:\Program Files",
+            r"C:\Program Files (x86)",
+            r"C:\Program Files (Arm)",
+            r"C:\ProgramData",
+        ],
         [],
     )
 
@@ -336,6 +372,7 @@ def test_the_folder_of_windows_is_asked_of_the_system() -> None:
     assert folders[1:] == [
         f"{drive}\\Program Files",
         f"{drive}\\Program Files (x86)",
+        f"{drive}\\Program Files (Arm)",
         f"{drive}\\ProgramData",
     ]
 
@@ -351,17 +388,25 @@ def test_the_folders_of_windows() -> None:
         "windir",
         "ProgramFiles",
         "ProgramFiles(x86)",
+        "ProgramFiles(Arm)",
         "ProgramW6432",
         "ProgramData",
         "ALLUSERSPROFILE",
     )
-    assert WINDOWS_STANDARD == ("Windows", "Program Files", "Program Files (x86)", "ProgramData")
+    assert WINDOWS_STANDARD == (
+        "Windows",
+        "Program Files",
+        "Program Files (x86)",
+        "Program Files (Arm)",
+        "ProgramData",
+    )
     usual = {
         "SystemRoot": r"C:\WINDOWS",
         "windir": r"C:\WINDOWS",
         "ProgramFiles": r"C:\Program Files",
         "ProgramW6432": r"C:\Program Files",
         "ProgramFiles(x86)": r"C:\Program Files (x86)",
+        "ProgramFiles(Arm)": r"C:\Program Files (Arm)",
         "ProgramData": r"C:\ProgramData",
         "ALLUSERSPROFILE": r"C:\ProgramData",
         "SystemDrive": "C:",
@@ -370,12 +415,14 @@ def test_the_folders_of_windows() -> None:
         r"C:\Windows",
         r"C:\Program Files",
         r"C:\Program Files (x86)",
+        r"C:\Program Files (Arm)",
         r"C:\ProgramData",
     ]
     assert windows_folders(lambda: r"\\?\D:\Windows", {}) == [
         r"\\?\D:\Windows",
         r"D:\Program Files",
         r"D:\Program Files (x86)",
+        r"D:\Program Files (Arm)",
         r"D:\ProgramData",
     ]
 
@@ -392,6 +439,7 @@ def test_the_folders_of_windows() -> None:
         r"F:\Apps",
         r"E:\Program Files",
         r"E:\Program Files (x86)",
+        r"E:\Program Files (Arm)",
         r"E:\ProgramData",
     ]
     assert windows_folders(unknown, {"SystemDrive": "G:"})[0] == r"G:\Windows"
@@ -400,8 +448,322 @@ def test_the_folders_of_windows() -> None:
         r"C:\Windows",
         r"C:\Program Files",
         r"C:\Program Files (x86)",
+        r"C:\Program Files (Arm)",
         r"C:\ProgramData",
     ]
+
+
+def test_the_drive_of_the_folders_of_windows_is_the_systems() -> None:
+    """The drive of the standard folders: the folder of Windows, ``SystemRoot``, ``windir``.
+
+    Then ``SystemDrive``; never a variable of the programs' folders, whatever
+    is missing before it (the second review of 0.4.0).
+    """
+
+    def unknown() -> str:
+        """The system cannot say where its folder is."""
+        raise OSError(errno.EIO, "no answer")
+
+    programs_first = {"ProgramFiles": r"F:\Apps", "ProgramData": r"F:\Data", "SystemDrive": "G:"}
+    assert windows_folders(unknown, programs_first)[2] == r"G:\Windows"
+    root_second = {"SystemRoot": "", "windir": r"H:\WIN"}
+    assert windows_folders(unknown, root_second)[1] == r"H:\Windows"
+    system_root = {"SystemRoot": r"K:\WIN", "windir": r"H:\WIN"}
+    assert windows_folders(lambda: r"J:\WIN", system_root)[3] == r"J:\Windows"
+
+
+def test_what_a_signal_handler_raises_is_never_a_folder_unknown() -> None:
+    """A folder of Windows whose asking is interrupted is no folder unknown: it propagates."""
+
+    def interrupted() -> str:
+        """A signal handler raises in the asking."""
+        raise TimeoutError
+
+    with pytest.raises(TimeoutError):
+        windows_folders(interrupted, {})
+
+
+@pytest.mark.parametrize("backend", BACKENDS, ids=lambda backend: type(backend).__name__)
+def test_roots_that_are_folders_of_the_system_are_refused(backend: Any, tmp_path: Path) -> None:
+    r"""A root is refused as any target is, when it is a folder of the system by its identity.
+
+    As ``\\localhost\ADMIN$\`` is the folder of Windows (the second review of
+    0.4.0: a root never met the folders). Staged with the test's own folder
+    given as a root, with a root of the system that is not it; a root that
+    is no folder of the system is cleaned. A backend that reads no identity
+    cannot tell the root from the system's, and refuses it as that.
+    """
+    root = tree(tmp_path, ["sys/", "sys/a.temp"])
+    sys_folder = root / "sys"
+    protected = guarded([sys_folder], [])
+    elsewhere = [_SystemRoot("/", 2**64 - 1, 1)]
+    status = backend.stat_path(str(sys_folder))
+    known = status.device is not None and status.inode is not None
+
+    def clean_root(protected: Protected, *, remove: bool) -> CleanOutcome:
+        """The cleaning of the test's folder as a root, the folders of the system ``protected``."""
+        return _clean_root(
+            backend,
+            str(sys_folder),
+            str(sys_folder),
+            judge=_Judge(unsafe=False, host=Platform.MACOS, now=time.time_ns()),
+            recursive=True,
+            remove=remove,
+            systems=elsewhere,
+            pending=_NO_PENDING,
+            protected=protected,
+        )
+
+    for remove in (False, True):
+        if known:
+            refused(functools.partial(clean_root, protected, remove=remove), sys_folder)
+        else:  # pragma: no cover - the path backend on Windows
+            with pytest.raises(JunkCleanerIOError):
+                clean_root(protected, remove=remove)
+    assert (sys_folder / "a.temp").exists()
+    if known:
+        assert clean_root(Protected(), remove=True).removed == (str(sys_folder / "a.temp"),)
+
+
+def test_shares_of_this_computer_are_refused() -> None:
+    """A target reached through a share of this computer, or an administrative one, is refused.
+
+    A server that is this computer, by any of its local names or its own
+    name, in any case, or a share whose name ends in ``$`` on any server; to
+    be cleaned by its local path. Any other share and any other path is not.
+    Only where shares are refused (Windows).
+    """
+    assert LOCAL_SERVERS == ("localhost", "127.0.0.1", "::1", "[::1]", "0--1.ipv6-literal.net", ".")
+    for path, share in (
+        ("\\\\localhost\\ADMIN$\\", r"\\localhost\ADMIN$"),
+        (r"\\LOCALHOST\Users\me", r"\\LOCALHOST\Users"),
+        (r"\\127.0.0.1\data", r"\\127.0.0.1\data"),
+        (r"\\[::1]\data\x", r"\\[::1]\data"),
+        ("//./c$/Windows", r"\\.\c$"),
+        (r"\\?\UNC\localhost\C$\Windows", r"\\localhost\C$"),
+        (r"\\?\unc\Desk-1\Music", r"\\Desk-1\Music"),
+        (r"\\server\C$\Windows", r"\\server\C$"),
+        (r"\\desk-1\photos", r"\\desk-1\photos"),
+    ):
+        assert shared(path, "DESK-1") == share, path
+    for path in (
+        r"\\server\photos\x",
+        r"\\server",
+        "\\\\server\\",
+        r"C:\Windows",
+        r"\\?\C:\Windows",
+        r"\??\C:\Windows",
+        "/usr/local",
+        "relative",
+        r"\\desk-1\photos",
+    ):
+        assert shared(path, "") is None, path
+    assert shared(r"\\desk-1\photos", None) is None
+    # Refused, by the path given or by the place found, only where shares are
+    # refused.
+    shares = Protected(shares=Shares(refused=True, computer="Desk-1"))
+    given = "\\\\localhost\\ADMIN$\\"
+    with pytest.raises(JunkCleanerIOError) as caught:
+        shares.refuse(given, "elsewhere", (None, None), examine)
+    assert (caught.value.errno, caught.value.strerror, caught.value.filename) == (
+        errno.EINVAL,
+        shared_words(r"\\localhost\ADMIN$"),
+        given,
+    )
+    found = r"\\?\UNC\desk-1\Music\x"
+    with pytest.raises(JunkCleanerIOError):
+        shares.refuse("Z:", found, (None, None), examine)
+    Protected().refuse(given, found, (None, None), examine)
+    assert _shares_here("win32", {"COMPUTERNAME": "DESK-1"}) == Shares(True, "DESK-1")
+    assert _shares_here("linux", {"COMPUTERNAME": "DESK-1"}) == Shares()
+
+
+def test_the_data_volume_is_judged_as_it_is_shown(tmp_path: Path) -> None:
+    """On the data volume of macOS a target through a firmlinked folder is judged as it is shown.
+
+    ``/System/Volumes/Data/Users/x`` as ``/Users/x``, so that both have one
+    answer, while a folder of the data volume that the root does not show
+    stays inside ``/System``. Staged with the test's own folders, the
+    firmlink by an examination that finds the same identity at both paths,
+    on every platform.
+    """
+    root = Path(
+        os.path.realpath(
+            tree(
+                tmp_path,
+                [
+                    "sys/",
+                    "sys/data/",
+                    "sys/data/home/",
+                    "sys/data/home/x/",
+                    "sys/data/hidden/",
+                    "sys/data/hidden/y/",
+                    "top/",
+                ],
+            )
+        )
+    )
+    sys_folder = root / "sys"
+    volume = sys_folder / "data"
+    shown = root / "top"
+
+    def firmlinked(path: str) -> tuple[int | None, int | None]:
+        """The folder home of the volume, shown at the top as well."""
+        return examine(str(volume / "home") if path == str(shown / "home") else path)
+
+    mirror = Mirror(str(volume), str(shown))
+    assert mirrored(str(volume / "home" / "x"), mirror, firmlinked) == str(shown / "home" / "x")
+    assert mirrored(str(volume / "home"), mirror, firmlinked) == str(shown / "home")
+    # Not through a firmlink, not on the volume, or the volume itself.
+    for unmirrored in (volume / "hidden" / "y", root / "elsewhere", volume):
+        assert mirrored(str(unmirrored), mirror, firmlinked) is None
+
+    def hidden_top(path: str) -> tuple[int | None, int | None]:
+        """Nothing is at the top."""
+        if path.startswith(str(shown)):
+            raise FileNotFoundError(errno.ENOENT, "missing", path)
+        return examine(path)
+
+    assert mirrored(str(volume / "home" / "x"), mirror, hidden_top) is None
+    assert mirrored(str(volume / "home" / "x"), mirror, lambda _path: (None, None)) is None
+    protected = replace(guarded([sys_folder], []), mirror=mirror)
+    place = str(volume / "home" / "x")
+    identity = examine(place)
+    protected.refuse(place, place, identity, firmlinked)
+    hidden = str(volume / "hidden" / "y")
+    with pytest.raises(JunkCleanerIOError) as caught:
+        protected.refuse(hidden, hidden, identity, firmlinked)
+    assert caught.value.strerror == folder_words(str(sys_folder))
+    assert _data_volume("darwin") == Mirror(DATA_VOLUME, "/")
+    assert _data_volume("linux") is None
+
+
+def test_mount_tables_are_read(tmp_path: Path) -> None:
+    """The mount table of Linux is read with its escapes, its devices encoded as ``st_dev``.
+
+    A line that cannot be read is left out; a table that cannot be read
+    shows no mount.
+    """
+    text = (
+        "22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n"
+        "23 22 8:2 /usr/share /mnt/my\\040share rw - ext4 /dev/sda2 rw\n"
+        "24 22 259:65536 /@home /home rw - btrfs /dev/nvme0n1p3 rw\n"
+        "broken line\n"
+        "25 22 x:y / /x rw - tmpfs tmpfs rw\n"
+    )
+    mounts = [
+        Mount(0x0802, "/", "/"),
+        Mount(0x0802, "/usr/share", "/mnt/my share"),
+        Mount((259 << 8) | ((65_536 & 0xFFFF_FF00) << 12), "/@home", "/home"),
+    ]
+    assert mounts_of(text) == mounts
+    assert mounts_of("1 1 8:1 /a\\134b\\9 /c - x y z")[0].root == "/a\\b\\9"
+    assert mounts_of("1 1 8:1 /a\\777\\13 /c - x y z")[0].root == "/a\\777\\13"
+    assert _device_number(0x1000, 0) == 0x1000 << 32
+    table = tmp_path / "mountinfo"
+    table.write_text(text, encoding="utf-8")
+    assert _mounts_here(str(table)) == mounts
+    assert _mounts_here(str(tmp_path / "missing")) == []
+
+
+@pytest.mark.parametrize("backend", BACKENDS, ids=lambda backend: type(backend).__name__)
+def test_bind_mounts_are_judged_where_their_folders_lie(backend: Any, tmp_path: Path) -> None:
+    """A target that a bind mount shows at another path is judged where its folder lies.
+
+    At the path that its folder has on a mount of the whole file system (the
+    nearest that shows a folder above it) as well; where no such mount shows
+    it, a target on the device of a folder of the system is refused (it
+    fails closed). Staged with an injected mount table over the test's own
+    folders, on every platform; the roots of mounts within their file
+    system written as the table writes them.
+    """
+    root = Path(
+        os.path.realpath(
+            tree(tmp_path, ["sys/", "sys/sub/", "sys/sub/x/", "alias/", "alias/x/", "own/"])
+        )
+    )
+    sys_folder = root / "sys"
+    device = examine(str(root))[0] or 1
+    top = Path(root.anchor)
+
+    def within(path: Path) -> str:
+        """``path`` as the root of a mount within its file system: from the top, with ``/``."""
+        return "/" + path.relative_to(top).as_posix()
+
+    whole = Mount(device, "/", str(top))
+    alias = Mount(device, within(sys_folder / "sub"), str(root / "alias"))
+
+    def shown(*mounts: Mount) -> Protected:
+        """The folder sys, with the mount table ``mounts``."""
+        return replace(guarded([sys_folder], []), mounts=mounts)
+
+    target = root / "alias" / "x"
+    protected = shown(whole, alias)
+    assert protected.aliases(str(target)) == [str(sys_folder / "sub" / "x")]
+    for remove in (False, True):
+        refused(functools.partial(cleaning, backend, target, protected, remove=remove), sys_folder)
+    # The mount point itself, and nothing but the whole file system.
+    assert protected.aliases(str(root / "alias")) == [str(sys_folder / "sub")]
+    assert protected.aliases(str(root / "own")) == []
+    # A nearer mount of the same file system that shows a folder above; of
+    # two that show the same folder, the last of the table.
+    nearer = Mount(device, within(sys_folder), str(root / "own"))
+    farther = Mount(device, within(sys_folder), str(root / "elsewhere"))
+    protected = shown(whole, farther, nearer, alias)
+    assert protected.aliases(str(target)) == [str(root / "own" / "sub" / "x")]
+    # No mount of the whole file system: on the device of a folder of the
+    # system, refused; on another device, judged by its path.
+    with pytest.raises(JunkCleanerIOError) as caught:
+        cleaning(backend, target, shown(alias), remove=False)
+    assert (caught.value.errno, caught.value.strerror) == (
+        errno.EINVAL,
+        unplaced_words(str(sys_folder)),
+    )
+    elsewhere = replace(alias, device=device + 1)
+    assert shown(elsewhere).aliases(str(target)) == []
+    cleaning(backend, target, shown(elsewhere), remove=False)
+    # Without a mount table, nothing is shown elsewhere.
+    assert shown().aliases(str(target)) == []
+
+
+def test_paths_are_escaped_as_the_programs_print_them() -> None:
+    r"""Control characters, line separators and bidirectional controls are escaped in a path.
+
+    As the Rust crate's ``escape_path`` writes them (``\n``, ``\x1b``,
+    ``\u{2028}``), whatever is not text as ``\xff`` (POSIX) or
+    ``\u{d800}`` (Windows), and a backslash doubled where it would begin an
+    escape, on both forms of every platform.
+    """
+    for platform in ("linux", "win32"):
+        assert escaped("plain/name\\x.y", platform) == "plain/name\\\\x.y"
+        assert escaped("a\nb\tc\rd", platform) == "a\\nb\\tc\\rd"
+        assert escaped("\x1b[31m\x7f\x00", platform) == "\\x1b[31m\\x7f\\x00"
+        reordering = "\x85\u2028\u2029\u061c\u200e\u200f\u202a\u202e\u2066\u2069"
+        assert escaped(reordering, platform) == (
+            "\\u{85}\\u{2028}\\u{2029}\\u{61c}\\u{200e}\\u{200f}\\u{202a}\\u{202e}"
+            "\\u{2066}\\u{2069}"
+        )
+        # Their neighbours, and other text, are not.
+        assert escaped("\u202f\u2065\u206a\u200d é", platform) == "\u202f\u2065\u206a\u200d é"
+        assert escaped("C:\\Pro\ngram\u202e", platform) == "C:\\Pro\\ngram\\u{202e}"
+        assert escaped("a\\\\", platform) == "a\\\\\\"
+        assert escaped("a\\\n", platform) == "a\\\\\\n"
+        assert escaped("\\u\\v", platform) == "\\\\u\\v"
+    # A lone surrogate on POSIX, which no name there can hold, as the bytes
+    # that Windows would store; on Windows as itself.
+    assert escaped("\ud800", "linux") == "\\xed\\xa0\\x80"
+    assert escaped("a\ud800\\x", "win32") == "a\\u{d800}\\\\x"
+    if sys.platform != "win32":  # pragma: not windows
+        assert escaped(os.fsdecode(b"a\xff\\xb"), "linux") == "a\\xff\\\\xb"
+
+
+def test_the_words_escape_the_folders_they_name() -> None:
+    """The words that name a folder escape it, so that no name can break the line of a refusal."""
+    named = "C:\\Pro\ngram\u202e"
+    for words in (folder_words(named), unplaced_words(named), shared_words("\\\\x\ny\\z")):
+        assert "\n" not in words
+        assert "\u202e" not in words
+    assert "C:\\Pro\\ngram\\u{202e}" in folder_words(named)
 
 
 def test_paths_are_compared_by_their_keys() -> None:

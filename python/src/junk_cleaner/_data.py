@@ -1208,6 +1208,29 @@ def directory_patterns() -> tuple[Rule, ...]:
     return _TABLES.directory_patterns
 
 
+def _name_bytes(name: str | bytes) -> bytes:
+    """The bytes by which the name ``name`` is judged: those the operating system stores.
+
+    ``os.fsencode`` of it; and, for a ``str`` holding a lone surrogate that
+    the encoding of the file system cannot encode (which no file of POSIX
+    can be named), the bytes that Windows would store for it, UTF-8 with the
+    surrogate passed through (what Rust calls WTF-8), so that such a name
+    has one verdict on every platform and never raises (finding P1 of the
+    hostile review of 0.4.0), in the classification as in the look-ups of
+    this module (:func:`find_extension`, :func:`find_filename` and
+    :func:`find_directory`, which raised :class:`UnicodeEncodeError` for it:
+    the second review of 0.4.0).
+    """
+    if isinstance(name, bytes):
+        return name
+    try:
+        return os.fsencode(name)
+    # Never on Windows, whose os.fsencode passes a lone surrogate through
+    # itself (UTF-8 with "surrogatepass", PEP 529): it gives these very bytes.
+    except UnicodeEncodeError:  # pragma: not windows
+        return name.encode("utf-8", "surrogatepass")
+
+
 def _find_extension_bytes(ext: bytes) -> Rule | None:
     """Look up an extension given as bytes, ignoring ASCII case only."""
     if not ext or len(ext) > _LONGEST_EXTENSION:
@@ -1223,14 +1246,16 @@ def find_extension(ext: str | bytes) -> Rule | None:
     The extension is taken as the operating system stores it
     (``os.fsencode``), as :func:`~junk_cleaner.classify_name` takes a name,
     so a name that :func:`os.listdir` returns for bytes that are not UTF-8
-    simply finds no rule.
+    simply finds no rule; a ``str`` holding a lone surrogate, which the
+    encoding cannot encode, is taken as the bytes that Windows would store
+    for it (see :func:`_name_bytes`), and finds none either.
 
     >>> find_extension("TEMP").key
     'temp'
     >>> find_extension("rs") is None
     True
     """
-    return _find_extension_bytes(os.fsencode(ext))
+    return _find_extension_bytes(_name_bytes(ext))
 
 
 def _find_filename_bytes(name: bytes) -> Rule | None:
@@ -1241,14 +1266,15 @@ def _find_filename_bytes(name: bytes) -> Rule | None:
 def find_filename(name: str | bytes) -> Rule | None:
     """Look up the rule for an exact, case-sensitive file name.
 
-    The name is taken as the operating system stores it (``os.fsencode``).
+    The name is taken as the operating system stores it (``os.fsencode``;
+    for a lone surrogate see :func:`_name_bytes`).
 
     >>> find_filename(".DS_Store").describer
     True
     >>> find_filename(".ds_store") is None
     True
     """
-    return _find_filename_bytes(os.fsencode(name))
+    return _find_filename_bytes(_name_bytes(name))
 
 
 def _find_directory_bytes(name: bytes) -> Rule | None:
@@ -1259,7 +1285,8 @@ def _find_directory_bytes(name: bytes) -> Rule | None:
 def find_directory(name: str | bytes) -> Rule | None:
     """Look up the rule for an exact, case-sensitive directory name.
 
-    The name is taken as the operating system stores it (``os.fsencode``).
+    The name is taken as the operating system stores it (``os.fsencode``;
+    for a lone surrogate see :func:`_name_bytes`).
     This is the exact look-up alone: how a folder name is decided, unsafe
     rules in any ASCII case and directory patterns included, is
     :func:`~junk_cleaner.classify_directory_name`.
@@ -1271,7 +1298,7 @@ def find_directory(name: str | bytes) -> Rule | None:
     >>> find_directory(".trashes") is None
     True
     """
-    return _find_directory_bytes(os.fsencode(name))
+    return _find_directory_bytes(_name_bytes(name))
 
 
 def _find_unsafe_directory_folded(name: bytes) -> Rule | None:

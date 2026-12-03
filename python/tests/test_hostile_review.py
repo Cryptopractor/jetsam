@@ -52,6 +52,7 @@ from junk_cleaner import (
     NotADirectoryError,
     PathNotFoundError,
     Verdict,
+    _data,
     _is_junk,
     _remove_empty,
     check_clean,
@@ -680,9 +681,9 @@ def test_unencodable_names_are_judged_as_windows_stores_them() -> None:
     assert classify_name("\ud800x.temp").verdict is Verdict.JUNK
     assert classify_name("\ud800").verdict is Verdict.UNLISTED
     assert classify_directory_name("\ud800").verdict is Verdict.UNLISTED
-    assert _is_junk._name_bytes("\ud800") == b"\xed\xa0\x80"
-    assert _is_junk._name_bytes(b"\xff") == b"\xff"
-    assert _is_junk._name_bytes("\udcff") == os.fsencode("\udcff")
+    assert _data._name_bytes("\ud800") == b"\xed\xa0\x80"
+    assert _data._name_bytes(b"\xff") == b"\xff"
+    assert _data._name_bytes("\udcff") == os.fsencode("\udcff")
 
 
 def test_unused_backends_are_named() -> None:

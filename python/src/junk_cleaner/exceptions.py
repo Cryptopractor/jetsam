@@ -350,3 +350,23 @@ class IncompleteCleanError(JunkCleanerError):
     def __reduce__(self) -> tuple[Any, ...]:
         """Rebuild from the outcome and the failures, as the constructor takes them."""
         return (type(self), (self.cleaned, self.failures), self.__dict__)
+
+
+def _foreign(error: BaseException) -> bool:
+    """Whether ``error``, met where a failure of the file system is caught, is none.
+
+    An :class:`OSError` with neither an error number nor words, as a signal
+    handler raises it (``TimeoutError()``, as the example of Python's
+    documentation of :mod:`signal` does): every failure of a system call,
+    and every refusal of the package, has one or the other. Such an error is
+    no failure to record or to report in words of the package's own, and
+    propagates as whatever a signal handler raises does (the second review
+    of 0.4.0: it was recorded as a failure, or answered False).
+    """
+    return isinstance(error, OSError) and error.errno is None and error.strerror is None
+
+
+def _reraise_foreign(error: BaseException) -> None:
+    """Raise ``error`` again if it is foreign (see :func:`_foreign`); return otherwise."""
+    if _foreign(error):
+        raise error

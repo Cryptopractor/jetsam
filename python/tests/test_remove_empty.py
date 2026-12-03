@@ -2426,12 +2426,13 @@ def test_paths_longer_than_macos_reports_are_refused_in_their_own_words(
     - the target given by its absolute path: its parent cannot be opened,
       ENAMETOOLONG as the system says it (the Rust programs say the same);
     - the target given from a current folder that lies that deep: its
-      parent cannot be located, refused as the Rust crate refuses it, the
-      cause saying why (ENAMETOOLONG, in words of its own, and no ENOSPC
-      behind it);
+      parent cannot be located, ENAMETOOLONG in words of its own, as the
+      Rust crate refuses it (the second review of 0.4.0: it was refused as a
+      parent that cannot be located, the cause alone saying why), with no
+      ENOSPC behind it;
     - ``.`` and ``x/..``: the target cannot be made canonical, ENAMETOOLONG
-      in words of its own (the Rust programs report the ERANGE, "Result too
-      large", of the C library's ``realpath``).
+      in words of its own (the Rust programs say the same of the ERANGE,
+      "Result too large", of the C library's ``realpath``).
     """
     names = deep_chain(tmp_path)
     deepest = os.path.join(tmp_path, *names)
@@ -2464,8 +2465,11 @@ def test_paths_longer_than_macos_reports_are_refused_in_their_own_words(
         enter(tmp_path, names)
         with pytest.raises(JunkCleanerIOError) as located:
             function("t")
-        assert (located.value.errno, located.value.filename) == (None, "t")
-        assert str(located.value.strerror).startswith("the folder that holds it cannot be located")
+        assert (located.value.errno, located.value.strerror, located.value.filename) == (
+            errno.ENAMETOOLONG,
+            _TOO_LONG,
+            "t",
+        )
         cause = located.value.__cause__
         assert isinstance(cause, OSError)
         assert (cause.errno, cause.strerror) == (errno.ENAMETOOLONG, _TOO_LONG)

@@ -346,6 +346,7 @@ from ._backend import (
 )
 from ._data import Platform, Rule, directories
 from ._is_junk import (
+    UNENCODABLE,
     FileKind,
     PathArg,
     Verdict,
@@ -369,7 +370,7 @@ from ._is_junk import (
     _unsafe_directory_rule,
 )
 from ._pending import _NO_PENDING, UNKNOWN, AgeBy, Identity, _Pending, _prepare
-from ._system_folders import Protected, examine, folder_words
+from ._system_folders import DATA_VOLUME, Protected, examine, folder_words
 from .exceptions import (
     ContainsNonJunkError,
     IncompleteRemovalError,
@@ -377,6 +378,7 @@ from .exceptions import (
     JunkCleanerIOError,
     NonJunkReason,
     PathNotFoundError,
+    _reraise_foreign,
 )
 from .exceptions import NotADirectoryError as NotADirectory
 
@@ -533,7 +535,8 @@ def _unsafe_by_identity(backend: Backend[D], parent: D, target: Meta) -> Rule | 
             continue
         try:
             meta = backend.stat_at(parent, rule.key)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as caught:
+            _reraise_foreign(caught)
             # No such directory beside the target, or none that can be read:
             # it cannot be the target.
             continue
@@ -660,7 +663,8 @@ def _mount_id(
         # there would leave the file open (see _Walk._turns).
         with open(os.path.join(fdinfo, str(directory)), encoding="ascii") as lines:
             text = lines.read()
-    except (OSError, ValueError):
+    except (OSError, ValueError) as caught:
+        _reraise_foreign(caught)
         return None
     found = _MOUNT_ID_LINE.search(text)
     return None if found is None else int(found.group(1))
@@ -705,8 +709,11 @@ _NO_DESCRIPTORS: Final = "Windows has no directory descriptors; FdBackend is for
 
 #: ``O_SEARCH`` of macOS ``<sys/fcntl.h>``: ``O_EXEC | O_DIRECTORY``
 #: (``0x40000000 | 0x00100000``), the value that the Rust crate passes. The os
-#: module of Python 3.11 names neither flag, and a folder that may be searched
-#: but not read was then refused there alone.
+#: module names the flag only where Python was built against a macOS that
+#: defines it: a build that is not (the Python 3.11 of the continuous
+#: integration's macOS runners, where MacPorts' 3.11 names both flags) names
+#: neither, and a folder that may be searched but not read was then refused
+#: there alone.
 _DARWIN_O_SEARCH: Final = 0x4010_0000
 
 #: The flag with which a folder that may be searched but not read is opened
@@ -926,7 +933,8 @@ def _descriptor_path(  # pragma: not windows
         return None
     try:
         path = os.readlink(os.path.join(fd_folder, str(directory)))
-    except OSError:
+    except OSError as caught:
+        _reraise_foreign(caught)
         return None
     if not path.startswith("/") or path.endswith(" (deleted)"):
         return None
@@ -939,7 +947,8 @@ def _read_only(directory: int) -> bool:  # pragma: not windows
         # Windows has no statvfs (and never reaches this); written as a test
         # of the platform that mypy follows, so that it checks the rest as POSIX.
         return sys.platform != "win32" and bool(os.fstatvfs(directory).f_flag & os.ST_RDONLY)
-    except OSError:
+    except OSError as caught:
+        _reraise_foreign(caught)
         return False
 
 
@@ -1175,7 +1184,12 @@ def _default_backend() -> Backend[Any]:
 
 
 def _io_error(path: str, error: OSError | ValueError) -> JunkCleanerIOError:
-    """Wrap an error of the operating system (or a NUL in a path) for ``path``."""
+    """Wrap an error of the operating system (or a NUL in a path) for ``path``.
+
+    One that a signal handler raised propagates as it is (see
+    :func:`~junk_cleaner.exceptions._foreign`).
+    """
+    _reraise_foreign(error)
     if isinstance(error, OSError):
         return JunkCleanerIOError(error.errno, error.strerror, path)
     return JunkCleanerIOError(errno.EINVAL, str(error), path)
@@ -1248,6 +1262,48 @@ def _resolve(path: str) -> tuple[str, str]:
     return target
 
 
+def _path_error(
+    path: str, error: OSError | ValueError, target: tuple[str, str] | None
+) -> JunkCleanerError:
+    """The error of the path ``path`` that could not be examined (``error``).
+
+    ``target`` is its parent and last name, where it has them: a link to
+    something other than a directory, given with a trailing separator
+    (``link/``, which the system refuses as ``ENOTDIR``), is not a
+    directory, of the kind of what it leads to, as the link is without the
+    separator (the second review of 0.4.0: it was reported as not found);
+    anything else as :func:`_not_found_or_io` reports it. As the Rust
+    crate's ``path_error``.
+    """
+    if isinstance(error, NotADirectoryError) and target is not None:
+        try:
+            led_to = os.stat(_os_path(os.path.join(*target)))
+        except (OSError, ValueError) as caught:
+            _reraise_foreign(caught)
+            led_to = None
+        if led_to is not None and not stat.S_ISDIR(led_to.st_mode):
+            return NotADirectory(path, _kind_of(led_to))
+    return _not_found_or_io(path, error)
+
+
+def _encodable(shown: str) -> None:
+    """Refuse a path that the file system cannot be asked about, in one wording.
+
+    A ``str`` holding a lone surrogate, which no name of POSIX can hold, is
+    refused naming the path given (``EINVAL``, "the path cannot be encoded
+    as the file system stores names"), as :func:`~junk_cleaner.classify`
+    refuses it, never in a codec's words naming a part of it (the second
+    review of 0.4.0). Windows encodes every ``str`` (PEP 529).
+
+    Raises:
+        JunkCleanerIOError: The path cannot be encoded.
+    """
+    try:
+        os.fsencode(shown)
+    except UnicodeEncodeError as error:  # pragma: not windows
+        raise JunkCleanerIOError(errno.EINVAL, UNENCODABLE, shown) from error
+
+
 def _goes_through(path: str) -> bool:
     r"""Whether ``path`` goes through its last name: it ends in a separator, or in ``/.``.
 
@@ -1263,7 +1319,8 @@ def _is_link(path: str) -> bool:
     """Whether ``path`` names a symbolic link (or on Windows any name surrogate), unfollowed."""
     try:
         return _kind_of(os.lstat(_os_path(path))) is FileKind.SYMLINK
-    except (OSError, ValueError):
+    except (OSError, ValueError) as caught:
+        _reraise_foreign(caught)
         return False
 
 
@@ -1317,7 +1374,7 @@ def _resolve_target(path: str, *, through_links: bool = False) -> tuple[str, str
     try:
         status = os.stat(_os_path(path))
     except (OSError, ValueError) as error:
-        raise _not_found_or_io(path, error) from error
+        raise _path_error(path, error, target) from error
     if not stat.S_ISDIR(status.st_mode):
         raise NotADirectory(path, _kind_of(status))
     try:
@@ -1384,17 +1441,49 @@ def _canonical_darwin(directory: str) -> str:  # pragma: macos only
         flags = getattr(os, "O_EVTONLY", os.O_RDONLY) | os.O_DIRECTORY
         descriptor = _opened(directory, flags)
         try:
-            return _f_getpath(descriptor)
+            read_back = _f_getpath(descriptor)
         finally:
             os.close(descriptor)
+        try:
+            resolved = os.path.realpath(directory, strict=True)
+        except (OSError, ValueError) as caught:
+            _reraise_foreign(caught)
+            # No current folder to resolve a relative path from: the path
+            # read back stands.
+            return read_back
+        return _as_realpath_names(read_back, resolved)
     raise OSError(errno.ENOSYS, "F_GETPATH is macOS's")  # pragma: no cover
+
+
+def _as_realpath_names(read_back: str, resolved: str) -> str:
+    """The path that ``F_GETPATH`` read back, ``read_back``, as the C library's realpath has it.
+
+    ``F_GETPATH`` gives a folder of the data volume of macOS by the path
+    through which the system's firmlinks show it (``/Users`` for
+    ``/System/Volumes/Data/Users``, and ``/`` for the data volume's root),
+    where ``realpath``, and so the Rust crate, keeps the data volume's own
+    path: ``resolved``, the path resolved by text and links alone
+    (:func:`os.path.realpath`, in any case), says which, so that the two
+    libraries agree (the second review of 0.4.0:
+    ``/System/Volumes/Data/Users/..`` was refused as ``/`` here, and as the
+    data volume by the Rust crate). Pure, so that it is tested on every
+    platform.
+    """
+    data = DATA_VOLUME.lower()
+    under = resolved.lower()
+    on_data = under == data or under.startswith(data + "/")
+    shown_so = read_back.lower() == data or read_back.lower().startswith(data + "/")
+    if not on_data or shown_so:
+        return read_back
+    return DATA_VOLUME if read_back == "/" else DATA_VOLUME + read_back
 
 
 def _getpath_or_none(descriptor: int) -> str | None:  # pragma: macos only
     """The path of the open ``descriptor`` by ``F_GETPATH``, or None where it cannot be read."""
     try:
         return _f_getpath(descriptor)
-    except OSError:
+    except OSError as caught:
+        _reraise_foreign(caught)
         return None
 
 
@@ -1511,17 +1600,39 @@ def _parent_location(
         canonical = _canonical(_os_path(parent_path))
         named = backend.stat_path(canonical)
     except (OSError, ValueError) as error:
-        raise JunkCleanerIOError(None, _UNLOCATED, shown) from error
+        raise _unlocated(shown, error) from error
     if _differ(named.device, parent_meta.device) or _differ(named.inode, parent_meta.inode):
         raise JunkCleanerIOError(None, _MOVED, shown)
     return canonical
+
+
+def _unlocated(
+    shown: str, error: OSError | ValueError, platform: str = sys.platform
+) -> JunkCleanerIOError:
+    """The refusal of the target ``shown`` whose parent could not be located, ``error`` saying why.
+
+    On macOS (``platform``) a parent too deep for the system to report its
+    path (``ENAMETOOLONG``, which :func:`_f_getpath` gives for it) is said
+    so, with ``errno`` ``ENAMETOOLONG`` and the words of :data:`_TOO_LONG`,
+    as the Rust crate says it (the second review of 0.4.0: a target named
+    relative to such a folder was refused in the words of
+    :data:`_UNLOCATED`, its cause the only trace); any other failure, and
+    any failure elsewhere, in the words of :data:`_UNLOCATED`. Pure, so that
+    it is tested on every platform.
+    """
+    _reraise_foreign(error)
+    too_long = isinstance(error, OSError) and error.errno == errno.ENAMETOOLONG
+    if too_long and platform == "darwin":
+        return JunkCleanerIOError(errno.ENAMETOOLONG, _TOO_LONG, shown)
+    return JunkCleanerIOError(None, _UNLOCATED, shown)
 
 
 def _names_parent(backend: Backend[D], path: str, parent_meta: Meta) -> bool:
     """Whether ``path`` names the parent of the target, whose status is ``parent_meta``."""
     try:
         named = backend.stat_path(path)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as caught:
+        _reraise_foreign(caught)
         return False
     return (
         named.kind is FileKind.DIRECTORY
@@ -1722,7 +1833,8 @@ def _deletion_denied(
         raise _blocked(shown, BEING_DELETED, errno.EBUSY) from error
     except PermissionError as error:
         raise _blocked(shown, _DENIED) from error
-    except OSError:
+    except OSError as caught:
+        _reraise_foreign(caught)
         return
 
 
@@ -2121,7 +2233,8 @@ class _Walk(Generic[D]):
         """
         try:
             return self._read_fork(frame, name, own)
-        except OSError:
+        except OSError as caught:
+            _reraise_foreign(caught)
             return False
 
     def _read_fork(self, frame: _Frame[D], name: str, own: Meta) -> bool:
@@ -2155,7 +2268,8 @@ class _Walk(Generic[D]):
             return _fork_is_empty(read)
         except FileNotFoundError:
             return False
-        except OSError:
+        except OSError as caught:
+            _reraise_foreign(caught)
             if changed:
                 return False
             raise
@@ -2183,7 +2297,8 @@ class _Walk(Generic[D]):
                 return os.path.realpath(
                     self._shown(os.path.join(frame.relative, name)), strict=True
                 )
-            except (OSError, ValueError):
+            except (OSError, ValueError) as caught:
+                _reraise_foreign(caught)
                 return None
 
         return self.pending.holds((meta.device, meta.inode), final_path)
@@ -2761,6 +2876,7 @@ def _run(  # noqa: PLR0913 - a tree, a phase, and how it is judged
     pending, age_by = _prepare(backend, _reboot_values(reboot))
     judge = judge.reckoning(age_by)
     shown = os.fsdecode(os.fspath(path))
+    _encodable(shown)
     # Find and open the target; every refusal here happens before anything in
     # the tree has been looked at, let alone changed.
     parent_path, name = _resolve(shown)
@@ -2776,7 +2892,8 @@ def _run(  # noqa: PLR0913 - a tree, a phase, and how it is judged
     # Held from the next instruction on (finding PC4).
     try:
         parent_meta, root_meta, location = _open_target(backend, shown, parent_path, parent, name)
-        protected.refuse(shown, location, name, (root_meta.device, root_meta.inode), examine)
+        target_place = os.path.join(location, name)
+        protected.refuse(shown, target_place, (root_meta.device, root_meta.inode), examine)
         place = _Place(location, parent_meta.device, parent_meta.inode, parent_path)
         walk = _Walk(
             backend,
@@ -2864,7 +2981,8 @@ def _identity_at(path: PathArg) -> Identity:
     """
     try:
         meta = _default_backend().stat_path(os.fsdecode(os.fspath(path)))
-    except (OSError, ValueError):
+    except (OSError, ValueError) as caught:
+        _reraise_foreign(caught)
         return UNKNOWN
     return meta.device, meta.inode
 

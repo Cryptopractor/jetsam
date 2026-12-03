@@ -28,11 +28,11 @@
 r"""The folders of the operating system and of installed software.
 
 The owner's decision S2 of 2nd December 2026, recorded in the review of
-0.4.0: refusing only the root of the system left ``clean_dir`` of
-``C:\Windows``, ``C:\Program Files`` and ``/usr`` accepted, where the
-default rules would delete the ``desktop.ini`` files that give system
-folders their appearance, old ``.tmp`` files and the contents of programs'
-``__pycache__`` folders.
+0.4.0, and the answers to the second review of 3rd December: refusing only
+the root of the system left ``clean_dir`` of ``C:\Windows``, ``C:\Program
+Files`` and ``/usr`` accepted, where the default rules would delete the
+``desktop.ini`` files that give system folders their appearance, old
+``.tmp`` files and the contents of programs' ``__pycache__`` folders.
 
 A removal and a cleaning refuse a target that is, or lies inside, one of
 these folders, and a walk never enters a folder with the identity of one of
@@ -40,15 +40,17 @@ them:
 
 - **Windows:** the folder of Windows, as the system reports it
   (``GetSystemWindowsDirectoryW``) and as the variables ``SystemRoot`` and
-  ``windir`` give it; ``Program Files``, ``Program Files (x86)`` and
-  ``ProgramData``, as the variables ``ProgramFiles``, ``ProgramFiles(x86)``,
-  ``ProgramW6432``, ``ProgramData`` and ``ALLUSERSPROFILE`` give them; and
-  the four by their standard names on the system's drive: the union of all
-  of them (:func:`windows_folders`).
+  ``windir`` give it; ``Program Files``, ``Program Files (x86)``, ``Program
+  Files (Arm)`` and ``ProgramData``, as the variables ``ProgramFiles``,
+  ``ProgramFiles(x86)``, ``ProgramFiles(Arm)``, ``ProgramW6432``,
+  ``ProgramData`` and ``ALLUSERSPROFILE`` give them; and the five by their
+  standard names on the system's drive: the union of all of them
+  (:func:`windows_folders`).
 - **macOS:** :data:`MACOS`, except the users' temporary folders inside
   ``/private`` (:data:`MACOS_EXCEPTED`), and so ``/tmp``, ``/var/tmp`` and
   ``$TMPDIR``, which lead there.
-- **Linux:** :data:`LINUX`, those that exist.
+- **Linux:** :data:`LINUX`, those that exist, except the folders inside them
+  where people's files and volumes are (:data:`LINUX_EXCEPTED`).
 - Elsewhere none.
 
 Home folders, other drives and mounted volumes stay cleanable.
@@ -58,12 +60,34 @@ which links, firmlinks, bind mounts and ``subst`` drives do not change, and
 by canonical path: the target itself, by the identity of the directory that
 was examined, and then every folder above it, from the path at which its
 parent was found to lie (the path read back from the parent opened), each
-examined by its path. The first of them that is an excepted folder lets the
-target be, and the first that is one of the folders refuses it, naming that
-folder (:func:`folder_words`). A folder above the target that cannot be
-examined refuses it (:data:`UNEXAMINED`): it fails closed (one that is not
-there is compared by its path alone). Both are
-:class:`~junk_cleaner.exceptions.JunkCleanerIOError` (``EINVAL``).
+examined by its path (its identity as well as its path compared). The first
+of them that is an excepted folder lets the target be, and the first that is
+one of the folders refuses it, naming that folder (:func:`folder_words`). A
+folder above the target that cannot be examined refuses it
+(:data:`UNEXAMINED`): it fails closed (one that is not there is compared by
+its path alone). Both are :class:`~junk_cleaner.exceptions.JunkCleanerIOError`
+(``EINVAL``). Where the path above a target is not where it lies:
+
+- **The data volume of macOS** (``/System/Volumes/Data``) holds the folders
+  that the system's firmlinks show at the root: a target below it, through a
+  firmlinked folder (one with the same identity at the root), is judged by
+  the path it mirrors, so that both paths have one answer (:func:`mirrored`).
+- **A bind mount of Linux** shows a folder of one file system at another
+  path: where the mount that holds the target shows a folder other than its
+  file system's root, the path that the folder has on a mount of the whole
+  file system (``/proc/self/mountinfo``) is judged as well
+  (:meth:`Protected.aliases`); where no such mount shows it, a target on the
+  device of one of the folders is refused (:func:`unplaced_words`): it fails
+  closed.
+- **A share of this computer** (``\\localhost\C$\Windows``, or a share of any
+  of its folders) shows them at a path that names no folder of the system: a
+  target reached through a share whose server is this computer, or through an
+  administrative share (a share whose name ends in ``$``), is refused, and is
+  to be cleaned by its local path (:func:`shared`).
+- What no comparison of paths or of the identities above the target can see
+  is not seen: a directory hard link of HFS+ (which only Time Machine makes,
+  on volumes that macOS no longer formats) shows a folder below another
+  parent, and only the identity of the folder itself is compared.
 
 The folders are examined through the platform's own means (:func:`examine`:
 ``os.stat`` on POSIX, the Windows engine's handles on Windows), never
@@ -79,16 +103,18 @@ import errno
 import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from pathlib import PurePath
 from typing import Final, TypeAlias
 
-from .exceptions import JunkCleanerIOError
+from .exceptions import JunkCleanerIOError, _reraise_foreign
 
 #: The folders of macOS that a target may be neither, nor lie inside: the
 #: system, its libraries, its programs and the installed ones (``/opt``, where
-#: MacPorts lives in ``/opt/local``, as ``Program Files`` on Windows), and
+#: MacPorts lives in ``/opt/local``, as ``Program Files`` on Windows),
 #: ``/private``, which holds ``/etc`` and ``/var`` (but see
-#: :data:`MACOS_EXCEPTED`).
+#: :data:`MACOS_EXCEPTED`), and ``/pkg``, a folder of Apple's firmlinked at the
+#: root.
 MACOS: Final = (
     "/System",
     "/Library",
@@ -98,6 +124,7 @@ MACOS: Final = (
     "/private",
     "/Applications",
     "/opt",
+    "/pkg",
 )
 
 #: The users' temporary folders inside ``/private``, which stay cleanable, with
@@ -108,7 +135,7 @@ MACOS_EXCEPTED: Final = ("/private/tmp", "/private/var/tmp", "/private/var/folde
 #: The folders of Linux that a target may be neither, nor lie inside: the
 #: system, its libraries, its configuration, its boot files, installed
 #: software, its variable data and its virtual file systems (those that exist
-#: on the system).
+#: on the system), but see :data:`LINUX_EXCEPTED`.
 LINUX: Final = (
     "/usr",
     "/bin",
@@ -127,6 +154,20 @@ LINUX: Final = (
     "/run",
 )
 
+#: The folders inside those of Linux where people's files and volumes are, which
+#: stay cleanable with all that lies inside them: removable volumes
+#: (``/run/media/$USER``), the users' runtime folders (``/run/user``, where
+#: GNOME's gvfs shows remote folders), the home folders of the image-based
+#: systems (``/var/home``, ``/var/mnt``), and the temporary folder kept across
+#: restarts (``/var/tmp``).
+LINUX_EXCEPTED: Final = (
+    "/run/media",
+    "/run/user",
+    "/var/home",
+    "/var/mnt",
+    "/var/tmp",  # noqa: S108 - a folder compared with, never written to
+)
+
 #: The variables of the environment of Windows that name a folder of the
 #: system or of installed software, in the order in which they are read.
 WINDOWS_VARIABLES: Final = (
@@ -134,13 +175,29 @@ WINDOWS_VARIABLES: Final = (
     "windir",
     "ProgramFiles",
     "ProgramFiles(x86)",
+    "ProgramFiles(Arm)",
     "ProgramW6432",
     "ProgramData",
     "ALLUSERSPROFILE",
 )
 
 #: The standard names of those folders on the system's drive.
-WINDOWS_STANDARD: Final = ("Windows", "Program Files", "Program Files (x86)", "ProgramData")
+WINDOWS_STANDARD: Final = (
+    "Windows",
+    "Program Files",
+    "Program Files (x86)",
+    "Program Files (Arm)",
+    "ProgramData",
+)
+
+#: The names by which a computer calls itself in the path of a share, in lower
+#: case: a share whose server is one of these, or the computer's own name, is a
+#: share of this computer (see :func:`shared`).
+LOCAL_SERVERS: Final = ("localhost", "127.0.0.1", "::1", "[::1]", "0--1.ipv6-literal.net", ".")
+
+#: The root of the data volume of macOS, whose firmlinked folders the root of
+#: the system shows (see :func:`mirrored`).
+DATA_VOLUME: Final = "/System/Volumes/Data"
 
 #: The refusal of a target above which a folder cannot be examined: it cannot
 #: be shown to lie outside the folders of the system (it fails closed). The
@@ -158,16 +215,125 @@ Identity: TypeAlias = "tuple[int | None, int | None]"
 #: :class:`OSError`.
 Examine: TypeAlias = Callable[[str], "tuple[int | None, int | None]"]
 
+#: The line and paragraph separators and the bidirectional controls, which the
+#: programs escape in a path as they escape a control character.
+_REORDERING: Final = frozenset(
+    {0x2028, 0x2029, 0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)}
+)
+
+#: The letters after a backslash that begin an escape.
+_ESCAPE_LETTERS: Final = ("\\", "n", "r", "t", "x", "u")
+
+
+def _is_escaped(code: int) -> bool:
+    """Whether the character of ``code`` is escaped wherever it stands (as the Rust crate's)."""
+    return code <= 0x1F or code == 0x7F or 0x80 <= code <= 0x9F or code in _REORDERING  # noqa: PLR2004
+
+
+def _units(text: str, platform: str = sys.platform) -> list[tuple[str, int]]:
+    """The units of a path as the system holds it: characters, bytes that are no text, surrogates.
+
+    On Windows its code points, a lone surrogate a unit of its own; elsewhere
+    the bytes of the file system's encoding, read as UTF-8, a byte that is
+    no part of any character a unit of its own. As the Rust crate's
+    ``units_of_wide`` and ``units_of_bytes``.
+    """
+    if platform == "win32":
+        return [
+            ("surrogate" if 0xD800 <= ord(char) <= 0xDFFF else "text", ord(char))  # noqa: PLR2004
+            for char in text
+        ]
+    try:
+        data = os.fsencode(text)
+    except UnicodeEncodeError:
+        data = text.encode("utf-8", "surrogatepass")
+    return [
+        ("byte", ord(char) - 0xDC00) if 0xDC80 <= ord(char) <= 0xDCFF else ("text", ord(char))  # noqa: PLR2004
+        for char in data.decode("utf-8", "surrogateescape")
+    ]
+
+
+def _leader(unit: tuple[str, int]) -> str:
+    """The first character that ``unit`` is printed as: a backslash for every escaped unit."""
+    kind, code = unit
+    return chr(code) if kind == "text" and not _is_escaped(code) else "\\"
+
+
+def _escaped_character(code: int) -> str:
+    """The character of ``code``, not a backslash, as it is printed: escaped where it is."""
+    names = {9: "\\t", 10: "\\n", 13: "\\r"}
+    if code in names:
+        return names[code]
+    if code <= 0x1F or code == 0x7F:  # noqa: PLR2004
+        return f"\\x{code:02x}"
+    if _is_escaped(code):
+        return f"\\u{{{code:x}}}"
+    return chr(code)
+
+
+def escaped(path: str, platform: str = sys.platform) -> str:
+    r"""The path ``path`` as the programs print it, which the Rust crate's ``escape_path`` writes.
+
+    Every control character, line separator and bidirectional control, and
+    whatever is not valid text, escaped (``\n``, ``\x1b``, ``\u{2028}``,
+    ``\xff``; on Windows an unpaired surrogate as ``\u{d800}``), and a
+    backslash doubled where it would begin an escape: so that no name can
+    break or forge a line, reorder what a terminal shows, or drive it.
+    """
+    units = _units(path, platform)
+    pieces: list[str] = []
+    for index, (kind, code) in enumerate(units):
+        if kind == "text" and code == 0x5C:  # noqa: PLR2004
+            following = units[index + 1] if index + 1 < len(units) else None
+            ambiguous = following is not None and _leader(following) in _ESCAPE_LETTERS
+            pieces.append("\\\\" if ambiguous else "\\")
+        elif kind == "text":
+            pieces.append(_escaped_character(code))
+        elif kind == "byte":
+            pieces.append(f"\\x{code:02x}")
+        else:
+            pieces.append(f"\\u{{{code:x}}}")
+    return "".join(pieces)
+
 
 def folder_words(folder: str) -> str:
     """The words of the refusal of a target that is, or lies inside, the folder ``folder``.
 
-    Also of a folder with its identity met in a walk. The same words as the
-    Rust crate's.
+    Also of a folder with its identity met in a walk: the folder named as
+    the programs print a path (:func:`escaped`). The same words as the Rust
+    crate's.
     """
     return (
-        f"it is a folder of the operating system or of installed software ({folder}), "
+        f"it is a folder of the operating system or of installed software ({escaped(folder)}), "
         "or lies inside one; clean or remove a folder of your own instead"
+    )
+
+
+def unplaced_words(folder: str) -> str:
+    """The words of the refusal of a target that a bind mount shows on the device of ``folder``.
+
+    Where no mount of its whole file system tells where it lies (see
+    :meth:`Protected.aliases`): it cannot be shown to lie outside the
+    folders of the system (it fails closed). The same words as the Rust
+    crate's.
+    """
+    return (
+        "it lies, through a mount that shows a folder of its file system, on the file "
+        f"system of a folder of the operating system or of installed software ({escaped(folder)}), "
+        "and where cannot be told, so it cannot be shown to lie outside it"
+    )
+
+
+def shared_words(share: str) -> str:
+    r"""The words of the refusal of a target reached through ``share`` (``\\server\share``).
+
+    A share of this computer, or an administrative share (see
+    :func:`shared`). The same words as the Rust crate's.
+    """
+    return (
+        "it is reached through a share of this computer, or an administrative share "
+        f"({escaped(share)}); clean or remove it by its local path, on the computer that holds "
+        "it, instead"
     )
 
 
@@ -192,29 +358,60 @@ def windows_folders(windows_directory: Callable[[], str], environ: Mapping[str, 
     That folder (``windows_directory``: ``GetSystemWindowsDirectoryW``,
     where it can be had); the folder that each of :data:`WINDOWS_VARIABLES`
     names in ``environ``; and :data:`WINDOWS_STANDARD` on the system's
-    drive: the drive of the folder of Windows, else of ``SystemRoot`` or
-    ``windir``, else ``SystemDrive``, else ``C:``, so that the standard
+    drive: the drive of the folder of Windows, else of ``SystemRoot``, else
+    of ``windir``, else ``SystemDrive``, else ``C:``, so that the standard
     folders are refused wherever nothing says where the system lies (it
     fails closed). Each once, by its key; an empty value names nothing.
     Pure, so that it is tested on every platform. As the Rust crate's.
     """
     try:
         folder = windows_directory()
-    except OSError:
+    except OSError as caught:
+        _reraise_foreign(caught)
         folder = ""
+    candidates = (
+        folder,
+        environ.get("SystemRoot", ""),
+        environ.get("windir", ""),
+        environ.get("SystemDrive", ""),
+    )
+    drive = next((found for found in map(_drive_of, candidates) if found is not None), "C:")
     given = [folder, *(environ.get(name, "") for name in WINDOWS_VARIABLES)]
-    given = [value for value in given if value]
-    drive = next(
-        (found for found in map(_drive_of, given[:3]) if found is not None),
-        None,
-    ) or _drive_of(environ.get("SystemDrive", ""))
-    standard = [f"{drive or 'C:'}\\{name}" for name in WINDOWS_STANDARD]
+    standard = [f"{drive}\\{name}" for name in WINDOWS_STANDARD]
     folders: list[str] = []
-    for value in [*given, *standard]:
+    for value in [*(value for value in given if value), *standard]:
         key = key_of(value, windows=True)
         if all(key_of(found, windows=True) != key for found in folders):
             folders.append(value)
     return folders
+
+
+def shared(path: str, computer: str | None) -> str | None:
+    r"""The share (``\\server\share``, as written) through which ``path`` reaches its folder.
+
+    If it is a share of this computer, whose server is one of
+    :data:`LOCAL_SERVERS` or ``computer`` (the computer's own name), in any
+    ASCII case, or an administrative share, whose name ends in ``$`` (``C$``,
+    ``ADMIN$``), on any server; None for any other path. A share is read
+    written plainly (``\\server\share``, either separator) or verbatim
+    (``\\?\UNC\server\share``). Pure, so that it is tested on every platform;
+    only Windows reads paths so. As the Rust crate's.
+    """
+    if path[:8].lower() == "\\\\?\\unc\\":
+        rest = path[8:]
+    elif path[:2] in ("\\\\", "//", "\\/", "/\\") and not path.startswith("?", 2):
+        rest = path[2:]
+    else:
+        return None
+    parts = [part for part in rest.replace("/", "\\").split("\\") if part]
+    if len(parts) < 2:  # noqa: PLR2004
+        return None
+    server, share = parts[0], parts[1]
+    lower = server.encode("utf-8", "surrogatepass").lower()
+    local = any(lower == name.encode() for name in LOCAL_SERVERS) or (
+        bool(computer) and lower == (computer or "").encode("utf-8", "surrogatepass").lower()
+    )
+    return f"\\\\{server}\\{share}" if local or share.endswith("$") else None
 
 
 #: ASCII letters in upper case, made lower case: the case that Windows folds in
@@ -251,6 +448,127 @@ def key_of(path: str, *, windows: bool) -> str:
 _WINDOWS: Final = sys.platform == "win32"
 
 
+def _holds(ancestor: str, path: str) -> bool:
+    """Whether ``ancestor`` is ``path`` or a folder above it, name by name."""
+    return PurePath(path).is_relative_to(PurePath(ancestor))
+
+
+@dataclass(frozen=True, slots=True)
+class Mirror:
+    """The data volume of macOS and the folder at which the system shows its firmlinked folders."""
+
+    volume: str
+    """The root of the data volume (``/System/Volumes/Data``)."""
+    shown: str
+    """Where the system shows its firmlinked folders (``/``)."""
+
+
+def mirrored(target: str, mirror: Mirror, examine: Examine) -> str | None:
+    """The path that ``target`` mirrors, where it lies on the data volume below a firmlinked folder.
+
+    The first folder below the data volume's root (``mirror.volume``) that
+    the system shows at its own name in ``mirror.shown``, with the same
+    identity, both known (``examine`` examines them):
+    ``/System/Volumes/Data/Users/x`` is then ``/Users/x``, the same folder
+    under the path by which the system shows it. None for any other path, the
+    data volume's root included (a root of the system). Pure but for
+    ``examine``, so that it is tested on every platform. As the Rust crate's.
+    """
+    target_path, volume = PurePath(target), PurePath(mirror.volume)
+    if not target_path.is_relative_to(volume) or target_path == volume:
+        return None
+    rest = target_path.relative_to(volume)
+    first = rest.parts[0]
+    try:
+        on_volume = examine(str(volume / first))
+        shown = examine(str(PurePath(mirror.shown) / first))
+    except (OSError, ValueError) as caught:
+        _reraise_foreign(caught)
+        return None
+    known = None not in on_volume and None not in shown
+    return str(PurePath(mirror.shown) / rest) if known and on_volume == shown else None
+
+
+@dataclass(frozen=True, slots=True)
+class Mount:
+    """A mount of Linux, as ``/proc/self/mountinfo`` gives it: what the folders need of it."""
+
+    device: int
+    """The device of its file system (``major:minor``, as ``st_dev`` encodes them)."""
+    root: str
+    """The folder of its file system that it shows (``/`` for the whole file system)."""
+    point: str
+    """Where it shows it."""
+
+
+def _device_number(major: int, minor: int) -> int:
+    """The device number of ``major`` and ``minor`` as Linux encodes ``st_dev`` (``makedev``)."""
+    return (
+        ((major & 0xFFFF_F000) << 32)
+        | ((major & 0x0FFF) << 8)
+        | ((minor & 0xFFFF_FF00) << 12)
+        | (minor & 0xFF)
+    )
+
+
+def _unescaped(field: str) -> str:
+    r"""A field of ``/proc/self/mountinfo`` with its octal escapes (``\NNN``) read back."""
+    data = field.encode("utf-8", "surrogateescape")
+    out = bytearray()
+    index = 0
+    while index < len(data):
+        digits = data[index + 1 : index + 4]
+        if (
+            data[index] == 0x5C  # noqa: PLR2004
+            and len(digits) == 3  # noqa: PLR2004
+            and all(0x30 <= digit <= 0x37 for digit in digits)  # noqa: PLR2004
+            and int(digits, 8) <= 0xFF  # noqa: PLR2004
+        ):
+            out.append(int(digits, 8))
+            index += 4
+        else:
+            out.append(data[index])
+            index += 1
+    # The bytes of a name that is not UTF-8 kept, as os.fsdecode keeps them on Linux.
+    return bytes(out).decode("utf-8", "surrogateescape")
+
+
+def mounts_of(text: str) -> list[Mount]:
+    r"""The mounts of ``/proc/self/mountinfo``, whose text is ``text``, in its order.
+
+    Each line's device (field 3, ``major:minor``), root (field 4) and mount
+    point (field 5), their octal escapes (``\040`` for a space) read back; a
+    line that cannot be read is left out. Pure, so that it is tested on
+    every platform. As the Rust crate's.
+    """
+    mounts: list[Mount] = []
+    for line in text.splitlines():
+        fields = line.split(" ")
+        if len(fields) < 5:  # noqa: PLR2004
+            continue
+        major, _, minor = fields[2].partition(":")
+        if not (major.isdigit() and minor.isdigit()):
+            continue
+        device = _device_number(int(major), int(minor))
+        mounts.append(Mount(device, _unescaped(fields[3]), _unescaped(fields[4])))
+    return mounts
+
+
+@dataclass(frozen=True, slots=True)
+class Shares:
+    """Whether a target reached through a share of this computer is refused, and its name.
+
+    A share of this computer, or an administrative share (see
+    :func:`shared`); and the name by which the computer calls itself besides
+    :data:`LOCAL_SERVERS`.
+    """
+
+    refused: bool = False
+    """Whether such a target is refused: on Windows, whose paths name shares."""
+    computer: str | None = None
+    """The computer's own name (``COMPUTERNAME``), where it is known."""
+
+
 @dataclass(frozen=True, slots=True)
 class Guarded:
     """A folder of the system, or an excepted one, as a target is compared with it."""
@@ -277,8 +595,9 @@ class Guarded:
 def _canonical(path: str) -> str:
     """The canonical path of ``path``, links resolved, or the path itself where it has none."""
     try:
-        return os.path.realpath(path)
-    except (OSError, ValueError):
+        return os.path.realpath(path, strict=True)
+    except (OSError, ValueError) as caught:
+        _reraise_foreign(caught)
         return path
 
 
@@ -294,7 +613,8 @@ def _guard(paths: Sequence[str], examine: Examine) -> tuple[Guarded, ...]:
             device, inode = examine(path)
         except FileNotFoundError:
             continue
-        except (OSError, ValueError):
+        except (OSError, ValueError) as caught:
+            _reraise_foreign(caught)
             device, inode = None, None
         guarded.append(Guarded(path, key_of(_canonical(path), windows=_WINDOWS), device, inode))
     return tuple(guarded)
@@ -304,14 +624,21 @@ def _guard(paths: Sequence[str], examine: Examine) -> tuple[Guarded, ...]:
 class Protected:
     """The folders of the system and the excepted folders inside them.
 
-    As a removal and a cleaning compare targets and folders with them. As
-    the Rust crate's ``Protected``; empty by default, which refuses nothing.
+    As a removal and a cleaning compare targets and folders with them, with
+    what shows a folder at another path on this platform. As the Rust
+    crate's ``Protected``; empty by default, which refuses nothing.
     """
 
     folders: tuple[Guarded, ...] = ()
     """The folders of the operating system and of installed software."""
     excepted: tuple[Guarded, ...] = ()
     """The folders inside them that stay cleanable."""
+    mirror: Mirror | None = None
+    """On macOS the data volume, whose firmlinked folders the root shows (see :func:`mirrored`)."""
+    mounts: tuple[Mount, ...] = ()
+    """On Linux the mounts of this process, as ``/proc/self/mountinfo`` orders them."""
+    shares: Shares = field(default_factory=Shares)
+    """On Windows, whether a target reached through a share of this computer is refused."""
 
     @classmethod
     def seen(cls, folders: Sequence[str], excepted: Sequence[str], examine: Examine) -> Protected:
@@ -322,7 +649,12 @@ class Protected:
     def here(cls) -> Protected:
         """The folders of this platform (see the module docs), as they are found on it now."""
         folders, excepted = _listed()
-        return cls.seen(folders, excepted, examine)
+        return replace(
+            cls.seen(folders, excepted, examine),
+            mirror=_data_volume(),
+            mounts=tuple(_mounts_here()),
+            shares=_shares_here(),
+        )
 
     def holding(self, device: int | None, inode: int | None) -> Guarded | None:
         """The folder of the system with this identity, both known, if any.
@@ -336,41 +668,102 @@ class Protected:
             None,
         )
 
-    def refuse(
-        self,
-        shown: str,
-        location: str,
-        name: str,
-        identity: Identity,
-        examine: Examine,
-    ) -> None:
-        """Refuse the target ``shown`` if it is, or lies inside, one of the folders.
+    def aliases(self, target: str) -> list[str] | Guarded:
+        """The other paths at which a bind mount shows the folder at ``target``.
 
-        The target is named ``name`` in its parent, which lies at
-        ``location``, and has the identity ``identity``; every folder above
-        it is examined through ``examine``, and one that cannot be examined
-        refuses it (one that is not there, as a path read back from a folder
-        that has since been moved may name, is compared by its path alone:
-        no folder of the system is missing). Nothing is examined when there
-        are no folders.
+        Where the mount that holds it (the one whose mount point is the
+        longest that holds it, the last of the table among equals) shows a
+        folder other than its file system's root: the path that its folder
+        has on another mount of the same file system that shows a folder
+        above it (the nearest). The folder of the system on whose device the
+        target lies, where no such mount shows it and the device is one of
+        the folders'; no paths otherwise. As the Rust crate's.
+        """
+        holding = [mount for mount in self.mounts if _holds(mount.point, target)]
+        if not holding:
+            return []
+        longest = max(len(PurePath(mount.point).parts) for mount in holding)
+        mount = [held for held in holding if len(PurePath(held.point).parts) == longest][-1]
+        if PurePath(mount.root) == PurePath("/"):
+            return []
+        below = PurePath(target).relative_to(PurePath(mount.point))
+        wholes = [
+            other
+            for other in self.mounts
+            if other is not mount
+            and other.device == mount.device
+            and _holds(other.root, mount.root)
+        ]
+        if wholes:
+            deepest = max(len(PurePath(other.root).parts) for other in wholes)
+            # The last of the deepest, as the table orders them (as the Rust crate's).
+            whole = [other for other in wholes if len(PurePath(other.root).parts) == deepest][-1]
+            within = PurePath(mount.root).relative_to(PurePath(whole.root))
+            return [str(PurePath(whole.point) / within / below)]
+        for folder in self.folders:
+            if folder.device == mount.device:
+                return folder
+        return []
+
+    def refuse(self, shown: str, place: str, identity: Identity, examine: Examine) -> None:
+        """Refuse the target ``shown``, found at ``place``, if it must not be cleaned or removed.
+
+        ``place`` is its parent's path joined with its name, or, for a root,
+        the root; ``identity`` is its identity. Refused: a target reached
+        through a share of this computer or an administrative share (by the
+        path given or by ``place``: see :func:`shared`), and one that is, or
+        lies inside, one of the folders (see the module docs): at ``place``,
+        or, on the data volume of macOS, at the path it mirrors instead (see
+        :func:`mirrored`), and at every path at which a bind mount of Linux
+        shows it (see :meth:`aliases`). Every folder above it is examined
+        through ``examine``, one that cannot be examined refusing it (one that
+        is not there is compared by its path alone: no folder of the system
+        is missing). Nothing is examined when there are no folders. As the
+        Rust crate's.
 
         Raises:
-            JunkCleanerIOError: ``EINVAL``, with :func:`folder_words` of the
-                folder found, or :data:`UNEXAMINED`.
+            JunkCleanerIOError: ``EINVAL``, with :func:`shared_words` of the
+                share, the :func:`folder_words` of the folder found,
+                :data:`UNEXAMINED`, or the :func:`unplaced_words` of the
+                folder on whose device a mount shows it.
         """
+        if self.shares.refused:
+            for given in (shown, place):
+                share = shared(given, self.shares.computer)
+                if share is not None:
+                    raise JunkCleanerIOError(errno.EINVAL, shared_words(share), shown)
         if not self.folders:
             return
-        chain: list[tuple[str, Identity]] = [(os.path.join(location, name), identity)]
-        folder = location
-        while True:
+        first = mirrored(place, self.mirror, examine) if self.mirror is not None else None
+        places = [first or place]
+        aliases = self.aliases(place)
+        if isinstance(aliases, Guarded):
+            raise JunkCleanerIOError(errno.EINVAL, unplaced_words(aliases.shown), shown)
+        # Each is a path to the same folder, of the same identity.
+        for each in [*places, *aliases]:
+            words = self._refuse_place(each, identity, examine)
+            if words is not None:
+                raise JunkCleanerIOError(errno.EINVAL, words, shown)
+
+    def _refuse_place(self, place: str, identity: Identity, examine: Examine) -> str | None:
+        """The words of the refusal of the target at ``place``, if it is or lies inside a folder.
+
+        The target itself, of ``identity``, and then every folder above it,
+        examined through ``examine`` (see :meth:`refuse`); None if it may be
+        cleaned.
+        """
+        chain: list[tuple[str, Identity]] = [(place, identity)]
+        folder = os.path.dirname(place)
+        while folder and folder != place:
             try:
                 found = examine(folder)
             except FileNotFoundError:
                 # No identity: compared by its path alone (no folder of the
                 # system is missing).
                 found = (None, None)
-            except (OSError, ValueError) as error:
-                raise JunkCleanerIOError(errno.EINVAL, UNEXAMINED, shown) from error
+            except (OSError, ValueError) as caught:
+                _reraise_foreign(caught)
+                return UNEXAMINED
             chain.append((folder, found))
             above = os.path.dirname(folder)
             if above == folder:
@@ -379,10 +772,11 @@ class Protected:
         for path, seen in chain:
             key = key_of(path, windows=_WINDOWS)
             if any(excepted.is_(key, seen) for excepted in self.excepted):
-                return
+                return None
             for guarded in self.folders:
                 if guarded.is_(key, seen):
-                    raise JunkCleanerIOError(errno.EINVAL, folder_words(guarded.shown), shown)
+                    return folder_words(guarded.shown)
+        return None
 
 
 if sys.platform == "win32":  # pragma: windows only
@@ -426,30 +820,64 @@ def _listed(
 ) -> tuple[list[str], list[str]]:
     """The folders of ``platform``, and the excepted folders inside them.
 
-    On macOS :data:`MACOS` and :data:`MACOS_EXCEPTED`; on Linux :data:`LINUX`;
-    on Windows :func:`windows_folders`, from ``windows_directory`` and
-    ``environ``; elsewhere none.
+    On macOS :data:`MACOS` and :data:`MACOS_EXCEPTED`; on Linux :data:`LINUX`
+    and :data:`LINUX_EXCEPTED`; on Windows :func:`windows_folders`, from
+    ``windows_directory`` and ``environ``; elsewhere none.
     """
     if platform == "darwin":
         return list(MACOS), list(MACOS_EXCEPTED)
     if platform.startswith("linux"):
-        return list(LINUX), []
+        return list(LINUX), list(LINUX_EXCEPTED)
     if platform == "win32":
         return windows_folders(windows_directory, environ), []
     return [], []
 
 
+def _data_volume(platform: str = sys.platform) -> Mirror | None:
+    """The data volume of ``platform`` and where its firmlinked folders are shown: macOS's alone."""
+    return Mirror(DATA_VOLUME, "/") if platform == "darwin" else None
+
+
+def _mounts_here(path: str = "/proc/self/mountinfo") -> list[Mount]:
+    """The mounts of this process, from ``path`` (none where it cannot be read: off Linux)."""
+    try:
+        with open(path, encoding="utf-8", errors="surrogateescape") as table:
+            return mounts_of(table.read())
+    except (OSError, ValueError) as caught:
+        _reraise_foreign(caught)
+        return []
+
+
+def _shares_here(platform: str = sys.platform, environ: Mapping[str, str] = os.environ) -> Shares:
+    """Whether shares of this computer are refused on ``platform`` (Windows alone), and its name."""
+    if platform != "win32":
+        return Shares()
+    return Shares(refused=True, computer=environ.get("COMPUTERNAME"))
+
+
 __all__ = [
+    "DATA_VOLUME",
     "LINUX",
+    "LINUX_EXCEPTED",
+    "LOCAL_SERVERS",
     "MACOS",
     "MACOS_EXCEPTED",
     "UNEXAMINED",
     "WINDOWS_STANDARD",
     "WINDOWS_VARIABLES",
     "Guarded",
+    "Mirror",
+    "Mount",
     "Protected",
+    "Shares",
+    "escaped",
     "examine",
     "folder_words",
     "key_of",
+    "mirrored",
+    "mounts_of",
+    "shared",
+    "shared_words",
+    "unplaced_words",
     "windows_folders",
 ]

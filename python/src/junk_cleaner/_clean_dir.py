@@ -169,6 +169,7 @@ from ._remove_empty import (
     _default_backend,
     _deletion_denied,
     _differ,
+    _encodable,
     _Frame,
     _io_error,
     _open_target,
@@ -187,6 +188,7 @@ from .exceptions import (
     JunkCleanerError,
     JunkCleanerIOError,
     PathNotFoundError,
+    _reraise_foreign,
 )
 
 #: The refusal of a target, below a parent, that is a root of the system under
@@ -963,7 +965,8 @@ def _system_roots(backend: Backend[D], paths: Sequence[str] | None = None) -> li
     for path in _system_root_paths() if paths is None else paths:
         try:
             meta = backend.stat_path(path)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as caught:
+            _reraise_foreign(caught)
             roots.append(_SystemRoot(_root_key(path), None, None))
         else:
             roots.append(_SystemRoot(_root_key(path), meta.device, meta.inode))
@@ -982,12 +985,16 @@ def _clean_root(  # noqa: PLR0913 - a root, how it is judged, and the roots of t
     pending: _Pending,
     protected: Protected,
 ) -> CleanOutcome:
-    """Clean the root of a file system ``root`` (named ``shown``), which has no parent.
+    r"""Clean the root of a file system ``root`` (named ``shown``), which has no parent.
 
     Opened directly, refused if it is a root of the system (one of
-    ``systems``; see "Roots" in the module docs), and walked with the root
-    itself in the place of a parent, the files of ``pending`` kept, never
-    entering the folders of the system ``protected``. As the Rust crate's
+    ``systems``; see "Roots" in the module docs), or, by its identity and
+    its path, one of the folders of the system ``protected`` or a root
+    reached through a share of this computer (``\\localhost\C$\``: see
+    :meth:`~junk_cleaner._system_folders.Protected.refuse`; the second
+    review of 0.4.0: a root never met them), before it is listed; and walked
+    with the root itself in the place of a parent, the files of ``pending``
+    kept, never entering the folders of ``protected``. As the Rust crate's
     ``run_root``.
     """
     try:
@@ -1004,6 +1011,9 @@ def _clean_root(  # noqa: PLR0913 - a root, how it is judged, and the roots of t
             raise _io_error(shown, error) from error
         if _is_system_root(root, (opened.device, opened.inode), systems):
             raise JunkCleanerIOError(errno.EINVAL, _ROOT_CLEANED, shown)
+        # A root is refused as any target is (decision S2): by its identity,
+        # by its path, and as a share of this computer.
+        protected.refuse(shown, root, (opened.device, opened.inode), examine)
         # Where folders are not pinned, the root is looked at by its path
         # before each deletion, as a parent would be.
         place = _Place(root, opened.device, opened.inode, shown)
@@ -1050,8 +1060,13 @@ def _open_root(
 
     The directory opened must be the one ``examined`` (a directory put in
     its place in between is refused, not judged by a name that is not its
-    own), and none of the roots of the system ``volumes`` by its identity
-    (finding S1); it is listed in the order of the walk. Unlike a removal's,
+    own), none of the roots of the system ``volumes`` by its identity
+    (finding S1), and neither one of the folders of the operating system or
+    of installed software nor inside one (decision S2: see
+    :meth:`~junk_cleaner._system_folders.Protected.refuse`), before it is
+    listed, as the Rust crate refuses it (the second review of 0.4.0: it was
+    refused only once it had been listed); it is then listed in the order of
+    the walk. Unlike a removal's,
     it may be the root of a mounted volume. The directory is closed on
     anything raised before its frame is returned, an interrupt included;
     from then on the caller holds it.
@@ -1089,6 +1104,11 @@ def _root_frame(
     # identity, whatever the path that reached it (finding S1).
     if _is_system_volume((opened.device, opened.inode), volumes):
         raise JunkCleanerIOError(errno.EINVAL, _SYSTEM_VOLUME_CLEANED, shown)
+    # A folder of the operating system or of installed software, or one inside
+    # it (decision S2), after the roots of the system, whose refusal says more
+    # of what it is, and before anything of it is read.
+    place = os.path.join(walk.place.path, name)
+    walk.protected.refuse(shown, place, (opened.device, opened.inode), examine)
     try:
         entries = walk._list_ordered(root, _Phase.REMOVE, junk=False)
     except OSError as error:
@@ -1173,6 +1193,7 @@ def _clean(  # noqa: PLR0913 - a tree, whether it is cleaned, and how it is judg
     pending, age_by = _prepare(backend, _reboot_values(reboot))
     judge = judge.reckoning(age_by)
     shown = os.fsdecode(os.fspath(path))
+    _encodable(shown)
     # A link given with a trailing separator names the directory it leads
     # to, as POSIX resolves it: a cleaning removes no folder.
     target = _resolve_target(shown, through_links=True)
@@ -1222,10 +1243,6 @@ def _clean(  # noqa: PLR0913 - a tree, whether it is cleaned, and how it is judg
             volumes = _system_roots(backend, _system_volume_paths())
         root = _open_root(walk, parent, name, root_meta, volumes)
         try:
-            # A folder of the operating system or of installed software, or
-            # one inside it (decision S2), after the roots of the system, whose
-            # refusal says more of what it is.
-            protected.refuse(shown, location, name, (root.meta.device, root.meta.inode), examine)
             cleaning.walk_tree(parent, root)
         finally:
             # The backend's own close, a function of C called directly, here
