@@ -1464,7 +1464,8 @@ def test_birth_times_read_as_floats_never_seem_older() -> None:
         for nanosecond in nanoseconds:
             exact = second * 1_000_000_000 + nanosecond
             read_as = second + nanosecond * 1e-9
-            read = _is_junk._later_microsecond(read_as)
+            read = _is_junk._birth_ns(SimpleNamespace(st_birthtime=read_as))
+            assert read is not None
             bound = 2 * math.ceil(math.ulp(read_as) * 1_000_000_000) + 1_000
             assert exact <= read <= exact + bound, (second, nanosecond, read - exact)
             assert read % 1_000 == 0
