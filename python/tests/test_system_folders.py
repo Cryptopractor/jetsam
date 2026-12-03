@@ -52,6 +52,7 @@ from junk_cleaner import (
 from junk_cleaner._clean_dir import _clean, _clean_root, _SystemRoot
 from junk_cleaner._is_junk import _Judge
 from junk_cleaner._pending import _NO_PENDING
+from junk_cleaner._remove_empty import _canonical as _walk_canonical
 from junk_cleaner._remove_empty import _run
 from junk_cleaner._system_folders import (
     DATA_VOLUME,
@@ -682,6 +683,20 @@ def test_mount_tables_are_read(tmp_path: Path) -> None:
     assert _mounts_here(str(tmp_path / "missing")) == []
 
 
+def read_back(backend: Any, path: Path) -> Path:
+    """The folder at ``path`` as the walk reads it back through ``backend``.
+
+    The path of its handle, where the backend reads one, else its canonical
+    path (see :func:`junk_cleaner._remove_empty._parent_location`).
+    """
+    directory = backend.open_dir(str(path))
+    try:
+        found = backend.path_of(directory)
+    finally:
+        backend.close(directory)
+    return Path(found if found is not None else _walk_canonical(str(path)))
+
+
 @pytest.mark.parametrize("backend", BACKENDS, ids=lambda backend: type(backend).__name__)
 def test_bind_mounts_are_judged_where_their_folders_lie(backend: Any, tmp_path: Path) -> None:
     """A target that a bind mount shows at another path is judged where its folder lies.
@@ -691,12 +706,15 @@ def test_bind_mounts_are_judged_where_their_folders_lie(backend: Any, tmp_path: 
     it, a target on the device of a folder of the system is refused (it
     fails closed). Staged with an injected mount table over the test's own
     folders, on every platform; the roots of mounts within their file
-    system written as the table writes them.
+    system written as the table writes them, and the folders as the walk
+    reads them back through ``backend``: the table names paths, and on
+    Windows the engine reads a folder back in another form than
+    :func:`os.path.realpath` gives, so a table written with the one would
+    name no path of the other (the second review of 0.4.0: the test, written
+    with the canonical form, failed there).
     """
-    root = Path(
-        os.path.realpath(
-            tree(tmp_path, ["sys/", "sys/sub/", "sys/sub/x/", "alias/", "alias/x/", "own/"])
-        )
+    root = read_back(
+        backend, tree(tmp_path, ["sys/", "sys/sub/", "sys/sub/x/", "alias/", "alias/x/", "own/"])
     )
     sys_folder = root / "sys"
     device = examine(str(root))[0] or 1
