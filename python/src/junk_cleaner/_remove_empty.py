@@ -1206,48 +1206,67 @@ def _holds_windows(backend: Backend[D], directory: D, entries: Sequence[str]) ->
     listed, and a ``System32`` in it looked at. A ``Windows`` that cannot be
     opened or listed for another reason than not being a folder counts (it
     fails closed). As the Rust crate's ``holds_windows``.
+
+    No loop runs inside a ``try`` here, as in the walks, whose turns are
+    functions of their own: each look is one too, so that an interrupt can
+    never leave a ``finally`` unrun (see the test of unguarded jumps).
     """
-    for name in entries:
-        if os.fsencode(name).lower() != b"windows":
-            continue
-        try:
-            windows = backend.open_dir_at(directory, name)
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        except OSError as caught:
-            _reraise_foreign(caught)
-            return True
-        try:
-            if _holds_system32(backend, windows):
-                return True
-        finally:
-            backend.close(windows)
-    return False
+    return any(
+        _is_windows(backend, directory, name)
+        for name in entries
+        if os.fsencode(name).lower() == b"windows"
+    )
+
+
+def _is_windows(backend: Backend[D], directory: D, name: str) -> bool:
+    """Whether the entry ``name`` of ``directory`` is a folder that holds a ``System32``.
+
+    In any ASCII case; one that cannot be opened for another reason than
+    not being a folder counts (it fails closed). The folder opened is closed.
+    """
+    try:
+        windows = backend.open_dir_at(directory, name)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as caught:
+        _reraise_foreign(caught)
+        return True
+    try:
+        return _holds_system32(backend, windows)
+    finally:
+        backend.close(windows)
 
 
 def _holds_system32(backend: Backend[D], windows: D) -> bool:
     """Whether the folder ``windows`` holds a folder named ``System32``, in any ASCII case.
 
-    One that cannot be listed, or a ``System32`` that cannot be looked at
-    for another reason than its absence, counts (it fails closed).
+    One that cannot be listed counts (it fails closed).
     """
     try:
         names = backend.list(windows)
     except OSError as caught:
         _reraise_foreign(caught)
         return True
-    for name in names:
-        if os.fsencode(name).lower() != b"system32":
-            continue
-        try:
-            if backend.stat_at(windows, name).kind is FileKind.DIRECTORY:
-                return True
-        except FileNotFoundError:
-            continue
-        except OSError as caught:
-            _reraise_foreign(caught)
-            return True
-    return False
+    return any(
+        _is_folder_at(backend, windows, name)
+        for name in names
+        if os.fsencode(name).lower() == b"system32"
+    )
+
+
+def _is_folder_at(backend: Backend[D], directory: D, name: str) -> bool:
+    """Whether the entry ``name`` of ``directory`` is a folder.
+
+    One that cannot be looked at for another reason than its absence counts
+    (it fails closed).
+    """
+    try:
+        return backend.stat_at(directory, name).kind is FileKind.DIRECTORY
+    except FileNotFoundError:
+        return False
+    except OSError as caught:
+        _reraise_foreign(caught)
+        return True
 
 
 def _io_error(path: str, error: OSError | ValueError) -> JunkCleanerIOError:
