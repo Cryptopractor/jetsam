@@ -125,7 +125,10 @@ Program Files (x86), Program Files (Arm) and ProgramData; on macOS /System,
 /run/user, /var/home, /var/mnt and /var/tmp). So is a path through a share
 of this computer, or an administrative share (\\\\localhost\\C$), and on
 macOS and Linux a folder on such a share mounted (/Volumes/C$): remove it
-by its local path. A tree that holds such a folder is not removed either.
+by its local path. So is the root of an installation of Windows anywhere (a
+folder holding Windows\\System32: a mounted Windows drive, /mnt/c), with
+its Windows, Program Files and ProgramData folders. A tree that holds such
+a folder is not removed either.
 
 The whole tree is checked before anything is removed, and each entry is
 checked again as it is removed, so a tree that does not change is removed

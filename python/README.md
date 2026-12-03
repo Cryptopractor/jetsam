@@ -264,7 +264,15 @@ saves are never junk, backups are junk only with `unsafe=True`, and a
   Linux `/usr`, `/bin`, `/sbin`, `/lib`, `/lib32`, `/lib64`, `/libx32`,
   `/etc`, `/boot`, `/opt`, `/var`, `/proc`, `/sys`, `/dev` and `/run`,
   except `/run/media`, `/run/user`, `/var/home`, `/var/mnt` and `/var/tmp`.
-  Home folders, other drives and mounted volumes stay cleanable. The target
+  On every platform an installation of Windows wherever it lies, told by
+  its contents (a folder that holds `Windows\System32`, in any ASCII case:
+  a Windows drive mounted under any name, WSL's `/mnt/c`, a second drive on
+  Windows), has its root refused, as the root of the system is, and its
+  `Windows`, `Program Files`, `Program Files (x86)`, `Program Files (Arm)`
+  and `ProgramData` and everything inside them, as the folders of the
+  system are; its users' folders stay cleanable; a walk passes by, or stops
+  at, such a root. Home folders, other drives and mounted volumes stay
+  cleanable. The target
   (a root of a drive, a volume or a share included) and every folder above
   it are compared with them by identity (which a link, a firmlink, a bind
   mount or a `subst` drive does not change) and by canonical path, before
@@ -554,6 +562,9 @@ report.
   system's) is cleaned and removed as any folder of one's own, and on
   platforms other than Windows, macOS and Linux no folder is refused but
   the root of the system.
+- **Installations of Windows are told by their contents.** One whose folder
+  of Windows is renamed, or holds no `System32`, is cleaned as any folder; a
+  copy of one kept as a backup is refused as the running system would be.
 - **Mounted shares that are not seen.** Other FUSE clients than gvfs and
   kio-fuse, a share mounted in another mount namespace, and a share of this
   computer reached through one of its own network addresses other than the

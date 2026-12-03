@@ -152,8 +152,11 @@ temporary folders /private/tmp, /private/var/tmp and /private/var/folders),
 for /run/media, /run/user, /var/home, /var/mnt and /var/tmp). So is a path
 through a share of this computer, or an administrative share
 (\\\\localhost\\C$), and on macOS and Linux a folder on such a share
-mounted (/Volumes/C$): clean it by its local path. A folder with the
-identity of one of these is never entered.
+mounted (/Volumes/C$): clean it by its local path. So is the root of an
+installation of Windows anywhere (a folder holding Windows\\System32: a
+mounted Windows drive, /mnt/c), with its Windows, Program Files and
+ProgramData folders; its Users folder stays cleanable. A folder with the
+identity of one of these, or such a root, is never entered.
 
 Each file is examined through its folder, never following a link, and judged
 again as it is removed, and nothing is removed in a folder that has left the

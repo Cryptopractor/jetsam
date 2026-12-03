@@ -1309,7 +1309,37 @@ folders):
   and `/var/mnt` (the home folders and mounts of the image-based systems,
   such as Fedora Silverblue) and `/var/tmp` (the temporary folder kept
   across restarts), which stay cleanable with all that lies inside them;
-- on any other platform, none.
+- on any other platform, none;
+- **on every platform, an installation of Windows wherever it lies**, told
+  by its contents: a folder that holds a folder named `Windows` that holds
+  a folder named `System32`, their names compared in ASCII case alone, since
+  a volume from elsewhere may be case-sensitive or not (the owner's decision
+  of 3rd December 2026, after a real dry run on a Parallels guest's drive,
+  mounted at `/Volumes/[C] Windows 11` from
+  `//user@localhost_prl.local.:51366/%5BC%5D%20Windows%2011`, a share that
+  no rule of shares names). That root is refused as a target, as the root
+  of the system is (`it is the root of an installation of Windows
+  (/Volumes/[C] Windows 11), which holds its system; clean or remove a
+  folder of your own inside it instead`), and so are its `Windows`,
+  `Program Files`, `Program Files (x86)`, `Program Files (Arm)` and
+  `ProgramData` and everything inside them, in any ASCII case, in the
+  words of the folders of the system, naming the folder; its users'
+  folders (`Users\…`) stay cleanable, as on Windows itself. This holds for
+  a Windows drive mounted through a share of any name (Parallels, VMware
+  Fusion, `C$`), WSL's `/mnt/c`, a partition of a computer that starts two
+  systems, a disk from another computer, a share of any name on Windows,
+  and, on Windows, another drive that holds a second installation
+  (`D:\Windows\System32`), besides the running system's own. The target
+  and every folder above it are looked at: one listing of each (bounded by
+  the depth of the path), and of a `Windows` found in one; where a folder
+  can be searched but not read, the usual spellings (`Windows`, `WINDOWS`,
+  `windows`; `System32`, `SYSTEM32`, `system32`) are looked at instead. A
+  walk passes by (a cleaning), or stops at (a removal, in the words of the
+  root), a folder that is one, told from its entries, which it has listed
+  already: nothing more is asked of the system but where an entry is named
+  `Windows`, and then one opening and one listing of it, and one look at
+  its `System32`. It fails closed where a `Windows` found cannot be opened,
+  listed, or its `System32` looked at.
 
 Home folders, other drives and mounted volumes stay cleanable. The target
 is compared with these folders by **identity** (the device and the
@@ -2311,7 +2341,14 @@ folders of the system and the programs' output:
   December 2026), and a walk passes by, or stops at, the folder of such a
   share that gvfs or kio-fuse shows; the check fails closed where the
   system cannot describe the file system, or names an SMB share without its
-  name (on Linux without the table, by `statfs`'s magic number). The
+  name (on Linux without the table, by `statfs`'s magic number). An
+  installation of Windows wherever it lies (a folder holding
+  `Windows\System32`: a Windows drive mounted under any name, `/mnt/c`, a
+  second drive on Windows) now has its root, and its `Windows`, `Program
+  Files` and `ProgramData` folders, refused as the system's are, its users'
+  folders cleanable, and a walk passes by or stops at such a root (the
+  owner's decision of 3rd December 2026, after a dry run on a Parallels
+  guest's drive would have removed `desktop.ini` from `Windows\Fonts`). The
   folders above the target were compared by their paths alone, so a link to
   a folder inside one was accepted; now each is compared by its identity as
   well, and on Linux a target that a bind mount shows is judged where its
@@ -2727,6 +2764,14 @@ at its own acceptance criteria. Each departure, and why:
   the folder itself is then compared; and a bind mount is seen only through
   the mount table of Linux, so a mount made in another mount namespace (a
   container's) is not.
+- **Installations of Windows are told by their contents.** One whose
+  folder of Windows is renamed, or holds no `System32`, is not one, and is
+  cleaned as any folder; a copy of an installation kept as a backup (a
+  folder holding `Windows\System32`) is one, and is refused as the running
+  system would be, its users' folders apart. Where a folder above the
+  target can be searched but not read, only the usual spellings of the two
+  names are looked for, so a `wInDoWs` on a case-sensitive volume there is
+  not seen.
 - **Mounted shares that are not seen.** A share is told by its mount where
   the system says what it is: the kernel's SMB client on Linux, `smbfs` on
   macOS, and gvfs and kio-fuse among the FUSE clients. Other FUSE clients
