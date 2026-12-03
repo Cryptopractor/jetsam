@@ -277,9 +277,13 @@ saves are never junk, backups are junk only with `unsafe=True`, and a
   one stops, in the same words, and a cleaning passes it by. Where the path
   above the target is not where it lies: on Windows a target reached
   through a share of this computer (`\\localhost\C$\…`, its own name or
-  `127.0.0.1` included) or through any administrative share (ending in `$`)
-  is refused, to be cleaned by its local path; on macOS a target below the
-  data volume (`/System/Volumes/Data`) through a firmlinked folder is
+  `127.0.0.1` included) or through an administrative share that Windows
+  itself makes, on any server (a drive's, such as `C$`, or `ADMIN$`,
+  `PRINT$` or `IPC$`), is refused, to be cleaned by its local path on the
+  computer that holds it (a hidden share that people make on another
+  server, such as `\\nas\home$`, is a share like any other); on macOS a
+  target below the data volume (`/System/Volumes/Data`) through a
+  firmlinked folder is
   judged by the path it mirrors (`/System/Volumes/Data/Users/me` as
   `/Users/me`); and on Linux a target that a bind mount shows is judged at
   the path that its folder has on a mount of its whole file system

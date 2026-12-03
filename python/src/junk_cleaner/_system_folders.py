@@ -82,8 +82,12 @@ its path alone). Both are :class:`~junk_cleaner.exceptions.JunkCleanerIOError`
 - **A share of this computer** (``\\localhost\C$\Windows``, or a share of any
   of its folders) shows them at a path that names no folder of the system: a
   target reached through a share whose server is this computer, or through an
-  administrative share (a share whose name ends in ``$``), is refused, and is
-  to be cleaned by its local path (:func:`shared`).
+  administrative share of any server (one that Windows itself makes: a
+  drive's, such as ``C$``, or ``ADMIN$``, ``PRINT$`` or ``IPC$``), is refused,
+  and is to be cleaned by its local path, on the computer that holds it
+  (:func:`shared`). A hidden share that people make on another server
+  (``\\nas\home$``) is a share like any other (the owner's decision of 3rd
+  December 2026).
 - What no comparison of paths or of the identities above the target can see
   is not seen: a directory hard link of HFS+ (which only Time Machine makes,
   on volumes that macOS no longer formats) shows a folder below another
@@ -194,6 +198,27 @@ WINDOWS_STANDARD: Final = (
 #: case: a share whose server is one of these, or the computer's own name, is a
 #: share of this computer (see :func:`shared`).
 LOCAL_SERVERS: Final = ("localhost", "127.0.0.1", "::1", "[::1]", "0--1.ipv6-literal.net", ".")
+
+#: The administrative shares that Windows itself makes on every computer, besides
+#: one for each drive (``C$``), in upper case: ``ADMIN$`` shows the folder of
+#: Windows, ``PRINT$`` the printers' drivers below it, and ``IPC$`` the channel of
+#: its remote calls. A share of another server with one of these names, or a
+#: drive's, is refused (see :func:`_administrative`); any other whose name ends in
+#: ``$`` is only hidden, and is a share like any other. As the Rust crate's.
+ADMINISTRATIVE_SHARES: Final = ("ADMIN$", "PRINT$", "IPC$")
+
+
+def _administrative(share: str) -> bool:
+    """Whether ``share``, the name of a share, is an administrative share that Windows makes.
+
+    A drive's (one ASCII letter and ``$``: ``C$``), or one of
+    :data:`ADMINISTRATIVE_SHARES`, in any ASCII case. As the Rust crate's
+    ``administrative``.
+    """
+    name = share.encode("utf-8", "surrogatepass")
+    drive = len(name) == 2 and name[:1].isalpha() and name[1:] == b"$"  # noqa: PLR2004
+    return drive or any(name.upper() == known.encode() for known in ADMINISTRATIVE_SHARES)
+
 
 #: The root of the data volume of macOS, whose firmlinked folders the root of
 #: the system shows (see :func:`mirrored`).
@@ -391,8 +416,10 @@ def shared(path: str, computer: str | None) -> str | None:
 
     If it is a share of this computer, whose server is one of
     :data:`LOCAL_SERVERS` or ``computer`` (the computer's own name), in any
-    ASCII case, or an administrative share, whose name ends in ``$`` (``C$``,
-    ``ADMIN$``), on any server; None for any other path. A share is read
+    ASCII case, or an administrative share that Windows makes (a drive's,
+    ``C$``, or one of :data:`ADMINISTRATIVE_SHARES`: see
+    :func:`_administrative`), on any server; None for any other path, a hidden
+    share of another server (``\\nas\home$``) included. A share is read
     written plainly (``\\server\share``, either separator) or verbatim
     (``\\?\UNC\server\share``). Pure, so that it is tested on every platform;
     only Windows reads paths so. As the Rust crate's.
@@ -411,7 +438,7 @@ def shared(path: str, computer: str | None) -> str | None:
     local = any(lower == name.encode() for name in LOCAL_SERVERS) or (
         bool(computer) and lower == (computer or "").encode("utf-8", "surrogatepass").lower()
     )
-    return f"\\\\{server}\\{share}" if local or share.endswith("$") else None
+    return f"\\\\{server}\\{share}" if local or _administrative(share) else None
 
 
 #: ASCII letters in upper case, made lower case: the case that Windows folds in

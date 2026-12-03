@@ -55,6 +55,7 @@ from junk_cleaner._pending import _NO_PENDING
 from junk_cleaner._remove_empty import _canonical as _walk_canonical
 from junk_cleaner._remove_empty import _run
 from junk_cleaner._system_folders import (
+    ADMINISTRATIVE_SHARES,
     DATA_VOLUME,
     LINUX,
     LINUX_EXCEPTED,
@@ -530,9 +531,12 @@ def test_shares_of_this_computer_are_refused() -> None:
     """A target reached through a share of this computer, or an administrative one, is refused.
 
     A server that is this computer, by any of its local names or its own
-    name, in any case, or a share whose name ends in ``$`` on any server; to
-    be cleaned by its local path. Any other share and any other path is not.
-    Only where shares are refused (Windows).
+    name, in any case, or an administrative share that Windows makes (a
+    drive's, ``ADMIN$``, ``PRINT$`` or ``IPC$``) on any server; to be cleaned
+    by its local path. Any other share and any other path is not, a hidden
+    share of another server (``home$``) included (the owner's decision of
+    3rd December 2026). Only where shares are refused (Windows). As the Rust
+    crate's ``shares_of_this_computer_are_refused``.
     """
     assert LOCAL_SERVERS == ("localhost", "127.0.0.1", "::1", "[::1]", "0--1.ipv6-literal.net", ".")
     for path, share in (
@@ -544,10 +548,29 @@ def test_shares_of_this_computer_are_refused() -> None:
         (r"\\?\UNC\localhost\C$\Windows", r"\\localhost\C$"),
         (r"\\?\unc\Desk-1\Music", r"\\Desk-1\Music"),
         (r"\\server\C$\Windows", r"\\server\C$"),
+        (r"\\server\d$", r"\\server\d$"),
+        (r"\\server\Admin$\System32", r"\\server\Admin$"),
+        (r"\\server\print$\x64", r"\\server\print$"),
+        (r"\\server\IPC$", r"\\server\IPC$"),
+        (r"\\?\UNC\server\z$\x", r"\\server\z$"),
         (r"\\desk-1\photos", r"\\desk-1\photos"),
+        (r"\\localhost\home$\me", r"\\localhost\home$"),
     ):
         assert shared(path, "DESK-1") == share, path
+    assert ADMINISTRATIVE_SHARES == ("ADMIN$", "PRINT$", "IPC$")
+    # Hidden shares that people make on another server are shares like any
+    # other: only a drive's (one ASCII letter) and Windows's own names are
+    # administrative.
     for path in (
+        r"\\nas\home$\me",
+        r"\\server\profiles$",
+        r"\\server\cd$",
+        r"\\server\$",
+        r"\\server\1$",
+        r"\\server\é$",
+        r"\\server\admins$",
+        r"\\server\c",
+        r"\\?\UNC\nas\Home$\x",
         r"\\server\photos\x",
         r"\\server",
         "\\\\server\\",

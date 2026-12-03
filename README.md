@@ -1340,9 +1340,15 @@ it lies:
 - **a share of this computer.** A target reached through a share whose
   server is this computer (`localhost`, `127.0.0.1`, `::1`, `[::1]`,
   `0--1.ipv6-literal.net`, `.` or the computer's own name, from
-  `COMPUTERNAME`, in any case), or through an administrative share (one
-  whose name ends in `$`, such as `C$` or `ADMIN$`, on any server), is
-  refused on Windows, written plainly or verbatim (`\\?\UNC\`): `it is
+  `COMPUTERNAME`, in any case), or through an administrative share that
+  Windows itself makes, on any server (a drive's, such as `C$` or `D$`, or
+  `ADMIN$`, `PRINT$` or `IPC$`, in any case), is refused on Windows,
+  written plainly or verbatim (`\\?\UNC\`). A hidden share that people make
+  on another server, whose name ends in `$` too (`\\nas\home$`, where an
+  organisation keeps its home folders), is a share like any other, and is
+  cleaned as one; through the shares that Windows makes, a cleaning would
+  walk that server's own system drive or folder of Windows, which no
+  comparison made here can recognise. The refusal reads `it is
   reached through a share of this computer, or an administrative share
   (\\localhost\ADMIN$); clean or remove it by its local path, on the
   computer that holds it, instead`;
@@ -2253,7 +2259,9 @@ folders of the system and the programs' output:
   never met them, and `clean-dir -r \\localhost\ADMIN$\` cleaned the
   folder of Windows; now a root is compared with them as any target is, and
   a target reached through a share of this computer, or through an
-  administrative share, is refused, to be cleaned by its local path. The
+  administrative share that Windows makes on any server (a drive's,
+  `ADMIN$`, `PRINT$`, `IPC$`; not a hidden share such as `home$`), is
+  refused, to be cleaned by its local path. The
   folders above the target were compared by their paths alone, so a link to
   a folder inside one was accepted; now each is compared by its identity as
   well, and on Linux a target that a bind mount shows is judged where its

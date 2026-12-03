@@ -86,8 +86,12 @@
 //!   any of its folders) shows them at a path that names no folder of the
 //!   system: a target reached through a share whose server is this computer
 //!   (`localhost`, `127.0.0.1`, `::1`, `.` or the name of the computer), or
-//!   through an administrative share (a share whose name ends in `$`), is
-//!   refused, and is to be cleaned by its local path ([`shared`]).
+//!   through an administrative share of any server (one that Windows itself
+//!   makes: a drive's, such as `C$`, or `ADMIN$`, `PRINT$` or `IPC$`), is
+//!   refused, and is to be cleaned by its local path, on the computer that
+//!   holds it ([`shared`]). A hidden share that people make on another
+//!   server (`\\nas\home$`) is a share like any other (the owner's decision
+//!   of 3rd December 2026).
 //! - What no comparison of paths or of the identities above the target can
 //!   see is not seen: a directory hard link of HFS+ (which only Time Machine
 //!   makes, on volumes that macOS no longer formats) shows a folder below
@@ -194,6 +198,24 @@ pub(crate) const LOCAL_SERVERS: [&str; 6] = [
     "0--1.ipv6-literal.net",
     ".",
 ];
+
+/// The administrative shares that Windows itself makes on every computer,
+/// besides one for each drive (`C$`), in upper case: `ADMIN$` shows the
+/// folder of Windows, `PRINT$` the printers' drivers below it, and `IPC$`
+/// the channel of its remote calls. A share of another server with one of
+/// these names, or a drive's, is refused (see [`administrative`]); any other
+/// whose name ends in `$` is only hidden, and is a share like any other.
+pub(crate) const ADMINISTRATIVE_SHARES: [&str; 3] = ["ADMIN$", "PRINT$", "IPC$"];
+
+/// Whether `share`, the name of a share, is an administrative share that
+/// Windows itself makes: a drive's (one ASCII letter and `$`: `C$`), or one
+/// of [`ADMINISTRATIVE_SHARES`], in any ASCII case.
+fn administrative(share: &[u8]) -> bool {
+    matches!(share, [letter, b'$'] if letter.is_ascii_alphabetic())
+        || ADMINISTRATIVE_SHARES
+            .iter()
+            .any(|name| share.eq_ignore_ascii_case(name.as_bytes()))
+}
 
 /// The refusal of a target above which a folder cannot be examined: it
 /// cannot be shown to lie outside the folders of the system (it fails
@@ -303,9 +325,10 @@ fn drive_of(path: &[u8]) -> Option<String> {
 /// The share (`\\server\share`, as written) through which the path whose
 /// encoded bytes are `path` reaches its folder, if it is a share of this
 /// computer, whose server is one of [`LOCAL_SERVERS`] or `computer` (the
-/// computer's own name), in any ASCII case, or an administrative share,
-/// whose name ends in `$` (`C$`, `ADMIN$`), on any server: `None` for any
-/// other path. A share is read written plainly (`\\server\share`, either
+/// computer's own name), in any ASCII case, or an administrative share that
+/// Windows makes (a drive's, `C$`, or one of [`ADMINISTRATIVE_SHARES`]: see
+/// [`administrative`]), on any server: `None` for any other path, a hidden
+/// share of another server (`\\nas\home$`) included. A share is read written plainly (`\\server\share`, either
 /// separator) or verbatim (`\\?\UNC\server\share`). Pure, so that it is
 /// tested on every platform; only Windows reads paths so.
 pub(crate) fn shared(path: &[u8], computer: Option<&str>) -> Option<String> {
@@ -330,7 +353,7 @@ pub(crate) fn shared(path: &[u8], computer: Option<&str>) -> Option<String> {
         .any(|name| server.eq_ignore_ascii_case(name.as_bytes()))
         || computer
             .is_some_and(|name| !name.is_empty() && server.eq_ignore_ascii_case(name.as_bytes()));
-    (local || share.ends_with(b"$")).then(|| {
+    (local || administrative(share)).then(|| {
         format!(
             r"\\{}\{}",
             String::from_utf8_lossy(server),

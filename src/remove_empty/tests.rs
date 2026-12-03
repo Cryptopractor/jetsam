@@ -8857,9 +8857,10 @@ mod system_folders {
     use crate::clean::CleanOutcome;
     use crate::remove_empty::clean::{Cleaned, Listed, below};
     use crate::remove_empty::system_folders::{
-        Guarded, LINUX, LINUX_EXCEPTED, LOCAL_SERVERS, MACOS, MACOS_EXCEPTED, Mirror, Mount,
-        Protected, Shares, UNEXAMINED, WINDOWS_STANDARD, WINDOWS_VARIABLES, examine, folder_words,
-        key_of, mirrored, mounts_of, shared, shared_words, unplaced_words, windows_folders,
+        ADMINISTRATIVE_SHARES, Guarded, LINUX, LINUX_EXCEPTED, LOCAL_SERVERS, MACOS,
+        MACOS_EXCEPTED, Mirror, Mount, Protected, Shares, UNEXAMINED, WINDOWS_STANDARD,
+        WINDOWS_VARIABLES, examine, folder_words, key_of, mirrored, mounts_of, shared,
+        shared_words, unplaced_words, windows_folders,
     };
 
     /// The folders `folders`, and the excepted folders `excepted`, as the
@@ -9360,9 +9361,12 @@ mod system_folders {
 
     /// A target reached through a share of this computer (a server that is
     /// this computer, by any of its local names or its own name, in any
-    /// case) or through an administrative share (ending in `$`, on any
-    /// server) is refused, to be cleaned by its local path; any other share
-    /// and any other path is not. Only where shares are refused (Windows).
+    /// case) or through an administrative share that Windows makes (a
+    /// drive's, `ADMIN$`, `PRINT$` or `IPC$`, on any server) is refused, to
+    /// be cleaned by its local path; any other share and any other path is
+    /// not, a hidden share of another server (`home$`) included (the owner's
+    /// decision of 3rd December 2026). Only where shares are refused
+    /// (Windows).
     #[test]
     fn shares_of_this_computer_are_refused() {
         assert_eq!(
@@ -9385,7 +9389,13 @@ mod system_folders {
             (r"\\?\UNC\localhost\C$\Windows", r"\\localhost\C$"),
             (r"\\?\unc\Desk-1\Music", r"\\Desk-1\Music"),
             (r"\\server\C$\Windows", r"\\server\C$"),
+            (r"\\server\d$", r"\\server\d$"),
+            (r"\\server\Admin$\System32", r"\\server\Admin$"),
+            (r"\\server\print$\x64", r"\\server\print$"),
+            (r"\\server\IPC$", r"\\server\IPC$"),
+            (r"\\?\UNC\server\z$\x", r"\\server\z$"),
             (r"\\desk-1\photos", r"\\desk-1\photos"),
+            (r"\\localhost\home$\me", r"\\localhost\home$"),
         ] {
             assert_eq!(
                 shared(path.as_bytes(), Some("DESK-1")).as_deref(),
@@ -9393,7 +9403,20 @@ mod system_folders {
                 "{path}"
             );
         }
+        assert_eq!(ADMINISTRATIVE_SHARES, ["ADMIN$", "PRINT$", "IPC$"]);
+        // Hidden shares that people make on another server are shares like
+        // any other: only a drive's (one ASCII letter) and Windows's own
+        // names are administrative.
         for path in [
+            r"\\nas\home$\me",
+            r"\\server\profiles$",
+            r"\\server\cd$",
+            r"\\server\$",
+            r"\\server\1$",
+            r"\\server\é$",
+            r"\\server\admins$",
+            r"\\server\c",
+            r"\\?\UNC\nas\Home$\x",
             r"\\server\photos\x",
             r"\\server",
             r"\\server\",
