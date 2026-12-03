@@ -784,6 +784,11 @@ pub(super) struct Walk<'a, B: Backend> {
     /// chain; `None` for a backend that pins its folders, which holds the
     /// parent in its place.
     pub(super) place: Option<Place>,
+    /// Where the target lies (its parent's path joined with its name, or a
+    /// root): a folder met in the walk lies at this joined with its path
+    /// relative to the target, by which a share that a FUSE client shows is
+    /// told (see `Protected::entered`).
+    pub(super) at: PathBuf,
     /// The files that Windows renames or deletes at its next start, which
     /// are never junk (see `crate::pending`); empty elsewhere.
     pub(super) pending: Pending,
@@ -1582,6 +1587,14 @@ impl<B: Backend> Walk<'_, B> {
                 system_folders::folder_words(&folder.shown),
             )));
         }
+        // Nor is a folder of a share that a target may not be reached
+        // through, as a FUSE client shows it (see system_folders).
+        if let Some(words) = self
+            .protected
+            .entered(&self.at.join(&relative), opened.identity())
+        {
+            return Err(io_error(io::Error::new(io::ErrorKind::InvalidInput, words)));
+        }
         let meta = opened;
         // Its own data streams, in both phases: in the check, so that the
         // refusal comes before anything is removed, and again on entering it
@@ -2239,6 +2252,7 @@ pub(crate) fn run_guarded<B: Backend>(
         display: path,
         judge,
         euid: backend.effective_uid(),
+        at: location.join(&target.name),
         // A backend that does not pin its folders looks at the parent, by
         // the path at which it was located, with the rest of the chain.
         place: (!backend.pins_folders()).then(|| Place {

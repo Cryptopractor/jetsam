@@ -8857,10 +8857,11 @@ mod system_folders {
     use crate::clean::CleanOutcome;
     use crate::remove_empty::clean::{Cleaned, Listed, below};
     use crate::remove_empty::system_folders::{
-        ADMINISTRATIVE_SHARES, Guarded, LINUX, LINUX_EXCEPTED, LOCAL_SERVERS, MACOS,
-        MACOS_EXCEPTED, Mirror, Mount, Protected, Shares, UNEXAMINED, WINDOWS_STANDARD,
-        WINDOWS_VARIABLES, examine, folder_words, key_of, mirrored, mounts_of, shared,
-        shared_words, unplaced_words, windows_folders,
+        ADMINISTRATIVE_SHARES, GVFS, Guarded, KIO_FUSE, LINUX, LINUX_EXCEPTED, LOCAL_SERVERS,
+        MACOS, MACOS_EXCEPTED, Mirror, Mount, Protected, Shares, Statfs, UNEXAMINED,
+        WINDOWS_STANDARD, WINDOWS_VARIABLES, examine, filesystem_of, folder_words, gvfs_share,
+        key_of, kio_share, mirrored, mounted_words, mounts_of, shared, shared_words, source_share,
+        unplaced_words, windows_folders,
     };
 
     /// The folders `folders`, and the excepted folders `excepted`, as the
@@ -9436,6 +9437,7 @@ mod system_folders {
             shares: Shares {
                 refused: true,
                 computer: Some("Desk-1".to_owned()),
+                ..Shares::default()
             },
             ..Protected::default()
         };
@@ -9554,16 +9556,22 @@ broken line
                     device: 0x0802,
                     root: PathBuf::from("/"),
                     point: PathBuf::from("/"),
+                    kind: "ext4".to_owned(),
+                    source: "/dev/sda2".to_owned(),
                 },
                 Mount {
                     device: 0x0802,
                     root: PathBuf::from("/usr/share"),
                     point: PathBuf::from("/mnt/my share"),
+                    kind: "ext4".to_owned(),
+                    source: "/dev/sda2".to_owned(),
                 },
                 Mount {
                     device: (259 << 8) | ((65_536 & 0xffff_ff00) << 12),
                     root: PathBuf::from("/@home"),
                     point: PathBuf::from("/home"),
+                    kind: "btrfs".to_owned(),
+                    source: "/dev/nvme0n1p3".to_owned(),
                 },
             ]
         );
@@ -9572,6 +9580,418 @@ broken line
             mounts_of("1 1 8:1 /a\\134b\\9 /c - x y z")[0].root,
             PathBuf::from("/a\\b\\9")
         );
+        // A share of the kernel's client, its source escaped; a line without
+        // the separator, which names no kind and no source.
+        let shares = mounts_of(
+            "40 22 0:52 / /mnt/c\\040drive rw - cifs //nas/C$\\040x rw\n41 22 0:53 / /y rw",
+        );
+        assert_eq!(
+            (
+                shares[0].kind.as_str(),
+                shares[0].source.as_str(),
+                shares[0].point.as_path()
+            ),
+            ("cifs", "//nas/C$ x", Path::new("/mnt/c drive"))
+        );
+        assert_eq!(
+            (shares[1].kind.as_str(), shares[1].source.as_str()),
+            ("", "")
+        );
+    }
+
+    /// The sources of mounted shares are read for their server and share
+    /// alone, whatever user, domain, password or port they record, the
+    /// percent escapes of macOS read back; anything that names no share is
+    /// none.
+    #[test]
+    fn sources_of_mounted_shares_are_read() {
+        let pair = |server: &str, share: &str| {
+            Some((server.as_bytes().to_vec(), share.as_bytes().to_vec()))
+        };
+        for (source, expected) in [
+            ("//nas/C$", pair("nas", "C$")),
+            ("//nas/c$/Windows/System32", pair("nas", "c$")),
+            (r"\\nas\share", pair("nas", "share")),
+            ("//DOMAIN;bob:secret@nas/ADMIN$", pair("nas", "ADMIN$")),
+            ("//bob@nas:445/share", pair("nas", "share")),
+            ("//guest:@my%20nas/C%24", pair("my nas", "C$")),
+            ("//[fe80::1]/c$", pair("[fe80::1]", "c$")),
+            ("//[fe80::1]:445/c$", pair("[fe80::1]", "c$")),
+            ("//fe80::1/c$", pair("fe80::1", "c$")),
+            ("//[::1/x", pair("[::1", "x")),
+            ("//nas/100%zz%4", pair("nas", "100%zz%4")),
+            ("//nas", None),
+            ("/dev/sda2", None),
+            ("/x", None),
+            ("", None),
+        ] {
+            assert_eq!(source_share(source.as_bytes()), expected, "{source}");
+        }
+    }
+
+    /// The names of gvfs's folders, and the paths below kio-fuse's, are read
+    /// for the share they show; any other is none.
+    #[test]
+    fn shares_that_fuse_clients_show_are_read() {
+        let pair = |server: &str, share: &str| {
+            Some((server.as_bytes().to_vec(), share.as_bytes().to_vec()))
+        };
+        for (name, expected) in [
+            (
+                "smb-share:server=nas,share=c%24,user=bob",
+                pair("nas", "c$"),
+            ),
+            (
+                "smb-share:domain=W,server=nas,share=photos",
+                pair("nas", "photos"),
+            ),
+            (
+                "smb-share:server=nas,odd,share=ADMIN$",
+                pair("nas", "ADMIN$"),
+            ),
+            ("smb-share:server=nas", None),
+            ("sftp:host=nas,user=bob", None),
+            ("smb-server:server=nas", None),
+        ] {
+            assert_eq!(gvfs_share(name.as_bytes()), expected, "{name}");
+        }
+        for (below, expected) in [
+            ("smb/bob@nas:445/C$/Windows", pair("nas", "C$")),
+            ("smb/nas/photos", pair("nas", "photos")),
+            ("sftp/nas/x", None),
+            ("smb/nas", None),
+            ("smb", None),
+            ("", None),
+        ] {
+            assert_eq!(kio_share(Path::new(below)), expected, "{below}");
+        }
+    }
+
+    /// A share is refused if it is one of this computer (by a name that
+    /// stands for any computer, or by this computer's own name, its short
+    /// name or a longer one) or an administrative share of any server; a
+    /// hidden share of another server is not.
+    #[test]
+    fn mounted_shares_are_told_as_shares_by_their_path_are() {
+        let shares = |computer: &str| Protected {
+            mounts: vec![Mount {
+                device: 7,
+                point: PathBuf::from("/mnt/x"),
+                kind: "cifs".to_owned(),
+                ..Mount::default()
+            }],
+            shares: Shares {
+                computer: Some(computer.to_owned()),
+                ..Shares::default()
+            },
+            ..Protected::default()
+        };
+        let refused = |source: &str, computer: &str| {
+            let mut protected = shares(computer);
+            protected.mounts[0].source = source.to_owned();
+            protected.entered(
+                Path::new("/mnt/x/y"),
+                Identity {
+                    device: Some(7),
+                    inode: Some(1),
+                },
+            )
+        };
+        for (source, computer) in [
+            ("//nas/C$", "desk-1"),
+            ("//nas/print$", "desk-1"),
+            ("//nas/IPC$", "desk-1"),
+            ("//127.0.0.1/photos", "desk-1"),
+            ("//desk-1.local/photos", "DESK-1"),
+            ("//Desk-1._smb._tcp.local/photos", "desk-1.local"),
+            ("//desk-1/photos", "desk-1.example.org"),
+        ] {
+            assert!(
+                refused(source, computer).is_some(),
+                "{source} on {computer}"
+            );
+        }
+        for (source, computer) in [
+            ("//nas/home$", "desk-1"),
+            ("//nas/photos", "desk-1"),
+            ("//desk-2/photos", "desk-1"),
+            ("//nas/photos", ""),
+            ("/dev/sda2", "desk-1"),
+        ] {
+            assert_eq!(refused(source, computer), None, "{source} on {computer}");
+        }
+        // Another kind of file system names no share, whatever its source.
+        let mut local = shares("desk-1");
+        local.mounts[0].source = "//nas/C$".to_owned();
+        local.mounts[0].kind = "nfs".to_owned();
+        assert_eq!(
+            local.entered(
+                Path::new("/mnt/x"),
+                Identity {
+                    device: Some(7),
+                    inode: Some(1)
+                }
+            ),
+            None
+        );
+    }
+
+    /// A target that lies on a mounted share that a target may not be
+    /// reached through, or below a folder that lies on one, is refused,
+    /// naming the share and the mount, never the user or the password of
+    /// the mount; the mount is told by the device of the target and of each
+    /// folder above it that lies on another file system, through the mount
+    /// table injected over the test's own folders.
+    #[test]
+    fn targets_on_mounted_shares_are_refused() {
+        let (_guard, root) = tree(&["share/", "share/x/"]);
+        let place = root.join("share").join("x");
+        let identity = examine(&place).expect("examined");
+        let mounted = |source: &str| Protected {
+            mounts: vec![Mount {
+                device: identity.device.unwrap_or(1),
+                point: root.join("share"),
+                kind: "smb3".to_owned(),
+                source: source.to_owned(),
+                ..Mount::default()
+            }],
+            ..Protected::default()
+        };
+        let refused =
+            mounted("//DOMAIN;bob:secret@nas/C$").refuse(&place, &place, identity, examine);
+        let words = mounted_words("//nas/C$", &root.join("share"));
+        assert!(
+            matches!(&refused, Err(JetsamError::Io { path, source })
+                if path == &place && source.kind() == io::ErrorKind::InvalidInput && source.to_string() == words),
+            "{refused:?}"
+        );
+        let shown = format!("{refused:?}");
+        assert!(
+            !shown.contains("secret") && !shown.contains("bob"),
+            "{shown}"
+        );
+        assert!(
+            mounted("//nas/home$")
+                .refuse(&place, &place, identity, examine)
+                .is_ok()
+        );
+        // A folder above the target on another file system: the share's,
+        // the target on a file system of its own below it.
+        let elsewhere = Identity {
+            device: Some(u64::MAX),
+            inode: Some(1),
+        };
+        let above = |path: &Path| {
+            if path == root.join("share") {
+                Ok(identity)
+            } else {
+                examine(path)
+            }
+        };
+        let refused = mounted("//nas/C$").refuse(&place, &place, elsewhere, above);
+        assert!(refused.is_err(), "{refused:?}");
+        // Of a share that may be reached, every folder above is looked at.
+        assert!(
+            mounted("//nas/home$")
+                .refuse(&place, &place, elsewhere, above)
+                .is_ok()
+        );
+        // A folder above that cannot be examined is left to the folders of
+        // the system, which here are none.
+        let unexaminable = |_: &Path| Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(
+            mounted("//nas/C$")
+                .refuse(&place, &place, elsewhere, unexaminable)
+                .is_ok()
+        );
+        // Where the file system is asked for (macOS), by its answer: the
+        // share mounted where it says, which a walk never asks about.
+        let answered = Protected {
+            shares: Shares {
+                statfs: Statfs::Given(vec![
+                    Mount {
+                        point: root.clone(),
+                        kind: "apfs".to_owned(),
+                        ..Mount::default()
+                    },
+                    Mount {
+                        point: root.join("share"),
+                        kind: "smbfs".to_owned(),
+                        source: "//bob:secret@nas/C%24".to_owned(),
+                        ..Mount::default()
+                    },
+                ]),
+                ..Shares::default()
+            },
+            ..Protected::default()
+        };
+        let refused = answered.refuse(&place, &place, identity, examine);
+        assert!(
+            matches!(&refused, Err(JetsamError::Io { source, .. }) if source.to_string() == words),
+            "{refused:?}"
+        );
+        assert_eq!(answered.entered(&place, identity), None);
+        let mine = root.join("mine");
+        assert!(answered.refuse(&mine, &mine, identity, examine).is_ok());
+        // Of the system (macOS), a folder of the test's own, which no share
+        // holds, is not refused; elsewhere the system has no answer.
+        let asked = Protected {
+            shares: Shares {
+                statfs: Statfs::System,
+                ..Shares::default()
+            },
+            ..Protected::default()
+        };
+        assert!(asked.refuse(&place, &place, identity, examine).is_ok());
+    }
+
+    /// The shares that a FUSE client shows as folders of one file system
+    /// are told by the path below its folder: gvfs's by the name of the
+    /// share's folder, kio-fuse's by `smb/<server>/<share>`; a target in
+    /// one that may not be reached is refused, naming the share's folder.
+    #[test]
+    fn targets_on_shares_that_fuse_clients_show_are_refused() {
+        let (_guard, root) = tree(&[
+            "smb/",
+            "smb/nas/",
+            "smb/nas/C$/",
+            "smb/nas/C$/x/",
+            "smb/nas/photos/",
+        ]);
+        let device = examine(&root).expect("examined").device.unwrap_or(1);
+        let shown_by = |kind: &str| Protected {
+            mounts: vec![Mount {
+                device,
+                point: root.clone(),
+                kind: kind.to_owned(),
+                ..Mount::default()
+            }],
+            ..Protected::default()
+        };
+        let place = root.join("smb").join("nas").join("C$").join("x");
+        let identity = examine(&place).expect("examined");
+        let refused = shown_by(KIO_FUSE).refuse(&place, &place, identity, examine);
+        let words = mounted_words("//nas/C$", &root.join("smb").join("nas").join("C$"));
+        assert!(
+            matches!(&refused, Err(JetsamError::Io { source, .. }) if source.to_string() == words),
+            "{refused:?}"
+        );
+        let photos = root.join("smb").join("nas").join("photos");
+        assert!(
+            shown_by(KIO_FUSE)
+                .refuse(&photos, &photos, identity, examine)
+                .is_ok()
+        );
+        // gvfs: a folder named for the share (not made: Windows refuses a
+        // colon in a name), and a path that names no share.
+        let gvfs = shown_by(GVFS);
+        let share = root.join("smb-share:server=nas,share=c%24");
+        let words = mounted_words("//nas/c$", &share);
+        assert_eq!(gvfs.entered(&share.join("Windows"), identity), Some(words));
+        assert_eq!(gvfs.entered(&root.join("sftp:host=nas"), identity), None);
+        assert_eq!(gvfs.entered(&root, identity), None);
+        // A path outside the folder of the client, on its device.
+        assert_eq!(gvfs.entered(Path::new("elsewhere"), identity), None);
+    }
+
+    /// A walk that meets a folder of such a share, as a FUSE client shows
+    /// it, passes it by in a cleaning, and stops at it in a removal, before
+    /// anything is removed; the folders of other shares are cleaned.
+    fn shares_in_walks<B: Backend + Copy>(backend: B) {
+        let (_guard, root) = tree(&[
+            "smb/",
+            "smb/nas/",
+            "smb/nas/C$/",
+            "smb/nas/C$/a.temp",
+            "smb/nas/photos/",
+            "smb/nas/photos/b.temp",
+        ]);
+        let root = read_back(&backend, &root);
+        let protected = Protected {
+            mounts: vec![Mount {
+                device: examine(&root).expect("examined").device.unwrap_or(1),
+                point: root.clone(),
+                kind: KIO_FUSE.to_owned(),
+                ..Mount::default()
+            }],
+            ..Protected::default()
+        };
+        let cleaned = cleaning(&backend, &root, &protected, true).expect("cleaned");
+        let photos = root.join("smb").join("nas").join("photos");
+        assert_eq!(cleaned.removed, [photos.join("b.temp")]);
+        let share = root.join("smb").join("nas").join("C$");
+        assert!(share.join("a.temp").exists());
+        let removed = removal(&backend, &root, &protected, true);
+        let words = mounted_words("//nas/C$", &share);
+        assert!(
+            matches!(&removed, Err(JetsamError::Io { source, .. }) if source.to_string() == words),
+            "{removed:?}"
+        );
+        assert!(share.join("a.temp").exists());
+    }
+    both_backends!(
+        /// Walks pass by, or stop at, the folders of shares that may not be
+        /// reached.
+        walks_never_enter_shares_that_may_not_be_reached => shares_in_walks
+    );
+
+    /// The words of a mounted share name it and its mount as the programs
+    /// print a path.
+    #[test]
+    fn mounted_words_escape_what_they_name() {
+        let words = mounted_words("//nas/C$\n", Path::new("/mnt/a\u{202e}b"));
+        assert!(
+            !words.contains('\n') && !words.contains('\u{202e}'),
+            "{words}"
+        );
+        assert!(
+            words.contains("(//nas/C$\\n), mounted at /mnt/a\\u{202e}b;"),
+            "{words}"
+        );
+    }
+
+    /// The real file systems of this platform, through what holds on any
+    /// computer: on macOS `statfs` names `/` as mounted at `/`, and `/dev`
+    /// as `devfs` at `/dev` (which checks the layout of its answer); on
+    /// Linux the mount table holds `/` and `/proc`; elsewhere the system is
+    /// not asked. The host name is read where there is one.
+    #[test]
+    fn the_real_file_systems_are_read() {
+        let here = Protected::here();
+        if cfg!(target_os = "macos") {
+            let top = filesystem_of(Path::new("/")).expect("statfs of /");
+            assert_eq!(top.point, Path::new("/"));
+            assert!(!top.kind.is_empty() && !top.source.is_empty(), "{top:?}");
+            let dev = filesystem_of(Path::new("/dev")).expect("statfs of /dev");
+            assert_eq!(
+                (dev.point.as_path(), dev.kind.as_str()),
+                (Path::new("/dev"), "devfs")
+            );
+            assert_eq!(here.shares.statfs, Statfs::System);
+        } else {
+            assert_eq!(
+                filesystem_of(Path::new("/")).map_err(|error| error.kind()),
+                Err(io::ErrorKind::Unsupported)
+            );
+            assert_eq!(here.shares.statfs, Statfs::Not);
+        }
+        if cfg!(target_os = "linux") {
+            assert!(
+                here.mounts
+                    .iter()
+                    .any(|mount| mount.point == Path::new("/"))
+            );
+            assert!(
+                here.mounts
+                    .iter()
+                    .any(|mount| mount.point == Path::new("/proc") && mount.kind == "proc")
+            );
+        }
+        assert_eq!(here.shares.refused, cfg!(windows));
+        // The computer's own name, on Unix its host name.
+        if cfg!(unix) {
+            assert!(here.shares.computer.is_some_and(|name| !name.is_empty()));
+        }
     }
 
     /// A target that a bind mount of Linux shows at another path is judged
@@ -9607,11 +10027,13 @@ broken line
             device,
             root: PathBuf::from("/"),
             point: top.clone(),
+            ..Mount::default()
         };
         let alias = Mount {
             device,
             root: within(&sys.join("sub")),
             point: root.join("alias"),
+            ..Mount::default()
         };
         let shown = |mounts: Vec<Mount>| Protected {
             mounts,
@@ -9640,6 +10062,7 @@ broken line
             device,
             root: within(&sys),
             point: root.join("own"),
+            ..Mount::default()
         };
         let farther = Mount {
             point: root.join("elsewhere"),

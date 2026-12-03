@@ -100,7 +100,7 @@ thiserror = "2.0.21"
 # Directory-handle system calls (openat, fstatat, unlinkat) for the removal
 # that cannot be redirected by a symbolic link; pure Rust on Linux.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.6", features = ["fs", "process"] }
+rustix = { version = "1.1.6", features = ["fs", "process", "system"] }
 
 # The same guarantee on Windows: the bindings of the few system calls that the
 # Windows backend makes itself, in one small audited module

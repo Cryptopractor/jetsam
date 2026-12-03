@@ -853,6 +853,18 @@ impl<B: Backend> Cleaning<'_, '_, '_, B> {
         if self.walk.protected.holding(opened.identity()).is_some() {
             return Step::Next;
         }
+        // Nor is a folder of a share that a target may not be reached
+        // through, as a FUSE client shows it: passed by, as a folder of the
+        // system is.
+        let at = self.walk.at.join(&relative);
+        if self
+            .walk
+            .protected
+            .entered(&at, opened.identity())
+            .is_some()
+        {
+            return Step::Next;
+        }
         match self.walk.list_ordered(&child, Phase::Remove, junk) {
             Ok(entries) => Step::Enter(Box::new(Frame {
                 dir: child,
@@ -1096,6 +1108,7 @@ pub(crate) fn below<B: Backend>(
         display: path,
         judge,
         euid: backend.effective_uid(),
+        at: location.join(&target.name),
         place: (!backend.pins_folders()).then(|| Place {
             path: location.clone(),
             identity: parent_meta.identity(),
@@ -1270,6 +1283,7 @@ fn root_of<B: Backend>(
         display: path,
         judge,
         euid: backend.effective_uid(),
+        at: root.to_path_buf(),
         // Where folders are not pinned, the root is looked at by its path
         // before each deletion, as a parent would be: one that another
         // volume has taken the place of is left at once.

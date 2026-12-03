@@ -92,6 +92,25 @@
 //!   holds it ([`shared`]). A hidden share that people make on another
 //!   server (`\\nas\home$`) is a share like any other (the owner's decision
 //!   of 3rd December 2026).
+//! - **A mounted share** shows the same folders on macOS and Linux, at a
+//!   path that names no share at all (`/Volumes/C$`, `/mnt/x`): a target
+//!   that lies on a share that a target may not be reached through (one of
+//!   an administrative share of any server, or a share of this computer,
+//!   whose server is one of [`LOCAL_SERVERS`] or the computer's own name),
+//!   mounted, is refused as well, naming the share and the mount, never the
+//!   user or the password that the mount may record ([`mounted_words`]). The
+//!   mount is told by the file system of the target, and of every folder
+//!   above it that lies on another one: on Linux by the mount of
+//!   `/proc/self/mountinfo` with its device, whose kind is the kernel's SMB
+//!   client (`cifs`, `smb3`) and whose source names the share
+//!   ([`source_share`]); on macOS by the file system that `statfs` reports
+//!   (`smbfs`, and the share from which it is mounted). A FUSE client that
+//!   shows the shares it has mounted as folders of one file system is read
+//!   from the folder's path: GNOME's gvfs (`/run/user/<uid>/gvfs`, a share as
+//!   `smb-share:server=…,share=…`: [`gvfs_share`]) and KDE's kio-fuse (a
+//!   share as `smb/<server>/<share>`: [`kio_share`]). A walk never enters a
+//!   folder on another file system, and passes by, or stops at, a folder of
+//!   such a share that one of these clients shows ([`Protected::entered`]).
 //! - What no comparison of paths or of the identities above the target can
 //!   see is not seen: a directory hard link of HFS+ (which only Time Machine
 //!   makes, on volumes that macOS no longer formats) shows a folder below
@@ -103,7 +122,7 @@
 //! a test stages through its backend does not change them; the identity of
 //! the target, and of each folder met in the walk, is the backend's.
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -217,6 +236,20 @@ fn administrative(share: &[u8]) -> bool {
             .any(|name| share.eq_ignore_ascii_case(name.as_bytes()))
 }
 
+/// The kinds of file system as which a kernel mounts a share of an SMB
+/// server: `cifs` and `smb3` (Linux's client, under either of its names)
+/// and `smbfs` (macOS's, and Linux's before 2.6.37).
+pub(crate) const SMB_KINDS: [&str; 3] = ["cifs", "smb3", "smbfs"];
+
+/// The kind of file system of GNOME's gvfs, whose folder
+/// (`/run/user/<uid>/gvfs`) shows each share that it has mounted as a folder
+/// of its own (see [`gvfs_share`]).
+pub(crate) const GVFS: &str = "fuse.gvfsd-fuse";
+
+/// The kind of file system of KDE's kio-fuse, whose folder shows a share of
+/// an SMB server as `smb/<server>/<share>` (see [`kio_share`]).
+pub(crate) const KIO_FUSE: &str = "fuse.kio-fuse";
+
 /// The refusal of a target above which a folder cannot be examined: it
 /// cannot be shown to lie outside the folders of the system (it fails
 /// closed). The Python package reports the same words.
@@ -259,6 +292,19 @@ pub(crate) fn shared_words(share: &str) -> String {
     format!(
         "it is reached through a share of this computer, or an administrative share ({}); clean or remove it by its local path, on the computer that holds it, instead",
         escape_path(Path::new(share))
+    )
+}
+
+/// The words of the refusal of a target that lies on the share `share`
+/// (`//server/share`, without the user or the password that a mount may
+/// record) of this computer, or an administrative share, mounted at `mount`
+/// (see [`Protected::refuse`]): both named as the programs print a path. The
+/// Python package reports the same words.
+pub(crate) fn mounted_words(share: &str, mount: &Path) -> String {
+    format!(
+        "it lies on a share of this computer, or an administrative share ({}), mounted at {}; clean or remove it by its local path, on the computer that holds it, instead",
+        escape_path(Path::new(share)),
+        escape_path(mount)
     )
 }
 
@@ -348,18 +394,144 @@ pub(crate) fn shared(path: &[u8], computer: Option<&str>) -> Option<String> {
     let mut parts = rest.split(separator).filter(|part| !part.is_empty());
     let server = parts.next()?;
     let share = parts.next()?;
-    let local = LOCAL_SERVERS
-        .iter()
-        .any(|name| server.eq_ignore_ascii_case(name.as_bytes()))
-        || computer
-            .is_some_and(|name| !name.is_empty() && server.eq_ignore_ascii_case(name.as_bytes()));
-    (local || administrative(share)).then(|| {
+    refused_share(server, share, computer).then(|| {
         format!(
             r"\\{}\{}",
             String::from_utf8_lossy(server),
             String::from_utf8_lossy(share)
         )
     })
+}
+
+/// Whether the share `share` of the server `server` is one that a target may
+/// not be reached through (see [`shared`]): a share of this computer, whose
+/// server is one of [`LOCAL_SERVERS`] or the computer's own name
+/// (`computer`), or an administrative share of any server (see
+/// [`administrative`]).
+fn refused_share(server: &[u8], share: &[u8], computer: Option<&str>) -> bool {
+    local_server(server, computer) || administrative(share)
+}
+
+/// Whether `server`, the server of a share, is this computer: one of
+/// [`LOCAL_SERVERS`], or a name whose short name (its first label: `desk-1`
+/// of `desk-1.local`) is that of `computer`, the computer's own name, in any
+/// ASCII case (the name of a Mac on its network, `desk-1._smb._tcp.local`,
+/// included).
+fn local_server(server: &[u8], computer: Option<&str>) -> bool {
+    let short = |name: &[u8]| -> Vec<u8> {
+        name.split(|&byte| byte == b'.')
+            .next()
+            .unwrap_or(name)
+            .to_ascii_lowercase()
+    };
+    LOCAL_SERVERS
+        .iter()
+        .any(|name| server.eq_ignore_ascii_case(name.as_bytes()))
+        || computer.is_some_and(|name| !name.is_empty() && short(server) == short(name.as_bytes()))
+}
+
+/// The server and the share of the source of an SMB mount, `source`:
+/// `//server/share[/folder…]` as Linux's client writes it (either separator),
+/// or `//[domain;][user[:password]@]server/share` as macOS's writes it, with
+/// its percent escapes (`%24` for `$`) read back; the user, the password and
+/// a port are left out. `None` for a source that names no share. Pure, so
+/// that it is tested on every platform.
+pub(crate) fn source_share(source: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let separator = |byte: &u8| matches!(byte, b'\\' | b'/');
+    let [first, second, rest @ ..] = source else {
+        return None;
+    };
+    if !(separator(first) && separator(second)) {
+        return None;
+    }
+    let mut parts = rest.split(separator).filter(|part| !part.is_empty());
+    let authority = parts.next()?;
+    let share = parts.next()?;
+    Some((
+        percent_decoded(server_of(authority)),
+        percent_decoded(share),
+    ))
+}
+
+/// The server and the share that the name of a folder of gvfs, `name`,
+/// shows: `smb-share:server=NAME,share=NAME[,user=…][,domain=…]`, its keys
+/// and values percent-escaped as gvfs writes them (`share=c%24`); `None` for
+/// the name of any other folder. Pure, so that it is tested on every
+/// platform.
+pub(crate) fn gvfs_share(name: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let spec = name.strip_prefix(b"smb-share:")?;
+    let (mut server, mut share) = (None, None);
+    for item in spec.split(|&byte| byte == b',') {
+        let Some(equals) = item.iter().position(|&byte| byte == b'=') else {
+            continue;
+        };
+        let value = percent_decoded(&item[equals + 1..]);
+        match percent_decoded(&item[..equals]).as_slice() {
+            b"server" => server = Some(value),
+            b"share" => share = Some(value),
+            _ => {}
+        }
+    }
+    Some((server?, share?))
+}
+
+/// The server and the share that a path below the folder of kio-fuse,
+/// `below`, shows: `smb/[user@]server[:port]/share/…`, percent-escaped;
+/// `None` for any other. Pure, so that it is tested on every platform.
+pub(crate) fn kio_share(below: &Path) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut parts = below.iter().map(std::ffi::OsStr::as_encoded_bytes);
+    if parts.next()? != b"smb" {
+        return None;
+    }
+    let authority = parts.next()?;
+    let share = parts.next()?;
+    Some((
+        percent_decoded(server_of(authority)),
+        percent_decoded(share),
+    ))
+}
+
+/// The server of the authority of an SMB address,
+/// `[domain;][user[:password]@]server[:port]`: what follows its last `@`,
+/// without a port (`:445`), but an IPv6 address, bracketed (`[fe80::1]`,
+/// whose port follows the bracket) or bare (`fe80::1`, with more than one
+/// `:`), is kept whole.
+fn server_of(authority: &[u8]) -> &[u8] {
+    let host = authority
+        .iter()
+        .rposition(|&byte| byte == b'@')
+        .map_or(authority, |at| &authority[at + 1..]);
+    if host.starts_with(b"[") {
+        let end = host.iter().position(|&byte| byte == b']');
+        return end.map_or(host, |end| &host[..=end]);
+    }
+    // One colon is a port's; more are an IPv6 address's, bare.
+    match host.iter().position(|&byte| byte == b':') {
+        Some(at) if host.iter().rposition(|&byte| byte == b':') == Some(at) => &host[..at],
+        _ => host,
+    }
+}
+
+/// `text` with its percent escapes (`%24` for `$`) read back; a `%` that two
+/// hexadecimal digits do not follow is kept as it is.
+fn percent_decoded(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut index = 0;
+    while index < text.len() {
+        let escaped = text
+            .get(index + 1..index + 3)
+            .filter(|digits| text[index] == b'%' && digits.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        if let Some(byte) = escaped {
+            out.push(byte);
+            index += 3;
+        } else {
+            out.push(text[index]);
+            index += 1;
+        }
+    }
+    out
 }
 
 /// The key by which a path whose encoded bytes are `path` is compared with
@@ -435,20 +607,68 @@ pub(crate) struct Mirror {
 }
 
 /// Whether a target reached through a share of this computer, or through an
-/// administrative share, is refused (see [`shared`]), and by which name the
-/// computer is called besides [`LOCAL_SERVERS`].
+/// administrative share, is refused by its path (see [`shared`]), by which
+/// name the computer is called besides [`LOCAL_SERVERS`], and whether the
+/// system is asked for the file system of a folder (see
+/// [`Protected::refuse`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Shares {
-    /// Whether such a target is refused: on Windows, whose paths name
-    /// shares.
+    /// Whether such a target is refused by its path: on Windows, whose paths
+    /// name shares.
     pub(crate) refused: bool,
-    /// The computer's own name (`COMPUTERNAME`), where it is known.
+    /// The computer's own name (`COMPUTERNAME` on Windows, the host name of
+    /// the system elsewhere), where it is known.
     pub(crate) computer: Option<String>,
+    /// How the file system of a folder is asked for where the mount table
+    /// does not say it: of the system on macOS, which keeps no table of its
+    /// mounts to read (see [`Statfs`]).
+    pub(crate) statfs: Statfs,
 }
 
-/// A mount of Linux, as `/proc/self/mountinfo` gives it: what the
-/// comparison of a target with the folders of the system needs of it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// How the file system of a folder is asked for, where the mount table does
+/// not say it (see [`Protected::refuse`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum Statfs {
+    /// It is not: the mount table says it (Linux), or nothing does.
+    #[default]
+    Not,
+    /// Of the system, through `statfs` (macOS: see [`filesystem_of`]).
+    #[cfg(any(target_os = "macos", test))]
+    System,
+    /// As these mounts answer it: the one whose point is the longest that
+    /// holds the folder (the answers that a test gives, as macOS's would be).
+    #[cfg(test)]
+    Given(Vec<Mount>),
+}
+
+impl Statfs {
+    /// The file system of the folder at `path`, as this asks for it.
+    #[cfg_attr(
+        not(any(target_os = "macos", test)),
+        expect(
+            unused_variables,
+            reason = "only macOS asks the system, and only the tests give answers"
+        )
+    )]
+    fn answer(&self, path: &Path) -> Option<Mount> {
+        match self {
+            Self::Not => None,
+            #[cfg(any(target_os = "macos", test))]
+            Self::System => filesystem_of(path).ok(),
+            #[cfg(test)]
+            Self::Given(mounts) => mounts
+                .iter()
+                .filter(|mount| holds(&mount.point, path))
+                .max_by_key(|mount| mount.point.components().count())
+                .cloned(),
+        }
+    }
+}
+
+/// A mount, as `/proc/self/mountinfo` gives it on Linux (or `statfs` on
+/// macOS): what the comparison of a target with the folders of the system,
+/// and with the shares, needs of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Mount {
     /// The device of its file system (`major:minor`, as `st_dev` encodes
     /// them).
@@ -458,13 +678,19 @@ pub(crate) struct Mount {
     pub(crate) root: PathBuf,
     /// Where it shows it.
     pub(crate) point: PathBuf,
+    /// The kind of its file system (`ext4`, `cifs`, `fuse.gvfsd-fuse`).
+    pub(crate) kind: String,
+    /// Where it is mounted from (`/dev/sda2`, `//server/share`), as the
+    /// system records it: never shown, since it may hold a password.
+    pub(crate) source: String,
 }
 
 /// The mounts of `/proc/self/mountinfo`, whose text is `text`, in its order:
 /// each line's device (field 3, `major:minor`), root (field 4) and mount
-/// point (field 5), their octal escapes (`\040` for a space) read back; a
-/// line that cannot be read is left out. Pure, so that it is tested on every
-/// platform.
+/// point (field 5), and, after the separator ` - `, the kind of its file
+/// system and its source, their octal escapes (`\040` for a space) read
+/// back; a line that cannot be read is left out. Pure, so that it is tested
+/// on every platform.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn mounts_of(text: &str) -> Vec<Mount> {
     text.lines()
@@ -475,10 +701,18 @@ pub(crate) fn mounts_of(text: &str) -> Vec<Mount> {
             let point = fields.next()?;
             let (major, minor) = device.split_once(':')?;
             let (major, minor) = (major.parse::<u64>().ok()?, minor.parse::<u64>().ok()?);
+            let mut described = line
+                .split_once(" - ")
+                .map_or("", |(_, after)| after)
+                .split(' ');
+            let kind = described.next().unwrap_or_default();
+            let source = described.next().unwrap_or_default();
             Some(Mount {
                 device: device_number(major, minor),
                 root: PathBuf::from(unescaped(root)),
                 point: PathBuf::from(unescaped(point)),
+                kind: unescaped(kind),
+                source: unescaped(source),
             })
         })
         .collect()
@@ -730,6 +964,9 @@ impl Protected {
                 }
             }
         }
+        if let Some(words) = self.mounted(place, identity, &examine) {
+            return Err(refused(words));
+        }
         if self.folders.is_empty() {
             return Ok(());
         }
@@ -749,6 +986,98 @@ impl Protected {
                 .map_err(refused)?;
         }
         Ok(())
+    }
+
+    /// The words of the refusal of the target at `place`, of the identity
+    /// `identity`, if it lies on a share that a target may not be reached
+    /// through, mounted (see the module docs): the target, and every folder
+    /// above it that lies on another file system than the one below it, each
+    /// examined through `examine` (one that cannot be examined is left to
+    /// [`Self::refuse_place`]). Nothing is examined where no mount can be
+    /// told (no table, and no system to ask).
+    fn mounted(
+        &self,
+        place: &Path,
+        identity: Identity,
+        examine: impl Fn(&Path) -> io::Result<Identity>,
+    ) -> Option<String> {
+        if self.mounts.is_empty() && self.shares.statfs == Statfs::Not {
+            return None;
+        }
+        if let Some(words) = self.share_of(place, identity.device, true) {
+            return Some(words);
+        }
+        let mut below = identity.device;
+        for folder in place.ancestors().skip(1) {
+            let Ok(found) = examine(folder) else {
+                continue;
+            };
+            if found.device != below {
+                if let Some(words) = self.share_of(folder, found.device, true) {
+                    return Some(words);
+                }
+                below = found.device;
+            }
+        }
+        None
+    }
+
+    /// The words with which a walk stops at, or passes by, the folder at
+    /// `path` of the identity `identity` (see the module docs): one that
+    /// lies on a share that a target may not be reached through, as the
+    /// mount table or a FUSE client shows it. The system is never asked: a
+    /// walk never enters another file system, and the target's was.
+    pub(crate) fn entered(&self, path: &Path, identity: Identity) -> Option<String> {
+        self.share_of(path, identity.device, false)
+    }
+
+    /// The words of the refusal of the folder at `path`, on the device
+    /// `device`, if it lies on a share that a target may not be reached
+    /// through (see [`refused_share`]), mounted: by a mount of the table
+    /// with its device (the one that holds `path`, where there are several),
+    /// or, where `ask` and the system is asked (macOS), by the file system
+    /// that the system reports for it. A share is told by the source of a
+    /// mount of the kernel's SMB client ([`source_share`]), or by the path
+    /// below the folder of a FUSE client that shows shares ([`gvfs_share`],
+    /// [`kio_share`]).
+    fn share_of(&self, path: &Path, device: Option<u64>, ask: bool) -> Option<String> {
+        let found = || {
+            self.mounts
+                .iter()
+                .filter(|mount| Some(mount.device) == device)
+        };
+        let mount = found()
+            .find(|mount| holds(&mount.point, path))
+            .or_else(|| found().next())
+            .cloned()
+            .or_else(|| ask.then(|| self.shares.statfs.answer(path)).flatten())?;
+        let below = path.strip_prefix(&mount.point).ok();
+        let (server, share, at) = match mount.kind.as_str() {
+            kind if SMB_KINDS.contains(&kind) => {
+                let (server, share) = source_share(mount.source.as_bytes())?;
+                (server, share, mount.point.clone())
+            }
+            GVFS => {
+                let name = below?.iter().next()?;
+                let (server, share) = gvfs_share(name.as_encoded_bytes())?;
+                (server, share, mount.point.join(name))
+            }
+            KIO_FUSE => {
+                let below = below?;
+                let (server, share) = kio_share(below)?;
+                let at: PathBuf = below.iter().take(3).collect();
+                (server, share, mount.point.join(at))
+            }
+            _ => return None,
+        };
+        refused_share(&server, &share, self.shares.computer.as_deref()).then(|| {
+            let shown = format!(
+                "//{}/{}",
+                String::from_utf8_lossy(&server),
+                String::from_utf8_lossy(&share)
+            );
+            mounted_words(&shown, &at)
+        })
     }
 
     /// Refuses the target at `place`, of the identity `identity`, if it is,
@@ -909,12 +1238,83 @@ fn shares_here() -> Shares {
     Shares {
         refused: true,
         computer: std::env::var("COMPUTERNAME").ok(),
+        statfs: Statfs::Not,
     }
 }
 
-/// Whether a target reached through a share is refused here: not but on
-/// Windows, where paths name shares.
-#[cfg(not(windows))]
+/// Whether a target reached through a share is refused here by its path:
+/// not but on Windows, where paths name shares; with the computer's own name
+/// (its host name), and, on macOS, the system asked for the file system of
+/// a folder.
+#[cfg(unix)]
+fn shares_here() -> Shares {
+    let name = rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned();
+    Shares {
+        refused: false,
+        computer: (!name.is_empty()).then_some(name),
+        statfs: system_statfs(),
+    }
+}
+
+/// How the file system of a folder is asked for here: of the system on macOS
+/// (see [`Statfs::System`]).
+#[cfg(target_os = "macos")]
+const fn system_statfs() -> Statfs {
+    Statfs::System
+}
+
+/// How the file system of a folder is asked for here: not, but on macOS
+/// (Linux keeps a table of its mounts, which is read instead).
+#[cfg(all(unix, not(target_os = "macos")))]
+const fn system_statfs() -> Statfs {
+    Statfs::Not
+}
+
+/// Whether a target reached through a share is refused here: not, on a
+/// platform with neither paths that name shares nor a host name to read.
+#[cfg(not(any(unix, windows)))]
 fn shares_here() -> Shares {
     Shares::default()
+}
+
+/// The file system of the folder at `path` as macOS's `statfs` reports it:
+/// its kind (`f_fstypename`), where it is mounted (`f_mntonname`) and from
+/// where (`f_mntfromname`, which for a share may name a user and a
+/// password, and is never shown).
+///
+/// # Errors
+///
+/// The error of `statfs`.
+#[cfg(target_os = "macos")]
+pub(crate) fn filesystem_of(path: &Path) -> io::Result<Mount> {
+    use std::os::unix::ffi::OsStringExt as _;
+    let found = rustix::fs::statfs(path)?;
+    let text = |field: &[std::ffi::c_char]| -> Vec<u8> {
+        field
+            .iter()
+            .take_while(|&&character| character != 0)
+            .map(|&character| character.cast_unsigned())
+            .collect()
+    };
+    Ok(Mount {
+        point: PathBuf::from(OsString::from_vec(text(&found.f_mntonname))),
+        kind: String::from_utf8_lossy(&text(&found.f_fstypename)).into_owned(),
+        source: String::from_utf8_lossy(&text(&found.f_mntfromname)).into_owned(),
+        ..Mount::default()
+    })
+}
+
+/// The file system of the folder at `path`: not asked of the system but on
+/// macOS (Linux keeps its table of mounts, which is read instead); here for
+/// the tests alone, which ask on every platform.
+///
+/// # Errors
+///
+/// Always [`io::ErrorKind::Unsupported`].
+#[cfg(all(test, not(target_os = "macos")))]
+pub(crate) fn filesystem_of(_path: &Path) -> io::Result<Mount> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
