@@ -2037,7 +2037,7 @@ Python package with its tools: `python3 -m pip install -e 'python[dev]'`.
 |----------------------------|--------------|
 | `make check`               | every gate below, in this order: `toolchain`, `check-data`, `fmt-check`, `lint`, `test`, `coverage`, `doc`, `msrv`, `publish-check`; what a release must pass |
 | `make toolchain`           | fails unless cargo is Rust 1.100 (current stable) or later |
-| `make test`                | both test suites, as counted on 3rd December 2026 (macOS on the Mac; Linux and Windows by the pipeline). Rust: 454 tests on macOS, 449 on Linux and 478 on Windows, where 1 more is ignored because another test runs it as a separate program that holds a file open. Python: 2,572 pass on macOS, 2,550 on Linux and 2,589 on Windows; each platform skips the tests written for another (117, 139 and 68) |
+| `make test`                | both test suites, as counted on 3rd December 2026 (macOS on the Mac; Linux and Windows by the pipeline). Rust: 473 tests on macOS, 468 on Linux and 496 on Windows, where 1 more is ignored because another test runs it as a separate program that holds a file open. Python: 2,599 pass on macOS, 2,577 on Linux and 2,615 on Windows; each platform skips the tests written for another (117, 139 and 69) |
 | `make coverage`            | coverage of both, each with a floor: Rust fails if any line is run by no test; Python fails below 100% of statements and branches |
 | `make lint`                | Clippy (pedantic, warnings as errors, with and without the `cli` feature), ruff, mypy (strict) |
 | `make fmt` / `fmt-check`   | rustfmt and ruff format |
@@ -2134,7 +2134,7 @@ one, the minimum supported Rust included.
 
 ## Changes
 
-### 0.4.0 (not yet released)
+### 0.4.0 (3rd December 2026)
 
 #### What is deleted by default changes
 
