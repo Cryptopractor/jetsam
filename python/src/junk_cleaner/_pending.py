@@ -71,6 +71,8 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
+from .exceptions import _reraise_foreign
+
 if TYPE_CHECKING:
     from ._backend import Backend, D
 
@@ -691,7 +693,10 @@ def _prepare(
             if openable is None:
                 return _NO_PENDING, "newest"
             paths.extend(openable)
-    except OSError:
+    except OSError as caught:
+        # What a signal handler raises (an OSError with neither an error
+        # number nor words) is no failure of the list, and goes further.
+        _reraise_foreign(caught)
         return _NO_PENDING, "newest"
     examined: dict[str, tuple[Identity, bool] | None] = {}
 
@@ -709,7 +714,8 @@ def _prepare(
                 meta = backend.stat_path(path)
             except (FileNotFoundError, NotADirectoryError):
                 examined[path] = None
-            except (OSError, ValueError):
+            except (OSError, ValueError) as caught:
+                _reraise_foreign(caught)
                 examined[path] = (UNKNOWN, True)
             else:
                 examined[path] = ((meta.device, meta.inode), meta.kind.value == "directory")
@@ -729,7 +735,8 @@ def _prepare(
         """The final path of what ``path`` names, if it can be resolved."""
         try:
             return os.path.realpath(path, strict=True)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as caught:
+            _reraise_foreign(caught)
             return None
 
     return _Pending.resolved(paths, identity, canonical, directory), "modified"

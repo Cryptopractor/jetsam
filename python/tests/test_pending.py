@@ -410,6 +410,39 @@ class Examined:
         return answer
 
 
+def test_what_a_signal_handler_raises_goes_further(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An OSError with neither an error number nor words is no failure of the list.
+
+    A signal handler raises such an error (``TimeoutError()``, as the example
+    of Python's documentation of :mod:`signal` does); met while the entries
+    are read, while a listed path is examined, or while its canonical form is
+    asked for, it propagates, rather than making the list unreadable or a
+    path unknown (the second review of 0.4.0).
+    """
+
+    def interrupted_devices() -> Devices:
+        """Ask for the DOS devices, and be interrupted."""
+        raise TimeoutError
+
+    device_entry = ["\\Device\\HarddiskVolume3\\a.tmp"]
+    with pytest.raises(TimeoutError):
+        _prepare(PathBackend(), device_entry, interrupted_devices, windows=True)
+    interrupted = Examined({"\\\\?\\C:\\x": TimeoutError()})
+    with pytest.raises(TimeoutError):
+        _prepare(interrupted, ["\\??\\C:\\x"], no_devices, windows=True)  # type: ignore[arg-type]
+
+    def interrupted_realpath(path: str, *, strict: bool = False) -> str:
+        """Make ``path`` canonical, and be interrupted."""
+        raise TimeoutError
+
+    # A listed folder is made canonical as the list is prepared.
+    monkeypatch.setattr(os.path, "realpath", interrupted_realpath)
+    with pytest.raises(TimeoutError):
+        _prepare(PathBackend(), [str(tmp_path)], windows=False)
+
+
 def test_listed_paths_that_cannot_be_examined_may_be_folders() -> None:
     """A listed path that cannot be examined is taken to be a folder; one that is absent is not.
 
