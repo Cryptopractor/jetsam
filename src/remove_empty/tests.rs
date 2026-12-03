@@ -8368,6 +8368,25 @@ mod second_review {
             }
             assert!(companion.exists());
         }
+        // An orphaned companion inside a junk folder goes, whatever the list
+        // names elsewhere: the look finds nothing beside it.
+        let elsewhere_listed = |root: &Path| {
+            let units: Vec<u16> = root
+                .with_file_name("elsewhere.dll")
+                .to_string_lossy()
+                .encode_utf16()
+                .collect();
+            Pending::of(&[units], |_| None)
+        };
+        let (_guard, root) = tree(&["__pycache__/", "__pycache__/._gone.pyc"]);
+        let judge = settled(Options::new().recursive(true));
+        let removed = walk::run_listed(&backend, &root, judge, true, elsewhere_listed(&root))
+            .expect("removed");
+        assert_eq!(counts(removed), (2, 1));
+        let (_guard, root) = tree(&["__pycache__/", "__pycache__/._gone.pyc"]);
+        let cleaned =
+            cleaning(&backend, &root, judge, true, elsewhere_listed(&root)).expect("cleaned");
+        assert_eq!(cleaned.removed, [root.join("__pycache__/._gone.pyc")]);
         // In the cleaning, a look that fails keeps the companion, and is
         // reported with it.
         let (_guard, root) = tree(&JUNK_FOLDER);

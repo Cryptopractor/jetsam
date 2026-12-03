@@ -273,6 +273,31 @@ def test_listed_files_arriving_in_junk_folders_stop_the_removal(
 
 
 @pytest.mark.parametrize("backend", BACKENDS, ids=lambda backend: type(backend).__name__)
+def test_orphans_in_junk_folders_go_while_something_is_listed(backend: Any, tmp_path: Path) -> None:
+    """Inside a junk folder an orphaned companion goes, whatever the list names elsewhere.
+
+    The look for what it accompanies finds nothing, and lets it go, by the
+    removal and the cleaning. As the Rust crate's test.
+    """
+    reboot = reboot_list(tmp_path / "elsewhere.dll")
+    root = tree(tmp_path, ["__pycache__/", "__pycache__/._gone.pyc"], name="r")
+    removed = _run(backend, root, True, remove=True, host=None, now=later(), reboot=reboot)
+    assert (removed.directories_removed, removed.files_removed) == (2, 1)
+    root = tree(tmp_path, ["__pycache__/", "__pycache__/._gone.pyc"], name="c")
+    cleaned = _clean(
+        backend,
+        root,
+        recursive=True,
+        unsafe=False,
+        remove=True,
+        host=None,
+        now=later(),
+        reboot=reboot,
+    )
+    assert cleaned.removed == (str(root / "__pycache__" / "._gone.pyc"),)
+
+
+@pytest.mark.parametrize("backend", BACKENDS, ids=lambda backend: type(backend).__name__)
 def test_failed_looks_in_junk_folders_keep_companions(backend: Any, tmp_path: Path) -> None:
     """In the cleaning, a look inside a junk folder that fails keeps the companion, reported."""
     root = tree(tmp_path, JUNK_FOLDER)
