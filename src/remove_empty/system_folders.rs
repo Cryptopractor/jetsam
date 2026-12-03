@@ -111,6 +111,16 @@
 //!   share as `smb/<server>/<share>`: [`kio_share`]). A walk never enters a
 //!   folder on another file system, and passes by, or stops at, a folder of
 //!   such a share that one of these clients shows ([`Protected::entered`]).
+//!   It fails closed: where the system cannot describe the file system that
+//!   holds the target (`statfs` fails: [`UNDESCRIBED`]; but a folder that is
+//!   not there, which has none, is judged by its path alone), or describes a
+//!   share whose name cannot be read ([`UNTOLD`]), the target is refused.
+//!   On Linux, where the table cannot be read, or holds no mount for the
+//!   device, the kind of the file system is asked of `statfs` (`f_type`, its
+//!   magic number: `kind_of_magic`): an SMB share is refused, its name
+//!   untold, and a folder of a FUSE file system is read from its path alone
+//!   (a folder named as gvfs names a share's, or `smb/<server>/<share>`
+//!   below a folder named as kio-fuse names its own).
 //! - What no comparison of paths or of the identities above the target can
 //!   see is not seen: a directory hard link of HFS+ (which only Time Machine
 //!   makes, on volumes that macOS no longer formats) shows a folder below
@@ -249,6 +259,52 @@ pub(crate) const GVFS: &str = "fuse.gvfsd-fuse";
 /// The kind of file system of KDE's kio-fuse, whose folder shows a share of
 /// an SMB server as `smb/<server>/<share>` (see [`kio_share`]).
 pub(crate) const KIO_FUSE: &str = "fuse.kio-fuse";
+
+/// The kind of file system that `statfs` reports on Linux for a FUSE file
+/// system, of whatever client: without the table, a share that gvfs or
+/// kio-fuse shows is read from the path alone (see `kind_of_magic`).
+pub(crate) const FUSE: &str = "fuse";
+
+/// The magic numbers by which Linux's `statfs` names (in `f_type`) the kinds
+/// of file system that may show an SMB share, and the kinds they stand
+/// for: `CIFS_SUPER_MAGIC` and `SMB2_SUPER_MAGIC` (the kernel's client,
+/// `cifs` and `smb3`), `SMB_SUPER_MAGIC` (the `smbfs` of Linux before
+/// 2.6.37) and `FUSE_SUPER_MAGIC` (any FUSE client, gvfs and kio-fuse
+/// among them), as `<linux/magic.h>` defines them. ksmbd is a server, and
+/// mounts nothing.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const MAGIC_KINDS: [(u32, &str); 4] = [
+    (0xFF53_4D42, "cifs"),
+    (0xFE53_4D42, "smb3"),
+    (0x517B, "smbfs"),
+    (0x6573_5546, FUSE),
+];
+
+/// The kind of file system that Linux's `statfs` names by the magic number
+/// `magic` (`f_type`), among those that may show an SMB share (see
+/// [`MAGIC_KINDS`]): the empty kind for any other. Pure, so that it is
+/// tested on every platform.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn kind_of_magic(magic: u32) -> &'static str {
+    MAGIC_KINDS
+        .iter()
+        .find(|(known, _)| *known == magic)
+        .map_or("", |(_, kind)| kind)
+}
+
+/// The refusal of a target whose file system, or that of a folder above it
+/// that lies on another one, the system cannot describe (`statfs` fails, as
+/// it may on a share whose server has gone): it cannot be shown to lie
+/// outside a share that a target may not be reached through (it fails
+/// closed). The Python package reports the same words.
+pub(crate) const UNDESCRIBED: &str = "the file system that holds it cannot be examined, so it cannot be shown to lie outside a share of this computer, or an administrative share, mounted";
+
+/// The refusal of a target that lies on a mounted share of an SMB server
+/// whose name cannot be read (a source that names no share, or, on Linux
+/// without the table, the kind of file system alone): it cannot be shown to
+/// be other than a share of this computer, or an administrative share (it
+/// fails closed). The Python package reports the same words.
+pub(crate) const UNTOLD: &str = "it lies on a mounted share of an SMB server that cannot be named, so it cannot be shown to be other than a share of this computer, or an administrative share";
 
 /// The refusal of a target above which a folder cannot be examined: it
 /// cannot be shown to lie outside the folders of the system (it fails
@@ -491,6 +547,26 @@ pub(crate) fn kio_share(below: &Path) -> Option<(Vec<u8>, Vec<u8>)> {
     ))
 }
 
+/// The server and the share that the path `path` of a folder of a FUSE file
+/// system shows, where no table says which client mounts it, read from the
+/// path alone, and the folder of the share: a folder named as gvfs names a
+/// share's (`smb-share:server=…,share=…`, see [`gvfs_share`]), or
+/// `smb/<server>/<share>` (see [`kio_share`]) below a folder named as
+/// kio-fuse names its own (`kio-fuse-…`). `None` for any other path. Pure,
+/// so that it is tested on every platform.
+pub(crate) fn fuse_share(path: &Path) -> Option<(Vec<u8>, Vec<u8>, PathBuf)> {
+    let parts: Vec<&std::ffi::OsStr> = path.iter().collect();
+    parts.iter().enumerate().find_map(|(index, part)| {
+        let name = part.as_encoded_bytes();
+        if let Some((server, share)) = gvfs_share(name) {
+            return Some((server, share, parts[..=index].iter().collect()));
+        }
+        let below: PathBuf = parts[index + 1..].iter().collect();
+        let (server, share) = kio_share(&below).filter(|_| name.starts_with(b"kio-fuse-"))?;
+        Some((server, share, parts[..index + 4].iter().collect()))
+    })
+}
+
 /// The server of the authority of an SMB address,
 /// `[domain;][user[:password]@]server[:port]`: what follows its last `@`,
 /// without a port (`:445`), but an IPv6 address, bracketed (`[fe80::1]`,
@@ -629,38 +705,59 @@ pub(crate) struct Shares {
 /// not say it (see [`Protected::refuse`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) enum Statfs {
-    /// It is not: the mount table says it (Linux), or nothing does.
+    /// It is not: nothing says it.
     #[default]
     Not,
-    /// Of the system, through `statfs` (macOS: see [`filesystem_of`]).
+    /// Of the system, through `statfs`, which names the share (macOS: see
+    /// [`filesystem_of`]).
     #[cfg(any(target_os = "macos", test))]
     System,
+    /// Of the kernel, through `statfs`, which names the kind of file system
+    /// alone, by its magic number (Linux, where the table is silent: see
+    /// [`kind_of`]).
+    #[cfg(any(target_os = "linux", test))]
+    Kernel,
     /// As these mounts answer it: the one whose point is the longest that
-    /// holds the folder (the answers that a test gives, as macOS's would be).
+    /// holds the folder, and where none does, as a system that cannot
+    /// answer, timed out (the answers that a test gives, as the system's
+    /// would be).
     #[cfg(test)]
     Given(Vec<Mount>),
 }
 
 impl Statfs {
-    /// The file system of the folder at `path`, as this asks for it.
+    /// The file system of the folder at `path`, as this asks for it: `None`
+    /// where it is not asked.
+    ///
+    /// # Errors
+    ///
+    /// The system cannot describe it.
     #[cfg_attr(
-        not(any(target_os = "macos", test)),
+        not(any(target_os = "macos", target_os = "linux", test)),
         expect(
             unused_variables,
-            reason = "only macOS asks the system, and only the tests give answers"
+            reason = "only macOS and Linux ask the system, and only the tests give answers"
+        ),
+        allow(
+            clippy::unnecessary_wraps,
+            reason = "only macOS and Linux ask the system, which may fail to answer"
         )
     )]
-    fn answer(&self, path: &Path) -> Option<Mount> {
+    fn answer(&self, path: &Path) -> io::Result<Option<Mount>> {
         match self {
-            Self::Not => None,
+            Self::Not => Ok(None),
             #[cfg(any(target_os = "macos", test))]
-            Self::System => filesystem_of(path).ok(),
+            Self::System => filesystem_of(path).map(Some),
+            #[cfg(any(target_os = "linux", test))]
+            Self::Kernel => kind_of(path).map(Some),
             #[cfg(test)]
             Self::Given(mounts) => mounts
                 .iter()
                 .filter(|mount| holds(&mount.point, path))
                 .max_by_key(|mount| mount.point.components().count())
-                .cloned(),
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut)),
         }
     }
 }
@@ -1046,15 +1143,30 @@ impl Protected {
                 .iter()
                 .filter(|mount| Some(mount.device) == device)
         };
-        let mount = found()
+        let tabled = found()
             .find(|mount| holds(&mount.point, path))
             .or_else(|| found().next())
-            .cloned()
-            .or_else(|| ask.then(|| self.shares.statfs.answer(path)).flatten())?;
+            .cloned();
+        let mount = match tabled {
+            Some(mount) => mount,
+            None if ask => match self.shares.statfs.answer(path) {
+                Ok(answered) => answered?,
+                // A folder that is not there has no file system to describe,
+                // and is judged by its path alone, as the folders of the
+                // system judge it (a server that has gone answers otherwise).
+                Err(cause) if cause.kind() == io::ErrorKind::NotFound => return None,
+                // It fails closed: the share may be one whose server has gone.
+                Err(_) => return Some(UNDESCRIBED.to_owned()),
+            },
+            None => return None,
+        };
         let below = path.strip_prefix(&mount.point).ok();
         let (server, share, at) = match mount.kind.as_str() {
             kind if SMB_KINDS.contains(&kind) => {
-                let (server, share) = source_share(mount.source.as_bytes())?;
+                // A share whose name cannot be read fails closed.
+                let Some((server, share)) = source_share(mount.source.as_bytes()) else {
+                    return Some(UNTOLD.to_owned());
+                };
                 (server, share, mount.point.clone())
             }
             GVFS => {
@@ -1068,6 +1180,7 @@ impl Protected {
                 let at: PathBuf = below.iter().take(3).collect();
                 (server, share, mount.point.join(at))
             }
+            FUSE => fuse_share(path)?,
             _ => return None,
         };
         refused_share(&server, &share, self.shares.computer.as_deref()).then(|| {
@@ -1266,11 +1379,59 @@ const fn system_statfs() -> Statfs {
     Statfs::System
 }
 
-/// How the file system of a folder is asked for here: not, but on macOS
-/// (Linux keeps a table of its mounts, which is read instead).
-#[cfg(all(unix, not(target_os = "macos")))]
+/// How the file system of a folder is asked for here: of the kernel on
+/// Linux, where its table is silent (see [`Statfs::Kernel`]).
+#[cfg(target_os = "linux")]
+const fn system_statfs() -> Statfs {
+    Statfs::Kernel
+}
+
+/// How the file system of a folder is asked for here: not, on a Unix that
+/// is neither macOS nor Linux.
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 const fn system_statfs() -> Statfs {
     Statfs::Not
+}
+
+/// The kind of the file system of the folder at `path`, as Linux's `statfs`
+/// names it by its magic number (`f_type`: see [`kind_of_magic`]), where
+/// the table of mounts is silent: the kind alone, its source untold.
+///
+/// # Errors
+///
+/// The error of `statfs`.
+#[cfg(target_os = "linux")]
+pub(crate) fn kind_of(path: &Path) -> io::Result<Mount> {
+    Ok(Mount {
+        kind: kind_of_magic(magic_of(path)?).to_owned(),
+        ..Mount::default()
+    })
+}
+
+/// The magic number by which Linux's `statfs` names the kind of the file
+/// system of the folder at `path` (`f_type`).
+///
+/// # Errors
+///
+/// The error of `statfs`.
+#[cfg(target_os = "linux")]
+pub(crate) fn magic_of(path: &Path) -> io::Result<u32> {
+    let found = rustix::fs::statfs(path)?;
+    // f_type is a signed word of the kernel's (or an unsigned one): its low
+    // 32 bits are the magic number, whatever its width and sign.
+    Ok(u32::try_from(i128::from(found.f_type) & 0xFFFF_FFFF).unwrap_or_default())
+}
+
+/// The kind of the file system of the folder at `path`: not asked of the
+/// kernel but on Linux; here for the tests alone, which ask on every
+/// platform.
+///
+/// # Errors
+///
+/// Always [`io::ErrorKind::Unsupported`].
+#[cfg(all(test, not(target_os = "linux")))]
+pub(crate) fn kind_of(_path: &Path) -> io::Result<Mount> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 /// Whether a target reached through a share is refused here: not, on a

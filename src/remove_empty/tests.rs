@@ -8856,12 +8856,14 @@ mod system_folders {
     use super::*;
     use crate::clean::CleanOutcome;
     use crate::remove_empty::clean::{Cleaned, Listed, below};
+    #[cfg(target_os = "linux")]
+    use crate::remove_empty::system_folders::magic_of;
     use crate::remove_empty::system_folders::{
-        ADMINISTRATIVE_SHARES, GVFS, Guarded, KIO_FUSE, LINUX, LINUX_EXCEPTED, LOCAL_SERVERS,
-        MACOS, MACOS_EXCEPTED, Mirror, Mount, Protected, Shares, Statfs, UNEXAMINED,
-        WINDOWS_STANDARD, WINDOWS_VARIABLES, examine, filesystem_of, folder_words, gvfs_share,
-        key_of, kio_share, mirrored, mounted_words, mounts_of, shared, shared_words, source_share,
-        unplaced_words, windows_folders,
+        ADMINISTRATIVE_SHARES, FUSE, GVFS, Guarded, KIO_FUSE, LINUX, LINUX_EXCEPTED, LOCAL_SERVERS,
+        MACOS, MACOS_EXCEPTED, Mirror, Mount, Protected, Shares, Statfs, UNDESCRIBED, UNEXAMINED,
+        UNTOLD, WINDOWS_STANDARD, WINDOWS_VARIABLES, examine, filesystem_of, folder_words,
+        fuse_share, gvfs_share, key_of, kind_of, kind_of_magic, kio_share, mirrored, mounted_words,
+        mounts_of, shared, shared_words, source_share, unplaced_words, windows_folders,
     };
 
     /// The folders `folders`, and the excepted folders `excepted`, as the
@@ -9716,10 +9718,11 @@ broken line
             ("//nas/photos", "desk-1"),
             ("//desk-2/photos", "desk-1"),
             ("//nas/photos", ""),
-            ("/dev/sda2", "desk-1"),
         ] {
             assert_eq!(refused(source, computer), None, "{source} on {computer}");
         }
+        // A source that names no share fails closed.
+        assert_eq!(refused("/dev/sda2", "desk-1").as_deref(), Some(UNTOLD));
         // Another kind of file system names no share, whatever its source.
         let mut local = shares("desk-1");
         local.mounts[0].source = "//nas/C$".to_owned();
@@ -9833,16 +9836,172 @@ broken line
         assert_eq!(answered.entered(&place, identity), None);
         let mine = root.join("mine");
         assert!(answered.refuse(&mine, &mine, identity, examine).is_ok());
-        // Of the system (macOS), a folder of the test's own, which no share
-        // holds, is not refused; elsewhere the system has no answer.
-        let asked = Protected {
+    }
+
+    /// The check of mounted shares fails closed: where the system cannot
+    /// describe the file system of the target (`statfs` fails, as on a
+    /// share whose server has gone), or describes a share whose name cannot
+    /// be read (on Linux, where the table cannot be read, or holds no mount
+    /// for the device, `statfs` names the kind alone), the target is
+    /// refused; another kind of file system is not; a folder of a FUSE file
+    /// system is read from its path alone. Through the seams (the table, and
+    /// the answers of `statfs`), on every platform.
+    #[test]
+    fn mounted_shares_fail_closed() {
+        let (_guard, root) = tree(&["t/"]);
+        let place = root.join("t");
+        let identity = examine(&place).expect("examined");
+        let answering = |mounts: Vec<Mount>, answers: Vec<Mount>| Protected {
+            mounts,
             shares: Shares {
-                statfs: Statfs::System,
+                statfs: Statfs::Given(answers),
                 ..Shares::default()
             },
             ..Protected::default()
         };
-        assert!(asked.refuse(&place, &place, identity, examine).is_ok());
+        let words = |protected: &Protected, place: &Path| match protected
+            .refuse(place, place, identity, examine)
+        {
+            Ok(()) => None,
+            Err(JetsamError::Io { source, .. }) => Some(source.to_string()),
+            Err(other) => panic!("{other:?}"),
+        };
+        let at_root = |kind: &str| Mount {
+            point: root.clone(),
+            kind: kind.to_owned(),
+            ..Mount::default()
+        };
+        // statfs fails: refused; a walk never asks.
+        let failing = answering(Vec::new(), Vec::new());
+        assert_eq!(words(&failing, &place).as_deref(), Some(UNDESCRIBED));
+        assert_eq!(failing.entered(&place, identity), None);
+        // The table cannot be read: an SMB share is refused, untold; another
+        // kind of file system is not.
+        for kind in ["cifs", "smb3", "smbfs"] {
+            let untold = answering(Vec::new(), vec![at_root(kind)]);
+            assert_eq!(words(&untold, &place).as_deref(), Some(UNTOLD), "{kind}");
+        }
+        assert_eq!(
+            words(&answering(Vec::new(), vec![at_root("ext4")]), &place),
+            None
+        );
+        // The table holds no mount for the device: so too.
+        let elsewhere = Mount {
+            device: identity.device.unwrap_or(1).wrapping_add(1),
+            point: PathBuf::from("/elsewhere"),
+            kind: "ext4".to_owned(),
+            ..Mount::default()
+        };
+        let silent = answering(vec![elsewhere], vec![at_root("smb3")]);
+        assert_eq!(words(&silent, &place).as_deref(), Some(UNTOLD));
+        // A source of the table that names no share is untold too.
+        let nameless = Protected {
+            mounts: vec![Mount {
+                device: identity.device.unwrap_or(1),
+                point: root.clone(),
+                kind: "cifs".to_owned(),
+                source: "none".to_owned(),
+                ..Mount::default()
+            }],
+            ..Protected::default()
+        };
+        assert_eq!(words(&nameless, &place).as_deref(), Some(UNTOLD));
+        // A FUSE file system without the table: by the path alone.
+        let fuse = answering(Vec::new(), vec![at_root(FUSE)]);
+        let gvfs = root.join("smb-share:server=nas,share=c%24");
+        assert_eq!(
+            words(&fuse, &gvfs.join("Windows")),
+            Some(mounted_words("//nas/c$", &gvfs))
+        );
+        let kio = root
+            .join("kio-fuse-AbC123")
+            .join("smb")
+            .join("nas")
+            .join("C$");
+        assert_eq!(
+            words(&fuse, &kio.join("Windows")),
+            Some(mounted_words("//nas/C$", &kio))
+        );
+        let photos = root
+            .join("kio-fuse-AbC123")
+            .join("smb")
+            .join("nas")
+            .join("photos");
+        assert_eq!(words(&fuse, &photos), None);
+        assert_eq!(words(&fuse, &place), None);
+    }
+
+    /// Where the table is silent, the system is asked: of the system on
+    /// macOS, and of the kernel on Linux, a folder of the test's own lies on
+    /// no share, and one that is not there has no file system to describe,
+    /// and both are judged by their paths alone; elsewhere the system has no
+    /// answer, and the target is refused (it fails closed).
+    #[test]
+    fn the_system_is_asked_where_the_table_is_silent() {
+        let (_guard, root) = tree(&["t/"]);
+        let place = root.join("t");
+        let identity = examine(&place).expect("examined");
+        for (statfs, answers) in [
+            (Statfs::System, cfg!(target_os = "macos")),
+            (Statfs::Kernel, cfg!(target_os = "linux")),
+        ] {
+            let asked = Protected {
+                shares: Shares {
+                    statfs,
+                    ..Shares::default()
+                },
+                ..Protected::default()
+            };
+            for target in [place.clone(), root.join("missing")] {
+                let refused = asked.refuse(&target, &target, identity, examine);
+                if answers {
+                    assert!(refused.is_ok(), "{refused:?}");
+                } else {
+                    assert!(
+                        matches!(&refused, Err(JetsamError::Io { source, .. }) if source.to_string() == UNDESCRIBED),
+                        "{refused:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The shares that a FUSE file system shows are read from a path alone
+    /// where no table says which client mounts it, and the magic numbers of
+    /// Linux's `statfs` name the kinds that may show a share.
+    #[test]
+    fn shares_are_read_from_paths_and_magic_numbers() {
+        let triple = |server: &str, share: &str, at: &str| {
+            Some((
+                server.as_bytes().to_vec(),
+                share.as_bytes().to_vec(),
+                PathBuf::from(at),
+            ))
+        };
+        for (path, expected) in [
+            (
+                "/run/user/1000/gvfs/smb-share:server=nas,share=c%24/Windows",
+                triple(
+                    "nas",
+                    "c$",
+                    "/run/user/1000/gvfs/smb-share:server=nas,share=c%24",
+                ),
+            ),
+            (
+                "/run/user/1000/kio-fuse-AbC123/smb/bob@nas/C$/x",
+                triple("nas", "C$", "/run/user/1000/kio-fuse-AbC123/smb/bob@nas/C$"),
+            ),
+            ("/home/me/smb/nas/C$", None),
+            ("/x/kio-fuse-1/sftp/nas/y", None),
+            ("/x/kio-fuse-1/smb/nas", None),
+            ("/x/y", None),
+        ] {
+            assert_eq!(fuse_share(Path::new(path)), expected, "{path}");
+        }
+        assert_eq!(
+            [0xFF53_4D42, 0xFE53_4D42, 0x517B, 0x6573_5546, 0xEF53].map(kind_of_magic),
+            ["cifs", "smb3", "smbfs", FUSE, ""]
+        );
     }
 
     /// The shares that a FUSE client shows as folders of one file system
@@ -9973,6 +10132,27 @@ broken line
                 filesystem_of(Path::new("/")).map_err(|error| error.kind()),
                 Err(io::ErrorKind::Unsupported)
             );
+        }
+        // On Linux the kernel names the kind of a file system by its magic
+        // number: /proc's, PROC_SUPER_MAGIC, checks the reading of f_type.
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            magic_of(Path::new("/proc")).expect("statfs of /proc"),
+            0x9FA0
+        );
+        if cfg!(target_os = "linux") {
+            assert_eq!(here.shares.statfs, Statfs::Kernel);
+            assert_eq!(
+                kind_of(Path::new("/proc")).expect("statfs of /proc").kind,
+                ""
+            );
+        } else {
+            assert_eq!(
+                kind_of(Path::new("/")).map_err(|error| error.kind()),
+                Err(io::ErrorKind::Unsupported)
+            );
+        }
+        if !cfg!(any(target_os = "macos", target_os = "linux")) {
             assert_eq!(here.shares.statfs, Statfs::Not);
         }
         if cfg!(target_os = "linux") {
