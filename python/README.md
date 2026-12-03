@@ -220,7 +220,11 @@ saves are never junk, backups are junk only with `unsafe=True`, and a
   link dangling (the owner's decision of 2nd December 2026: fail safe).
   `clean_dir`, which removes no folder, takes `link/` and `link/.` as POSIX
   resolves them, cleaning the directory that the link leads to, and the
-  link stays. A target whose parent may be searched but not read is reached
+  link stays; a link to a file so given is not a directory
+  (`NotADirectoryError`, of the kind of the file), never "path does not
+  exist". A `pathlib` path cannot carry a trailing separator
+  (`Path("link/")` is `Path("link")`, the link itself), so give such a
+  path as `str` or `bytes`. A target whose parent may be searched but not read is reached
   by opening that parent for search alone (`O_SEARCH` on macOS, `O_PATH` on
   Linux).
 - **The folders of the operating system and of installed software are
@@ -228,23 +232,39 @@ saves are never junk, backups are junk only with `unsafe=True`, and a
   every folder inside one (the owner's decision S2 of 2nd December 2026):
   on Windows the folder of Windows (as `GetSystemWindowsDirectoryW`,
   `SystemRoot` and `windir` give it), `Program Files`, `Program Files
-  (x86)` and `ProgramData` (as `ProgramFiles`, `ProgramFiles(x86)`,
-  `ProgramW6432`, `ProgramData` and `ALLUSERSPROFILE` give them, and by
-  their standard names on the system's drive); on macOS `/System`,
-  `/Library`, `/usr`, `/bin`, `/sbin`, `/private`, `/Applications` and
-  `/opt`, except `/private/tmp`, `/private/var/tmp` and
+  (x86)`, `Program Files (Arm)` and `ProgramData` (as `ProgramFiles`,
+  `ProgramFiles(x86)`, `ProgramFiles(Arm)`, `ProgramW6432`, `ProgramData`
+  and `ALLUSERSPROFILE` give them, and by their standard names on the
+  system's drive: that of the folder of Windows, else of `SystemRoot`, else
+  of `windir`, else `SystemDrive`, else `C:`); on macOS `/System`,
+  `/Library`, `/usr`, `/bin`, `/sbin`, `/private`, `/Applications`, `/opt`
+  and `/pkg`, except `/private/tmp`, `/private/var/tmp` and
   `/private/var/folders` (and so `/tmp`, `/var/tmp` and `$TMPDIR`); on
   Linux `/usr`, `/bin`, `/sbin`, `/lib`, `/lib32`, `/lib64`, `/libx32`,
-  `/etc`, `/boot`, `/opt`, `/var`, `/proc`, `/sys`, `/dev` and `/run`.
+  `/etc`, `/boot`, `/opt`, `/var`, `/proc`, `/sys`, `/dev` and `/run`,
+  except `/run/media`, `/run/user`, `/var/home`, `/var/mnt` and `/var/tmp`.
   Home folders, other drives and mounted volumes stay cleanable. The target
-  and every folder above it are compared with them by identity (which a
-  link, a firmlink, a bind mount or a `subst` drive does not change) and by
-  canonical path; the refusal is a `JunkCleanerIOError` (`EINVAL`): "it is
-  a folder of the operating system or of installed software (/usr), or lies
-  inside one; clean or remove a folder of your own instead". A folder above
-  the target that cannot be examined refuses it too: it fails closed. A
-  walk never enters a folder with the identity of one of them: a removal
-  that meets one stops, in the same words, and a cleaning passes it by.
+  (a root of a drive, a volume or a share included) and every folder above
+  it are compared with them by identity (which a link, a firmlink, a bind
+  mount or a `subst` drive does not change) and by canonical path, before
+  the target is listed; the refusal is a `JunkCleanerIOError` (`EINVAL`):
+  "it is a folder of the operating system or of installed software (/usr),
+  or lies inside one; clean or remove a folder of your own instead", the
+  folder escaped as the programs print a path. A folder above the target
+  that cannot be examined refuses it too: it fails closed. A walk never
+  enters a folder with the identity of one of them: a removal that meets
+  one stops, in the same words, and a cleaning passes it by. Where the path
+  above the target is not where it lies: on Windows a target reached
+  through a share of this computer (`\\localhost\C$\…`, its own name or
+  `127.0.0.1` included) or through any administrative share (ending in `$`)
+  is refused, to be cleaned by its local path; on macOS a target below the
+  data volume (`/System/Volumes/Data`) through a firmlinked folder is
+  judged by the path it mirrors (`/System/Volumes/Data/Users/me` as
+  `/Users/me`); and on Linux a target that a bind mount shows is judged at
+  the path that its folder has on a mount of its whole file system
+  (`/proc/self/mountinfo`), and refused, where no such mount shows it, on
+  the device of one of the folders. A directory hard link of HFS+ (Time
+  Machine's alone) is not seen. As the Rust crate decides.
 - On Windows it works through directory handles, through ctypes (no
   dependency): every entry is opened by its exact name relative to its
   folder's handle, never following a junction, a symbolic link or any other
@@ -455,7 +475,15 @@ report.
 
 ## Limits
 
-- **Interrupts.** Every directory that a removal or a cleaning opens is
+- **Interrupts.** Whatever a signal handler raises propagates from every
+  function as it was raised, an `OSError` included (`TimeoutError`, as the
+  documentation of `signal` shows): an `OSError` with neither an error
+  number nor words, which no failure of the system and no refusal of the
+  package has, is never taken for a failure of the file system, recorded,
+  or answered with `False` (it was, before the second review of 0.4.0).
+  An `OSError` that a handler raises with an error number and words is
+  indistinguishable from the system's, and is reported as one. Every
+  directory that a removal or a cleaning opens is
   closed exactly once, whatever single interrupt (`KeyboardInterrupt`, or
   whatever a signal handler raises) arrives, wherever it arrives: in at
   least 8,000 runs under real signals on each of Python 3.11 to 3.14,
@@ -467,9 +495,19 @@ report.
 - **Paths longer than macOS can report.** macOS cannot read back the path
   of a folder deeper than 1,024 bytes, and answers `ENOSPC` ("No space left
   on device"). A target below such a folder is refused, removing nothing,
-  with `errno` `ENAMETOOLONG` and the words "its path is longer than macOS
-  can report (MAXPATHLEN: 1,024 bytes, the terminating NUL included)",
-  never as a full disk.
+  never as a full disk, with `errno` `ENAMETOOLONG`: given from a current
+  folder that lies that deep (`"t"`, `"."`, `"x/.."`), in the words "its
+  path is longer than macOS can report (MAXPATHLEN: 1,024 bytes, the
+  terminating NUL included)"; given by its full path, longer than macOS
+  takes, in the system's words, "File name too long". The Rust programs
+  say the same.
+- **Paths that cannot be encoded.** A `str` path holding a lone surrogate,
+  which no name of POSIX can hold, is refused by every function that takes
+  a path with a `JunkCleanerIOError` (`EINVAL`) naming the path given: "the
+  path cannot be encoded as the file system stores names"; the look-ups of
+  names (`find_extension`, `find_filename`, `find_directory`, as
+  `classify_name`) take it as the bytes that Windows would store, and
+  never raise.
 - **The folders of the system are those listed** under
   [What it promises](#what-it-promises), and no others: software installed
   elsewhere (`/home/linuxbrew`, `~/Applications`,

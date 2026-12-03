@@ -325,9 +325,10 @@ entry, like any other. `-n`/`--dry-run` reports what would be removed, and
 the failures that can be foreseen, and removes nothing. `--unsafe` adds the
 files that only overridable rules match, and `.tmp` files older than 2
 days. The program prints each file as it removes it, so that a cleaning
-interrupted part-way has shown what it removed, then their count; what it
-cannot remove it reports on standard error and goes on, and it exits with 3
-if anything failed.
+interrupted part-way has shown what it removed, then their count (an
+interrupt stops it between two removals: see [Interrupts](#the-command-line-programs)
+below the table of exit statuses); what it cannot remove it reports on
+standard error and goes on, and it exits with 3 if anything failed.
 
 > **Why `clean-dir` on a Mac keeps a `.DS_Store` beside files that stay.**
 > A `.DS_Store` holds the view settings of its folder (icon positions, sort
@@ -390,8 +391,22 @@ as such, never blamed on an access control list.
 |-------------|--------------------------------------------------------|------------------------------------------------------------------------|-------------|
 | 0           | the file is junk                                       | removed (with `--dry-run`: would be removed)                           | cleaned, with no failure (with `--dry-run`: none foreseen) |
 | 1           | the file is not junk                                   | refused: the tree holds something that is not junk; nothing removed    | refused: `PATH` is, or lies inside, a folder listed as unsafe; nothing removed |
-| 2           | not found, not a regular file, I/O error, usage error  | not found, not a directory, a folder of the operating system or of installed software (`/usr`, `C:\Program Files`), one inside it, or a tree that holds one, I/O or permission error (a refusal the check predicts included), usage error; nothing removed | not found, not a directory, the root of the system (under any path: a bind mount of `/`, and macOS's data volume), a folder of the operating system or of installed software or one inside it, `PATH` cannot be opened or listed, usage error; nothing removed |
+| 2           | not found, not a regular file, I/O error, usage error  | not found, not a directory, a folder of the operating system or of installed software (`/usr`, `C:\Program Files`), one inside it, or a tree that holds one, I/O or permission error (a refusal the check predicts included), usage error; nothing removed | not found, not a directory, the root of the system (under any path: a bind mount of `/`, and macOS's data volume), a folder of the operating system or of installed software or one inside it (a root included), a path through a share of this computer, `PATH` cannot be opened or listed, usage error; nothing removed |
 | 3           | —                                                      | the removal began and stopped part-way; only junk was removed          | the cleaning met failures and carried on: each is printed, and only junk was removed (with `--dry-run`: failures foreseen) |
+| 130, 143, 129 | —                                                    | interrupted by SIGINT (Ctrl+C), SIGTERM or SIGHUP (128 and the signal's number), and stopped between two removals: the count of what it removed is printed; only junk was removed | the same: every file removed has been printed, and their count is; only junk was removed |
+
+**Interrupts.** `remove-empty-dir` and `clean-dir` catch SIGINT (Ctrl+C,
+on Windows too), SIGTERM and SIGHUP: the walk stops between two removals,
+never inside one, so that every removal made has been printed (by
+`clean-dir`, each file as it went) and the count of what was removed is
+printed, with the words `interrupted by signal 2: stopped part-way; only
+junk was removed` on standard error, and the program exits with the
+conventional status, 128 and the signal's number (130 for SIGINT, 143 for
+SIGTERM, 129 for SIGHUP). A dry run interrupted so changes nothing, as
+before. Before 0.4.0 an interrupt ended the program at once, and the line
+of the last removal was lost about one time in two (the second review of
+0.4.0). SIGKILL, which no program can catch, still ends it at once; what
+it removed is then junk alone, but its last line may be lost.
 
 The status is always that of what the program did. If the answer cannot be
 written to standard output (a pipe whose reader has gone, a full disk), the
@@ -419,6 +434,13 @@ its UTF-16 code units. Then:
   `\t`, `\n` and `\r`; every other C0 control, and DEL, as `\xHH`, two
   lower-case hexadecimal digits (ESC is `\x1b`); a C1 control as `\u{HH}`
   (NEL is `\u{85}`);
+- every line separator and paragraph separator (U+2028 and U+2029, which a
+  reader of Unicode lines takes for the end of a line, as it takes NEL,
+  U+0085, a C1 control) and every bidirectional control (U+061C, U+200E,
+  U+200F, U+202A to U+202E and U+2066 to U+2069, which reorder what a
+  terminal shows: a name `report` U+202E `fdp.exe` shows as `reportexe.pdf`)
+  is written `\u{…}` (`\u{2028}`, `\u{202e}`), as is everything else
+  escaped (the second review of 0.4.0);
 - on Unix, a byte that is not part of valid UTF-8 is written `\xHH`
   (`\xff`), so that U+FFFD never stands for bytes that are not text; on
   Windows, an unpaired surrogate is written `\u{…}` (`\u{d800}`);
@@ -1204,21 +1226,29 @@ folders):
 
 - **on Windows**, the folder of Windows as the system reports it
   (`GetSystemWindowsDirectoryW`) and as the variables `SystemRoot` and
-  `windir` give it; `Program Files`, `Program Files (x86)` and
-  `ProgramData` as the variables `ProgramFiles`, `ProgramFiles(x86)`,
-  `ProgramW6432`, `ProgramData` and `ALLUSERSPROFILE` give them; and those
-  four by their standard names on the system's drive (the drive of the
-  folder of Windows, else of `SystemRoot` or `windir`, else `SystemDrive`,
-  else `C:`): the union of all of them;
+  `windir` give it; `Program Files`, `Program Files (x86)`, `Program Files
+  (Arm)` and `ProgramData` as the variables `ProgramFiles`,
+  `ProgramFiles(x86)`, `ProgramFiles(Arm)`, `ProgramW6432`, `ProgramData`
+  and `ALLUSERSPROFILE` give them; and those five by their standard names on
+  the system's drive (the drive of the folder of Windows, else of
+  `SystemRoot`, else of `windir`, else `SystemDrive`, else `C:`, in that
+  order, never the drive of a variable of the programs' folders): the union
+  of all of them;
 - **on macOS**, `/System`, `/Library`, `/usr`, `/bin`, `/sbin`, `/private`,
-  `/Applications` and `/opt` (MacPorts lives in `/opt/local`, as programs
-  do in `Program Files` on Windows), except the users' temporary folders
-  inside `/private`: `/private/tmp`, `/private/var/tmp` and
+  `/Applications`, `/opt` (MacPorts lives in `/opt/local`, as programs do
+  in `Program Files` on Windows) and `/pkg` (a folder of Apple's that the
+  system's firmlinks show at the root), except the users' temporary
+  folders inside `/private`: `/private/tmp`, `/private/var/tmp` and
   `/private/var/folders`, and so `/tmp`, `/var/tmp` and `$TMPDIR`, which
   lead there, stay cleanable;
 - **on Linux**, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib32`, `/lib64`,
   `/libx32`, `/etc`, `/boot`, `/opt`, `/var`, `/proc`, `/sys`, `/dev` and
-  `/run`, those that exist;
+  `/run`, those that exist, except the folders inside them where people's
+  files and volumes are: `/run/media` (removable volumes), `/run/user` (the
+  users' runtime folders, where GNOME shows remote folders), `/var/home`
+  and `/var/mnt` (the home folders and mounts of the image-based systems,
+  such as Fedora Silverblue) and `/var/tmp` (the temporary folder kept
+  across restarts), which stay cleanable with all that lies inside them;
 - on any other platform, none.
 
 Home folders, other drives and mounted volumes stay cleanable. The target
@@ -1226,17 +1256,62 @@ is compared with these folders by **identity** (the device and the
 identity on it, which a link, a firmlink, a bind mount or a `subst` drive
 does not change) and by **canonical path**: the target itself, and then
 every folder above it, from the path at which its opened parent really lies
-(above), each examined by its path. The first of them that is an excepted
-folder lets the target be; the first that is one of the folders refuses
-it, naming that folder, with exit status 2: `it is a folder of the
-operating system or of installed software (/usr), or lies inside one; clean
-or remove a folder of your own instead`. A folder above the target that
-cannot be examined refuses it too (`a folder above it cannot be examined,
-so it cannot be shown to lie outside the folders of the operating system
-and of installed software`): it fails closed. A walk never enters a folder
-with the identity of one of them: a removal that meets one stops, in the
-same words, before anything is removed, and a cleaning passes it by, as it
-passes an unsafe folder.
+(above), each examined by its path, its identity compared as well as its
+path, so that a link to a folder inside one of them is refused as that
+folder is. The first of them that is an excepted folder lets the target
+be; the first that is one of the folders refuses it, naming that folder
+(escaped as the programs print a path), with exit status 2: `it is a
+folder of the operating system or of installed software (/usr), or lies
+inside one; clean or remove a folder of your own instead`. A folder above
+the target that cannot be examined refuses it too (`a folder above it
+cannot be examined, so it cannot be shown to lie outside the folders of the
+operating system and of installed software`): it fails closed; one that is
+not there is compared by its path alone. A walk never enters a folder with
+the identity of one of them: a removal that meets one stops, in the same
+words, before anything is removed, and a cleaning passes it by, as it
+passes an unsafe folder. The refusal comes before the target is listed.
+
+A **root** given as the target (a drive, a volume, or a share, such as
+`\\localhost\ADMIN$\`, which is the folder of Windows) is compared with
+them as any target is, by its identity and its path (the second review of
+0.4.0: a root never met them). Where the path above the target is not where
+it lies:
+
+- **a share of this computer.** A target reached through a share whose
+  server is this computer (`localhost`, `127.0.0.1`, `::1`, `[::1]`,
+  `0--1.ipv6-literal.net`, `.` or the computer's own name, from
+  `COMPUTERNAME`, in any case), or through an administrative share (one
+  whose name ends in `$`, such as `C$` or `ADMIN$`, on any server), is
+  refused on Windows, written plainly or verbatim (`\\?\UNC\`): `it is
+  reached through a share of this computer, or an administrative share
+  (\\localhost\ADMIN$); clean or remove it by its local path, on the
+  computer that holds it, instead`;
+- **the data volume of macOS.** `/System/Volumes/Data` holds the folders
+  that the system's firmlinks show at the root (`/Users`,
+  `/Applications`, `/Library`, `/private/var` and others). A target below
+  it, through a firmlinked folder (one with the same identity at the
+  root), is judged by the path it mirrors, so that both paths have one
+  answer: `/System/Volumes/Data/Users/me/x` as `/Users/me/x`, and
+  `/System/Volumes/Data/Library/x` as `/Library/x`, refused naming
+  `/Library`, where it was refused naming `/System` and `/Users/me/x`
+  accepted; a folder of the data volume that the root does not show stays
+  inside `/System`;
+- **a bind mount of Linux.** A bind mount shows a folder of one file system
+  at another path, so that the path above the target names none of the
+  folders. Where the mount that holds the target (the one whose mount point
+  is the longest that holds it, in `/proc/self/mountinfo`) shows a folder
+  other than its file system's root, the path that the folder has on
+  another mount of the same file system that shows a folder above it is
+  judged as well (`mount --bind /usr/share /mnt/s`: `/mnt/s/x` is judged as
+  `/usr/share/x`, and refused). Where no such mount shows it, a target on
+  the device of one of the folders is refused, since where it lies cannot
+  be told: `it lies, through a mount that shows a folder of its file
+  system, on the file system of a folder of the operating system or of
+  installed software (/usr), and where cannot be told, so it cannot be
+  shown to lie outside it`.
+
+What no comparison of paths or of the identities above the target can see
+is not seen (see [Known limitations](#known-limitations)).
 
 The invariant is that **nothing that is not junk is ever removed** — even if
 the tree changes during the removal. On Unix every operation is made
@@ -2099,6 +2174,66 @@ code held (two of its comments were narrowed: below).
 - **Documented, not mitigated**, by the owner's decision: cleaning another
   system's Windows disk (see [Known limitations](#known-limitations)).
 
+#### The second review of 0.4.0
+
+A second hostile review, of the fixes of the first, on 3rd December 2026.
+Of the target, the folders of the system and the programs' output:
+
+- **The folders of the system (S2).** A root given as the target (a drive,
+  a volume or a share: `\\localhost\ADMIN$\` is the folder of Windows)
+  never met them, and `clean-dir -r \\localhost\ADMIN$\` cleaned the
+  folder of Windows; now a root is compared with them as any target is, and
+  a target reached through a share of this computer, or through an
+  administrative share, is refused, to be cleaned by its local path. The
+  folders above the target were compared by their paths alone, so a link to
+  a folder inside one was accepted; now each is compared by its identity as
+  well, and on Linux a target that a bind mount shows is judged where its
+  folder lies (`/proc/self/mountinfo`), and refused where that cannot be
+  told on the device of one of the folders. On macOS
+  `/System/Volumes/Data/Users/x` was refused as inside `/System` while
+  `/Users/x`, the same folder, was accepted; now a path through a
+  firmlinked folder is judged by the path it mirrors. Linux now excepts
+  `/run/media`, `/run/user`, `/var/home`, `/var/mnt` and `/var/tmp`, where
+  people's files and volumes are; macOS adds `/pkg`; Windows adds `Program
+  Files (Arm)`. The standard folders of Windows now stand on the drive of
+  the folder of Windows, else of `SystemRoot`, else of `windir`, else
+  `SystemDrive`, as documented (a variable of the programs' folders could
+  decide it). The refusal names its folder escaped, as a path is printed,
+  and the Python package refuses before it lists the target, as the crate
+  does. HFS+ directory hard links are documented as not seen.
+- **Interrupts.** An interrupted `clean-dir` lost the line of its last
+  removal about one time in two (no signal was handled). The programs now
+  handle SIGINT (Ctrl+C on Windows too), SIGTERM and SIGHUP by setting a
+  flag, through the crate `signal-hook` 0.4.6 (an optional dependency of
+  the `cli` feature, without its default features: the established crate,
+  which tokio and crossterm build on, and which keeps the one call that
+  needs unsafe code inside itself, so that jetsam's code stays free of
+  it); the walk stops between two removals, every removal made is printed,
+  the count is printed, and the program exits with 128 and the signal's
+  number (130, 143, 129).
+- **Printed paths.** The line and paragraph separators U+2028 and U+2029
+  and the bidirectional controls (U+061C, U+200E, U+200F, U+202A to
+  U+202E, U+2066 to U+2069) are now escaped as `\u{…}`, as NEL (U+0085)
+  and the other controls were, so that no name can break a line for a
+  reader of Unicode lines or reorder what a terminal shows.
+- **The two libraries alike.** `/System/Volumes/Data/Users/..` was refused
+  as the data volume by the crate and as the root of the system by the
+  Python package, which read the path back through `F_GETPATH` (which
+  gives a folder of the data volume by its firmlinked path); now both say
+  the data volume. A link to a file given with a trailing separator
+  (`link/`) is now "not a directory", never "path does not exist". A
+  target given from a current folder deeper than macOS can report is now
+  refused in both libraries in the words of the deep path, with
+  `ENAMETOOLONG`, not as a parent that cannot be located.
+- **Python.** `find_extension`, `find_filename` and `find_directory` raised
+  `UnicodeEncodeError` for a name holding a lone surrogate; now they take
+  it as `classify_name` does. An `OSError` that a signal handler raises
+  (`TimeoutError`) was taken at some twenty places for a failure of the
+  file system, recorded, or answered with `False`; now it propagates from
+  every function as raised. A `str` path that cannot be encoded is refused
+  by every function of the tree in one wording, naming the path given. The
+  README says that a `pathlib` path cannot carry a trailing separator.
+
 #### The rest of 0.4.0
 
 Two additions, decided by the project owner on 2nd December 2026: an
@@ -2400,7 +2535,15 @@ at its own acceptance criteria. Each departure, and why:
   own, and on platforms other than Windows, macOS and Linux no folder is
   refused but the root of the system. A folder met inside a walk is
   recognised by its identity alone, which the path-based backend reads on
-  Unix only.
+  Unix only. What no comparison of paths, or of the identities of the target
+  and the folders above it, can see is not seen: a **directory hard link of
+  HFS+**, which shows a folder below another parent (`ln` cannot make one;
+  only Time Machine made them, on HFS+ backup disks that macOS no longer
+  formats), lets a folder inside one of the folders of the system be
+  reached through a path that names none of them, and only the identity of
+  the folder itself is then compared; and a bind mount is seen only through
+  the mount table of Linux, so a mount made in another mount namespace (a
+  container's) is not.
 - **Files judged by what they hold, or by their age.** A `.tmp` judged
   old, or a `._NAME` read off macOS and found without a resource fork, is
   deleted only if it has not changed since: on Unix its identity and times
@@ -2632,14 +2775,18 @@ at its own acceptance criteria. Each departure, and why:
   of a folder that lies deeper than 1,024 bytes (`MAXPATHLEN`, its
   terminating NUL included), and answers `ENOSPC` ("No space left on
   device"), as if a disk were full. A target below such a folder is refused
-  before anything is removed, by both libraries, since where it lies cannot
-  be told: given by its full path, its parent cannot be opened
-  (`ENAMETOOLONG`); given from a current folder that lies that deep, its
-  parent cannot be located; given as `.` or `x/..`, it cannot be made
-  canonical. The Python package says why in words of its own, with
-  `errno` `ENAMETOOLONG`, never as a full disk: "its path is longer than
-  macOS can report (MAXPATHLEN: 1,024 bytes, the terminating NUL
-  included)".
+  before anything is removed, by both libraries alike, never as a full
+  disk, since where it lies cannot be told. Given by its full path, longer
+  than macOS takes, its parent cannot be opened: `ENAMETOOLONG`, as the
+  system words it ("File name too long"). Given from a current folder that
+  lies that deep, its parent cannot be located, and given as `.` or
+  `x/..`, it cannot be made canonical: both libraries say why in words of
+  their own, "its path is longer than macOS can report (MAXPATHLEN: 1,024
+  bytes, the terminating NUL included)", with `errno` `ENAMETOOLONG` in
+  Python (the Rust crate's error is of the kind `InvalidFilename`, which is
+  `ENAMETOOLONG`'s). Before the second review of 0.4.0 the target given
+  from such a current folder was refused as a parent that cannot be
+  located, in both libraries, the cause alone saying why.
 - **Number formatting** follows a snapshot of CLDR 48 (30th November 2026).
 
 ## Supporting jetsam
