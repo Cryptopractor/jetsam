@@ -36,9 +36,13 @@
 //!
 //! Every path printed, on standard output or in a message on standard
 //! error, is escaped by `cli::escape_path`: a control character in a name,
-//! or whatever in it is not valid text, never reaches the terminal as it
-//! is, so that no name can forge a line of the report or drive the
-//! terminal.
+//! a line or paragraph separator, a bidirectional control, or whatever in
+//! it is not valid text, never reaches the terminal as it is, so that no
+//! name can forge a line of the report, reorder it, or drive the terminal.
+//! SIGINT (Ctrl+C), SIGTERM and SIGHUP stop the cleaning between two
+//! removals (`cli::Interruption`): every file removed has been printed, the
+//! count is printed, and the program exits with 128 and the signal's
+//! number.
 //!
 //! The exit status is that of the cleaning: if the result cannot be
 //! written to standard output (a closed pipe, a full disk), that is
@@ -137,14 +141,18 @@ cleaning would sweep the operating system; and so is any other path to it
 (a bind mount of /) or to the volume that holds the data of macOS
 (/System/Volumes/Data).
 
-PATH is refused too if it is, or lies inside, a folder of the operating
-system or of installed software, found by its identity whatever the path
-to it: on Windows the folder of Windows, Program Files, Program Files (x86)
-and ProgramData; on macOS /System, /Library, /usr, /bin, /sbin, /private
-(but for the users' temporary folders /private/tmp, /private/var/tmp and
-/private/var/folders), /Applications and /opt; on Linux /usr, /bin, /sbin,
-/lib, /lib32, /lib64, /libx32, /etc, /boot, /opt, /var, /proc, /sys, /dev
-and /run. A folder with the identity of one of these is never entered.
+PATH is refused too, a root as any folder, if it is, or lies inside, a
+folder of the operating system or of installed software, found by its
+identity whatever the path to it: on Windows the folder of Windows, Program
+Files, Program Files (x86), Program Files (Arm) and ProgramData; on macOS
+/System, /Library, /usr, /bin, /sbin, /private (but for the users'
+temporary folders /private/tmp, /private/var/tmp and /private/var/folders),
+/Applications, /opt and /pkg; on Linux /usr, /bin, /sbin, /lib, /lib32,
+/lib64, /libx32, /etc, /boot, /opt, /var, /proc, /sys, /dev and /run (but
+for /run/media, /run/user, /var/home, /var/mnt and /var/tmp). So is a path
+through a share of this computer, or an administrative share
+(\\\\localhost\\C$): clean it by its local path. A folder with the
+identity of one of these is never entered.
 
 Each file is examined through its folder, never following a link, and judged
 again as it is removed, and nothing is removed in a folder that has left the
@@ -164,13 +172,17 @@ Exit status:
      error; nothing was removed
   3  the cleaning met failures and carried on: each is printed, and only
      junk was removed; with --dry-run, failures are foreseen
+  130, 143, 129  it was interrupted (SIGINT or Ctrl+C, SIGTERM, SIGHUP:
+     128 and the signal's number), and stopped between two removals,
+     having printed each file it removed and their count
 
 Each file removed, as it is removed, and then their count, go to standard
 output (a cleaning interrupted part-way has shown what it removed); failures,
 refusals and errors to standard error. In every path printed, control
-characters and whatever is not valid text are escaped (\\n, \\r, \\t, \\xHH,
-\\u{...}), and a backslash that would begin an escape is doubled, so that no
-name can break a line or drive the terminal. If the result cannot be written
+characters, line and paragraph separators, bidirectional controls and
+whatever is not valid text are escaped (\\n, \\r, \\t, \\xHH, \\u{...}), and
+a backslash that would begin an escape is doubled, so that no name can break
+a line, reorder it, or drive the terminal. If the result cannot be written
 (a closed pipe, a full disk), that is said on standard error, with the
 result, and the exit status is still that of the cleaning.";
 
@@ -269,19 +281,44 @@ fn main() -> ExitCode {
     } else {
         ("removed", "failed")
     };
+    // Ctrl+C, SIGTERM and SIGHUP set a flag rather than end the process:
+    // the cleaning stops between two removals, and what it removed, and
+    // their count, are printed before the program exits with the status of
+    // the signal.
+    let interruption = cli::Interruption::watch();
+    let stop = || interruption.stop();
     // Each file is printed as it is removed (or found removable), so that a
     // cleaning interrupted part-way has shown what it removed; the count
     // follows at the end.
-    let result = cli::clean_reporting(&arguments.path, &options, !arguments.dry_run, &mut |path| {
-        cli::print_answer(PROGRAM, &cli::removal(path, verb));
-    });
+    let result = cli::clean_reporting(
+        &arguments.path,
+        &options,
+        !arguments.dry_run,
+        &mut |path| {
+            cli::print_answer(PROGRAM, &cli::removal(path, verb));
+        },
+        &stop,
+    );
+    let status = report(result, verb, failed, grouping);
+    ExitCode::from(cli::finish(PROGRAM, status, &interruption))
+}
+
+/// Reports the result of the cleaning, `verb` and `failed` being the words
+/// of a removal and of a failure, the counts grouped with `grouping`, and
+/// returns its exit status.
+fn report(
+    result: jetsam::Result<jetsam::CleanOutcome>,
+    verb: &str,
+    failed: &str,
+    grouping: Grouping,
+) -> u8 {
     match result {
         Ok(cleaned) => {
             // The cleaning has happened: if the result cannot be printed, it
             // is reported on standard error instead, and the status stays 0.
             cli::print_answer(PROGRAM, &cli::cleaning_count(&cleaned, verb, grouping));
             cli::report_suspension(PROGRAM, cleaned.unsafe_suspended);
-            ExitCode::from(exit::POSITIVE)
+            exit::POSITIVE
         }
         Err(JetsamError::IncompleteClean {
             cleaned, failures, ..
@@ -303,7 +340,7 @@ fn main() -> ExitCode {
                     &format!("{failed}: {}", cli::render_error(failure, grouping)),
                 );
             }
-            ExitCode::from(exit::INCOMPLETE)
+            exit::INCOMPLETE
         }
         Err(error) => {
             // A refused target is reported as "not cleaned" (status 1);
@@ -318,7 +355,7 @@ fn main() -> ExitCode {
                 PROGRAM,
                 &format!("{label}: {}", cli::render_error(&error, grouping)),
             );
-            ExitCode::from(status)
+            status
         }
     }
 }

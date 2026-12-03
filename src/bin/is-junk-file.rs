@@ -29,9 +29,10 @@
 //! only overridable unsafe rules match is junk too.
 //!
 //! The path in an error on standard error is escaped by
-//! `cli::escape_path`: a control character in a name, or whatever in it is
-//! not valid text, never reaches the terminal as it is, so that no name
-//! can forge a line of a message or drive the terminal.
+//! `cli::escape_path`: a control character in a name, a line or paragraph
+//! separator, a bidirectional control, or whatever in it is not valid text,
+//! never reaches the terminal as it is, so that no name can forge a line of
+//! a message, reorder it, or drive the terminal.
 //!
 //! The exit status is the answer: if the answer cannot be written to
 //! standard output (a closed pipe, a full disk), that is reported on
@@ -117,9 +118,10 @@ Exit status:
      usage error
 
 The answer goes to standard output, errors to standard error. In every path
-printed, control characters and whatever is not valid text are escaped (\\n,
-\\r, \\t, \\xHH, \\u{...}), and a backslash that would begin an escape is
-doubled, so that no name can break a line or drive the terminal. If the
+printed, control characters, line and paragraph separators, bidirectional
+controls and whatever is not valid text are escaped (\\n, \\r, \\t, \\xHH,
+\\u{...}), and a backslash that would begin an escape is doubled, so that no
+name can break a line, reorder it, or drive the terminal. If the
 answer cannot be written (a closed pipe, a full disk), that is said on
 standard error, with the answer, and the exit status is still that of the
 answer.";

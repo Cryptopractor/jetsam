@@ -491,15 +491,45 @@ pub(crate) fn resolve_target(
     // that differently from one platform to another (macOS drops the ".."
     // against a file by text), so asking first makes every platform say
     // "not found", as the Python package does. Either failure is reported
-    // in the same way (a link that leads nowhere is not found).
-    // A path that leads to something other than a directory is refused by
-    // open_target, which examines the target itself.
+    // in the same way (a link that leads nowhere is not found; one that leads
+    // to a file is not a directory: see path_error). A path that leads to
+    // something other than a directory is otherwise refused by open_target,
+    // which examines the target itself.
     let canonical = fs::metadata(path)
         .and_then(|_| fs::canonicalize(path))
         .map_err(|cause| {
-            lstat_error(path, canonical_error(cause, cfg!(target_vendor = "apple")))
+            let led_to = split(path).map(|target| fs::metadata(target.parent.join(&target.name)));
+            path_error(path, cause, led_to)
         })?;
     Ok(split(&canonical).ok_or(canonical))
+}
+
+/// The error of the path `path` that could not be examined or made
+/// canonical (`cause`), `led_to` being what its last name leads to,
+/// followed, where it has one: a link to something other than a directory,
+/// given with a trailing separator (`link/`, which the system refuses as
+/// `ENOTDIR`), is not a directory, of the kind of what it leads to, as the
+/// link is without the separator (the second review of 0.4.0: it was
+/// reported as not found); anything else as [`lstat_error`] maps it, after
+/// [`canonical_error`].
+fn path_error(
+    path: &Path,
+    cause: io::Error,
+    led_to: Option<io::Result<fs::Metadata>>,
+) -> JetsamError {
+    let kind = (cause.kind() == io::ErrorKind::NotADirectory)
+        .then_some(led_to)
+        .flatten()
+        .and_then(io::Result::ok)
+        .filter(|found| !found.is_dir())
+        .map(|found| FileKind::of(&found));
+    match kind {
+        Some(kind) => JetsamError::NotADirectory {
+            path: path.to_path_buf(),
+            kind,
+        },
+        None => lstat_error(path, canonical_error(cause, cfg!(target_vendor = "apple"))),
+    }
 }
 
 /// The words of a path that could not be made canonical because it is
@@ -720,7 +750,26 @@ pub(super) struct Walk<'a, B: Backend> {
     /// The folders of the operating system and of installed software, none
     /// of which the walk enters (see `system_folders`).
     pub(super) protected: &'a Protected,
+    /// Whether the walk is to stop (the programs' flag, set by a signal),
+    /// asked before each entry, so that it stops between two removals.
+    pub(super) stop: Stop<'a>,
 }
+
+/// Whether a walk is to stop: asked before each entry (see [`Walk::stop`]).
+pub(crate) type Stop<'s> = &'s dyn Fn() -> bool;
+
+/// A walk that never stops before its end: the libraries' own.
+pub(crate) const NEVER: Stop<'static> = &never;
+
+/// Never: the answer of [`NEVER`].
+const fn never() -> bool {
+    false
+}
+
+/// The words of the error with which a removal stops when it is told to
+/// (see [`Walk::stop`]): a signal to the program that runs it. The programs
+/// report the signal itself.
+pub(crate) const STOPPED: &str = "it was interrupted";
 
 impl<B: Backend> Walk<'_, B> {
     /// Whether the regular file `name` of the folder of `frame`, examined
@@ -1649,6 +1698,15 @@ impl<B: Backend> Walk<'_, B> {
         // its next entry or, when it has none left, removes it. An explicit
         // stack rather than recursion keeps a deep tree off the call stack.
         while let Some(mut frame) = stack.pop() {
+            // Told to stop (a signal to the program): between two entries,
+            // every removal made counted.
+            if (self.stop)() {
+                let stopped = JetsamError::Io {
+                    path: self.shown(Path::new("")),
+                    source: io::Error::new(io::ErrorKind::Interrupted, STOPPED),
+                };
+                return Err(Self::interrupted(phase, stopped, outcome));
+            }
             let step = if let Some(name) = frame.entries.get(frame.next).cloned() {
                 // Before each describer of a directory is removed, the
                 // directory is listed again (see the module docs), as seen
@@ -1732,8 +1790,10 @@ const UNLOCATED: &str = "the folder that holds it cannot be located, so it canno
 /// after the open, must have the very identity of the directory opened (a
 /// swap in either direction shows as another identity, refused with
 /// [`MOVED`]; what no two looks can see is a swap and a swap back between
-/// them). If neither can be had, the removal is refused ([`UNLOCATED`]):
-/// the path given is never trusted in their place. The Python package
+/// them). If neither can be had, the removal is refused ([`UNLOCATED`], or,
+/// on macOS, for a parent too deep for the system to report its path, in
+/// the words of [`TOO_LONG`]: see [`unlocated`]): the path given is never
+/// trusted in their place. The Python package
 /// decides the same way at the same points (finding WALK-7 of the final
 /// review of the Windows engines).
 pub(super) fn located<B: Backend>(
@@ -1757,7 +1817,8 @@ pub(super) fn located<B: Backend>(
         path: path.to_path_buf(),
         source: io::Error::other(reason.to_owned()),
     };
-    let canonical = fs::canonicalize(&target.parent).map_err(|_| refused(UNLOCATED))?;
+    let canonical = fs::canonicalize(&target.parent)
+        .map_err(|cause| unlocated(path, &cause, cfg!(target_vendor = "apple")))?;
     let found = backend
         .stat_path(&canonical)
         .map_err(|_| refused(UNLOCATED))?;
@@ -1765,6 +1826,31 @@ pub(super) fn located<B: Backend>(
         return Err(refused(MOVED));
     }
     Ok(canonical)
+}
+
+/// The refusal of the target at `path` whose parent could not be made
+/// canonical (`cause`): on macOS (`apple`), for a parent too deep for the
+/// system to report its path (`ERANGE`, which `realpath` gives for a parent
+/// reached from a current folder that lies that deep, or `ENAMETOOLONG`),
+/// in the words of [`TOO_LONG`], of the kind
+/// [`InvalidFilename`](io::ErrorKind::InvalidFilename), as the Python
+/// package says it, with `errno` `ENAMETOOLONG` (the second review of 0.4.0:
+/// it was refused in the words of [`UNLOCATED`], which hid why); any other
+/// failure, and any failure elsewhere, in the words of [`UNLOCATED`]. Pure,
+/// so that it is tested on every platform.
+fn unlocated(path: &Path, cause: &io::Error, apple: bool) -> JetsamError {
+    let too_long = apple
+        && (cause.raw_os_error() == Some(ERANGE)
+            || cause.kind() == io::ErrorKind::InvalidFilename);
+    let source = if too_long {
+        io::Error::new(io::ErrorKind::InvalidFilename, TOO_LONG)
+    } else {
+        io::Error::other(UNLOCATED)
+    };
+    JetsamError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
 }
 
 /// The parent of the target, opened, with what the walk knows of it.
@@ -1918,12 +2004,35 @@ pub(crate) fn run<B: Backend>(
     judge: Judge,
     remove: bool,
 ) -> Result<RemoveOutcome> {
+    run_stopping(backend, path, judge, remove, NEVER)
+}
+
+/// [`run`], stopping between two entries once `stop` says so (the
+/// programs' flag, set by a signal): a removal stopped part-way is
+/// [`JetsamError::Incomplete`], its source the error of [`STOPPED`].
+pub(crate) fn run_stopping<B: Backend>(
+    backend: &B,
+    path: &Path,
+    judge: Judge,
+    remove: bool,
+    stop: Stop<'_>,
+) -> Result<RemoveOutcome> {
     let (pending, age_by) = crate::pending::prepare(backend, crate::pending::read_here);
-    run_listed(backend, path, judge.reckoning(age_by), remove, pending)
+    let judge = judge.reckoning(age_by);
+    run_guarded(
+        backend,
+        path,
+        judge,
+        remove,
+        pending,
+        &Protected::here(),
+        stop,
+    )
 }
 
 /// [`run`], with the list of reboot operations `pending` given (the tests
 /// give their own).
+#[cfg(test)]
 pub(crate) fn run_listed<B: Backend>(
     backend: &B,
     path: &Path,
@@ -1931,13 +2040,22 @@ pub(crate) fn run_listed<B: Backend>(
     remove: bool,
     pending: Pending,
 ) -> Result<RemoveOutcome> {
-    run_guarded(backend, path, judge, remove, pending, &Protected::here())
+    run_guarded(
+        backend,
+        path,
+        judge,
+        remove,
+        pending,
+        &Protected::here(),
+        NEVER,
+    )
 }
 
-/// [`run_listed`], with the folders of the system `protected` given (the
-/// tests give their own): a target that is, or lies inside, one of them is
-/// refused, and a tree that holds one is not removed (decision S2; see
-/// `system_folders`).
+/// [`run`], with the list of reboot operations `pending` and the folders of
+/// the system `protected` given (the tests give their own), stopping
+/// between two entries once `stop` says so: a target that is, or lies
+/// inside, one of the folders is refused, and a tree that holds one is not
+/// removed (decision S2; see `system_folders`).
 pub(crate) fn run_guarded<B: Backend>(
     backend: &B,
     path: &Path,
@@ -1945,6 +2063,7 @@ pub(crate) fn run_guarded<B: Backend>(
     remove: bool,
     pending: Pending,
     protected: &Protected,
+    stop: Stop<'_>,
 ) -> Result<RemoveOutcome> {
     // Find and open the target; every refusal here happens before anything
     // in the tree has been looked at, let alone changed.
@@ -1957,8 +2076,7 @@ pub(crate) fn run_guarded<B: Backend>(
     } = open_target(backend, path, &target, false)?;
     protected.refuse(
         path,
-        &location,
-        &target.name,
+        &location.join(&target.name),
         root_meta.identity(),
         system_folders::examine,
     )?;
@@ -1977,6 +2095,7 @@ pub(crate) fn run_guarded<B: Backend>(
         pending,
         cleaning: false,
         protected,
+        stop,
     };
 
     // Phase 1: the target itself must be removable from its parent, and
@@ -2333,6 +2452,104 @@ mod tests {
             resolve_target(&given, Trailing::Directory),
             Err(JetsamError::NotFound(_))
         ));
+    }
+
+    /// A path refused as not a directory whose last name leads to a file is
+    /// not a directory, of that file's kind; one that leads to a directory,
+    /// to nothing, or that the system refused otherwise, is as it was: on
+    /// every platform, with the status of a real file and folder.
+    #[test]
+    fn paths_that_lead_to_files_are_not_directories() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let file = dir.path().join("f");
+        fs::write(&file, b"").expect("create a file");
+        let not_a_directory = || io::Error::from(io::ErrorKind::NotADirectory);
+        let given = dir.path().join("link/");
+        assert!(matches!(
+            path_error(&given, not_a_directory(), Some(fs::metadata(&file))),
+            JetsamError::NotADirectory {
+                kind: FileKind::RegularFile,
+                ..
+            }
+        ));
+        for led_to in [
+            Some(fs::metadata(dir.path())),
+            Some(fs::metadata(dir.path().join("missing"))),
+            None,
+        ] {
+            assert!(matches!(
+                path_error(&given, not_a_directory(), led_to),
+                JetsamError::NotFound(_)
+            ));
+        }
+        assert!(matches!(
+            path_error(
+                &given,
+                io::Error::from(io::ErrorKind::PermissionDenied),
+                Some(fs::metadata(&file))
+            ),
+            JetsamError::Io { .. }
+        ));
+    }
+
+    /// A link to a file given to a cleaning with a trailing separator, or
+    /// with `/.`, is not a directory, as the link itself is (`not a
+    /// directory: 'link/' is a regular file`), never "not found".
+    #[cfg(unix)]
+    #[test]
+    fn links_to_files_given_with_a_trailing_separator_are_not_directories() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let file = dir.path().join("f");
+        fs::write(&file, b"").expect("create a file");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).expect("create a link");
+        for given in ["link/", "link/."] {
+            let path = dir.path().join(given);
+            assert!(
+                matches!(
+                    resolve_target(&path, Trailing::Directory),
+                    Err(JetsamError::NotADirectory {
+                        kind: FileKind::RegularFile,
+                        ..
+                    })
+                ),
+                "{given}"
+            );
+            assert!(matches!(
+                crate::check_clean(&path, &crate::Options::new()),
+                Err(JetsamError::NotADirectory { .. })
+            ));
+        }
+    }
+
+    /// A parent that cannot be made canonical is refused in the words of
+    /// [`UNLOCATED`], but on macOS one too deep for the system to report its
+    /// path (`ERANGE` or `ENAMETOOLONG`), which is said so, in the words of
+    /// [`TOO_LONG`] (the second review of 0.4.0), on every platform.
+    #[test]
+    fn parents_too_deep_for_macos_are_said_so() {
+        let path = Path::new("t");
+        let words = |error: JetsamError| match error {
+            JetsamError::Io { path, source } => {
+                assert_eq!(path, Path::new("t"));
+                (source.kind(), source.to_string())
+            }
+            other => panic!("{other:?}"),
+        };
+        let range = io::Error::from_raw_os_error(ERANGE);
+        let long = io::Error::from(io::ErrorKind::InvalidFilename);
+        let other = io::Error::from(io::ErrorKind::PermissionDenied);
+        for cause in [&range, &long] {
+            assert_eq!(
+                words(unlocated(path, cause, true)),
+                (io::ErrorKind::InvalidFilename, TOO_LONG.to_owned())
+            );
+            assert_eq!(
+                words(unlocated(path, cause, false)).1,
+                UNLOCATED.to_owned()
+            );
+        }
+        assert_eq!(words(unlocated(path, &other, true)).1, UNLOCATED.to_owned());
     }
 
     /// Both spellings of "not empty" are recognised, and nothing else is.

@@ -303,6 +303,7 @@ pub(crate) fn clean_listed(
         remove,
         pending,
         &mut |_| {},
+        walk::NEVER,
     )
 }
 
@@ -312,22 +313,45 @@ pub(crate) fn clean_listed(
 /// [`check_clean`](crate::check_clean), which reuses the machinery of the
 /// removal (see the private module `clean`).
 pub(crate) fn clean(path: &Path, judge: Judge, remove: bool) -> Result<crate::CleanOutcome> {
-    clean_reporting(path, judge, remove, &mut |_| {})
+    clean_reporting(path, judge, remove, &mut |_| {}, walk::NEVER)
 }
 
 /// [`clean()`], telling `report` of each file as it is removed (or, in the
 /// check, found removable), at once: the path given joined with the file's
 /// path within the tree. The hook through which `clean-dir` prints each
 /// removal as it happens, so that an interrupted cleaning has shown what it
-/// removed (a minor finding of the hostile review of 0.4.0); not part of
-/// the public interface.
+/// removed (a minor finding of the hostile review of 0.4.0), and stopping
+/// between two entries once `stop` says so (the programs' flag, set by a
+/// signal: the second review); not part of the public interface.
 pub(crate) fn clean_reporting(
     path: &Path,
     judge: Judge,
     remove: bool,
     report: &mut dyn FnMut(&Path),
+    stop: &dyn Fn() -> bool,
 ) -> Result<crate::CleanOutcome> {
-    clean::run(&DefaultBackend::default(), path, judge, remove, report)
+    clean::run(
+        &DefaultBackend::default(),
+        path,
+        judge,
+        remove,
+        report,
+        stop,
+    )
+}
+
+/// [`remove`], stopping between two entries once `stop` says so: the hook
+/// through which `remove-empty-dir` stops on a signal, a removal stopped
+/// part-way being [`Incomplete`](crate::JetsamError::Incomplete) with the
+/// counts of what it removed; not part of the public interface.
+#[cfg(feature = "cli")]
+pub(crate) fn remove_stopping(
+    path: &Path,
+    judge: Judge,
+    remove: bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<RemoveOutcome> {
+    walk::run_stopping(&DefaultBackend::default(), path, judge, remove, stop)
 }
 
 /// Checks whether [`remove_empty_dir`] would remove the directory at

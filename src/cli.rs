@@ -68,10 +68,7 @@
 //! mojibake.
 
 use std::error::Error as _;
-use std::ffi::{OsStr, OsString};
-// The formatting of escapes into a String; io::Write keeps its name, for
-// the streams.
-use std::fmt::Write as _;
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -123,6 +120,105 @@ pub mod exit {
     /// A removal began and stopped part-way, or a cleaning met failures
     /// and carried on; only junk was removed.
     pub const INCOMPLETE: u8 = 3;
+
+    /// The status of a program stopped by the signal `signal`, as shells
+    /// give it: 128 and the number of the signal (130 for `SIGINT`, also
+    /// Ctrl+C on Windows; 143 for `SIGTERM`; 129 for `SIGHUP`), at most 255.
+    #[must_use]
+    pub fn interrupted(signal: i32) -> u8 {
+        u8::try_from(signal.clamp(0, 127) + 128).unwrap_or(u8::MAX)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Interruption
+// ---------------------------------------------------------------------------
+
+/// The signals that interrupt `remove-empty-dir` and `clean-dir`: `SIGINT`
+/// (Ctrl+C), `SIGTERM` and `SIGHUP` (a closed terminal).
+#[cfg(unix)]
+const WATCHED: [std::ffi::c_int; 3] = [
+    signal_hook::consts::SIGINT,
+    signal_hook::consts::SIGTERM,
+    signal_hook::consts::SIGHUP,
+];
+
+/// The signals that interrupt `remove-empty-dir` and `clean-dir` on
+/// Windows: `SIGINT`, which the C runtime raises for Ctrl+C, and `SIGTERM`.
+#[cfg(windows)]
+const WATCHED: [std::ffi::c_int; 2] = [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM];
+
+/// The signals that interrupt the programs elsewhere: none is watched.
+#[cfg(not(any(unix, windows)))]
+const WATCHED: [std::ffi::c_int; 0] = [];
+
+/// An interruption of a program by a signal: the flag that the handlers of
+/// [`Interruption::watch`] set, which the walk asks between two removals
+/// ([`Interruption::stop`]). So that a program stopped by Ctrl+C, `SIGTERM`
+/// or `SIGHUP` has printed every file that it removed and their count, and
+/// exits with the status of the signal ([`exit::interrupted`]): killed by
+/// the signal itself, `clean-dir` lost its last line about half the time
+/// (the second review of 0.4.0).
+#[derive(Debug, Clone, Default)]
+pub struct Interruption {
+    /// The number of the last signal received, 0 before any.
+    received: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Interruption {
+    /// Watches the signals that interrupt the programs: from now on, each
+    /// sets the flag rather than ending the process. A signal that cannot
+    /// be watched keeps its own action.
+    #[must_use]
+    pub fn watch() -> Self {
+        let interruption = Self::default();
+        for signal in WATCHED {
+            let number = usize::try_from(signal).unwrap_or(usize::MAX);
+            let _ = signal_hook::flag::register_usize(
+                signal,
+                std::sync::Arc::clone(&interruption.received),
+                number,
+            );
+        }
+        interruption
+    }
+
+    /// The signal received, if any.
+    #[must_use]
+    pub fn signal(&self) -> Option<i32> {
+        match self.received.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => None,
+            number => Some(i32::try_from(number).unwrap_or(i32::MAX)),
+        }
+    }
+
+    /// Whether a signal has been received: what the walk asks between two
+    /// removals.
+    #[must_use]
+    pub fn stop(&self) -> bool {
+        self.signal().is_some()
+    }
+}
+
+/// The line that a program prints on standard error when a signal has
+/// stopped it (`interrupted by signal 2: stopped part-way`).
+#[must_use]
+pub fn interrupted_message(signal: i32) -> String {
+    format!("interrupted by signal {signal}: stopped part-way; only junk was removed")
+}
+
+/// The exit status of `program`, which ended with `status`, unless a signal
+/// of `interruption` stopped it: then, after a line on standard error that
+/// says so ([`interrupted_message`]), the signal's ([`exit::interrupted`]).
+#[must_use]
+pub fn finish(program: &str, status: u8, interruption: &Interruption) -> u8 {
+    match interruption.signal() {
+        Some(signal) => {
+            print_message(program, &interrupted_message(signal));
+            exit::interrupted(signal)
+        }
+        None => status,
+    }
 }
 
 /// The exit status for an error of `remove-empty-dir` or `clean-dir`.
@@ -213,197 +309,10 @@ pub fn print_message(program: &str, message: &str) {
 // Paths, escaped
 // ---------------------------------------------------------------------------
 
-/// The path `path` as the programs print it: [`escape_os_str`] of the path,
-/// which says exactly how.
-///
-/// Every path that the programs print goes through here: the files of a
-/// cleaning, and the path that an error or a refusal names.
-#[must_use]
-pub fn escape_path(path: &Path) -> String {
-    escape_os_str(path.as_os_str())
-}
-
-/// The name `text` as the programs print it: every control character, and
-/// whatever is not valid text, escaped, so that no name can break or forge
-/// a line of output or drive the terminal; everything else unchanged. The
-/// escaping is reversible: the printed text says exactly what the name
-/// holds.
-///
-/// The name is read as the system holds it: on Unix as its bytes, decoded
-/// as UTF-8; on Windows as its UTF-16 code units
-/// (`std::os::windows::ffi::OsStrExt::encode_wide`), decoded as UTF-16;
-/// on any other platform as the bytes of its encoding
-/// ([`OsStr::as_encoded_bytes`]), read as on Unix. Then:
-///
-/// - Every control character is escaped: a C0 control (U+0000 to U+001F),
-///   DEL (U+007F) or a C1 control (U+0080 to U+009F). Tab, line feed and
-///   carriage return are written `\t`, `\n` and `\r`; every other C0
-///   control, and DEL, is written `\xHH`, with two lowercase hexadecimal
-///   digits (ESC is `\x1b`); a C1 control is written `\u{HH}`, in
-///   lowercase hexadecimal (NEL is `\u{85}`).
-/// - On Unix, a byte that is not part of valid UTF-8 is written `\xHH`
-///   (`\xff`). U+FFFD therefore never stands for bytes that are not text,
-///   and a real U+FFFD in a name is printed as itself, unambiguously. ESC
-///   as a character and the byte 0x1b are the same byte, so `\x1b` is
-///   unambiguous too.
-/// - On Windows, an unpaired surrogate is written `\u{...}`, in lowercase
-///   hexadecimal without leading zeros (`\u{d800}`).
-/// - A backslash is written `\\` exactly when it would otherwise be read as
-///   the start of an escape: when the character that follows it in the
-///   output is `\`, `n`, `r`, `t`, `x` or `u`, or when what follows it is
-///   itself escaped, since every escape begins with `\`. Otherwise it is
-///   printed as it is, so that an ordinary Unix name stays unchanged, and
-///   so does a Windows path such as `C:\Users\Public`, while
-///   `C:\Users\x\new` is printed as `C:\Users\\x\\new`.
-/// - Everything else, every other Unicode character and the separators
-///   among them, is printed unchanged.
-///
-/// The printed text is read back by one rule: a backslash followed by `\`,
-/// `n`, `r`, `t`, `x` or `u` begins an escape (`\\` is one backslash,
-/// `\xHH` takes exactly two hexadecimal digits, and `\u{...}` runs to its
-/// closing brace); a backslash followed by anything else, or at the end,
-/// is itself. `\xHH` stands for the byte HH (on Windows, the code unit),
-/// and `\u{...}` for the character of that number (on Windows, the code
-/// unit, which for a surrogate is no character), so that reading back
-/// gives the bytes (on Windows, the code units) of the name, whatever
-/// they are.
-#[must_use]
-pub fn escape_os_str(text: &OsStr) -> String {
-    // The units of the name, as the system holds it; the decision itself is
-    // the same on every platform, and tested on every platform with the
-    // units of both.
-    #[cfg(unix)]
-    let mut units = {
-        use std::os::unix::ffi::OsStrExt as _;
-        units_of_bytes(text.as_bytes())
-    };
-    #[cfg(windows)]
-    let mut units = {
-        use std::os::windows::ffi::OsStrExt as _;
-        units_of_wide(text.encode_wide())
-    };
-    #[cfg(not(any(unix, windows)))]
-    let mut units = units_of_bytes(text.as_encoded_bytes());
-    escape_units(&mut units)
-}
-
-/// One unit of a name, as the escaping reads it: a character, or a piece
-/// of the name that is not text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Unit {
-    /// A Unicode character.
-    Text(char),
-    /// A byte that is not part of valid UTF-8, in a name of Unix (or of any
-    /// platform other than Windows).
-    #[cfg(any(not(windows), test))]
-    Byte(u8),
-    /// An unpaired surrogate, in a name of Windows.
-    #[cfg(any(windows, test))]
-    Surrogate(u16),
-}
-
-impl Unit {
-    /// The first character that the unit is printed as: a backslash for
-    /// every unit that is escaped, and the character itself for any other
-    /// (a backslash for a backslash, whether it is doubled or not).
-    fn leader(self) -> char {
-        match self {
-            Self::Text(character) if is_escaped(character) => '\\',
-            Self::Text(character) => character,
-            #[cfg(any(not(windows), test))]
-            Self::Byte(_) => '\\',
-            #[cfg(any(windows, test))]
-            Self::Surrogate(_) => '\\',
-        }
-    }
-}
-
-/// Whether `character` is escaped wherever it stands: a C0 control, DEL or
-/// a C1 control, which are exactly the characters of the general category
-/// Cc of Unicode.
-const fn is_escaped(character: char) -> bool {
-    matches!(character, '\0'..='\x1f' | '\x7f' | '\u{80}'..='\u{9f}')
-}
-
-/// The units of a name held as bytes (on Unix): each character of valid
-/// UTF-8, and each byte that is not part of any.
-#[cfg(any(not(windows), test))]
-fn units_of_bytes(bytes: &[u8]) -> impl Iterator<Item = Unit> {
-    // Each chunk is the longest run of valid UTF-8, followed by the bytes
-    // that cannot begin or continue a character there (none at the end).
-    bytes.utf8_chunks().flat_map(|chunk| {
-        let invalid = chunk.invalid().iter().copied().map(Unit::Byte);
-        chunk.valid().chars().map(Unit::Text).chain(invalid)
-    })
-}
-
-/// The units of a name held as UTF-16 code units (on Windows): each
-/// character, whether one unit or a pair of surrogates, and each surrogate
-/// without its pair.
-#[cfg(any(windows, test))]
-fn units_of_wide(wide: impl IntoIterator<Item = u16>) -> impl Iterator<Item = Unit> {
-    char::decode_utf16(wide).map(|decoded| match decoded {
-        Ok(character) => Unit::Text(character),
-        Err(unpaired) => Unit::Surrogate(unpaired.unpaired_surrogate()),
-    })
-}
-
-/// The units of a name, written as [`escape_os_str`] documents: the
-/// decision itself, a pure function of the units, the same on every
-/// platform.
-///
-/// The units come through a trait object rather than a generic parameter,
-/// so that the function is compiled once, whichever platform's units it is
-/// given: the tests, which give it the units of both, then run every line
-/// of one copy (a call through the object costs nothing that a path, which
-/// was just removed or refused, would notice).
-fn escape_units(units: &mut dyn Iterator<Item = Unit>) -> String {
-    let mut text = String::new();
-    let mut units = units.peekable();
-    // Writing to a String cannot fail, so the results of write! are let go.
-    while let Some(unit) = units.next() {
-        match unit {
-            Unit::Text('\\') => {
-                // Doubled only where it would begin an escape: before a
-                // backslash or an escape, both of which begin with one, and
-                // before a letter that names an escape.
-                let ambiguous = units.peek().is_some_and(|next| {
-                    matches!(next.leader(), '\\' | 'n' | 'r' | 't' | 'x' | 'u')
-                });
-                text.push_str(if ambiguous { "\\\\" } else { "\\" });
-            }
-            Unit::Text(character) => escape_character(character, &mut text),
-            #[cfg(any(not(windows), test))]
-            Unit::Byte(byte) => {
-                let _ = write!(text, "\\x{byte:02x}");
-            }
-            #[cfg(any(windows, test))]
-            Unit::Surrogate(surrogate) => {
-                let _ = write!(text, "\\u{{{surrogate:x}}}");
-            }
-        }
-    }
-    text
-}
-
-/// Writes `character`, which is not a backslash, to `text`: escaped if it
-/// is a control character (see [`escape_os_str`]), and as it is otherwise.
-fn escape_character(character: char, text: &mut String) {
-    let code = u32::from(character);
-    // Writing to a String cannot fail, so the results of write! are let go.
-    match character {
-        '\t' => text.push_str("\\t"),
-        '\n' => text.push_str("\\n"),
-        '\r' => text.push_str("\\r"),
-        '\0'..='\x1f' | '\x7f' => {
-            let _ = write!(text, "\\x{code:02x}");
-        }
-        '\u{80}'..='\u{9f}' => {
-            let _ = write!(text, "\\u{{{code:x}}}");
-        }
-        _ => text.push(character),
-    }
-}
+// The escaping lives in the library, which names paths in the words of some
+// refusals too (the folders of the system: see remove_empty::system_folders);
+// the programs print every path through it.
+pub use crate::escape::{escape_os_str, escape_path};
 
 // ---------------------------------------------------------------------------
 // The grouping of digits
@@ -1109,7 +1018,8 @@ pub fn cleaning_count(cleaned: &CleanOutcome, verb: &str, grouping: Grouping) ->
 /// happens, so that a cleaning interrupted part-way has shown what it
 /// removed (a minor finding of the hostile review of 0.4.0: it printed
 /// nothing until the end). The files reported are those of the outcome, in
-/// its order.
+/// its order. It stops between two entries once `stop` says so (the
+/// programs' [`Interruption`]), with what it removed so far.
 ///
 /// # Errors
 ///
@@ -1119,13 +1029,35 @@ pub fn clean_reporting(
     options: &Options,
     remove: bool,
     report: &mut dyn FnMut(&Path),
+    stop: &dyn Fn() -> bool,
 ) -> crate::Result<CleanOutcome> {
     crate::remove_empty::clean_reporting(
         path,
         crate::is_junk::Judge::here(*options),
         remove,
         report,
+        stop,
     )
+}
+
+/// Removes the directory at `path` as
+/// [`remove_empty_dir`](crate::remove_empty_dir) does (or, unless `remove`,
+/// checks it as [`check_removable`](crate::check_removable) does), under
+/// `options`, stopping between two entries once `stop` says so (the
+/// programs' [`Interruption`]): a removal stopped part-way is
+/// [`Incomplete`](crate::JetsamError::Incomplete), with the counts of what
+/// it removed.
+///
+/// # Errors
+///
+/// As [`remove_empty_dir`](crate::remove_empty_dir).
+pub fn remove_stopping(
+    path: &Path,
+    options: &Options,
+    remove: bool,
+    stop: &dyn Fn() -> bool,
+) -> crate::Result<RemoveOutcome> {
+    crate::remove_empty::remove_stopping(path, crate::is_junk::Judge::here(*options), remove, stop)
 }
 
 /// An error with the whole chain of its causes, the counts of an
@@ -1985,9 +1917,15 @@ mod tests {
         }
         for remove in [false, true] {
             let mut told = Vec::new();
-            let cleaned = clean_reporting(&root, &Options::new(), remove, &mut |path| {
-                told.push(path.to_path_buf());
-            })
+            let cleaned = clean_reporting(
+                &root,
+                &Options::new(),
+                remove,
+                &mut |path| {
+                    told.push(path.to_path_buf());
+                },
+                &|| false,
+            )
             .expect("cleaned");
             assert_eq!(told, cleaned.removed);
             assert_eq!(told, [root.join("a.temp"), root.join("b.temp")]);
@@ -1995,343 +1933,33 @@ mod tests {
         assert!(root.join("keep.txt").exists() && !root.join("a.temp").exists());
     }
 
-    /// What a piece of printed text stands for, as the reader of the
-    /// escaping takes it (see [`escape_os_str`]).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Piece {
-        /// A character: printed as itself, or a backslash printed doubled,
-        /// or a tab, line feed or carriage return printed by its letter.
-        Text(char),
-        /// `\xHH`: a byte (on Windows, a code unit).
-        Hex(u8),
-        /// `\u{...}`: a character (on Windows, a code unit) by its number.
-        Code(u32),
-    }
-
-    /// Reads printed text back into its pieces, by the one rule that the
-    /// documentation of [`escape_os_str`] gives: a backslash followed by
-    /// `\`, `n`, `r`, `t`, `x` or `u` begins an escape; followed by
-    /// anything else, or at the end, it is itself.
-    fn read_back(text: &str) -> Vec<Piece> {
-        let mut pieces = Vec::new();
-        let mut characters = text.chars().peekable();
-        while let Some(character) = characters.next() {
-            // The letter of the escape that this character begins, if any.
-            let escape = if character == '\\' {
-                characters.next_if(|next| matches!(next, '\\' | 'n' | 'r' | 't' | 'x' | 'u'))
-            } else {
-                None
-            };
-            let piece = match escape {
-                None => Piece::Text(character),
-                Some('\\') => Piece::Text('\\'),
-                Some('n') => Piece::Text('\n'),
-                Some('r') => Piece::Text('\r'),
-                Some('t') => Piece::Text('\t'),
-                Some('x') => {
-                    let digits: String = characters.by_ref().take(2).collect();
-                    assert_eq!(digits.len(), 2, "{text}");
-                    Piece::Hex(u8::from_str_radix(&digits, 16).expect("hexadecimal"))
-                }
-                // \u{...}: an opening brace, and digits to the closing one.
-                Some(_) => {
-                    assert_eq!(characters.next(), Some('{'), "{text}");
-                    let digits: String = characters
-                        .by_ref()
-                        .take_while(|&next| next != '}')
-                        .collect();
-                    Piece::Code(u32::from_str_radix(&digits, 16).expect("hexadecimal"))
-                }
-            };
-            pieces.push(piece);
-        }
-        pieces
-    }
-
-    /// The bytes that printed text stands for, as a name of Unix.
-    fn bytes_of(text: &str) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        for piece in read_back(text) {
-            let character = match piece {
-                Piece::Hex(byte) => {
-                    bytes.push(byte);
-                    continue;
-                }
-                Piece::Text(character) => character,
-                Piece::Code(code) => char::from_u32(code).expect("a character"),
-            };
-            bytes.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
-        }
-        bytes
-    }
-
-    /// The code units that printed text stands for, as a name of Windows.
-    fn wide_of(text: &str) -> Vec<u16> {
-        let mut wide = Vec::new();
-        for piece in read_back(text) {
-            match piece {
-                Piece::Text(character) => {
-                    wide.extend_from_slice(character.encode_utf16(&mut [0; 2]));
-                }
-                Piece::Hex(byte) => wide.push(u16::from(byte)),
-                Piece::Code(code) => wide.push(u16::try_from(code).expect("a code unit")),
-            }
-        }
-        wide
-    }
-
-    /// `bytes`, printed as a name of Unix is printed, having checked that
-    /// the printing holds no control character, reads back to `bytes`, and
-    /// is `bytes` itself where they are text with nothing to escape.
-    fn shown_bytes(bytes: &[u8]) -> String {
-        let shown = escape_units(&mut units_of_bytes(bytes));
-        assert!(!shown.chars().any(char::is_control), "{bytes:?}: {shown}");
-        assert_eq!(bytes_of(&shown), bytes, "{shown}");
-        if let Ok(text) = std::str::from_utf8(bytes)
-            && !text.contains('\\')
-            && !text.chars().any(char::is_control)
-        {
-            assert_eq!(shown, text);
-        }
-        shown
-    }
-
-    /// `wide`, printed as a name of Windows is printed, having checked that
-    /// the printing holds no control character, reads back to `wide`, and
-    /// is `wide` itself where they are text with nothing to escape.
-    fn shown_wide(wide: &[u16]) -> String {
-        let shown = escape_units(&mut units_of_wide(wide.iter().copied()));
-        assert!(!shown.chars().any(char::is_control), "{wide:?}: {shown}");
-        assert_eq!(wide_of(&shown), wide, "{shown}");
-        if let Ok(text) = String::from_utf16(wide)
-            && !text.contains('\\')
-            && !text.chars().any(char::is_control)
-        {
-            assert_eq!(shown, text);
-        }
-        shown
-    }
-
-    /// Names that are text are printed exactly as the documentation of
-    /// [`escape_os_str`] says, whether they are held as bytes (Unix) or as
-    /// code units (Windows).
+    /// A program that no signal stopped ends with its own status; one that a
+    /// signal stopped, with the signal's, as shells give it.
     #[test]
-    fn names_are_escaped_exactly() {
-        for (name, expected) in [
-            // Line breaks, a tab, an escape sequence: escaped.
-            ("a\nb", r"a\nb"),
-            ("a\rb", r"a\rb"),
-            ("a\tb", r"a\tb"),
-            ("\x1b[31m", r"\x1b[31m"),
-            ("\0\x01\x1f\x7f", r"\x00\x01\x1f\x7f"),
-            // C1 controls, by their numbers; the characters around them, and
-            // around the C0 controls, are not escaped.
-            ("a\u{85}b", r"a\u{85}b"),
-            ("\u{80}\u{9b}\u{9f}", r"\u{80}\u{9b}\u{9f}"),
-            ("\u{1e}\u{20}\u{7e}\u{a0}", "\\x1e\u{20}\u{7e}\u{a0}"),
-            // A real U+FFFD is itself.
-            ("a\u{FFFD}b", "a\u{FFFD}b"),
-            // Backslashes: doubled before what would begin an escape, as
-            // they are, elsewhere.
-            (r"C:\Users\x\new", r"C:\Users\\x\\new"),
-            (r"C:\Users\Public", r"C:\Users\Public"),
-            (r"\\server\share", r"\\\server\share"),
-            (r"dir\", r"dir\"),
-            (r"\n\r\t\x\u", r"\\n\\r\\t\\x\\u"),
-            (r"\N\R\T\X\U\{\}\0", r"\N\R\T\X\U\{\}\0"),
-            ("\\\n", r"\\\n"),
-            ("\\\u{85}", r"\\\u{85}"),
-            ("\\\\\\", r"\\\\\"),
-            // Ordinary names, and text of any script, are unchanged.
-            ("plain/name.txt", "plain/name.txt"),
-            ("", ""),
-            ("Café 日本語 😀 \u{2028}", "Café 日本語 😀 \u{2028}"),
-        ] {
-            assert_eq!(shown_bytes(name.as_bytes()), expected, "{name:?}");
-            let wide: Vec<u16> = name.encode_utf16().collect();
-            assert_eq!(shown_wide(&wide), expected, "{name:?}");
-        }
-    }
-
-    /// On Unix, a byte that is not part of valid UTF-8 is written `\xHH`,
-    /// never U+FFFD, and the encodings of characters are read whole.
-    #[test]
-    fn invalid_bytes_are_escaped_exactly() {
-        let cases: [(&[u8], &str); 9] = [
-            (b"a\xffb", r"a\xffb"),
-            (b"\x80", r"\x80"),
-            (b"\xc2", r"\xc2"),
-            (b"\xc2\x85", r"\u{85}"),
-            (b"\xed\xa0\x80", r"\xed\xa0\x80"),
-            (b"\xef\xbf\xbd", "\u{FFFD}"),
-            (b"\\\xff", r"\\\xff"),
-            (b"\xf0\x9f\x98", r"\xf0\x9f\x98"),
-            (b"\xf0\x9f\x98\x80", "😀"),
-        ];
-        for (bytes, expected) in cases {
-            assert_eq!(shown_bytes(bytes), expected, "{bytes:?}");
-        }
-    }
-
-    /// On Windows, an unpaired surrogate is written `\u{...}`, and a pair is
-    /// read as its character.
-    #[test]
-    fn unpaired_surrogates_are_escaped_exactly() {
-        let cases: [(&[u16], &str); 7] = [
-            (&[0x61, 0xD800, 0x62], r"a\u{d800}b"),
-            (&[0xDC00], r"\u{dc00}"),
-            (&[0xDFFF, 0xD800], r"\u{dfff}\u{d800}"),
-            (&[0xD83D, 0xDE00], "😀"),
-            (&[0xDBFF, 0xDFFF], "\u{10FFFF}"),
-            (&[0x5C, 0xD800], r"\\\u{d800}"),
-            (&[0x85, 0x1B], r"\u{85}\x1b"),
-        ];
-        for (wide, expected) in cases {
-            assert_eq!(shown_wide(wide), expected, "{wide:?}");
-        }
-    }
-
-    /// The characters escaped wherever they stand are exactly the control
-    /// characters of Unicode (general category Cc), which the documentation
-    /// names by their ranges.
-    #[test]
-    fn the_escaped_characters_are_the_controls() {
-        for character in (0..=0x0010_FFFF_u32).filter_map(char::from_u32) {
-            assert_eq!(
-                is_escaped(character),
-                character.is_control(),
-                "{character:?}"
-            );
-        }
-    }
-
-    /// A small generator of pseudo-random numbers (splitmix64), seeded, so
-    /// that the random tests are the same on every run and platform.
-    struct Random(u64);
-
-    impl Random {
-        /// The next number.
-        fn next(&mut self) -> u64 {
-            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut mixed = self.0;
-            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            mixed ^ (mixed >> 31)
-        }
-
-        /// A number below `bound` (not zero).
-        fn below(&mut self, bound: usize) -> usize {
-            let bound = u64::try_from(bound).expect("a bound that fits");
-            usize::try_from(self.next() % bound).expect("a number below the bound")
-        }
-
-        /// One of `choices` (not empty).
-        fn pick<T: Copy>(&mut self, choices: &[T]) -> T {
-            choices[self.below(choices.len())]
-        }
-
-        /// A byte.
-        fn byte(&mut self) -> u8 {
-            self.next().to_le_bytes()[0]
-        }
-
-        /// A UTF-16 code unit, a surrogate perhaps.
-        fn unit(&mut self) -> u16 {
-            let [low, high, ..] = self.next().to_le_bytes();
-            u16::from_le_bytes([low, high])
-        }
-
-        /// A character of any plane (U+FFFD where the number drawn is a
-        /// surrogate, which is no character).
-        fn character(&mut self) -> char {
-            let code = u32::try_from(self.below(0x0011_0000)).expect("below U+110000");
-            char::from_u32(code).unwrap_or('\u{FFFD}')
-        }
-    }
-
-    /// The characters that the escaping treats specially, or that stand
-    /// beside what it does, from which the random names draw often.
-    const SPECIAL: [char; 23] = [
-        '\\', 'n', 'r', 't', 'x', 'u', '{', '}', '0', 'f', '\t', '\n', '\r', '\x1b', '\x7f', '\0',
-        '\u{85}', '\u{9f}', '\u{a0}', '\u{FFFD}', '😀', '/', ' ',
-    ];
-
-    /// The number of random names of each kind.
-    const RANDOM_NAMES: usize = 20_000;
-
-    /// Random names of bytes, valid UTF-8 or not, read back to themselves,
-    /// and are printed without a control character.
-    #[test]
-    fn random_byte_names_read_back() {
-        let mut random = Random(0x6A65_7473_616D_0001);
-        for _ in 0..RANDOM_NAMES {
-            let mut bytes = Vec::new();
-            for _ in 0..random.below(24) {
-                match random.below(3) {
-                    0 => bytes.push(random.byte()),
-                    1 => {
-                        let character = random.character();
-                        bytes.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
-                    }
-                    _ => {
-                        let character = random.pick(&SPECIAL);
-                        bytes.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
-                    }
-                }
-            }
-            shown_bytes(&bytes);
-        }
-    }
-
-    /// Random names of UTF-16 code units, with unpaired surrogates or not,
-    /// read back to themselves, and are printed without a control
-    /// character.
-    #[test]
-    fn random_wide_names_read_back() {
-        let mut random = Random(0x6A65_7473_616D_0002);
-        for _ in 0..RANDOM_NAMES {
-            let mut wide = Vec::new();
-            for _ in 0..random.below(24) {
-                match random.below(4) {
-                    0 => wide.push(random.unit()),
-                    1 => wide.push(random.pick(&[0xD800, 0xDBFF, 0xDC00, 0xDFFF])),
-                    2 => {
-                        let character = random.character();
-                        wide.extend_from_slice(character.encode_utf16(&mut [0; 2]));
-                    }
-                    _ => {
-                        let character = random.pick(&SPECIAL);
-                        wide.extend_from_slice(character.encode_utf16(&mut [0; 2]));
-                    }
-                }
-            }
-            shown_wide(&wide);
-        }
-    }
-
-    /// A path is read as the system holds it: on Unix, its bytes.
-    #[cfg(unix)]
-    #[test]
-    fn paths_are_read_as_the_system_holds_them() {
-        use std::os::unix::ffi::OsStrExt;
-        let path = Path::new(OsStr::from_bytes(b"t/a\nb\xff.temp"));
-        assert_eq!(escape_path(path), r"t/a\nb\xff.temp");
-        assert_eq!(escape_os_str(OsStr::from_bytes(b"\x1b[2J")), r"\x1b[2J");
-        assert_eq!(escape_path(Path::new("plain/name.txt")), "plain/name.txt");
-    }
-
-    /// A path is read as the system holds it: on Windows, its code units.
-    #[cfg(windows)]
-    #[test]
-    fn paths_are_read_as_the_system_holds_them() {
-        use std::os::windows::ffi::OsStringExt;
-        let name = OsString::from_wide(&[0x74, 0x5C, 0x61, 0xD800, 0x2E, 0x74]);
-        assert_eq!(escape_path(Path::new(&name)), r"t\a\u{d800}.t");
-        assert_eq!(escape_os_str(OsStr::new("\x1b[2J")), r"\x1b[2J");
+    fn interruptions_end_with_the_status_of_their_signal() {
+        let calm = Interruption::default();
+        assert_eq!((calm.signal(), calm.stop()), (None, false));
         assert_eq!(
-            escape_path(Path::new(r"C:\Users\x\new")),
-            r"C:\Users\\x\\new"
+            finish("clean-dir", exit::INCOMPLETE, &calm),
+            exit::INCOMPLETE
         );
+        for (signal, status) in [(2, 130), (15, 143), (1, 129)] {
+            let stopped = Interruption::default();
+            stopped
+                .received
+                .store(signal, std::sync::atomic::Ordering::SeqCst);
+            let signal = i32::try_from(signal).expect("a signal");
+            assert_eq!((stopped.signal(), stopped.stop()), (Some(signal), true));
+            assert_eq!(finish("clean-dir", exit::POSITIVE, &stopped), status);
+        }
+        assert_eq!(exit::interrupted(200), 255);
+        assert_eq!(exit::interrupted(-1), 128);
+        assert_eq!(
+            interrupted_message(2),
+            "interrupted by signal 2: stopped part-way; only junk was removed"
+        );
+        // Watched, the signals change nothing until one comes.
+        assert_eq!(Interruption::watch().signal(), None);
     }
 
     /// The refusals added with describers and unsafe ancestors read as

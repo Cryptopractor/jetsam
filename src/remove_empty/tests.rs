@@ -5364,6 +5364,7 @@ mod windows {
                 settled(Options::new()),
                 true,
                 &mut |_| {},
+                walk::NEVER,
             );
             let _ = sender.send(cleaned);
         });
@@ -6014,7 +6015,7 @@ mod cleaning {
         judge: Judge,
         remove: bool,
     ) -> crate::error::Result<CleanOutcome> {
-        clean_run(backend, root, judge, remove, &mut |_| {})
+        clean_run(backend, root, judge, remove, &mut |_| {}, walk::NEVER)
     }
 
     /// The files of an outcome, relative to `root`, with "/" between the
@@ -7567,6 +7568,7 @@ mod reading {
             elsewhere(Options::new().recursive(true)),
             true,
             &mut |_| {},
+            walk::NEVER,
         )
         .expect("cleaned")
     }
@@ -7601,9 +7603,17 @@ mod hostile_review {
         pending: Pending,
     ) -> (crate::error::Result<CleanOutcome>, Vec<PathBuf>) {
         let mut reported = Vec::new();
-        let result = clean_listed(backend, root, judge, remove, pending, &mut |path| {
-            reported.push(path.to_path_buf());
-        });
+        let result = clean_listed(
+            backend,
+            root,
+            judge,
+            remove,
+            pending,
+            &mut |path| {
+                reported.push(path.to_path_buf());
+            },
+            walk::NEVER,
+        );
         (result, reported)
     }
 
@@ -7960,6 +7970,7 @@ mod hostile_review {
                 Cleaned {
                     remove,
                     report: &mut |_| {},
+                    stop: walk::NEVER,
                 },
             )
         };
@@ -8093,8 +8104,9 @@ mod system_folders {
     use crate::clean::CleanOutcome;
     use crate::remove_empty::clean::{Cleaned, Listed, below};
     use crate::remove_empty::system_folders::{
-        Guarded, LINUX, MACOS, MACOS_EXCEPTED, Protected, UNEXAMINED, WINDOWS_STANDARD,
-        WINDOWS_VARIABLES, examine, folder_words, key_of, windows_folders,
+        Guarded, LINUX, LINUX_EXCEPTED, LOCAL_SERVERS, MACOS, MACOS_EXCEPTED, Mirror, Mount,
+        Protected, Shares, UNEXAMINED, WINDOWS_STANDARD, WINDOWS_VARIABLES, examine, folder_words,
+        key_of, mirrored, mounts_of, shared, shared_words, unplaced_words, windows_folders,
     };
 
     /// The folders `folders`, and the excepted folders `excepted`, as the
@@ -8124,6 +8136,7 @@ mod system_folders {
             Cleaned {
                 remove,
                 report: &mut |_| {},
+                stop: walk::NEVER,
             },
         )
     }
@@ -8143,6 +8156,7 @@ mod system_folders {
             remove,
             Pending::none(),
             protected,
+            walk::NEVER,
         )
     }
 
@@ -8208,7 +8222,7 @@ mod system_folders {
                 key: b"nothing of this tree".to_vec(),
                 identity: examine(&sys).expect("examined"),
             }],
-            excepted: Vec::new(),
+            ..Protected::default()
         };
         let cleaned = cleaning(&backend, &inside, &by_identity, false);
         assert!(refused_for(&cleaned, Path::new("elsewhere")), "{cleaned:?}");
@@ -8219,7 +8233,7 @@ mod system_folders {
                 key: key_of(canonical.as_os_str().as_encoded_bytes(), cfg!(windows)),
                 identity: Identity::UNKNOWN,
             }],
-            excepted: Vec::new(),
+            ..Protected::default()
         };
         let removed = removal(&backend, &inside, &by_path, false);
         assert!(refused_for(&removed, &sys), "{removed:?}");
@@ -8278,20 +8292,20 @@ mod system_folders {
         let protected = guarded(&[root.join("sys")], &[]);
         let failing =
             |_: &Path| -> io::Result<Identity> { Err(error(io::ErrorKind::PermissionDenied)) };
-        let refused = protected.refuse(&root, &root, OsStr::new("x"), Identity::UNKNOWN, failing);
+        let refused = protected.refuse(&root, &root.join("x"), Identity::UNKNOWN, failing);
         assert!(
             matches!(&refused, Err(JetsamError::Io { source, .. }) if source.to_string() == UNEXAMINED),
             "{refused:?}"
         );
         let none = Protected::default();
         assert!(
-            none.refuse(&root, &root, OsStr::new("x"), Identity::UNKNOWN, failing)
+            none.refuse(&root, &root.join("x"), Identity::UNKNOWN, failing)
                 .is_ok()
         );
         let missing = |_: &Path| -> io::Result<Identity> { Err(error(io::ErrorKind::NotFound)) };
         assert!(
             protected
-                .refuse(&root, &root, OsStr::new("x"), Identity::UNKNOWN, missing)
+                .refuse(&root, &root.join("x"), Identity::UNKNOWN, missing)
                 .is_ok()
         );
         let by_path = Protected {
@@ -8300,9 +8314,9 @@ mod system_folders {
                 key: key_of(root.as_os_str().as_encoded_bytes(), cfg!(windows)),
                 identity: Identity::UNKNOWN,
             }],
-            excepted: Vec::new(),
+            ..Protected::default()
         };
-        let refused = by_path.refuse(&root, &root, OsStr::new("x"), Identity::UNKNOWN, missing);
+        let refused = by_path.refuse(&root, &root.join("x"), Identity::UNKNOWN, missing);
         assert!(
             matches!(&refused, Err(JetsamError::Io { source, .. }) if source.to_string() == folder_words(&root)),
             "{refused:?}"
@@ -8343,7 +8357,9 @@ mod system_folders {
         );
     }
 
-    /// The folders of macOS and of Linux, as the owner decided them.
+    /// The folders of macOS and of Linux, as the owner decided them and the
+    /// second review settled them (`/pkg` added on macOS; the folders of
+    /// people's files and volumes excepted on Linux).
     #[test]
     fn the_folders_of_macos_and_linux() {
         assert_eq!(
@@ -8356,7 +8372,8 @@ mod system_folders {
                 "/sbin",
                 "/private",
                 "/Applications",
-                "/opt"
+                "/opt",
+                "/pkg"
             ]
         );
         assert_eq!(
@@ -8368,6 +8385,16 @@ mod system_folders {
             [
                 "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/boot",
                 "/opt", "/var", "/proc", "/sys", "/dev", "/run"
+            ]
+        );
+        assert_eq!(
+            LINUX_EXCEPTED,
+            [
+                "/run/media",
+                "/run/user",
+                "/var/home",
+                "/var/mnt",
+                "/var/tmp"
             ]
         );
     }
@@ -8385,6 +8412,7 @@ mod system_folders {
                 "windir",
                 "ProgramFiles",
                 "ProgramFiles(x86)",
+                "ProgramFiles(Arm)",
                 "ProgramW6432",
                 "ProgramData",
                 "ALLUSERSPROFILE"
@@ -8396,6 +8424,7 @@ mod system_folders {
                 "Windows",
                 "Program Files",
                 "Program Files (x86)",
+                "Program Files (Arm)",
                 "ProgramData"
             ]
         );
@@ -8410,6 +8439,7 @@ mod system_folders {
                 "SystemRoot" | "windir" => Some(OsString::from(r"C:\WINDOWS")),
                 "ProgramFiles" | "ProgramW6432" => Some(OsString::from(r"C:\Program Files")),
                 "ProgramFiles(x86)" => Some(OsString::from(r"C:\Program Files (x86)")),
+                "ProgramFiles(Arm)" => Some(OsString::from(r"C:\Program Files (Arm)")),
                 "ProgramData" | "ALLUSERSPROFILE" => Some(OsString::from(r"C:\ProgramData")),
                 "SystemDrive" => Some(OsString::from("C:")),
                 _ => None,
@@ -8421,6 +8451,7 @@ mod system_folders {
                 r"C:\Windows",
                 r"C:\Program Files",
                 r"C:\Program Files (x86)",
+                r"C:\Program Files (Arm)",
                 r"C:\ProgramData"
             ]
         );
@@ -8435,6 +8466,7 @@ mod system_folders {
                 r"\\?\D:\Windows",
                 r"D:\Program Files",
                 r"D:\Program Files (x86)",
+                r"D:\Program Files (Arm)",
                 r"D:\ProgramData"
             ]
         );
@@ -8453,6 +8485,7 @@ mod system_folders {
                 r"F:\Apps",
                 r"E:\Program Files",
                 r"E:\Program Files (x86)",
+                r"E:\Program Files (Arm)",
                 r"E:\ProgramData"
             ]
         );
@@ -8466,9 +8499,417 @@ mod system_folders {
                 r"C:\Windows",
                 r"C:\Program Files",
                 r"C:\Program Files (x86)",
+                r"C:\Program Files (Arm)",
                 r"C:\ProgramData"
             ]
         );
+    }
+
+    /// The drive of the standard folders of Windows, in the documented
+    /// order: the folder of Windows, then `SystemRoot`, then `windir`, then
+    /// `SystemDrive`; never a variable of the programs' folders, whatever is
+    /// missing before it (the second review of 0.4.0).
+    #[test]
+    fn the_drive_of_the_folders_of_windows_is_the_systems() {
+        let paths = |folders: Vec<PathBuf>| -> Vec<String> {
+            folders
+                .iter()
+                .map(|folder| folder.to_string_lossy().into_owned())
+                .collect()
+        };
+        let ordered = |names: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                names
+                    .iter()
+                    .find(|(given, _)| *given == name)
+                    .map(|(_, value)| OsString::from(*value))
+            }
+        };
+        let programs_first = ordered(&[
+            ("ProgramFiles", r"F:\Apps"),
+            ("ProgramData", r"F:\Data"),
+            ("SystemDrive", "G:"),
+        ]);
+        assert_eq!(
+            paths(windows_folders(None, programs_first))[2],
+            r"G:\Windows"
+        );
+        let root_second = ordered(&[("SystemRoot", ""), ("windir", r"H:\WIN")]);
+        assert_eq!(paths(windows_folders(None, root_second))[1], r"H:\Windows");
+        let system_root = ordered(&[("SystemRoot", r"K:\WIN"), ("windir", r"H:\WIN")]);
+        assert_eq!(
+            paths(windows_folders(
+                Some(OsString::from(r"J:\WIN")),
+                system_root
+            ))[3],
+            r"J:\Windows"
+        );
+    }
+
+    /// A root (of a share, a drive or a volume) is refused as any target is
+    /// when it is a folder of the system by its identity (as
+    /// `\\localhost\ADMIN$\` is the folder of Windows): staged with the test's
+    /// own folder given as a root, against every backend, with a root of the
+    /// system that is not it; a root that is no folder of the system is
+    /// cleaned. A backend that reads no identity cannot tell the root from the
+    /// system's, and refuses it as that (see the cleaning's tests of roots).
+    fn roots<B: Backend + Copy>(backend: B) {
+        use crate::remove_empty::clean::{SystemRoot, run_root_guarded};
+        let (_guard, root) = tree(&["sys/", "sys/a.temp"]);
+        let sys = root.join("sys");
+        let protected = guarded(std::slice::from_ref(&sys), &[]);
+        let elsewhere = [SystemRoot {
+            key: Some(b"/".to_vec()),
+            identity: Identity {
+                device: Some(u64::MAX),
+                inode: Some(1),
+            },
+        }];
+        let known = backend
+            .stat_path(&sys)
+            .expect("its status")
+            .identity()
+            .known();
+        for remove in [false, true] {
+            let refused = run_root_guarded(
+                &backend,
+                &sys,
+                mac(Options::new()),
+                remove,
+                &elsewhere,
+                &protected,
+            );
+            if known {
+                assert!(refused_for(&refused, &sys), "{refused:?}");
+            } else {
+                assert!(refused.is_err(), "{refused:?}");
+            }
+        }
+        assert!(sys.join("a.temp").exists());
+        if !known {
+            return;
+        }
+        let cleaned = run_root_guarded(
+            &backend,
+            &sys,
+            mac(Options::new()),
+            true,
+            &elsewhere,
+            &Protected::default(),
+        )
+        .expect("cleaned");
+        assert_eq!(cleaned.removed, [sys.join("a.temp")]);
+    }
+    both_backends!(
+        /// Roots that are folders of the system are refused as any target.
+        roots_that_are_folders_of_the_system_are_refused => roots
+    );
+
+    /// A target reached through a share of this computer (a server that is
+    /// this computer, by any of its local names or its own name, in any
+    /// case) or through an administrative share (ending in `$`, on any
+    /// server) is refused, to be cleaned by its local path; any other share
+    /// and any other path is not. Only where shares are refused (Windows).
+    #[test]
+    fn shares_of_this_computer_are_refused() {
+        assert_eq!(
+            LOCAL_SERVERS,
+            [
+                "localhost",
+                "127.0.0.1",
+                "::1",
+                "[::1]",
+                "0--1.ipv6-literal.net",
+                "."
+            ]
+        );
+        for (path, share) in [
+            (r"\\localhost\ADMIN$\", r"\\localhost\ADMIN$"),
+            (r"\\LOCALHOST\Users\me", r"\\LOCALHOST\Users"),
+            (r"\\127.0.0.1\data", r"\\127.0.0.1\data"),
+            (r"\\[::1]\data\x", r"\\[::1]\data"),
+            (r"//./c$/Windows", r"\\.\c$"),
+            (r"\\?\UNC\localhost\C$\Windows", r"\\localhost\C$"),
+            (r"\\?\unc\Desk-1\Music", r"\\Desk-1\Music"),
+            (r"\\server\C$\Windows", r"\\server\C$"),
+            (r"\\desk-1\photos", r"\\desk-1\photos"),
+        ] {
+            assert_eq!(
+                shared(path.as_bytes(), Some("DESK-1")).as_deref(),
+                Some(share),
+                "{path}"
+            );
+        }
+        for path in [
+            r"\\server\photos\x",
+            r"\\server",
+            r"\\server\",
+            r"C:\Windows",
+            r"\\?\C:\Windows",
+            r"\??\C:\Windows",
+            "/usr/local",
+            "relative",
+            r"\\desk-1\photos",
+        ] {
+            assert_eq!(shared(path.as_bytes(), Some("")), None, "{path}");
+        }
+        assert_eq!(shared(br"\\desk-1\photos", None), None);
+        // Refused, by the path given or by the place found, only where
+        // shares are refused.
+        let shares = Protected {
+            shares: Shares {
+                refused: true,
+                computer: Some("Desk-1".to_owned()),
+            },
+            ..Protected::default()
+        };
+        let given = Path::new(r"\\localhost\ADMIN$\");
+        let refused = shares.refuse(given, Path::new("elsewhere"), Identity::UNKNOWN, examine);
+        let words = shared_words(r"\\localhost\ADMIN$");
+        assert!(
+            matches!(&refused, Err(JetsamError::Io { path, source })
+                if path == given && source.to_string() == words),
+            "{refused:?}"
+        );
+        let found = Path::new(r"\\?\UNC\desk-1\Music\x");
+        let refused = shares.refuse(Path::new("Z:"), found, Identity::UNKNOWN, examine);
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(
+            Protected::default()
+                .refuse(given, found, Identity::UNKNOWN, examine)
+                .is_ok()
+        );
+    }
+
+    /// On the data volume of macOS, a target through a firmlinked folder is
+    /// judged by the path it mirrors: `/System/Volumes/Data/Users/x` as
+    /// `/Users/x`, so that both have one answer, while a folder of the data
+    /// volume that the root does not show stays inside `/System`. Staged with
+    /// the test's own folders, the firmlink by an examination that finds the
+    /// same identity at both paths, on every platform.
+    #[test]
+    fn the_data_volume_is_judged_as_it_is_shown() {
+        let (_guard, root) = tree(&[
+            "sys/",
+            "sys/data/",
+            "sys/data/home/",
+            "sys/data/home/x/",
+            "sys/data/hidden/",
+            "sys/data/hidden/y/",
+            "top/",
+        ]);
+        let root = fs::canonicalize(&root).expect("canonical");
+        let sys = root.join("sys");
+        let volume = sys.join("data");
+        let shown = root.join("top");
+        let firmlinked = |path: &Path| -> io::Result<Identity> {
+            if path == shown.join("home") {
+                examine(&volume.join("home"))
+            } else {
+                examine(path)
+            }
+        };
+        let mirror = Mirror {
+            volume: volume.clone(),
+            shown: shown.clone(),
+        };
+        assert_eq!(
+            mirrored(&volume.join("home").join("x"), &mirror, firmlinked),
+            Some(shown.join("home").join("x"))
+        );
+        assert_eq!(
+            mirrored(&volume.join("home"), &mirror, firmlinked),
+            Some(shown.join("home"))
+        );
+        // Not through a firmlink, not on the volume, or the volume itself.
+        for unmirrored in [
+            volume.join("hidden").join("y"),
+            root.join("elsewhere"),
+            volume.clone(),
+        ] {
+            assert_eq!(mirrored(&unmirrored, &mirror, firmlinked), None);
+        }
+        // One whose folder at the root cannot be examined is not mirrored.
+        assert_eq!(
+            mirrored(&volume.join("home").join("x"), &mirror, |path: &Path| {
+                if path.starts_with(&shown) {
+                    Err(error(io::ErrorKind::NotFound))
+                } else {
+                    examine(path)
+                }
+            }),
+            None
+        );
+        let protected = Protected {
+            mirror: Some(mirror),
+            ..guarded(std::slice::from_ref(&sys), &[])
+        };
+        let place = volume.join("home").join("x");
+        let identity = examine(&place).expect("examined");
+        assert!(
+            protected
+                .refuse(&place, &place, identity, firmlinked)
+                .is_ok()
+        );
+        let hidden = volume.join("hidden").join("y");
+        let refused = protected.refuse(&hidden, &hidden, identity, firmlinked);
+        assert!(
+            matches!(&refused, Err(JetsamError::Io { source, .. }) if source.to_string() == folder_words(&sys)),
+            "{refused:?}"
+        );
+    }
+
+    /// The mount table of Linux is read with its escapes, and its device
+    /// numbers encoded as `st_dev`; a line that cannot be read is left out.
+    #[test]
+    fn mount_tables_are_read() {
+        let text = "\
+22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
+23 22 8:2 /usr/share /mnt/my\\040share rw - ext4 /dev/sda2 rw
+24 22 259:65536 /@home /home rw - btrfs /dev/nvme0n1p3 rw
+broken line
+25 22 x:y / /x rw - tmpfs tmpfs rw
+";
+        let mounts = mounts_of(text);
+        assert_eq!(
+            mounts,
+            [
+                Mount {
+                    device: 0x0802,
+                    root: PathBuf::from("/"),
+                    point: PathBuf::from("/"),
+                },
+                Mount {
+                    device: 0x0802,
+                    root: PathBuf::from("/usr/share"),
+                    point: PathBuf::from("/mnt/my share"),
+                },
+                Mount {
+                    device: (259 << 8) | ((65_536 & 0xffff_ff00) << 12),
+                    root: PathBuf::from("/@home"),
+                    point: PathBuf::from("/home"),
+                },
+            ]
+        );
+        assert_eq!(mounts_of("1 1 8:1 /a\\134b\\9 /c - x y z").len(), 1);
+        assert_eq!(
+            mounts_of("1 1 8:1 /a\\134b\\9 /c - x y z")[0].root,
+            PathBuf::from("/a\\b\\9")
+        );
+    }
+
+    /// A target that a bind mount of Linux shows at another path is judged
+    /// at the path its folder has on a mount of the whole file system as
+    /// well (the nearest that shows a folder above it), and where no such
+    /// mount shows it, a target on the device of a folder of the system is
+    /// refused (it fails closed). Staged with an injected mount table over
+    /// the test's own folders, on every platform, the roots of the mounts
+    /// within their file system written as the table writes them (from `/`).
+    fn bind_mounts<B: Backend + Copy>(backend: B) {
+        let (_guard, root) = tree(&[
+            "sys/",
+            "sys/sub/",
+            "sys/sub/x/",
+            "alias/",
+            "alias/x/",
+            "own/",
+        ]);
+        let root = fs::canonicalize(&root).expect("canonical");
+        let sys = root.join("sys");
+        let device = examine(&root).expect("examined").device.unwrap_or(1);
+        let top = root.ancestors().last().expect("a root").to_path_buf();
+        // A folder as the root of a mount within its file system: from the
+        // top, as `/proc/self/mountinfo` writes it (C:\ on Windows is `/`).
+        let within = |path: &Path| {
+            Path::new("/").join(path.strip_prefix(&top).expect("below the top"))
+        };
+        let whole = Mount {
+            device,
+            root: PathBuf::from("/"),
+            point: top.clone(),
+        };
+        let alias = Mount {
+            device,
+            root: within(&sys.join("sub")),
+            point: root.join("alias"),
+        };
+        let shown = |mounts: Vec<Mount>| Protected {
+            mounts,
+            ..guarded(std::slice::from_ref(&sys), &[])
+        };
+        let target = root.join("alias").join("x");
+        // Through a mount of the whole file system: judged as sys/sub/x.
+        let protected = shown(vec![whole.clone(), alias.clone()]);
+        assert_eq!(
+            protected.aliases(&target),
+            Ok(vec![sys.join("sub").join("x")])
+        );
+        for remove in [false, true] {
+            let cleaned = cleaning(&backend, &target, &protected, remove);
+            assert!(refused_for(&cleaned, &sys), "{cleaned:?}");
+        }
+        // The mount point itself, and nothing but the whole file system.
+        assert_eq!(
+            protected.aliases(&root.join("alias")),
+            Ok(vec![sys.join("sub")])
+        );
+        assert_eq!(protected.aliases(&root.join("own")), Ok(Vec::new()));
+        // A nearer mount of the same file system that shows a folder above;
+        // of two that show the same folder, the last of the table.
+        let nearer = Mount {
+            device,
+            root: within(&sys),
+            point: root.join("own"),
+        };
+        let farther = Mount {
+            point: root.join("elsewhere"),
+            ..nearer.clone()
+        };
+        let protected = shown(vec![whole.clone(), farther, nearer, alias.clone()]);
+        assert_eq!(
+            protected.aliases(&target),
+            Ok(vec![root.join("own").join("sub").join("x")])
+        );
+        // No mount of the whole file system: on the device of a folder of
+        // the system, refused; on another device, judged by its path.
+        let protected = shown(vec![alias.clone()]);
+        let refused = cleaning(&backend, &target, &protected, false);
+        assert!(
+            matches!(&refused, Err(JetsamError::Io { source, .. })
+                if source.to_string() == unplaced_words(&sys)),
+            "{refused:?}"
+        );
+        let elsewhere = Mount {
+            device: device.wrapping_add(1),
+            ..alias
+        };
+        let protected = shown(vec![elsewhere]);
+        assert_eq!(protected.aliases(&target), Ok(Vec::new()));
+        assert!(cleaning(&backend, &target, &protected, false).is_ok());
+        // Without a mount table, nothing is shown elsewhere.
+        assert_eq!(shown(Vec::new()).aliases(&target), Ok(Vec::new()));
+    }
+    both_backends!(
+        /// Bind mounts are judged at the paths of the folders they show.
+        bind_mounts_are_judged_where_their_folders_lie => bind_mounts
+    );
+
+    /// The words that name a folder escape it as the programs print a path,
+    /// so that no name can break the line of the refusal.
+    #[test]
+    fn the_words_escape_the_folders_they_name() {
+        let named = Path::new("C:\\Pro\ngram\u{202e}");
+        for words in [
+            folder_words(named),
+            unplaced_words(named),
+            shared_words("\\\\x\ny\\z"),
+        ] {
+            assert!(
+                !words.contains('\n') && !words.contains('\u{202e}'),
+                "{words}"
+            );
+        }
+        assert!(folder_words(named).contains("C:\\Pro\\ngram\\u{202e}"));
     }
 
     /// The keys by which paths are compared: on Windows without the verbatim

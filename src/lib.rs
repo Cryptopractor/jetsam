@@ -154,6 +154,7 @@ mod clean;
 pub mod cli;
 pub mod data;
 mod error;
+mod escape;
 mod is_junk;
 mod matching;
 mod options;

@@ -1525,9 +1525,112 @@ fn help_says_that_paths_are_escaped() {
         let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             words.contains(
-                r"In every path printed, control characters and whatever is not valid text are escaped (\n, \r, \t, \xHH, \u{...}), and a backslash that would begin an escape is doubled, so that no name can break a line or drive the terminal."
+                r"In every path printed, control characters, line and paragraph separators, bidirectional controls and whatever is not valid text are escaped (\n, \r, \t, \xHH, \u{...}), and a backslash that would begin an escape is doubled, so that no name can break a line, reorder it, or drive the terminal."
             ),
             "{name}: {text}"
+        );
+    }
+}
+
+/// Interrupted part-way by `SIGINT`, `SIGTERM` or `SIGHUP`, `clean-dir`
+/// stops between two removals: it has printed every file that it removed,
+/// and nothing that it did not, then their count, and it exits with the
+/// status of the signal (130, 143, 129). Killed by the signal itself, it
+/// lost its last line about half the time (the second review of 0.4.0).
+/// Real signals, sent once the first removal has been printed.
+#[cfg(unix)]
+#[test]
+fn interrupted_cleanings_print_every_removal() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    use rustix::process::{Pid, Signal, kill_process};
+
+    for (signal, status) in [(Signal::INT, 130), (Signal::TERM, 143), (Signal::HUP, 129)] {
+        let (_guard, root) = fresh();
+        let names: Vec<String> = (0..20_000)
+            .map(|index| format!("f{index:06}.temp"))
+            .collect();
+        for name in &names {
+            fs::write(root.join(name), b"").expect("create a file");
+        }
+        let mut child = plain("clean-dir")
+            .arg(&root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run clean-dir");
+        let mut lines = BufReader::new(child.stdout.take().expect("its output")).lines();
+        let first = lines.next().expect("a first line").expect("text");
+        kill_process(Pid::from_child(&child), signal).expect("send the signal");
+        let mut printed: Vec<String> = vec![first];
+        printed.extend(lines.map(|line| line.expect("text")));
+        let output = child.wait_with_output().expect("wait for it");
+        assert_eq!(output.status.code(), Some(status), "{signal:?}");
+        let count = printed.pop().expect("the count");
+        let removed: Vec<&str> = printed
+            .iter()
+            .map(|line| line.strip_prefix("removed ").expect("a removal"))
+            .collect();
+        let gone: Vec<String> = names
+            .iter()
+            .filter(|name| !root.join(name).exists())
+            .map(|name| root.join(name).display().to_string())
+            .collect();
+        assert_eq!(
+            removed, gone,
+            "{signal:?}: every removal printed, and no other"
+        );
+        assert!(gone.len() < names.len(), "{signal:?}: stopped part-way");
+        let digits: String = count.chars().filter(char::is_ascii_digit).collect();
+        assert_eq!(digits, gone.len().to_string(), "{count}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(&format!(
+                "clean-dir: interrupted by signal {}",
+                signal.as_raw()
+            )),
+            "{output:?}"
+        );
+    }
+}
+
+/// Interrupted part-way by `SIGINT`, `remove-empty-dir` stops between two
+/// entries, reports what it removed, and exits with 130.
+#[cfg(unix)]
+#[test]
+fn interrupted_removals_report_what_they_removed() {
+    use std::process::Stdio;
+
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let (_guard, root) = fresh();
+    let total = 20_000;
+    for index in 0..total {
+        fs::write(root.join(format!("f{index:06}.temp")), b"").expect("create a file");
+    }
+    let child = plain("remove-empty-dir")
+        .arg(&root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run remove-empty-dir");
+    // Once the removal has begun to delete, and before it has done.
+    while fs::read_dir(&root).map_or(0, Iterator::count) == total {
+        std::thread::yield_now();
+    }
+    kill_process(Pid::from_child(&child), Signal::INT).expect("send the signal");
+    let output = child.wait_with_output().expect("wait for it");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(130), "{errors}");
+    assert!(
+        errors.contains("remove-empty-dir: interrupted by signal 2"),
+        "{errors}"
+    );
+    // Unless the signal came as the last removal ended, it stopped part-way.
+    if root.exists() {
+        assert!(
+            errors.contains("removal stopped after removing"),
+            "{errors}"
         );
     }
 }

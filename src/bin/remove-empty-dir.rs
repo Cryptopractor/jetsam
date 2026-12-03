@@ -31,9 +31,13 @@
 //! when a removal began and stopped part-way (only junk was removed).
 //!
 //! Every path printed, in a refusal or an error on standard error, is
-//! escaped by `cli::escape_path`: a control character in a name, or
-//! whatever in it is not valid text, never reaches the terminal as it is,
-//! so that no name can forge a line of a message or drive the terminal.
+//! escaped by `cli::escape_path`: a control character in a name, a line or
+//! paragraph separator, a bidirectional control, or whatever in it is not
+//! valid text, never reaches the terminal as it is, so that no name can
+//! forge a line of a message, reorder it, or drive the terminal. SIGINT
+//! (Ctrl+C), SIGTERM and SIGHUP stop the removal between two entries
+//! (`cli::Interruption`): the program says what it removed, and exits with
+//! 128 and the signal's number.
 //!
 //! The exit status is that of the removal: if the result cannot be written
 //! to standard output (a closed pipe, a full disk), that is reported on
@@ -113,12 +117,14 @@ mount point of another file system.
 PATH is refused, and nothing removed, if it is, or lies inside, a folder of
 the operating system or of installed software, found by its identity
 whatever the path to it: on Windows the folder of Windows, Program Files,
-Program Files (x86) and ProgramData; on macOS /System, /Library, /usr, /bin,
-/sbin, /private (but for the users' temporary folders /private/tmp,
-/private/var/tmp and /private/var/folders), /Applications and /opt; on Linux
-/usr, /bin, /sbin, /lib, /lib32, /lib64, /libx32, /etc, /boot, /opt, /var,
-/proc, /sys, /dev and /run. A tree that holds such a folder is not removed
-either.
+Program Files (x86), Program Files (Arm) and ProgramData; on macOS /System,
+/Library, /usr, /bin, /sbin, /private (but for the users' temporary folders
+/private/tmp, /private/var/tmp and /private/var/folders), /Applications,
+/opt and /pkg; on Linux /usr, /bin, /sbin, /lib, /lib32, /lib64, /libx32,
+/etc, /boot, /opt, /var, /proc, /sys, /dev and /run (but for /run/media,
+/run/user, /var/home, /var/mnt and /var/tmp). So is a path through a share
+of this computer, or an administrative share (\\\\localhost\\C$): remove it
+by its local path. A tree that holds such a folder is not removed either.
 
 The whole tree is checked before anything is removed, and each entry is
 checked again as it is removed, so a tree that does not change is removed
@@ -137,11 +143,16 @@ Exit status:
      of the system, a permission or I/O error, or a usage error; nothing
      was removed
   3  the removal began and stopped part-way; only junk was removed
+  130, 143, 129  it was interrupted (SIGINT or Ctrl+C, SIGTERM, SIGHUP:
+     128 and the signal's number), and stopped between two removals,
+     having printed what it removed; only junk was removed
 
 The result goes to standard output, refusals and errors to standard error.
-In every path printed, control characters and whatever is not valid text are
-escaped (\\n, \\r, \\t, \\xHH, \\u{...}), and a backslash that would begin an
-escape is doubled, so that no name can break a line or drive the terminal.
+In every path printed, control characters, line and paragraph separators,
+bidirectional controls and whatever is not valid text are escaped (\\n,
+\\r, \\t, \\xHH, \\u{...}), and a backslash that would begin an escape is
+doubled, so that no name can break a line, reorder it, or drive the
+terminal.
 If the result cannot be written (a closed pipe, a full disk), that is said
 on standard error, with the result, and the exit status is still that of
 the removal.";
@@ -242,26 +253,30 @@ fn main() -> ExitCode {
     let options = Options::new()
         .recursive(arguments.recursive)
         .allow_unsafe(arguments.allow_unsafe);
+    // Ctrl+C, SIGTERM and SIGHUP set a flag rather than end the process: the
+    // removal stops between two entries, and what it removed is counted
+    // before the program exits with the status of the signal.
+    let interruption = cli::Interruption::watch();
+    let stop = || interruption.stop();
     // A dry run is exactly the removal's first phase, which changes nothing.
-    let result = if arguments.dry_run {
-        jetsam::check_removable(&arguments.path, &options)
-    } else {
-        jetsam::remove_empty_dir(&arguments.path, &options)
-    };
+    let result = cli::remove_stopping(&arguments.path, &options, !arguments.dry_run, &stop);
+    let status = report(result, arguments.dry_run, grouping);
+    ExitCode::from(cli::finish(PROGRAM, status, &interruption))
+}
+
+/// Reports the result of the removal (of its check, with `dry_run`), the
+/// counts grouped with `grouping`, and returns its exit status.
+fn report(result: jetsam::Result<jetsam::RemoveOutcome>, dry_run: bool, grouping: Grouping) -> u8 {
     match result {
         Ok(removed) => {
-            let verb = if arguments.dry_run {
-                "would remove"
-            } else {
-                "removed"
-            };
+            let verb = if dry_run { "would remove" } else { "removed" };
             // The removal has happened: if the result cannot be printed, it
             // is reported on standard error instead, and the status stays 0.
             cli::print_answer(
                 PROGRAM,
                 &format!("{verb} {}", cli::outcome(removed, grouping)),
             );
-            ExitCode::from(exit::POSITIVE)
+            exit::POSITIVE
         }
         Err(error) => {
             // A refusal is reported as "not removed" (status 1); anything else
@@ -276,7 +291,7 @@ fn main() -> ExitCode {
                 PROGRAM,
                 &format!("{label}: {}", cli::render_error(&error, grouping)),
             );
-            ExitCode::from(status)
+            status
         }
     }
 }

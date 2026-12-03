@@ -156,8 +156,8 @@ use std::path::{Path, PathBuf};
 use super::backend::{Backend, removal_blocker};
 use super::backend::{Identity, Meta, differ, same};
 use super::walk::{
-    Frame, Opened, Phase, Place, Trailing, Walk, blocked, crosses, deletion_denied, open_target,
-    opening_error, resolve_target,
+    Frame, Opened, Phase, Place, Stop, Trailing, Walk, blocked, crosses, deletion_denied,
+    open_target, opening_error, resolve_target,
 };
 use crate::clean::CleanOutcome;
 use crate::data::Rule;
@@ -273,6 +273,11 @@ impl<B: Backend> Cleaning<'_, '_, '_, B> {
     fn walk_tree(&mut self, parent: Option<&B::Dir>, root: Frame<B::Dir>) {
         let mut stack = vec![root];
         while let Some(mut frame) = stack.pop() {
+            // Told to stop (a signal to the program): between two entries,
+            // every removal made reported.
+            if (self.walk.stop)() {
+                return;
+            }
             let Some(name) = frame.entries.get(frame.next).cloned() else {
                 // Done with: dropping the frame closes its handle.
                 continue;
@@ -871,6 +876,7 @@ pub(crate) fn run<B: Backend>(
     judge: Judge,
     remove: bool,
     report: Report<'_>,
+    stop: Stop<'_>,
 ) -> Result<CleanOutcome> {
     // The list of reboot operations of this system, read once (see
     // crate::pending: one that cannot be read makes ages be reckoned by the
@@ -883,6 +889,7 @@ pub(crate) fn run<B: Backend>(
         remove,
         pending,
         report,
+        stop,
     )
 }
 
@@ -899,6 +906,7 @@ pub(crate) fn run_listed<B: Backend>(
     remove: bool,
     pending: Pending,
     report: Report<'_>,
+    stop: Stop<'_>,
 ) -> Result<CleanOutcome> {
     // A link given with a trailing separator names the directory it leads
     // to, as POSIX resolves it: a cleaning removes no folder.
@@ -914,7 +922,11 @@ pub(crate) fn run_listed<B: Backend>(
                 systems: &seen(backend, &system_volumes()),
                 protected: &protected,
             },
-            Cleaned { remove, report },
+            Cleaned {
+                remove,
+                report,
+                stop,
+            },
         ),
         Err(root) => {
             // Each root of the system, by its spelling and by its identity
@@ -930,7 +942,11 @@ pub(crate) fn run_listed<B: Backend>(
                     systems: &systems,
                     protected: &protected,
                 },
-                Cleaned { remove, report },
+                Cleaned {
+                    remove,
+                    report,
+                    stop,
+                },
             )
         }
     }
@@ -963,13 +979,18 @@ pub(crate) struct Listed<'s> {
     pub(crate) protected: &'s Protected,
 }
 
-/// Whether a cleaning removes, and whom it tells of each file as it goes.
+/// Whether a cleaning removes, whom it tells of each file as it goes, and
+/// whether it is to stop.
 pub(crate) struct Cleaned<'r> {
     /// Whether files are removed (`clean_dir`) or only counted
     /// (`check_clean`).
     pub(crate) remove: bool,
     /// Told of each file as it is removed (or found removable).
     pub(crate) report: Report<'r>,
+    /// Whether the cleaning is to stop, asked before each entry (the
+    /// programs' flag, set by a signal): a cleaning told to stop ends with
+    /// what it removed so far.
+    pub(crate) stop: Stop<'r>,
 }
 
 /// A root of the system, as a cleaning compares a root with it (see
@@ -1017,6 +1038,7 @@ pub(crate) fn run_below<B: Backend>(
         Cleaned {
             remove,
             report: &mut |_| {},
+            stop: super::walk::NEVER,
         },
     )
 }
@@ -1061,6 +1083,7 @@ pub(crate) fn below<B: Backend>(
         pending,
         cleaning: true,
         protected,
+        stop: cleaned.stop,
     };
     let io_error = |source: io::Error| JetsamError::Io {
         path: path.to_path_buf(),
@@ -1090,8 +1113,7 @@ pub(crate) fn below<B: Backend>(
     // system, whose refusal says more of what it is.
     protected.refuse(
         path,
-        &location,
-        &target.name,
+        &location.join(&target.name),
         opened.identity(),
         system_folders::examine,
     )?;
@@ -1144,6 +1166,38 @@ pub(crate) fn run_root<B: Backend>(
         Cleaned {
             remove,
             report: &mut |_| {},
+            stop: super::walk::NEVER,
+        },
+    )
+}
+
+/// [`root_of`], with the roots of the system `systems`, the folders of the
+/// system `protected`, and no list of reboot operations, removing (or
+/// checking) as `remove` says and telling no one: what the tests of the
+/// folders of the system ask.
+#[cfg(test)]
+pub(crate) fn run_root_guarded<B: Backend>(
+    backend: &B,
+    root: &Path,
+    judge: Judge,
+    remove: bool,
+    systems: &[SystemRoot],
+    protected: &Protected,
+) -> Result<CleanOutcome> {
+    root_of(
+        backend,
+        root,
+        root,
+        judge,
+        Listed {
+            pending: Pending::none(),
+            systems,
+            protected,
+        },
+        Cleaned {
+            remove,
+            report: &mut |_| {},
+            stop: super::walk::NEVER,
         },
     )
 }
@@ -1185,6 +1239,11 @@ fn root_of<B: Backend>(
             ROOT_CLEANED,
         )));
     }
+    // A root that is a folder of the operating system or of installed
+    // software, by its identity (a share of the folder of Windows, as
+    // `\\localhost\ADMIN$\` is), or a share of this computer, is refused as
+    // any target is (decision S2; see system_folders); nothing is above it.
+    protected.refuse(path, root, opened.identity(), system_folders::examine)?;
     let walk = Walk {
         backend,
         display: path,
@@ -1201,6 +1260,7 @@ fn root_of<B: Backend>(
         pending,
         cleaning: true,
         protected,
+        stop: cleaned.stop,
     };
     clean_from(&walk, None, dir, opened, std::ffi::OsString::new(), cleaned)
 }
@@ -1216,7 +1276,7 @@ fn clean_from<B: Backend>(
     name: std::ffi::OsString,
     cleaned: Cleaned<'_>,
 ) -> Result<CleanOutcome> {
-    let Cleaned { remove, report } = cleaned;
+    let Cleaned { remove, report, .. } = cleaned;
     let entries = walk
         .list_ordered(&root, Phase::Remove, false)
         .map_err(|source| JetsamError::Io {

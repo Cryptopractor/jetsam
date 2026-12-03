@@ -77,11 +77,24 @@ required-features = ["cli"]
 [features]
 default = ["cli"]
 # The command-line programs. A library user who does not want them, nor the
-# argument parser they bring, turns this off with default-features = false.
-cli = ["dep:clap"]
+# argument parser and the signal handling they bring, turns this off with
+# default-features = false.
+cli = ["dep:clap", "dep:signal-hook"]
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"], optional = true }
+# The programs' handling of SIGINT, SIGTERM and SIGHUP (Ctrl+C on Windows),
+# which sets a flag that the walk reads between two removals, so that an
+# interrupted clean-dir has printed every file that it removed and its count
+# (the second review of 0.4.0: it lost its last line about half the time).
+# signal-hook is the established crate for it (the one that tokio and
+# crossterm build on), keeps every unsafe call of the handler inside itself,
+# and through flag::register_usize needs none here: unsafe_code stays denied
+# in jetsam. Its default features (a thread and a pipe to iterate signals)
+# are left out: a flag is all the walk needs. The version is the current one
+# of 3rd December 2026, released on 31st October 2026, whose own minimum
+# Rust (1.66) is below jetsam's.
+signal-hook = { version = "0.4.6", default-features = false, optional = true }
 thiserror = "2.0.21"
 
 # Directory-handle system calls (openat, fstatat, unlinkat) for the removal
