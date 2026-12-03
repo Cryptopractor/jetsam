@@ -1431,9 +1431,10 @@ impl Reading {
 }
 
 /// The largest value of the list of reboot operations that is read, in
-/// bytes (64 MiB): far beyond any list that Windows keeps (a few KiB), and
-/// a bound on what a damaged or hostile value can make a call allocate. A
-/// larger value cannot be read, which fails closed.
+/// bytes (64 MiB): far beyond any list that Windows keeps (a few KiB). No
+/// buffer larger than this is ever made for it, whatever size the system
+/// reports (review 2, item 3: every capacity asked for is clamped to it); a
+/// value that needs more cannot be read, which fails closed.
 pub(crate) const PENDING_VALUE_CAP: usize = 64 * 1024 * 1024;
 
 /// How many times a value is asked for before one that keeps growing as it
@@ -1465,12 +1466,14 @@ pub(crate) fn pending_value(
                 ));
             }
             // The size reported, or, were it no larger than the buffer just
-            // refused, twice that buffer: each attempt asks for more.
+            // refused, twice that buffer, never beyond the cap: an attempt at
+            // the cap that is refused again leaves the value unread once the
+            // attempts run out.
             Ok(Reading::Needs(size)) => {
                 capacity = if size > capacity {
                     size
                 } else {
-                    capacity.saturating_mul(2)
+                    capacity.saturating_mul(2).min(PENDING_VALUE_CAP)
                 };
             }
             Err(failure) if failure.code == ERROR_FILE_NOT_FOUND => return Ok(None),
@@ -1543,46 +1546,45 @@ fn device_answer(
 }
 
 /// Whether the DOS device name `name` is a drive (`C:`).
-fn is_drive(name: &[u16]) -> bool {
+pub(crate) fn is_drive(name: &[u16]) -> bool {
     matches!(name, [letter, colon] if u8::try_from(*letter).is_ok_and(|letter| letter.is_ascii_alphabetic()) && *colon == u16::from(b':'))
-}
-
-/// Whether the DOS device name `name` is a volume's (`Volume{…}`).
-fn is_volume(name: &[u16]) -> bool {
-    let text = String::from_utf16_lossy(name);
-    text.starts_with("Volume{") && text.ends_with('}')
 }
 
 /// The map of the devices of the system to the drives and volume names by
 /// which Win32 opens them (see `crate::pending::Devices`), through `ask`
-/// (`QueryDosDeviceW`, see [`device_answer`]): every DOS device name is
-/// listed, and each drive (`C:`), then each volume name (`Volume{…}`), is
-/// asked for the device it names (the first string of its answer, the one
-/// in force); a drive comes before a volume name for one device, so that a
-/// path is given its drive where it has one. A name that cannot be asked
-/// for (it went meanwhile) is left out: an entry that needs it then cannot
-/// be resolved, which fails closed. A listing that cannot be had is an
-/// error.
+/// (`QueryDosDeviceW`, see [`device_answer`]), by one rule in both languages
+/// (review 2, item 1): every DOS device name is listed, and each drive
+/// (`C:`, in the order of the letters), then each name of a volume
+/// (`Volume{…}`, well formed or not, in their order), is asked for the
+/// device it stands for: the first string of its answer, the one in force,
+/// keyed by `crate::pending::device_key` (its trailing separators removed,
+/// in upper case as NTFS compares names). Every name is kept, several to a
+/// device where several stand for it: an entry through that device is
+/// resolved to each, and a file is held if any of them names it. A name
+/// that cannot be asked for (it went meanwhile) is left out. A listing
+/// that cannot be had is an error, which fails closed.
 pub(crate) fn device_map(
     mut ask: impl FnMut(Option<&[u16]>, usize) -> Result<(usize, Vec<u16>), Failure>,
 ) -> io::Result<crate::pending::Devices> {
     let names = device_answer(&mut ask, None)?;
-    let mut map = crate::pending::Devices::new();
-    for name in names
+    // One order, whatever the listing's: the drives by their letters, then
+    // the volume names (review 2, item 1).
+    let mut drives: Vec<&Vec<u16>> = names.iter().filter(|name| is_drive(name)).collect();
+    drives.sort_by_key(|name| crate::pending::fold(name));
+    let mut volumes: Vec<&Vec<u16>> = names
         .iter()
-        .filter(|name| is_drive(name))
-        .chain(names.iter().filter(|name| is_volume(name)))
-    {
+        .filter(|name| crate::pending::is_volume(name))
+        .collect();
+    volumes.sort();
+    let mut map = crate::pending::Devices::new();
+    for name in drives.into_iter().chain(volumes) {
         let mut asked: Vec<u16> = name.clone();
         asked.push(0);
         let Ok(targets) = device_answer(&mut ask, Some(&asked)) else {
             continue;
         };
         if let Some(device) = targets.first() {
-            let key = crate::pending::path_key(device);
-            if !map.iter().any(|(known, _)| *known == key) {
-                map.push((key, name.clone()));
-            }
+            map.push((crate::pending::device_key(device), name.clone()));
         }
     }
     Ok(map)
@@ -2426,6 +2428,27 @@ mod tests {
         assert_eq!(Reading::Needs(9).read(), None);
         assert_eq!(Reading::Needs(9).needs(), Some(9));
         assert_eq!(Reading::Read(2, vec![7]).needs(), None);
+        // A size reported no larger than the buffer refused doubles it, but
+        // never beyond the cap; refused at the cap, the value is unread once
+        // the attempts run out (review 2, item 3).
+        let mut capacities = Vec::new();
+        let capped = pending_value(|capacity| {
+            capacities.push(capacity);
+            Ok(if capacities.len() == 1 {
+                Reading::Needs(PENDING_VALUE_CAP - 1)
+            } else {
+                Reading::Needs(5)
+            })
+        })
+        .expect_err("refused at the cap");
+        assert!(capped.to_string().contains("kept growing"), "{capped}");
+        assert_eq!(capacities[1], PENDING_VALUE_CAP - 1);
+        assert!(
+            capacities[2..]
+                .iter()
+                .all(|&capacity| capacity == PENDING_VALUE_CAP),
+            "{capacities:?}"
+        );
         let huge = pending_value(|_| Ok(Reading::Needs(PENDING_VALUE_CAP + 1)))
             .expect_err("beyond the cap");
         assert!(huge.to_string().contains("too large"), "{huge}");
@@ -2471,11 +2494,13 @@ mod tests {
     }
 
     /// The map of devices: every DOS device name listed (asked again,
-    /// larger, while the answer does not fit); each drive, then each volume
-    /// name, asked for the device it names, the drive first for a device
-    /// that both name; other names, names that cannot be asked for, and
-    /// names that name nothing left out; a listing that cannot be had, or
-    /// that never fits, an error.
+    /// larger, while the answer does not fit); each drive, in the order of
+    /// the letters whatever the listing's, then each volume name, well
+    /// formed or not, asked for the device it stands for, keyed without a
+    /// trailing separator; every name kept, several to a device; other
+    /// names, names that cannot be asked for, and names that stand for
+    /// nothing left out; a listing that cannot be had, or that never fits,
+    /// an error (review 2, item 1).
     #[test]
     fn devices_are_mapped_to_drives_and_volumes() {
         let text = |units: &[u16]| String::from_utf16_lossy(units);
@@ -2505,17 +2530,26 @@ mod tests {
                         "PhysicalDrive0",
                         other,
                         volume,
+                        "q:",
+                        "W:",
                         "C:",
                         "D:",
                         "E:",
                         "GLOBALROOT",
                         "Volume{",
+                        "Volume{aaaa}",
                         &padding,
                     ],
                     capacity,
                 )
             }
-            Some(name) if name == "C:\u{0}" => answer(&[r"\Device\HarddiskVolume3"], capacity),
+            Some(name) if name == "C:\u{0}" || name == "q:\u{0}" => {
+                answer(&[r"\Device\HarddiskVolume3"], capacity)
+            }
+            Some(name) if name == "W:\u{0}" => answer(&[r"\Device\HarddiskVolume11\"], capacity),
+            Some(name) if name == "Volume{aaaa}\u{0}" => {
+                answer(&[r"\Device\HarddiskVolume5"], capacity)
+            }
             Some(name) if name == format!("{volume}\u{0}") => {
                 answer(&[r"\Device\HarddiskVolume3", r"\Device\Ignored"], capacity)
             }
@@ -2536,6 +2570,13 @@ mod tests {
             named,
             [
                 (r"\DEVICE\HARDDISKVOLUME3".to_owned(), "C:".to_owned()),
+                (r"\DEVICE\HARDDISKVOLUME3".to_owned(), "q:".to_owned()),
+                (r"\DEVICE\HARDDISKVOLUME11".to_owned(), "W:".to_owned()),
+                (r"\DEVICE\HARDDISKVOLUME3".to_owned(), volume.to_owned()),
+                (
+                    r"\DEVICE\HARDDISKVOLUME5".to_owned(),
+                    "Volume{aaaa}".to_owned()
+                ),
                 (r"\DEVICE\HARDDISKVOLUME7".to_owned(), other.to_owned()),
             ]
         );

@@ -934,7 +934,11 @@ fn listed_folders<B: Backend + Copy>(backend: B) {
     ]);
     let folder = fs::canonicalize(root.join("staged")).expect("its final path");
     let units: Vec<u16> = folder.to_string_lossy().encode_utf16().collect();
-    let pending = Pending::examined(&[units], |_| None, |_| None);
+    let pending = Pending::examined(
+        &[units],
+        |_| Err(io::Error::from(io::ErrorKind::NotFound)),
+        |_| None,
+    );
     for remove in [false, true] {
         let refused = walk::run_listed(
             &backend,
@@ -969,6 +973,38 @@ fn listed_folders<B: Backend + Copy>(backend: B) {
 both_backends!(
     /// Listed folders hold their contents.
     listed_folders_hold_their_contents => listed_folders
+);
+
+/// A folder on the list of reboot operations is never removed (review 2,
+/// item 5): an empty listed folder inside a tree refuses a recursive
+/// removal, in both phases, and so does an empty listed target; nothing is
+/// removed.
+fn listed_folders_never_go<B: Backend + Copy>(backend: B) {
+    let judge = mac(Options::new().recursive(true));
+    let (_guard, root) = tree(&["a.temp", "staged/"]);
+    let pending = listing(&backend, &root.join("staged"));
+    for remove in [false, true] {
+        let refused = walk::run_listed(&backend, &root, judge, remove, pending.clone());
+        assert!(
+            matches!(&refused, Err(JetsamError::ContainsNonJunk { path, reason: NonJunkReason::PendingReboot }) if path == &root.join("staged")),
+            "{refused:?}"
+        );
+    }
+    assert!(root.join("staged").is_dir() && root.join("a.temp").exists());
+    let (_guard, root) = tree(&[]);
+    let pending = listing(&backend, &root);
+    for remove in [false, true] {
+        let refused = walk::run_listed(&backend, &root, judge, remove, pending.clone());
+        assert!(
+            matches!(&refused, Err(JetsamError::ContainsNonJunk { path, reason: NonJunkReason::PendingReboot }) if path == &root),
+            "{refused:?}"
+        );
+    }
+    assert!(root.is_dir());
+}
+both_backends!(
+    /// Listed folders, empty, are never removed.
+    listed_folders_are_never_removed => listed_folders_never_go
 );
 
 /// The list of reboot operations naming `file` as the system would: on
@@ -8352,6 +8388,24 @@ mod second_review {
         companions_of_listed_files_stay_inside_junk_folders => listed_in_junk_folders
     );
 
+    /// The list naming the folder `folder` as the system's list is read:
+    /// examined through `backend` as a folder, and resolved to its final
+    /// path (as `crate::pending::prepare` does).
+    fn listing_folder<B: Backend>(backend: &B, folder: &Path) -> Pending {
+        let prefix = if cfg!(windows) { r"\??\" } else { "" };
+        let mut units: Vec<u16> = prefix.encode_utf16().collect();
+        units.extend(folder.to_string_lossy().encode_utf16());
+        Pending::examined(
+            &[units],
+            |path| {
+                backend
+                    .stat_path(path)
+                    .map(|meta| (meta.identity(), meta.kind == FileKind::Directory))
+            },
+            |path| fs::canonicalize(path).ok(),
+        )
+    }
+
     /// The companion of a folder on the list of reboot operations stays, as
     /// the files inside the folder do (the second hostile review of 0.4.0:
     /// off macOS the cleaning read `._Staged` and removed it), beside the
@@ -8366,7 +8420,7 @@ mod second_review {
             let (_guard, root) = tree(&["__pycache__/", &folder, &inside]);
             let companion = root.join(format!("{base}._Staged"));
             fs::write(&companion, &empty).expect("write the companion");
-            let pending = listing(&backend, &root.join(format!("{base}Staged")));
+            let pending = listing_folder(&backend, &root.join(format!("{base}Staged")));
             for judge in [mac(Options::new()), settled(Options::new())] {
                 let judge = Judge {
                     options: judge.options.recursive(recursive),

@@ -2006,7 +2006,21 @@ mod tests {
         fs::create_dir(folder.join("Staged")).expect("a folder");
         made(folder, "Staged/lib.dll", b"", Duration::ZERO);
         made(folder, "._Staged", &appledouble_file(None), Duration::ZERO);
-        let staged = listing_of(folder, &["Staged"]);
+        // Listed as the system's list is read: examined as a folder, and
+        // resolved to its final path.
+        let units: Vec<u16> = folder
+            .join("Staged")
+            .to_string_lossy()
+            .encode_utf16()
+            .collect();
+        let staged = Pending::examined(
+            &[units],
+            |path| {
+                let identity = crate::remove_empty::identity_at(path).expect("its identity");
+                Ok((identity, fs::symlink_metadata(path)?.is_dir()))
+            },
+            crate::pending::canonical,
+        );
         for judge in [settled(Options::new()), mac(Options::new())] {
             assert!(matches!(
                 classify_listed(&folder.join("._Staged"), judge, &staged),
@@ -2635,9 +2649,11 @@ mod tests {
             .iter()
             .map(|name| dir.join(name).to_string_lossy().encode_utf16().collect())
             .collect();
-        Pending::resolved(&paths, crate::remove_empty::identity_at, |path| {
-            fs::canonicalize(path).ok()
-        })
+        Pending::resolved(
+            &paths,
+            crate::remove_empty::identity_at,
+            crate::pending::canonical,
+        )
     }
 
     /// A file on the list of reboot operations is

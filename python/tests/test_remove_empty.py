@@ -4340,6 +4340,42 @@ def test_files_on_the_reboot_list_refuse_a_removal(backend: Any, tmp_path: Path)
     assert counts(_run(backend, root, False, remove=True, reboot=[])) == (2, 2)
 
 
+def test_listed_folders_are_never_removed(backend: Any, tmp_path: Path) -> None:
+    """A folder on the list of reboot operations is refused by a removal, empty or not, or target.
+
+    Finding 5 of the second review of 0.4.0: only regular files were looked
+    for on the list, so an empty listed folder went with its tree. Now a
+    recursive removal refuses a listed folder inside the tree, in both
+    phases, and a listed target, removing nothing; a cleaning, which never
+    removes a folder, keeps the listed folder and what is inside it (held
+    by its final path: finding F11), and removes the rest. As the Rust
+    crate's ``listed_folders_are_never_removed``.
+    """
+    root = tree(tmp_path / "inside", ["a.temp", "staged/"])
+    listed = [str(root / "staged")]
+    for remove in (False, True):
+        with pytest.raises(ContainsNonJunkError) as refused:
+            _run(backend, root, True, remove=remove, reboot=listed)
+        assert (refused.value.path, refused.value.reason) == (
+            os.path.join(root, "staged"),
+            NonJunkReason.PENDING_REBOOT,
+        )
+    assert sorted(os.listdir(root)) == ["a.temp", "staged"]
+    target = tree(tmp_path / "target", [])
+    for remove in (False, True):
+        with pytest.raises(ContainsNonJunkError) as refused:
+            _run(backend, target, True, remove=remove, reboot=[str(target)])
+        assert (refused.value.path, refused.value.reason) == (
+            str(target),
+            NonJunkReason.PENDING_REBOOT,
+        )
+    assert target.is_dir()
+    (root / "staged" / "b.temp").write_bytes(b"")
+    cleaned = _clean(backend, root, recursive=True, unsafe=False, remove=True, reboot=listed)
+    assert cleaned.removed == (str(root / "a.temp"),)
+    assert (root / "staged" / "b.temp").exists()
+
+
 def test_listed_files_are_refused_as_listed_whatever_their_names(
     backend: Any, tmp_path: Path
 ) -> None:
