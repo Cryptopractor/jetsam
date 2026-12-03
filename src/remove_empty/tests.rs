@@ -8862,8 +8862,9 @@ mod system_folders {
         ADMINISTRATIVE_SHARES, FUSE, GVFS, Guarded, KIO_FUSE, LINUX, LINUX_EXCEPTED, LOCAL_SERVERS,
         MACOS, MACOS_EXCEPTED, Mirror, Mount, Protected, Shares, Statfs, UNDESCRIBED, UNEXAMINED,
         UNTOLD, WINDOWS_STANDARD, WINDOWS_VARIABLES, examine, filesystem_of, folder_words,
-        fuse_share, gvfs_share, key_of, kind_of, kind_of_magic, kio_share, mirrored, mounted_words,
-        mounts_of, shared, shared_words, source_share, unplaced_words, windows_folders,
+        fuse_share, gvfs_share, installation_root, installation_words, installed, key_of, kind_of,
+        kind_of_magic, kio_share, mirrored, mounted_words, mounts_of, shared, shared_words,
+        source_share, standard, unplaced_words, windows_folders,
     };
 
     /// The folders `folders`, and the excepted folders `excepted`, as the
@@ -9929,6 +9930,234 @@ broken line
             .join("photos");
         assert_eq!(words(&fuse, &photos), None);
         assert_eq!(words(&fuse, &place), None);
+    }
+
+    /// The root of an installation of Windows is told by its contents: a
+    /// folder holding a folder named `Windows` (in any ASCII case) that
+    /// holds a folder named `System32` (in any ASCII case); a folder that
+    /// holds a `Windows` without one, or a `System32` that is a file, or a
+    /// `Windows` that is a file, is not one.
+    #[test]
+    fn installations_of_windows_are_told_by_their_contents() {
+        let (_guard, root) = tree(&[
+            "mixed/wINDOWS/sYsTeM32/",
+            "only/Windows/",
+            "file/Windows/",
+            "file/Windows/System32",
+            "flat/",
+            "flat/Windows",
+            "plain/",
+        ]);
+        assert!(installation_root(&root.join("mixed")));
+        for folder in ["only", "file", "flat", "plain", "missing"] {
+            assert!(!installation_root(&root.join(folder)), "{folder}");
+        }
+        assert!(standard(b"program files (ARM)") && !standard(b"Users"));
+    }
+
+    /// A target that is the root of an installation, or lies inside one of
+    /// its standard folders (in any ASCII case), is refused, naming the root
+    /// or that folder; its users' folders are not, but an installation
+    /// inside them is, as is one nested anywhere.
+    #[test]
+    fn installations_of_windows_are_refused_as_the_system_is() {
+        let (_guard, root) = tree(&[
+            "drive/Windows/System32/",
+            "drive/Program Files (x86)/app/",
+            "drive/programdata/x/",
+            "drive/Users/Public/",
+            "drive/Users/me/VMs/inner/WINDOWS/system32/",
+            "drive/Users/me/VMs/inner/Users/",
+        ]);
+        let drive = root.join("drive");
+        let inner = drive.join("Users").join("me").join("VMs").join("inner");
+        assert_eq!(installed(&drive), Some(installation_words(&drive)));
+        for (place, folder) in [
+            (drive.join("Windows").join("Fonts"), drive.join("Windows")),
+            (drive.join("Windows"), drive.join("Windows")),
+            (
+                drive.join("Program Files (x86)").join("app"),
+                drive.join("Program Files (x86)"),
+            ),
+            (
+                drive.join("programdata").join("x"),
+                drive.join("programdata"),
+            ),
+            (inner.join("WINDOWS").join("x"), inner.join("WINDOWS")),
+        ] {
+            assert_eq!(installed(&place), Some(folder_words(&folder)), "{place:?}");
+        }
+        assert_eq!(installed(&inner), Some(installation_words(&inner)));
+        for place in [
+            drive.join("Users").join("Public"),
+            drive.join("Users"),
+            inner.join("Users"),
+            root.clone(),
+            PathBuf::from("relative"),
+        ] {
+            assert_eq!(installed(&place), None, "{place:?}");
+        }
+        // Through the refusal, only where installations are looked for.
+        let looked = Protected {
+            installations: true,
+            ..Protected::default()
+        };
+        let identity = examine(&drive).expect("examined");
+        let refused = looked.refuse(&drive, &drive, identity, examine);
+        assert!(
+            matches!(&refused, Err(JetsamError::Io { path, source })
+                if path == &drive && source.kind() == io::ErrorKind::InvalidInput
+                    && source.to_string() == installation_words(&drive)),
+            "{refused:?}"
+        );
+        assert!(
+            Protected::default()
+                .refuse(&drive, &drive, identity, examine)
+                .is_ok()
+        );
+    }
+
+    /// A folder that may be searched but not read is looked at by the usual
+    /// spellings of the names; a `Windows` whose `System32` cannot be looked
+    /// at counts (it fails closed); a folder that cannot be searched, below
+    /// which nothing can be reached, is none.
+    #[cfg(unix)]
+    #[test]
+    fn installations_of_windows_are_told_in_folders_that_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let (_guard, root) = tree(&[
+            "searched/Windows/System32/",
+            "odd/wInDoWs/System32/",
+            "closed/Windows/System32/",
+            "unsearched/Windows/System32/",
+        ]);
+        let mode = |path: &Path, mode: u32| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        mode(&root.join("searched"), 0o311);
+        mode(&root.join("odd"), 0o311);
+        mode(&root.join("closed").join("Windows"), 0o000);
+        mode(&root.join("unsearched"), 0o000);
+        let found = [
+            installation_root(&root.join("searched")),
+            // The usual spellings alone, where the folder cannot be read: on a
+            // volume that folds case, any spelling is found.
+            installation_root(&root.join("odd")),
+            installation_root(&root.join("closed")),
+            installation_root(&root.join("unsearched")),
+        ];
+        for folder in ["searched", "odd", "unsearched"] {
+            mode(&root.join(folder), 0o755);
+        }
+        mode(&root.join("closed").join("Windows"), 0o755);
+        let folds = root.join("ODD").exists();
+        assert_eq!(found, [true, folds, true, false]);
+    }
+
+    /// A walk passes by (a cleaning), or stops at (a removal, before
+    /// anything is removed), the root of an installation of Windows that it
+    /// meets, told by its entries, naming it; a folder that holds a
+    /// `Windows` without a `System32` is walked as any.
+    fn installations_in_walks<B: Backend + Copy>(backend: B) {
+        let (_guard, root) = tree(&[
+            "drive/wInDoWs/System32/",
+            "drive/wInDoWs/a.temp",
+            "drive/Users/Public/",
+            "drive/Users/Public/b.temp",
+            "lookalike/Windows/",
+            "lookalike/Windows/c.temp",
+            "d.temp",
+        ]);
+        let root = read_back(&backend, &root);
+        let looked = Protected {
+            installations: true,
+            ..Protected::default()
+        };
+        let cleaned = cleaning(&backend, &root, &looked, false).expect("cleaned");
+        assert_eq!(
+            cleaned.removed,
+            [
+                root.join("d.temp"),
+                root.join("lookalike").join("Windows").join("c.temp")
+            ]
+        );
+        let removed = removal(&backend, &root, &looked, true);
+        let words = installation_words(&root.join("drive"));
+        assert!(
+            matches!(&removed, Err(JetsamError::Io { source, .. }) if source.to_string() == words),
+            "{removed:?}"
+        );
+        assert!(root.join("d.temp").exists());
+        let public = root.join("drive").join("Users").join("Public");
+        let cleaned = cleaning(&backend, &public, &looked, true).expect("cleaned");
+        assert_eq!(cleaned.removed, [public.join("b.temp")]);
+    }
+    both_backends!(
+        /// Walks pass by, or stop at, the installations of Windows they meet.
+        walks_never_enter_installations_of_windows => installations_in_walks
+    );
+
+    /// A walk tells the root of an installation of Windows from its listed
+    /// entries, failing closed where a `Windows` cannot be opened or listed,
+    /// or a `System32` in it cannot be looked at for another reason than its
+    /// absence; a `Windows` or a `System32` that is no folder is none.
+    #[test]
+    fn walks_tell_installations_failing_closed() {
+        let (_guard, root) = tree(&[
+            "drive/",
+            "drive/Windows/",
+            "drive/Windows/System32/",
+            "plain/",
+            "plain/Windows/",
+            "plain/Windows/System32",
+        ]);
+        let told = |folder: &str, hook: Hook| {
+            let backend = Faulty::new(PortableBackend).on(hook);
+            let dir = backend.open_dir(&root.join(folder)).expect("opened");
+            let entries = backend.list(&dir).expect("listed");
+            walk::holds_windows(&backend, &dir, &entries)
+        };
+        let failing = |op: Op, named: &'static str, kind: io::ErrorKind| {
+            Box::new(move |at: Op, name: &OsStr| {
+                (at == op && name == named).then(|| io::Error::from(kind))
+            }) as Hook
+        };
+        assert!(told("drive", Box::new(|_, _| None)));
+        assert!(!told("plain", Box::new(|_, _| None)));
+        let denied = io::ErrorKind::PermissionDenied;
+        assert!(told("drive", failing(Op::OpenDirAt, "Windows", denied)));
+        let file = io::ErrorKind::NotADirectory;
+        assert!(!told("drive", failing(Op::OpenDirAt, "Windows", file)));
+        assert!(!told(
+            "drive",
+            failing(Op::StatAt, "System32", io::ErrorKind::NotFound)
+        ));
+        assert!(told("drive", failing(Op::StatAt, "System32", denied)));
+        // The second listing is that of the folder named Windows.
+        let mut listed = 0;
+        let second = move |op: Op, _: &OsStr| {
+            listed += u32::from(op == Op::List);
+            (op == Op::List && listed == 2)
+                .then(|| io::Error::from(io::ErrorKind::PermissionDenied))
+        };
+        assert!(told("drive", Box::new(second)));
+    }
+
+    /// The real system: no root of a Unix holds an installation of Windows;
+    /// on Windows the drive of the folder of Windows is the root of one.
+    #[test]
+    fn the_real_installation_of_windows_is_told() {
+        assert!(Protected::here().installations);
+        if cfg!(windows) {
+            let folder = std::env::var_os("SystemRoot").expect("Windows sets SystemRoot");
+            let drive = Path::new(&folder).parent().expect("a drive").to_path_buf();
+            assert!(installation_root(&drive), "{drive:?}");
+        } else {
+            assert!(!installation_root(Path::new("/")));
+        }
     }
 
     /// Where the table is silent, the system is asked: of the system on

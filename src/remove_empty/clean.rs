@@ -165,7 +165,7 @@ use super::backend::{Backend, removal_blocker};
 use super::backend::{Identity, Meta, differ, same};
 use super::walk::{
     Frame, Opened, Phase, Place, Stop, Trailing, Walk, blocked, crosses, deletion_denied,
-    open_target, opening_error, resolve_target,
+    holds_windows, open_target, opening_error, resolve_target,
 };
 use crate::clean::CleanOutcome;
 use crate::data::Rule;
@@ -866,6 +866,14 @@ impl<B: Backend> Cleaning<'_, '_, '_, B> {
             return Step::Next;
         }
         match self.walk.list_ordered(&child, Phase::Remove, junk) {
+            // The root of an installation of Windows, told by its entries, is
+            // passed by, as a folder of the system is (see system_folders).
+            Ok(entries)
+                if self.walk.protected.installations
+                    && holds_windows(self.walk.backend, &child, &entries) =>
+            {
+                Step::Next
+            }
             Ok(entries) => Step::Enter(Box::new(Frame {
                 dir: child,
                 meta: opened,

@@ -626,6 +626,40 @@ pub(super) fn crosses(parent: &Meta, child: &Meta) -> bool {
     differ(parent.device, child.device) || differ(parent.mount, child.mount)
 }
 
+/// Whether the folder `dir`, whose entries `entries` are already listed, is
+/// the root of an installation of Windows (see `system_folders`): one of its
+/// entries named `Windows`, in any ASCII case, is a folder that holds a
+/// folder named `System32`, in any ASCII case. Nothing is asked of the
+/// system but where an entry is named `Windows`: then that folder is opened
+/// and listed, and a `System32` in it looked at. A `Windows` that cannot be
+/// opened or listed for another reason than not being a folder counts (it
+/// fails closed).
+pub(super) fn holds_windows<B: Backend>(backend: &B, dir: &B::Dir, entries: &[OsString]) -> bool {
+    entries
+        .iter()
+        .filter(|name| name.as_encoded_bytes().eq_ignore_ascii_case(b"windows"))
+        .any(|name| {
+            let windows = match backend.open_dir_at(dir, name) {
+                Ok(windows) => windows,
+                Err(cause) => {
+                    return !matches!(
+                        cause.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    );
+                }
+            };
+            backend.list(&windows).map_or(true, |inner| {
+                inner
+                    .iter()
+                    .filter(|inner| inner.as_encoded_bytes().eq_ignore_ascii_case(b"system32"))
+                    .any(|inner| match backend.stat_at(&windows, inner) {
+                        Ok(found) => found.kind == FileKind::Directory,
+                        Err(cause) => cause.kind() != io::ErrorKind::NotFound,
+                    })
+            })
+        })
+}
+
 /// Turns the answer of [`Backend::check_deletable`] about the entry shown as
 /// `path` into the error of a predicted refusal, with its own reason: the
 /// [`Refusal`](super::backend::Refusal) that the backend's error carries
@@ -1602,6 +1636,14 @@ impl<B: Backend> Walk<'_, B> {
         // before the directory is emptied.
         self.refuse_streams(&child, &relative)?;
         let entries = self.list_ordered(&child, phase, junk).map_err(&io_error)?;
+        // Nor is the root of an installation of Windows, told by its entries
+        // (see system_folders).
+        if self.protected.installations && holds_windows(self.backend, &child, &entries) {
+            return Err(io_error(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                system_folders::installation_words(&self.at.join(&relative)),
+            )));
+        }
         // A directory with entries to remove must let this process remove
         // them; an empty one needs only its parent to be writable.
         if phase == Phase::Check && !entries.is_empty() {

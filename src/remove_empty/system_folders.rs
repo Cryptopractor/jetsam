@@ -121,6 +121,23 @@
 //!   untold, and a folder of a FUSE file system is read from its path alone
 //!   (a folder named as gvfs names a share's, or `smb/<server>/<share>`
 //!   below a folder named as kio-fuse names its own).
+//! - **An installation of Windows elsewhere** (a Windows drive mounted on
+//!   macOS or Linux through any share, `/Volumes/[C] Windows 11`, WSL's
+//!   `/mnt/c`, a partition of a computer that starts two systems, a disk
+//!   from another computer, or another drive on Windows itself) holds the
+//!   same folders under a path that names none of them (the owner's decision
+//!   of 3rd December 2026). Its root is told by its contents: a folder that
+//!   holds a folder named `Windows` that holds a folder named `System32`,
+//!   their names compared in ASCII case alone, since a volume from elsewhere
+//!   may be case-sensitive or not ([`installation_words`]). That root is
+//!   refused as a target, as the root of the system is, and so are its
+//!   standard folders ([`WINDOWS_STANDARD`]) and everything inside them, as
+//!   the folders of the system are; its users' folders (`Users`) stay
+//!   cleanable, as on Windows itself. The target and every folder above it
+//!   are looked at (each folder above may be such a root: one listing of
+//!   each, and of a `Windows` found in it), and a walk passes by, or stops
+//!   at, a folder that is one, told from its entries, already listed, and
+//!   only where one is named `Windows` from a listing of that one too.
 //! - What no comparison of paths or of the identities above the target can
 //!   see is not seen: a directory hard link of HFS+ (which only Time Machine
 //!   makes, on volumes that macOS no longer formats) shows a folder below
@@ -206,8 +223,9 @@ pub(crate) const WINDOWS_VARIABLES: [&str; 8] = [
     "ALLUSERSPROFILE",
 ];
 
-/// The standard names of those folders on the system's drive.
-#[cfg(any(windows, test))]
+/// The standard names of those folders on the system's drive, and of the
+/// folders of every installation of Windows that a removal and a cleaning
+/// refuse (see [`installed`]).
 pub(crate) const WINDOWS_STANDARD: [&str; 5] = [
     "Windows",
     "Program Files",
@@ -349,6 +367,103 @@ pub(crate) fn shared_words(share: &str) -> String {
         "it is reached through a share of this computer, or an administrative share ({}); clean or remove it by its local path, on the computer that holds it, instead",
         escape_path(Path::new(share))
     )
+}
+
+/// The words of the refusal of a target that is the root of an installation
+/// of Windows, `root` (see [`installed`]), or of a folder that is one met in
+/// a walk: the root named as the programs print a path. The Python package
+/// reports the same words.
+pub(crate) fn installation_words(root: &Path) -> String {
+    format!(
+        "it is the root of an installation of Windows ({}), which holds its system; clean or remove a folder of your own inside it instead",
+        escape_path(root)
+    )
+}
+
+/// Whether `name` is one of the standard folders of an installation of
+/// Windows ([`WINDOWS_STANDARD`]), in any ASCII case.
+pub(crate) fn standard(name: &[u8]) -> bool {
+    WINDOWS_STANDARD
+        .iter()
+        .any(|folder| name.eq_ignore_ascii_case(folder.as_bytes()))
+}
+
+/// The words of the refusal of a target at `place` that is the root of an
+/// installation of Windows, or lies inside one of its standard folders
+/// (see the module docs): the target and every folder above it, each looked
+/// at by [`installation_root`]; a folder of its users (`Users`) is not
+/// refused, but an installation above that root still is looked for.
+/// `None` where it is neither.
+pub(crate) fn installed(place: &Path) -> Option<String> {
+    let mut below: Option<&std::ffi::OsStr> = None;
+    for folder in place.ancestors() {
+        if !folder.as_os_str().is_empty() && installation_root(folder) {
+            match below {
+                None => return Some(installation_words(folder)),
+                Some(name) if standard(name.as_encoded_bytes()) => {
+                    return Some(folder_words(&folder.join(name)));
+                }
+                Some(_) => {}
+            }
+        }
+        below = folder.file_name();
+    }
+    None
+}
+
+/// Whether the folder at `folder` is the root of an installation of
+/// Windows: it holds a folder named `Windows` that holds a folder named
+/// `System32`, in any ASCII case (see [`named_folders`]). A `Windows` whose
+/// `System32` cannot be looked at counts (it fails closed: the root's other
+/// folders may be reached); a `Windows` that cannot be looked at does not,
+/// since only a folder that cannot be searched, below which nothing can be
+/// reached, hides it.
+pub(crate) fn installation_root(folder: &Path) -> bool {
+    named_folders(folder, "Windows", false)
+        .iter()
+        .any(|windows| !named_folders(windows, "System32", true).is_empty())
+}
+
+/// The folders in the folder at `path` named `name` in any ASCII case: from
+/// one listing of it; where it cannot be listed (a folder that may be
+/// searched but not read), from the usual spellings of `name` (as written,
+/// in upper case, in lower case), each looked at. An entry that cannot be
+/// looked at for another reason than its absence counts as a folder where
+/// `closed` (it fails closed), and does not otherwise.
+fn named_folders(path: &Path, name: &str, closed: bool) -> Vec<PathBuf> {
+    let found: Vec<PathBuf> = match std::fs::read_dir(path) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|entry| {
+                entry.file_name().is_some_and(|entry| {
+                    entry
+                        .as_encoded_bytes()
+                        .eq_ignore_ascii_case(name.as_bytes())
+                })
+            })
+            .collect(),
+        Err(_) => [
+            name.to_owned(),
+            name.to_ascii_uppercase(),
+            name.to_ascii_lowercase(),
+        ]
+        .into_iter()
+        .map(|spelling| path.join(spelling))
+        .collect(),
+    };
+    found
+        .into_iter()
+        .filter(|entry| match std::fs::metadata(entry) {
+            Ok(metadata) => metadata.is_dir(),
+            Err(cause) => {
+                closed
+                    && !matches!(
+                        cause.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    )
+            }
+        })
+        .collect()
 }
 
 /// The words of the refusal of a target that lies on the share `share`
@@ -902,6 +1017,9 @@ pub(crate) struct Protected {
     /// On Windows, whether a target reached through a share of this
     /// computer, or an administrative share, is refused (see [`shared`]).
     pub(crate) shares: Shares,
+    /// Whether the installations of Windows are looked for (see
+    /// [`installed`]): always, but in the tests that stage other things.
+    pub(crate) installations: bool,
 }
 
 /// An identity of which nothing is known: that of a folder that cannot be
@@ -926,6 +1044,7 @@ impl Protected {
             mirror: data_volume(),
             mounts: mounts_here(),
             shares: shares_here(),
+            installations: true,
             ..Self::seen(&folders, &excepted, examine)
         }
     }
@@ -1064,23 +1183,28 @@ impl Protected {
         if let Some(words) = self.mounted(place, identity, &examine) {
             return Err(refused(words));
         }
-        if self.folders.is_empty() {
-            return Ok(());
+        if !self.folders.is_empty() {
+            let first = self
+                .mirror
+                .as_ref()
+                .and_then(|mirror| mirrored(place, mirror, &examine))
+                .unwrap_or_else(|| place.to_path_buf());
+            let mut places = vec![first];
+            match self.aliases(place) {
+                Ok(aliases) => places.extend(aliases),
+                Err(folder) => return Err(refused(unplaced_words(&folder.shown))),
+            }
+            // Each is a path to the same folder, of the same identity.
+            for place in places {
+                self.refuse_place(&place, identity, &examine)
+                    .map_err(refused)?;
+            }
         }
-        let first = self
-            .mirror
-            .as_ref()
-            .and_then(|mirror| mirrored(place, mirror, &examine))
-            .unwrap_or_else(|| place.to_path_buf());
-        let mut places = vec![first];
-        match self.aliases(place) {
-            Ok(aliases) => places.extend(aliases),
-            Err(folder) => return Err(refused(unplaced_words(&folder.shown))),
-        }
-        // Each is a path to the same folder, of the same identity.
-        for place in places {
-            self.refuse_place(&place, identity, &examine)
-                .map_err(refused)?;
+        // An installation of Windows, wherever it lies (see the module docs).
+        if self.installations
+            && let Some(words) = installed(place)
+        {
+            return Err(refused(words));
         }
         Ok(())
     }
