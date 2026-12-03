@@ -2597,9 +2597,11 @@ mod tests {
             .iter()
             .map(|name| dir.join(name).to_string_lossy().encode_utf16().collect())
             .collect();
-        Pending::resolved(&paths, crate::remove_empty::identity_at, |path| {
-            fs::canonicalize(path).ok()
-        })
+        Pending::resolved(
+            &paths,
+            crate::remove_empty::identity_at,
+            crate::pending::canonical,
+        )
     }
 
     /// A file on the list of reboot operations is

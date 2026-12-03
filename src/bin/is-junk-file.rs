@@ -198,8 +198,8 @@ fn main() -> ExitCode {
     // tells a definite "no" apart from "cannot say", which need different
     // exit statuses.
     let options = Options::new().allow_unsafe(arguments.allow_unsafe);
-    match cli::classify(&arguments.path, &options) {
-        Ok(verdict) => {
+    match cli::classify_suspended(&arguments.path, &options) {
+        Ok((verdict, suspended)) => {
             // The answer on standard output, for scripts: "true" or "false",
             // and with --explain the rule on a second line. It is written in
             // one piece, so that a failure to write it is reported once.
@@ -209,7 +209,7 @@ fn main() -> ExitCode {
                 answer.push_str(&cli::explain(verdict));
                 // An overridable rule's explanation speaks of the option,
                 // which may be suspended.
-                answer.push_str(&cli::suspension_suffix(cli::unsafe_suspended(&options)));
+                answer.push_str(&cli::suspension_suffix(suspended));
             }
             cli::print_answer(PROGRAM, &answer);
             // The status is the answer whether or not it could be printed.

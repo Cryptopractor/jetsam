@@ -723,7 +723,7 @@ pub(super) struct Walk<'a, B: Backend> {
 }
 
 impl<B: Backend> Walk<'_, B> {
-    /// Whether the regular file `name` of the folder of `frame`, examined
+    /// Whether the file or folder `name` of the folder of `frame`, examined
     /// as `meta`, is on the list of reboot operations of Windows (see
     /// `crate::pending`): by its identity, or by its final path, read back
     /// from its folder's handle, or, by a backend that reads no path back
@@ -1363,6 +1363,11 @@ impl<B: Backend> Walk<'_, B> {
                 reason,
             })
         };
+        // A folder on the list of reboot operations of Windows is never
+        // removed, as a listed file is not (review 2, item 5).
+        if self.held_for_restart(frame, name, &meta) {
+            return refuse(NonJunkReason::PendingReboot);
+        }
         // Inside a junk directory every subdirectory is junk too, whatever it
         // is called (the owner's decision of 2nd December 2026: a junk
         // folder goes whole). Elsewhere the one judgement of folder names
@@ -1955,6 +1960,14 @@ pub(crate) fn run_guarded<B: Backend>(
         location,
         root_meta,
     } = open_target(backend, path, &target, false)?;
+    // A target on the list of reboot operations of Windows is never removed,
+    // as a folder in the tree is not (review 2, item 5).
+    if pending.holds(root_meta.identity(), || Some(location.join(&target.name))) {
+        return Err(JetsamError::ContainsNonJunk {
+            path: path.to_path_buf(),
+            reason: NonJunkReason::PendingReboot,
+        });
+    }
     protected.refuse(
         path,
         &location,

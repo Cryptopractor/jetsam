@@ -54,14 +54,18 @@
 //!   a path is ever taken for a marker.
 //! - **Forms.** `\??\X`, `\DosDevices\X` and `\GLOBAL??\X` name the same
 //!   thing (`\??\UNC\server\share` a share); `\Device\Mup\server\share` a
-//!   share; `\Device\NAME\…` a device, which is mapped to the drive or the
-//!   volume that names it (`QueryDosDeviceW`: drives first, then volume
-//!   names `Volume{…}`), asked for only where an entry needs it. A Win32
-//!   path, which no program that asks the system to queue an operation
-//!   writes, names its file all the same, and is recognised, so that the
-//!   file it names is kept: `C:\…`, `\\?\…`, `\\.\…` and a share's
-//!   `\\server\share\…`. Off Windows, where no system keeps the list and
-//!   only the tests give one, an absolute path (`/…`) is taken as written.
+//!   share; `\Device\NAME\…` a device, which is mapped to every drive and
+//!   every volume name that stands for it (`QueryDosDeviceW`, asked for only
+//!   where an entry needs it): the entry names a file through each, and a
+//!   device that no name, or a malformed volume name, stands for cannot be
+//!   resolved (review 2, item 1). A Win32 path (`C:\…`, `\\?\…`, `\\.\…`
+//!   and a share's `\\server\share\…`) is taken as written, verbatim: its
+//!   `..`, and its trailing dots and spaces, are kept, and the file of that
+//!   exact name is kept. No program that asks the system to queue an
+//!   operation writes one, and the session manager acts on none, so keeping
+//!   such a file only keeps more (it is fail-safe; review 2, item 6). Off
+//!   Windows, where no system keeps the list and only the tests give one, an
+//!   absolute path (`/…`) is taken as written.
 //! - **Anything else cannot be resolved**, and makes the whole list
 //!   unreadable for the call (it fails closed): a file it might name could
 //!   not be recognised.
@@ -76,8 +80,10 @@
 //! identity is that of a listed file, or its final path is a listed path,
 //! or lies inside one (review finding F11: a folder that is renamed or
 //! deleted at the restart takes its contents with it); paths are compared
-//! as Windows compares them, by their UTF-16 units (a lone surrogate is
-//! compared as it is, finding PY-F4), without regard to case. A file of
+//! as NTFS compares names, by their UTF-16 units (a lone surrogate is
+//! compared as it is, finding PY-F4), each in upper case by NTFS's own
+//! table of Windows 7 and later ([`UPCASE`]; review 2, item 2: one fixed
+//! table in both languages). A file of
 //! which neither the identity nor the final path can be had is taken to be
 //! listed; and one whose final path cannot be had, where the list names a
 //! folder, too ([`Pending::holds`]: it fails closed).
@@ -113,9 +119,10 @@ pub(crate) const UNKNOWN: Identity = Identity {
 const BACKSLASH: u16 = 0x5C;
 
 /// The map of the devices of the system to the names by which Win32 opens
-/// them: each device's path (`\Device\HarddiskVolume3`), as [`path_key`]
-/// compares it, and its drive (`C:`) or volume name (`Volume{…}`), the
-/// drives first (see `windows_info::device_map`).
+/// them: pairs of a device's path (`\Device\HarddiskVolume3`), as
+/// [`device_key`] compares it, and a drive (`C:`) or a volume name
+/// (`Volume{…}`) that stands for it, several names to a device where
+/// several stand for it (see `windows_info::device_map`).
 pub(crate) type Devices = Vec<(Vec<u16>, Vec<u16>)>;
 
 /// The files on the list of reboot operations, as a judgement compares a
@@ -154,7 +161,7 @@ impl Pending {
     }
 
     /// The list of the paths `paths`, each examined through `identity`
-    /// (`None` if it cannot be) and resolved through `canonical` (see
+    /// (`None`: it is not there) and resolved through `canonical` (see
     /// [`Self::examined`]); none taken for a folder: the tests' way of
     /// naming files.
     #[cfg(test)]
@@ -165,32 +172,59 @@ impl Pending {
     ) -> Self {
         Self::examined(
             paths,
-            |path| identity(path).map(|found| (found, false)),
+            |path| {
+                identity(path)
+                    .map(|found| (found, false))
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+            },
             canonical,
         )
     }
 
     /// The list of the paths `paths` (Win32 paths, or NT paths in the form
     /// `\??\…`), each examined through `examine` (its identity, and whether
-    /// it is a folder; `None` if it cannot be examined) and resolved through
-    /// `canonical` to its final path (`None` if it cannot be), whose key is
-    /// kept beside the key of the path as listed: a list that names a file
-    /// by an 8.3 short name, or through a link, then names its final path
-    /// too, which a backend that knows no identities (the path-based backend
-    /// on Windows) compares a file's final path with.
+    /// it is a folder) and, where that look alone cannot settle it, resolved
+    /// through `canonical` to its final path (`None` if it cannot be), whose
+    /// key is kept beside the key of the path as listed: a list that names a
+    /// file by an 8.3 short name, or through a link, then names its final
+    /// path too, which a backend that knows no identities (the path-based
+    /// backend on Windows) compares a file's final path with.
+    ///
+    /// A path that is not there (`NotFound`, `NotADirectory`) holds nothing
+    /// now; one that cannot be examined otherwise (a denial, say) may be a
+    /// folder, which would hold every file inside it, and is taken for one
+    /// (review 2, item 4: it fails closed). A file whose identity is wholly
+    /// known is held by that identity, whatever name reaches it, so its
+    /// final path is not asked for: one look at each listed file, two at a
+    /// folder or a path that could not be told (review 2, item 8).
     pub(crate) fn examined(
         paths: &[Vec<u16>],
-        mut examine: impl FnMut(&Path) -> Option<(Identity, bool)>,
+        mut examine: impl FnMut(&Path) -> io::Result<(Identity, bool)>,
         mut canonical: impl FnMut(&Path) -> Option<PathBuf>,
     ) -> Self {
         let mut pending = Self::none();
         for path in paths {
             let openable = openable(path);
-            if let Some((found, folder)) = examine(&openable) {
-                pending.identities.push(found);
-                pending.folders |= folder;
-            }
-            if let Some(resolved) = canonical(&openable) {
+            let settled = match examine(&openable) {
+                Ok((found, folder)) => {
+                    pending.identities.push(found);
+                    pending.folders |= folder;
+                    !folder && found.device.is_some() && found.inode.is_some()
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    false
+                }
+                Err(_) => {
+                    pending.folders = true;
+                    false
+                }
+            };
+            if !settled && let Some(resolved) = canonical(&openable) {
                 pending.keys.push(path_key(&units_of(&resolved)));
             }
             pending.keys.push(path_key(path));
@@ -206,7 +240,7 @@ impl Pending {
     /// Whether the file of the identity `identity`, whose final path
     /// `final_path` gives (asked only where an identity alone cannot tell),
     /// is listed: by its identity, where both its parts are known, or by its
-    /// final path, compared as Windows compares paths, which is listed or
+    /// final path, compared as NTFS compares names, which is listed or
     /// lies inside a listed folder. Where the final path cannot be had, it
     /// cannot be told whether the file is listed, and it is taken to be
     /// (kept: it fails closed), unless its identity is wholly known and the
@@ -344,15 +378,23 @@ fn names_a_device(entry: &[u16]) -> bool {
         && strip_ascii_prefix(entry, r"\Device\Mup\").is_none()
 }
 
-/// The Win32 path, in its verbatim form (`\\?\…`), of the entry `entry`
-/// (its markers removed), with the map of devices `devices` (empty where no
-/// entry needed it; see the module docs); an entry of no form that can be
-/// resolved is an error.
-fn win32_path(entry: &[u16], devices: &Devices) -> io::Result<Vec<u16>> {
+/// The Win32 paths, in their verbatim form (`\\?\…`), of the entry
+/// `entry` (its markers removed), with the map of devices `devices` (empty
+/// where no entry needed it; see the module docs): one path, but for an
+/// entry through a device, which has one through every drive and every
+/// volume name that stands for that device (review 2, item 1: a file is
+/// held if any of them names it). An entry of no form that can be resolved,
+/// one through a device that no name stands for, and one through a device
+/// that a malformed volume name stands for, are errors.
+fn win32_path(entry: &[u16], devices: &Devices) -> io::Result<Vec<Vec<u16>>> {
     if let Some(path) = written_path(entry) {
-        return Ok(path);
+        return Ok(vec![path]);
     }
-    let verbatim = |rest: &[u16]| verbatim_of(rest).ok_or_else(|| unresolvable(entry));
+    let verbatim = |rest: &[u16]| {
+        verbatim_of(rest)
+            .map(|path| vec![path])
+            .ok_or_else(|| unresolvable(entry))
+    };
     for namespace in [r"\??\", r"\DosDevices\", r"\GLOBAL??\"] {
         if let Some(rest) = strip_ascii_prefix(entry, namespace) {
             return verbatim(rest);
@@ -361,25 +403,36 @@ fn win32_path(entry: &[u16], devices: &Devices) -> io::Result<Vec<u16>> {
     if let Some(share) = strip_ascii_prefix(entry, r"\Device\Mup\") {
         return verbatim(&[units(r"UNC\").as_slice(), share].concat());
     }
-    if let Some(rest) = strip_ascii_prefix(entry, r"\Device\") {
-        let end = rest
+    let Some(rest) = strip_ascii_prefix(entry, r"\Device\") else {
+        return Err(unresolvable(entry));
+    };
+    let end = rest
+        .iter()
+        .position(|&unit| unit == BACKSLASH)
+        .unwrap_or(rest.len());
+    let device = device_key(&entry[..r"\Device\".len() + end]);
+    let tail = &rest[end..];
+    let tail = if tail.is_empty() {
+        &[BACKSLASH][..]
+    } else {
+        tail
+    };
+    let names: Vec<&Vec<u16>> = devices
+        .iter()
+        .filter(|(key, _)| end > 0 && *key == device)
+        .map(|(_, name)| name)
+        .collect();
+    if names.is_empty()
+        || names
             .iter()
-            .position(|&unit| unit == BACKSLASH)
-            .unwrap_or(rest.len());
-        let device = path_key(&entry[..r"\Device\".len() + end]);
-        let tail = &rest[end..];
-        if end > 0
-            && let Some((_, name)) = devices.iter().find(|(key, _)| *key == device)
-        {
-            let tail = if tail.is_empty() {
-                &[BACKSLASH][..]
-            } else {
-                tail
-            };
-            return Ok([units(r"\\?\").as_slice(), name, tail].concat());
-        }
+            .any(|name| is_volume(name) && !well_formed_volume(name))
+    {
+        return Err(unresolvable(entry));
     }
-    Err(unresolvable(entry))
+    Ok(names
+        .into_iter()
+        .map(|name| [units(r"\\?\").as_slice(), name, tail].concat())
+        .collect())
 }
 
 /// The verbatim Win32 path (`\\?\…`) of what follows a namespace's prefix
@@ -439,19 +492,19 @@ pub(crate) fn win32_paths(
         {
             map = ask()?;
         }
-        paths.push(win32_path(&entry, &map)?);
+        paths.extend(win32_path(&entry, &map)?);
     }
     Ok(paths)
 }
 
-/// The key that a path is compared by, as Windows compares paths: its
+/// The key that a path is compared by, as NTFS compares names: its
 /// separators made `\`, the prefix of the NT namespace (`\??\`) or the
 /// verbatim one (`\\?\`) removed, `UNC\` after it made the `\\` of a share,
-/// trailing `\` removed, and each character in upper case where its upper
-/// case is one character (paths are compared without regard to case, by a
-/// table of one unit for one, so `ß` stays `ß`); a lone surrogate is kept
-/// as it is (finding PY-F4: the two languages key it alike). The key is the
-/// UTF-16 units, compared unit for unit.
+/// trailing `\` removed, and every UTF-16 unit in upper case by NTFS's own
+/// table (see [`UPCASE`]: one unit for one, so `ß` stays `ß`, and a lone
+/// surrogate stays as it is; finding PY-F4, and review 2, item 2: the two
+/// languages key alike). The key is the UTF-16 units, compared unit for
+/// unit.
 pub(crate) fn path_key(path: &[u16]) -> Vec<u16> {
     let text: Vec<u16> = path
         .iter()
@@ -471,26 +524,318 @@ pub(crate) fn path_key(path: &[u16]) -> Vec<u16> {
         },
         None => text,
     };
-    let end = plain
+    device_key(&plain)
+}
+
+// --- The table of upper cases of NTFS ------------------------------------------------
+
+/// The rows from which [`UPCASE`] is built, as ntfs-3g reconstructs NTFS's
+/// table of upper cases (`$UpCase`) in `libntfs-3g/unistr.c`
+/// (`ntfs_upcase_table_build`, GNU GPL version 2 or later), the rows of
+/// Windows 7 included: the table that Windows 8 and later write too (ntfs-3g
+/// gives its MD5 sum, `7ff498a44e45e77374cc7c962b1b92f2`, which the table
+/// built from these rows has). Generated, with the rows of the Python
+/// package, by `.agent/scripts/upcase-table.py` from unistr.c, which checks
+/// the sums of the tables of Windows XP, Vista and 8. Runs: `(first, end,
+/// add)`, each unit from `first` up to `end` (excluded) shifted by `add`.
+const UPCASE_RUNS: [(u16, u16, i32); 39] = [
+    (0x61, 0x7b, -0x20),
+    (0x451, 0x45d, -0x50),
+    (0x1f70, 0x1f72, 0x4a),
+    (0xe0, 0xf7, -0x20),
+    (0x45e, 0x460, -0x50),
+    (0x1f72, 0x1f76, 0x56),
+    (0xf8, 0xff, -0x20),
+    (0x561, 0x587, -0x30),
+    (0x1f76, 0x1f78, 0x64),
+    (0x256, 0x258, -0xcd),
+    (0x1f00, 0x1f08, 0x8),
+    (0x1f78, 0x1f7a, 0x80),
+    (0x28a, 0x28c, -0xd9),
+    (0x1f10, 0x1f16, 0x8),
+    (0x1f7a, 0x1f7c, 0x70),
+    (0x3ac, 0x3ad, -0x26),
+    (0x1f20, 0x1f28, 0x8),
+    (0x1f7c, 0x1f7e, 0x7e),
+    (0x3ad, 0x3b0, -0x25),
+    (0x1f30, 0x1f38, 0x8),
+    (0x1fb0, 0x1fb2, 0x8),
+    (0x3b1, 0x3c2, -0x20),
+    (0x1f40, 0x1f46, 0x8),
+    (0x1fd0, 0x1fd2, 0x8),
+    (0x3c2, 0x3c3, -0x1f),
+    (0x1f51, 0x1f52, 0x8),
+    (0x1fe0, 0x1fe2, 0x8),
+    (0x3c3, 0x3cc, -0x20),
+    (0x1f53, 0x1f54, 0x8),
+    (0x1fe5, 0x1fe6, 0x7),
+    (0x3cc, 0x3cd, -0x40),
+    (0x1f55, 0x1f56, 0x8),
+    (0x2170, 0x2180, -0x10),
+    (0x3cd, 0x3cf, -0x3f),
+    (0x1f57, 0x1f58, 0x8),
+    (0x24d0, 0x24ea, -0x1a),
+    (0x430, 0x450, -0x20),
+    (0x1f60, 0x1f68, 0x8),
+    (0xff41, 0xff5b, -0x20),
+];
+
+/// Pairs of the table: `(first, last)`, each unit from `first` up to `last`
+/// (excluded), two at a time, the upper case of the unit after it (see
+/// [`UPCASE_RUNS`]).
+const UPCASE_PAIRS: [(u16, u16); 24] = [
+    (0x100, 0x12f),
+    (0x1a0, 0x1a6),
+    (0x3e2, 0x3ef),
+    (0x4cb, 0x4cc),
+    (0x132, 0x137),
+    (0x1b3, 0x1b7),
+    (0x460, 0x481),
+    (0x4d0, 0x4eb),
+    (0x139, 0x149),
+    (0x1cd, 0x1dd),
+    (0x490, 0x4bf),
+    (0x4ee, 0x4f5),
+    (0x14a, 0x178),
+    (0x1de, 0x1ef),
+    (0x4bf, 0x4bf),
+    (0x4f8, 0x4f9),
+    (0x179, 0x17e),
+    (0x1f4, 0x1f5),
+    (0x4c1, 0x4c4),
+    (0x1e00, 0x1e95),
+    (0x18b, 0x18b),
+    (0x1fa, 0x218),
+    (0x4c7, 0x4c8),
+    (0x1ea0, 0x1ef9),
+];
+
+/// Single units of the table: `(unit, upper)` (see [`UPCASE_RUNS`]).
+const UPCASE_SINGLES: [(u16, u16); 31] = [
+    (0xff, 0x178),
+    (0x1ad, 0x1ac),
+    (0x1f3, 0x1f1),
+    (0x269, 0x196),
+    (0x183, 0x182),
+    (0x1b0, 0x1af),
+    (0x253, 0x181),
+    (0x26f, 0x19c),
+    (0x185, 0x184),
+    (0x1b9, 0x1b8),
+    (0x254, 0x186),
+    (0x272, 0x19d),
+    (0x188, 0x187),
+    (0x1bd, 0x1bc),
+    (0x259, 0x18f),
+    (0x275, 0x19f),
+    (0x18c, 0x18b),
+    (0x1c6, 0x1c4),
+    (0x25b, 0x190),
+    (0x283, 0x1a9),
+    (0x192, 0x191),
+    (0x1c9, 0x1c7),
+    (0x260, 0x193),
+    (0x288, 0x1ae),
+    (0x199, 0x198),
+    (0x1cc, 0x1ca),
+    (0x263, 0x194),
+    (0x292, 0x1b7),
+    (0x1a8, 0x1a7),
+    (0x1dd, 0x18e),
+    (0x268, 0x197),
+];
+
+/// The changes of Windows Vista and 7 (see [`UPCASE_RUNS`]): `(first, last,
+/// add, step)`, each unit from `first` up to `last` (included), `step` at a
+/// time, shifted by `add`, in their order.
+const UPCASE_LATER: [(u16, u16, i32, u16); 64] = [
+    (0x37b, 0x37d, 0x82, 0x1),
+    (0x1f80, 0x1f87, 0x8, 0x1),
+    (0x1f90, 0x1f97, 0x8, 0x1),
+    (0x1fa0, 0x1fa7, 0x8, 0x1),
+    (0x2c30, 0x2c5e, -0x30, 0x1),
+    (0x2d00, 0x2d25, -0x1c60, 0x1),
+    (0x2c68, 0x2c6c, -0x1, 0x2),
+    (0x219, 0x21f, -0x1, 0x2),
+    (0x223, 0x233, -0x1, 0x2),
+    (0x247, 0x24f, -0x1, 0x2),
+    (0x3d9, 0x3e1, -0x1, 0x2),
+    (0x48b, 0x48f, -0x1, 0x2),
+    (0x4fb, 0x513, -0x1, 0x2),
+    (0x2c81, 0x2ce3, -0x1, 0x2),
+    (0x3f8, 0x3fb, -0x1, 0x3),
+    (0x4c6, 0x4ce, -0x1, 0x4),
+    (0x23c, 0x242, -0x1, 0x6),
+    (0x4ed, 0x4f7, -0x1, 0xa),
+    (0x450, 0x45d, -0x50, 0xd),
+    (0x2c61, 0x2c76, -0x1, 0x15),
+    (0x1fcc, 0x1ffc, -0x9, 0x30),
+    (0x180, 0x180, 0xc3, 0x1),
+    (0x195, 0x195, 0x61, 0x1),
+    (0x19a, 0x19a, 0xa3, 0x1),
+    (0x19e, 0x19e, 0x82, 0x1),
+    (0x1bf, 0x1bf, 0x38, 0x1),
+    (0x1f9, 0x1f9, -0x1, 0x1),
+    (0x23a, 0x23a, 0x2a2b, 0x1),
+    (0x23e, 0x23e, 0x2a28, 0x1),
+    (0x26b, 0x26b, 0x29f7, 0x1),
+    (0x27d, 0x27d, 0x29e7, 0x1),
+    (0x280, 0x280, -0xda, 0x1),
+    (0x289, 0x289, -0x45, 0x1),
+    (0x28c, 0x28c, -0x47, 0x1),
+    (0x3f2, 0x3f2, 0x7, 0x1),
+    (0x4cf, 0x4cf, -0xf, 0x1),
+    (0x1d7d, 0x1d7d, 0xee6, 0x1),
+    (0x1fb3, 0x1fb3, 0x9, 0x1),
+    (0x214e, 0x214e, -0x1c, 0x1),
+    (0x2184, 0x2184, -0x1, 0x1),
+    (0x23a, 0x23e, 0x0, 0x4),
+    (0x250, 0x250, 0x2a1f, 0x2),
+    (0x251, 0x251, 0x2a1c, 0x2),
+    (0x271, 0x271, 0x29fd, 0x2),
+    (0x371, 0x373, -0x1, 0x2),
+    (0x377, 0x377, -0x1, 0x2),
+    (0x3c2, 0x3c2, 0x0, 0x2),
+    (0x3d7, 0x3d7, -0x8, 0x2),
+    (0x515, 0x523, -0x1, 0x2),
+    (0x1d79, 0x1d79, -0x75fc, 0x2),
+    (0x1efb, 0x1eff, -0x1, 0x2),
+    (0x1fc3, 0x1ff3, 0x9, 0x30),
+    (0x1fcc, 0x1ffc, 0x0, 0x30),
+    (0x2c65, 0x2c65, -0x2a2b, 0x2),
+    (0x2c66, 0x2c66, -0x2a28, 0x2),
+    (0x2c73, 0x2c73, -0x1, 0x2),
+    (0xa641, 0xa65f, -0x1, 0x2),
+    (0xa663, 0xa66d, -0x1, 0x2),
+    (0xa681, 0xa697, -0x1, 0x2),
+    (0xa723, 0xa72f, -0x1, 0x2),
+    (0xa733, 0xa76f, -0x1, 0x2),
+    (0xa77a, 0xa77c, -0x1, 0x2),
+    (0xa77f, 0xa787, -0x1, 0x2),
+    (0xa78c, 0xa78c, -0x1, 0x2),
+];
+
+/// `unit` shifted by `add`, within the 16 bits of a unit (ntfs-3g's rows
+/// rely on that truncation once: `-0x75fc` stands for `0x8a04`).
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "a unit is shifted within its 16 bits, as ntfs-3g shifts it"
+)]
+const fn shifted(unit: usize, add: i32) -> u16 {
+    ((unit as i32 + add) & 0xFFFF) as u16
+}
+
+/// The table of upper cases built from its rows (see [`UPCASE_RUNS`]), at
+/// compile time: each unit its own upper case, then the runs, the pairs,
+/// the single units and the changes of Vista and 7, in that order, as
+/// ntfs-3g builds it.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "every index is below 65,536, the size of the table"
+)]
+#[allow(
+    clippy::large_stack_arrays,
+    reason = "evaluated at compile time for the static UPCASE (and at run time by a test alone)"
+)]
+const fn upcase_table() -> [u16; 65_536] {
+    let mut table = [0_u16; 65_536];
+    let mut unit = 0;
+    while unit < 65_536 {
+        table[unit] = unit as u16;
+        unit += 1;
+    }
+    let mut row = 0;
+    while row < UPCASE_RUNS.len() {
+        let (first, end, add) = UPCASE_RUNS[row];
+        let mut unit = first as usize;
+        while unit < end as usize {
+            table[unit] = shifted(unit, add);
+            unit += 1;
+        }
+        row += 1;
+    }
+    let mut row = 0;
+    while row < UPCASE_PAIRS.len() {
+        let (first, last) = UPCASE_PAIRS[row];
+        let mut unit = first as usize;
+        while unit < last as usize {
+            table[unit + 1] = unit as u16;
+            unit += 2;
+        }
+        row += 1;
+    }
+    let mut row = 0;
+    while row < UPCASE_SINGLES.len() {
+        let (unit, upper) = UPCASE_SINGLES[row];
+        table[unit as usize] = upper;
+        row += 1;
+    }
+    let mut row = 0;
+    while row < UPCASE_LATER.len() {
+        let (first, last, add, step) = UPCASE_LATER[row];
+        let mut unit = first as usize;
+        while unit <= last as usize {
+            table[unit] = shifted(unit, add);
+            unit += step as usize;
+        }
+        row += 1;
+    }
+    table
+}
+
+/// NTFS's table of upper cases (`$UpCase`) of Windows 7 and later, by which
+/// NTFS compares names: one UTF-16 unit for one, the units of a surrogate
+/// pair, and a lone surrogate, each their own (review 2, item 2: one fixed
+/// table, the same in both languages, rather than the Unicode version of
+/// either). Volumes formatted by an earlier Windows keep an earlier table,
+/// which differs in a few hundred rarely used characters.
+static UPCASE: [u16; 65_536] = upcase_table();
+
+/// `units` in upper case as NTFS compares names (see [`UPCASE`]).
+pub(crate) fn fold(units: &[u16]) -> Vec<u16> {
+    units
+        .iter()
+        .map(|&unit| UPCASE[usize::from(unit)])
+        .collect()
+}
+
+/// The key that a device's path is compared by (a target of
+/// `QueryDosDeviceW`, or the device of an entry): its trailing separators
+/// removed, in upper case as NTFS compares names; no prefix is removed.
+pub(crate) fn device_key(path: &[u16]) -> Vec<u16> {
+    let end = path
         .iter()
         .rposition(|&unit| unit != BACKSLASH)
         .map_or(0, |last| last + 1);
-    let mut key = Vec::with_capacity(end);
-    for item in char::decode_utf16(plain[..end].iter().copied()) {
-        match item {
-            Ok(character) => {
-                let mut upper = character.to_uppercase();
-                let single = match (upper.next(), upper.next()) {
-                    (Some(one), None) => one,
-                    _ => character,
-                };
-                let mut buffer = [0; 2];
-                key.extend_from_slice(single.encode_utf16(&mut buffer));
-            }
-            Err(lone) => key.push(lone.unpaired_surrogate()),
-        }
-    }
-    key
+    fold(&path[..end])
+}
+
+/// Whether the DOS device name `name` is a volume's (`Volume{`, as Windows
+/// names its volumes), well formed or not.
+pub(crate) fn is_volume(name: &[u16]) -> bool {
+    name.starts_with(&units("Volume{"))
+}
+
+/// Whether the volume name `name` is well formed: `Volume{`, a GUID in its
+/// registry form (8, 4, 4, 4 and 12 hexadecimal digits, in either case,
+/// joined by `-`), `}`. A malformed one cannot be reached as a volume, so an
+/// entry through its device cannot be resolved (it fails closed).
+pub(crate) fn well_formed_volume(name: &[u16]) -> bool {
+    let Some(guid) = name
+        .strip_prefix(units("Volume{").as_slice())
+        .and_then(|rest| rest.strip_suffix(&[u16::from(b'}')]))
+    else {
+        return false;
+    };
+    let hex = |unit: &u16| u8::try_from(*unit).is_ok_and(|byte| byte.is_ascii_hexdigit());
+    let mut groups = guid.split(|&unit| unit == u16::from(b'-'));
+    [8, 4, 4, 4, 12].into_iter().all(|length| {
+        groups
+            .next()
+            .is_some_and(|group| group.len() == length && group.iter().all(hex))
+    }) && groups.next().is_none()
 }
 
 /// The path to examine a listed file by: as written, but for the prefix of
@@ -532,20 +877,21 @@ pub(crate) fn prepare_with<B: Backend>(
         Ok(Some(paths)) => paths,
         Err(_) => return (Pending::none(), AgeBy::Newest),
     };
-    let pending = Pending::examined(
-        &paths,
-        |path| examination(backend, path),
-        |path| std::fs::canonicalize(path).ok(),
-    );
+    let pending = Pending::examined(&paths, |path| examination(backend, path), canonical);
     (pending, AgeBy::Modified)
 }
 
+/// The final path of what the listed path `path` names, links and short
+/// names resolved, where it can be had.
+pub(crate) fn canonical(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok()
+}
+
 /// What `backend` says of the listed path `path`: its identity, and whether
-/// it is a folder; `None` if it cannot be examined.
-fn examination<B: Backend>(backend: &B, path: &Path) -> Option<(Identity, bool)> {
+/// it is a folder; the failure of the look where it cannot be examined.
+fn examination<B: Backend>(backend: &B, path: &Path) -> io::Result<(Identity, bool)> {
     backend
         .stat_path(path)
-        .ok()
         .map(|meta| (meta.identity(), meta.kind == FileKind::Directory))
 }
 
@@ -761,9 +1107,9 @@ mod tests {
         assert!(failing.is_err());
     }
 
-    /// Paths are compared as Windows compares them: without regard to case,
-    /// a character at a time (`ß` stays), through any of their prefixes and
-    /// separators; a lone surrogate is compared as it is.
+    /// Paths are compared as NTFS compares names: in upper case by its
+    /// table, a unit at a time (`ß` stays), through any of their prefixes
+    /// and separators; a lone surrogate is compared as it is.
     #[test]
     fn paths_are_compared_as_windows_compares_them() {
         let key = |text: &str| path_key(&units(text));
@@ -872,11 +1218,8 @@ mod tests {
             device: Some(1),
             inode: Some(40),
         };
-        let pending = Pending::examined(
-            &[units(r"\\?\C:\Staged")],
-            |_| Some((folder, true)),
-            |_| None,
-        );
+        let pending =
+            Pending::examined(&[units(r"\\?\C:\Staged")], |_| Ok((folder, true)), |_| None);
         let file = Identity {
             device: Some(1),
             inode: Some(41),
@@ -888,17 +1231,217 @@ mod tests {
         assert!(!pending.holds(file, at(r"C:\StagedOther\lib.dll")));
         assert!(!pending.holds(file, at(r"C:\Stage")));
         assert!(pending.holds(file, || None), "a listed folder: fail closed");
-        let files = Pending::examined(
-            &[units(r"\\?\C:\a.tmp")],
-            |_| Some((folder, false)),
-            |_| None,
-        );
+        let files = Pending::examined(&[units(r"\\?\C:\a.tmp")], |_| Ok((folder, false)), |_| None);
         assert!(!files.holds(file, || None), "no listed folder");
         assert!(files.holds(folder, || None), "by its own identity");
         assert_eq!(
-            Pending::examined(&[units(r"\\?\C:\x")], |_| None, |_| None),
+            Pending::examined(&[units(r"\\?\C:\x")], |_| Err(absent()), |_| None),
             Pending::of(&[units(r"\\?\C:\x")], |_| None)
         );
+    }
+
+    /// The failure of a look at a path that is not there.
+    fn absent() -> io::Error {
+        io::Error::from(io::ErrorKind::NotFound)
+    }
+
+    /// A listed path that is not there holds nothing now; one that cannot
+    /// be examined otherwise (a denial) may be a folder, and a file whose
+    /// final path cannot be had is then held whatever its identity (review
+    /// 2, item 4: it fails closed).
+    #[test]
+    fn listed_paths_that_cannot_be_examined_may_be_folders() {
+        let file = Identity {
+            device: Some(1),
+            inode: Some(41),
+        };
+        let listed = [units(r"\\?\C:\Staged")];
+        for (failure, held) in [
+            (io::ErrorKind::NotFound, false),
+            (io::ErrorKind::NotADirectory, false),
+            (io::ErrorKind::PermissionDenied, true),
+        ] {
+            let pending = Pending::examined(&listed, |_| Err(io::Error::from(failure)), |_| None);
+            assert_eq!(pending.holds(file, || None), held, "{failure:?}");
+            assert!(pending.holds(file, || Some(PathBuf::from(r"C:\Staged\x"))));
+        }
+    }
+
+    /// A listed file whose identity is wholly known is looked at once: its
+    /// final path is not asked for; a folder, a file whose identity is not
+    /// wholly known, one that is not there and one that cannot be examined
+    /// are made canonical too (review 2, item 8).
+    #[test]
+    fn listed_files_are_looked_at_once() {
+        let known = Identity {
+            device: Some(1),
+            inode: Some(2),
+        };
+        let unknown = Identity {
+            device: Some(1),
+            inode: None,
+        };
+        for (examined, canonical) in [
+            (Ok((known, false)), 0),
+            (Ok((known, true)), 1),
+            (Ok((unknown, false)), 1),
+            (Err(io::ErrorKind::NotFound), 1),
+            (Err(io::ErrorKind::PermissionDenied), 1),
+        ] {
+            let asked = Cell::new(0);
+            let pending = Pending::examined(
+                &[units(r"\\?\C:\a.tmp")],
+                |_| examined.map_err(io::Error::from),
+                |_| {
+                    asked.set(asked.get() + 1);
+                    Some(PathBuf::from(r"C:\Final\a.tmp"))
+                },
+            );
+            assert_eq!(asked.get(), canonical, "{examined:?}");
+            assert_eq!(
+                pending.holds(UNKNOWN, || Some(PathBuf::from(r"C:\Final\a.tmp"))),
+                canonical == 1,
+                "{examined:?}"
+            );
+        }
+    }
+
+    /// The table of upper cases is NTFS's of Windows 7 and later: its 65,536
+    /// units, little-endian, have the FNV-1a sum that the generator gives of
+    /// the table whose MD5 sum is ntfs-3g's for Windows 8 (the Python
+    /// package's test checks both sums of its own table); one unit for one,
+    /// with the folds of ntfs-3g's rows (the iota subscripts of Greek, the
+    /// truncated row of 0x1d79), and none where the table has none (`ß`,
+    /// the dotless `ı`, the final sigma, the surrogates).
+    #[test]
+    fn the_table_of_upper_cases_is_ntfs() {
+        let mut sum: u64 = 0xcbf2_9ce4_8422_2325;
+        for unit in UPCASE {
+            for byte in unit.to_le_bytes() {
+                sum = (sum ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        assert_eq!(sum, 0x48ed_4531_e939_9927);
+        // Built at run time too, as at compile time (so that the builder's
+        // lines are measured as run).
+        assert_eq!(upcase_table(), UPCASE);
+        for (unit, upper) in [
+            (0x61, 0x41),
+            (0xdf, 0xdf),
+            (0xff, 0x178),
+            (0x131, 0x131),
+            (0x101, 0x100),
+            (0x1f80, 0x1f88),
+            (0x1fb3, 0x1fbc),
+            (0x1fcc, 0x1fcc),
+            (0x3c2, 0x3c2),
+            (0x3c3, 0x3a3),
+            (0x450, 0x400),
+            (0x1d79, 0xa77d),
+            (0x2c30, 0x2c00),
+            (0x1e9e, 0x1e9e),
+            (0xff41, 0xff21),
+            (0xd800, 0xd800),
+        ] {
+            assert_eq!(fold(&[unit]), [upper], "{unit:#x}");
+        }
+        assert_eq!(
+            device_key(&units(r"\Device\HarddiskVolume11\\")),
+            units(r"\DEVICE\HARDDISKVOLUME11")
+        );
+        assert_eq!(device_key(&units(r"\??\c:\x")), units(r"\??\C:\X"));
+    }
+
+    /// Volume names: a GUID in its registry form between `Volume{` and `}`,
+    /// in either case, is well formed; anything else that begins `Volume{`
+    /// is a volume's name, malformed.
+    #[test]
+    fn volume_names_are_well_formed_or_not() {
+        let name = |text: &str| units(text);
+        for good in [
+            "Volume{01234567-89ab-cdef-0123-456789abcdef}",
+            "Volume{01234567-89AB-CDEF-0123-456789ABCDEF}",
+        ] {
+            assert!(
+                is_volume(&name(good)) && well_formed_volume(&name(good)),
+                "{good}"
+            );
+        }
+        for bad in [
+            "Volume{}",
+            "Volume{aaaa}",
+            "Volume{bad\\x}",
+            "Volume{01234567-89ab-cdef-0123-456789abcdeg}",
+            "Volume{01234567-89ab-cdef-0123-456789abcdef-00}",
+            "Volume{0123456789abcdef0123456789abcdef}",
+            "Volume{01234567-89ab-cdef-0123-456789abcdef",
+        ] {
+            assert!(
+                is_volume(&name(bad)) && !well_formed_volume(&name(bad)),
+                "{bad}"
+            );
+        }
+        assert!(!is_volume(&name("C:")) && !well_formed_volume(&name("C:")));
+        assert!(!is_volume(&name(
+            "volume{01234567-89ab-cdef-0123-456789abcdef}"
+        )));
+    }
+
+    /// One device named by several drives, and by a well-formed volume name,
+    /// is reached by each: an entry through it gives a path through every
+    /// name, and a file is held if any names it; a device that a malformed
+    /// volume name stands for, or that no name stands for, cannot be
+    /// resolved (review 2, item 1).
+    #[test]
+    fn devices_named_by_several_names_resolve_to_each() {
+        let volume = "Volume{01234567-89ab-cdef-0123-456789abcdef}";
+        let several = || -> io::Result<Devices> {
+            Ok(vec![
+                (device_key(&units(r"\Device\HarddiskVolume3")), units("C:")),
+                (device_key(&units(r"\Device\HarddiskVolume3\")), units("Q:")),
+                (
+                    device_key(&units(r"\Device\HarddiskVolume3")),
+                    units(volume),
+                ),
+                (device_key(&units(r"\Device\HarddiskVolume5")), units("E:")),
+                (
+                    device_key(&units(r"\Device\HarddiskVolume5")),
+                    units("Volume{aaaa}"),
+                ),
+            ])
+        };
+        let paths = win32_paths(
+            &multi("*1\\Device\\HarddiskVolume3\\Temp\\a.tmp\0\0"),
+            several,
+        )
+        .expect("resolved");
+        let texts: Vec<String> = paths
+            .iter()
+            .map(|path| String::from_utf16_lossy(path))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                r"\\?\C:\Temp\a.tmp".to_owned(),
+                r"\\?\Q:\Temp\a.tmp".to_owned(),
+                format!(r"\\?\{volume}\Temp\a.tmp"),
+            ]
+        );
+        let pending = Pending::of(&paths, |_| None);
+        for path in [r"Q:\Temp\A.TMP", r"c:\temp\a.tmp"] {
+            assert!(
+                pending.holds(UNKNOWN, || Some(PathBuf::from(path))),
+                "{path}"
+            );
+        }
+        assert!(!pending.holds(UNKNOWN, || Some(PathBuf::from(r"D:\Temp\a.tmp"))));
+        let malformed = win32_paths(&multi("\\Device\\HarddiskVolume5\\a.tmp\0"), several);
+        assert_eq!(
+            malformed.map_err(|error| error.kind()).err(),
+            Some(io::ErrorKind::InvalidData)
+        );
+        let unnamed = win32_paths(&multi("\\Device\\HarddiskVolume9\\a.tmp\0"), several);
+        assert!(unnamed.is_err());
     }
 
     /// A listed path is examined through the backend: a folder is one, a
@@ -925,8 +1468,9 @@ mod tests {
                 .identity()
         );
         assert_eq!(
-            examination(&PortableBackend, &dir.path().join("missing")),
-            None
+            examination(&PortableBackend, &dir.path().join("missing"))
+                .map_err(|error| error.kind()),
+            Err(io::ErrorKind::NotFound)
         );
     }
 
